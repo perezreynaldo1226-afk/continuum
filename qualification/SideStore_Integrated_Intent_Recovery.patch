@@ -1,0 +1,24 @@
+diff --git a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift
+index ccceff0..da17dc6 100644
+--- a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
++++ b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
+@@ -194,6 +194,19 @@ private extension RefreshAllAppsIntent
+     func refreshAllApps() async throws
+     {
+         try await DatabaseManager.shared.start()
++
++        // A replaced host may not be allowed to open the foreground manager
++        // while its maintenance marker remains. The existing background intent
++        // has a SideStore peer and can reconcile the exact staged profile first.
++        // Do not start another refresh while an outcome is still unresolved.
++        let fence = try ContinuumFence.integratedLocation()
++        if try fence.snapshot().maintenance != nil {
++            await AppDelegate.reconcileSelfReinstallationIfNeeded()
++            _ = try fence.recoverAbandonedReservation()
++            guard try fence.snapshot().maintenance == nil else {
++                throw ContinuumUnresolvedWrite(underlying: ContinuumFence.FenceError.conflict)
++            }
++        }
+         
+         let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+         let installedApps = await context.perform { InstalledApp.fetchAppsForRefreshingAll(in: context) }

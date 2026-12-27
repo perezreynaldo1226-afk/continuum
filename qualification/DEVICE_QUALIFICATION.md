@@ -11,7 +11,7 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | Initial setup and cold launch | Host and signing manager open; reported app state is explicitly advisory. |
 | Selective renewal | Paused apps are skipped; explicit renewal and expiration changes agree with independent installed-profile evidence. |
 | Refresh and install interruption | Disconnect before dispatch, during upload, after dispatch and before reply; no ambiguous mutation is automatically repeated. |
-| Self-renewal / replacement | Exact replacement profile and draft token reconcile; mismatch preserves pending state and does not report success. |
+| Self-renewal / replacement | Exact replacement profile and draft token reconcile on startup or through the existing refresh intent before any new device mutation; mismatch preserves pending state and does not report success. |
 | Recovery after process death | A reserved but undispatched transaction can recover; dispatched ambiguous work remains blocked pending valid evidence. |
 | Restart recovery | Pending maintenance is not silently cleared; documented confirmation and evidence govern recovery. |
 | Warm apps | Three distinct guests at most, fourth denied; repeated launch does not create a duplicate. |

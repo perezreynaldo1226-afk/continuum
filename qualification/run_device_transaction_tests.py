@@ -34,6 +34,15 @@ for folder in ("AltStore", "SideStore"):
                 assert "ContinuumDeviceTransaction.perform" in text, f"{path.name}: {name} outside a device transaction"
 assert len(found) == 7, f"expected seven mutating calls, found {sorted(found)}"
 print("PASS: mutating requests are fenced and never replayed")
+# Verify that the actual intent and installer use the recovered/pending result
+# before entering the refresh pipeline or returning an InstalledApp.
+intent = (args.sidestore / "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift").read_text().split("func refreshAllApps() async throws", 1)[1]
+assert intent.index("reconcileSelfReinstallationIfNeeded()") < intent.index("guard try fence.snapshot().maintenance == nil") < intent.index("AppManager.shared.backgroundRefresh(")
+install = (OPS / "PipelineOperations/InstallAppOperation.swift").read_text()
+assert re.search(r"transaction\.awaitReplacement\(\).*?throw ContinuumReplacementPending\(\)", install, re.S)
+manager = (args.sidestore / "AltStore/Managing Apps/AppManager.swift").read_text()
+assert "where error is ContinuumUnresolvedWrite: return .missingResult" in manager
+print("PASS: replacement recovery and unresolved-result wiring")
 if args.extract_only:
     print("PASS: exact source extraction only; no Swift tests run")
     raise SystemExit(0)

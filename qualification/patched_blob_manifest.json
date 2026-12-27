@@ -27,7 +27,7 @@
   },
   "sidestore": {
     "AltStore/AppDelegate.swift": "06e7de9d4aaf49c97f4adbaf5280e283222ddf8a1f5b5a0b6d68854f89cb1e58",
-    "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift": "0cad757dcbf82f5ff998dafecf13bb7374fb1cfa52d9ec9fa29ca70286378252",
+    "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift": "f034ee926baf8eb05b028162cc4ad2be856006090b621a9631484e49bca136dd",
     "AltStore/Managing Apps/AppManager.swift": "e61a8dbd9e22e8a00f373ce014e4fe13bcc999ae92409739bd0bf1061cb1f3e7",
     "AltStore/My Apps/MyAppsViewController.swift": "95da0debbf8ed8ab072056890801f01c521d972fafb78b70982cf94bdf108270",
     "SideStore/Core/DeviceApi/MinimuxerWrapper.swift": "7d2d5ed0551471755f6fe5e47d7de8a63815a72b453b36db2d794744d027770d",
