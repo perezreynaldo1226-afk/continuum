@@ -2,13 +2,13 @@
   "livecontainer": {
     ".github/build_github.sh": "ebf87a814f0b40e9344104fa961d5fee70362b16d44a5ffb534f5e498f6c4a06",
     "LiveContainerSwiftUI/Models/LCTab.swift": "3d881050770051abb003924070528a805cacb6954c7b7a3d1d76675162f35e19",
-    "LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m": "7ba35e91c7d08fa1bd6bdcb67c62c08faef50a1b3d3a359160544ce3769f9f14",
-    "LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m": "edfb0d6e264a1ecdb8b4b1e40cd38c5c68bef559a9c631a6e5aab69f23106eb9",
-    "LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift": "0f7c6bcaea6f656f874fa1a24b8e646cd870132dc24535cebf85c90adffc1a03",
-    "LiveContainerSwiftUI/Utilities/LCUtils.m": "3227b8a1fa27c1a46bd49f1adc9313d89fae26331fccf34e59bf170f46c6faad",
+    "LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m": "018df276624da6757d79b1318192b827092695c06cc2b28062e44414c3a0d0b9",
+    "LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m": "4f09939c9b29e34cfe21e1cc0b8768623a35b5b6a7249939f7e7abf9331d3783",
+    "LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift": "cb435abb5cd56d8dd7df2cacc3984e97d37385f9d4de80c1de93a5f5ad66ce30",
+    "LiveContainerSwiftUI/Utilities/LCUtils.m": "c01378538a5203ecdcec08b663228026aa0975f80f117dc69366fae35d412e3b",
     "LiveContainerSwiftUI/Utilities/Shared.swift": "2b9b1ed1e0be00fc87df14d9a4e57f9ec12e3e70ca9324ca5948a38efe820e7c",
-    "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "aac04ad709a2c6296850719a03baaa310b767d00dab6e8066465bb69da57f5f2",
-    "LiveContainerSwiftUI/Views/LCTabView.swift": "3e88fdfe6bec6b143898ff3c6ee7bfd87804bbd41cc17bfe98bb15a2a60936b5",
+    "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "5f18fdc132500d20fbf88c40438dd68336aca5969bdd9645a7ead48cc46d29ef",
+    "LiveContainerSwiftUI/Views/LCTabView.swift": "4e626b39d2c6ccb515034b6bb15b6a69a98b011458dec9d578ea6e623f308f15",
     "SideStoreSupport/SideStore.swift": "a19123c0ede6e6ed4c5b3872b25cb123e7705bfe79d356bc20fdba83e91fd5cb"
   },
   "sidestore": {

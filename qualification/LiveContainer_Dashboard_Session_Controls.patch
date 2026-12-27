@@ -1,0 +1,240 @@
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index cce91ec..8422945 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -91,9 +91,8 @@ struct LCTabView: View {
+             checkGetTaskAllow()
+             checkPrivateContainerBookmark()
+             // Host-only bootstrap: missing/corrupt prior state remains blocked.
+-            if let root = LCSharedUtils.appGroupPath() {
+-                try? ContinuumFence(root: root).initializeHost()
+-            }
++            // Also settles sessions left behind when this app last quit.
++            MultitaskManager.reconcileSessions()
+         }
+         .onReceive(pub) { out in
+             if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
+@@ -318,44 +317,55 @@ struct ContinuumDashboardSnapshot: Codable, Sendable {
+ 
+ private struct ContinuumDashboardReadout: Sendable {
+     let snapshot: ContinuumDashboardSnapshot?
+-    let guestCount: Int?
+-    let maintenanceStatus: String
+-    let detail: String
++    let status: WarmSessionCoordinator.Status?
+ }
+ 
+ @MainActor
+ private struct ContinuumRenewalDashboard: View {
+     let openManager: () -> Void
+-    @State private var snapshot: ContinuumDashboardSnapshot?
+-    @State private var guestCount: Int?
+-    @State private var maintenanceStatus = "Not checked"
+-    @State private var statusDetail = "Check status to see the latest recorded state."
++    @EnvironmentObject private var sharedModel: SharedModel
++    @State private var readout: ContinuumDashboardReadout?
+     @State private var updating = false
++    @State private var closing = false
++    @State private var confirmClear = false
++    @State private var actionError: String?
+     @Environment(\.scenePhase) private var scenePhase
+ 
++    private var sessions: [WarmSessionCoordinator.Session] { readout?.status?.sessions ?? [] }
++
+     var body: some View {
+         NavigationView {
+             List {
+                 Section(header: Text("Renewal")) {
+                     VStack(alignment: .leading, spacing: 6) {
+-                        Text(maintenanceStatus).font(.title2.bold())
+-                        Text(statusDetail).font(.subheadline).foregroundColor(.secondary)
++                        Text(summary.title).font(.title2.bold())
++                        Text(summary.detail).font(.subheadline).foregroundColor(.secondary)
+                     }.padding(.vertical, 4)
+-                    if let count = guestCount {
+-                        HStack {
+-                            Label("Guest reservations", systemImage: "square.stack")
+-                            Spacer()
+-                            Text("\(count) / 3").monospacedDigit()
+-                        }
+-                    } else {
+-                        Text("Guest count unavailable").foregroundColor(.secondary)
++                    if case .unresolved(restartObserved: true)? = readout?.status?.maintenance {
++                        Button("Clear pending status…") { confirmClear = true }
+                     }
+                     Button(action: { Task { await reload() } }) {
+                         Label(updating ? "Checking…" : "Check status", systemImage: "arrow.clockwise")
+                     }.disabled(updating)
+                 }
++                Section(header: Text("Open apps")) {
++                    if readout?.status == nil {
++                        Text("Open apps unavailable").foregroundColor(.secondary)
++                    } else if sessions.isEmpty {
++                        Text("No open apps").foregroundColor(.secondary)
++                    } else {
++                        ForEach(sessions) { session in sessionRow(session) }
++                        if sessions.contains(where: canClose) {
++                            Button(role: .destructive, action: { close(sessions.filter(canClose)) }) {
++                                Label(closing ? "Closing…" : "Close open apps", systemImage: "xmark.circle")
++                            }.disabled(closing)
++                        }
++                    }
++                    Text("Up to three apps can stay open. iOS may still close them at any time.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
+                 Section(header: Text("Signed apps")) {
+-                    if let snapshot {
++                    if let snapshot = readout?.snapshot {
+                         valueRow("Active records", String(snapshot.activeNativeRecords))
+                         valueRow("Inactive records", String(snapshot.inactiveNativeRecords))
+                         valueRow("Renewal paused", String(snapshot.pausedNativeRecords))
+@@ -380,12 +390,12 @@ private struct ContinuumRenewalDashboard: View {
+                     }
+                     Button(action: openManager) {
+                         Label("Manage signed apps", systemImage: "arrow.right.circle")
+-                    }.disabled((guestCount ?? 1) > 0)
++                    }.disabled(readout?.status == nil || !sessions.isEmpty)
+                     Text("Reported records are not verified device capacity or expiry. Pausing an app does not free a slot.")
+                         .font(.caption).foregroundColor(.secondary)
+                 }
+                 Section(header: Text("About this build")) {
+-                    Text("Review build. Guest reservations and installation reports are advisory; verified device readback and signer isolation are not yet available.")
++                    Text("Review build. Installation reports are advisory; verified device readback and signer isolation are not yet available.")
+                         .font(.caption).foregroundColor(.secondary)
+                 }
+             }
+@@ -396,6 +406,97 @@ private struct ContinuumRenewalDashboard: View {
+         .onChange(of: scenePhase) { phase in
+             if phase == .active { Task { await reload() } }
+         }
++        .alert("Clear pending status?", isPresented: $confirmClear) {
++            Button("Clear", role: .destructive) { clearPending() }
++            Button("Cancel", role: .cancel) { }
++        } message: {
++            Text("The interrupted renewal or installation stopped when this device restarted. It may not have finished. Check each app's expiry in the signing manager afterwards.")
++        }
++        .alert("Action failed", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
++            Button("OK", role: .cancel) { }
++        } message: {
++            Text(actionError ?? "")
++        }
++    }
++
++    private var summary: (title: String, detail: String) {
++        guard let readout else { return ("Not checked", "Checking the latest recorded state.") }
++        guard let status = readout.status else {
++            return ("Status unavailable", "Shared app storage could not be read. Do not assume renewal is safe.")
++        }
++        switch status.maintenance {
++        case .reserved:
++            return ("Renewal starting", "Wait for the renewal or installation to finish.")
++        case .unresolved(restartObserved: false):
++            return ("Renewal pending", "A renewal or installation is running or was interrupted. If it does not finish, restart this device and check again.")
++        case .unresolved(restartObserved: true):
++            return ("Interrupted renewal", "This device restarted before completion was recorded. Clear the pending status to open apps and renew again.")
++        case .idle where !status.sessions.isEmpty, .recoveredBeforeDispatch where !status.sessions.isEmpty:
++            return ("Close apps to renew", "Renewal can start once every open app has closed.")
++        case .recoveredBeforeDispatch:
++            return ("Nothing pending", "An earlier renewal stopped before it began and was cleared. Nothing was renewed.")
++        case .idle:
++            return ("Nothing pending", "Device state and renewal validity are unverified.")
++        }
++    }
++
++    private func sessionRow(_ session: WarmSessionCoordinator.Session) -> some View {
++        HStack {
++            VStack(alignment: .leading, spacing: 2) {
++                Text(name(of: session.id))
++                Text(description(of: session)).font(.caption).foregroundColor(.secondary)
++            }
++            Spacer()
++            if canClose(session) {
++                Button("Close") { close([session]) }
++                    .buttonStyle(.borderless)
++                    .disabled(closing)
++            }
++        }
++    }
++
++    // Never reveal a hidden app's name here.
++    private func name(of container: String) -> String {
++        func match(_ apps: [LCAppModel]) -> LCAppModel? {
++            apps.first { app in app.appInfo.containers.contains { $0.folderName == container } }
++        }
++        if let app = match(sharedModel.apps) { return app.appInfo.displayName() ?? "App" }
++        if sharedModel.isHiddenAppUnlocked, let app = match(sharedModel.hiddenApps) { return app.appInfo.displayName() ?? "App" }
++        return "Other app"
++    }
++
++    private func description(of session: WarmSessionCoordinator.Session) -> String {
++        switch session.phase {
++        case .starting: return "Starting"
++        case .running: return "Open"
++        case .closing: return "Closing"
++        case .elsewhere: return "Still running from another or earlier session"
++        case .needsRestart: return "Could not confirm that it ended. Restart this device to free its slot."
++        }
++    }
++
++    private func canClose(_ session: WarmSessionCoordinator.Session) -> Bool {
++        session.ownedHere && (session.phase == .running || session.phase == .starting)
++    }
++
++    // A close request is not proof of termination; wait for the reservations.
++    private func close(_ targets: [WarmSessionCoordinator.Session]) {
++        closing = true
++        targets.forEach { MultitaskManager.requestClose(container: $0.id) }
++        Task {
++            defer { closing = false }
++            for _ in 0..<10 {
++                try? await Task.sleep(nanoseconds: 1_000_000_000)
++                await reload()
++                if !sessions.contains(where: { session in targets.contains { $0.id == session.id } }) { return }
++            }
++            actionError = "Some apps have not closed yet. Wait a moment, then check status again."
++        }
++    }
++
++    private func clearPending() {
++        do { try MultitaskManager.clearMaintenanceAfterRestart() } catch { actionError = error.localizedDescription }
++        Task { await reload() }
+     }
+ 
+     private func valueRow(_ name: String, _ value: String) -> some View {
+@@ -406,33 +507,9 @@ private struct ContinuumRenewalDashboard: View {
+         guard !updating else { return }
+         updating = true
+         defer { updating = false }
+-        let result = await Task.detached { () -> ContinuumDashboardReadout in
+-            guard let root = LCSharedUtils.appGroupPath() else {
+-                return ContinuumDashboardReadout(snapshot: nil, guestCount: nil, maintenanceStatus: "Unavailable", detail: "Shared coordination storage is unavailable.")
+-            }
+-            let inventory = try? ContinuumDashboardSnapshot.read(root: root)
+-            do {
+-                let fence = ContinuumFence(root: root)
+-                let recovery = try fence.recoverAbandonedReservation()
+-                let state = try fence.snapshot()
+-                if state.maintenance != nil {
+-                    let detail = state.maintenanceStage == .reserved
+-                        ? "Maintenance is reserved. Wait for the owning operation."
+-                        : "A write may have started. Independent terminal evidence is still required."
+-                    return ContinuumDashboardReadout(snapshot: inventory, guestCount: state.guests.count, maintenanceStatus: "Maintenance pending", detail: detail)
+-                }
+-                if !state.guests.isEmpty {
+-                    return ContinuumDashboardReadout(snapshot: inventory, guestCount: state.guests.count, maintenanceStatus: "Guest sessions reserved", detail: "Close guest apps and wait for confirmed termination before renewal.")
+-                }
+-                return ContinuumDashboardReadout(snapshot: inventory, guestCount: 0, maintenanceStatus: "No reservation recorded",
+-                               detail: recovery == .recoveredBeforeDispatch ? "An abandoned unsent reservation was recovered. Nothing was renewed." : "Device state and renewal validity are unverified.")
+-            } catch {
+-                return ContinuumDashboardReadout(snapshot: inventory, guestCount: nil, maintenanceStatus: "Status unavailable", detail: "Coordination storage could not be read. Do not assume renewal is safe.")
+-            }
++        readout = await Task.detached { () -> ContinuumDashboardReadout in
++            let inventory = LCSharedUtils.appGroupPath().flatMap { try? ContinuumDashboardSnapshot.read(root: $0) }
++            return ContinuumDashboardReadout(snapshot: inventory, status: try? MultitaskManager.status())
+         }.value
+-        snapshot = result.snapshot
+-        guestCount = result.guestCount
+-        maintenanceStatus = result.maintenanceStatus
+-        statusDetail = result.detail
+     }
+ }
