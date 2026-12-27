@@ -1,0 +1,577 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index ada73fa..ac49926 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -711,45 +711,38 @@ private extension AppDelegate {
+             // The path changed but this is not the copy that was staged.
+             debugLog("[AppDelegate] reconcileSelfReinstallation: Running copy does not match the staged profile; preserving draft and reservation.")
+         case .notReplaced:
+-            // The install may still be in progress while its reservation exists.
+-            guard let state = try? ContinuumFence.integratedLocation().snapshot(),
+-                  state.maintenance != record.token else {
+-                debugLog("[AppDelegate] reconcileSelfReinstallation: Outcome still unknown; preserving draft.")
+-                return
+-            }
+-            try? FileManager.default.removeItem(at: jsonURL)
+-        case .confirmed(let applyDraft):
+-            if applyDraft {
+-                let didRestore = context.performAndWait { () -> Bool in
+-                    do {
+-                        guard InstalledApp.deserialize(from: jsonData, format: .json, context: context) != nil else { return false }
+-                        if context.hasChanges { try context.save() }
+-                        return true
+-                    } catch {
+-                        context.rollback()
+-                        debugLog("[AppDelegate] reconcileSelfReinstallation: CoreData error during save: \(error)")
+-                        return false
+-                    }
+-                }
+-                guard didRestore else {
+-                    debugLog("[AppDelegate] reconcileSelfReinstallation: Failed to restore staged data; preserving draft and reservation.")
+-                    return
+-                }
+-                Task { await WidgetDataManager.publishCurrentInstalledApps(in: context) }
+-            } else {
+-                debugLog("[AppDelegate] reconcileSelfReinstallation: Database is newer than the draft; keeping the database.")
+-            }
++            debugLog("[AppDelegate] Self-replacement not verified; preserving draft.")
++        case .confirmed:
+             do {
+                 let fence = try ContinuumFence.integratedLocation()
+-                // Another reservation, or none, means this one is already settled.
+-                if try fence.snapshot().maintenance == record.token {
+-                    try fence.completeAfterVerifiedOutcome(record.token)
++                try fence.completeAfterVerifiedOutcome(record.token) {
++                    try context.performAndWait {
++                        let current = InstalledApp.fetchAltStore(in: context)?.refreshedDate
++                        guard case .confirmed(let applyDraft) = record.verdict(
++                            runningPath: Bundle.main.bundlePath,
++                            runningBundleID: running?.bundleIdentifier,
++                            runningProfileID: running?.provisioningProfile?.uuid.uuidString,
++                            recordedRefresh: current
++                        ) else { throw ContinuumFence.FenceError.stale }
++                        if applyDraft {
++                            do {
++                                guard InstalledApp.deserialize(from: jsonData, format: .json, context: context) != nil else {
++                                    throw ContinuumFence.FenceError.storage
++                                }
++                                if context.hasChanges { try context.save() }
++                            } catch {
++                                context.rollback()
++                                throw error
++                            }
++                        }
++                    }
+                 }
++                // Retain the now-inert draft: deleting it after unlocking could
++                // race a newer self-install. Exact-token validation prevents reuse.
++                Task { await WidgetDataManager.publishCurrentInstalledApps(in: context) }
+             } catch {
+-                debugLog("[Continuum] Verified self-replacement could not be closed yet; preserving draft for the next launch.")
+-                return
++                debugLog("[Continuum] Self-replacement not settled; preserving draft.")
+             }
+-            try? FileManager.default.removeItem(at: jsonURL)
+         }
+     }
+ }
+diff --git a/SideStore/Core/Operations/PipelineExecutor.swift b/SideStore/Core/Operations/PipelineExecutor.swift
+index cad39bb..c2037b5 100644
+--- a/SideStore/Core/Operations/PipelineExecutor.swift
++++ b/SideStore/Core/Operations/PipelineExecutor.swift
+@@ -30,20 +30,77 @@ final class PipelineExecutor: @unchecked Sendable {
+     ) async throws -> InstalledApp {
+         var finalApp: InstalledApp?
+         
+-        for pipelineStep in pipelineSteps {
++        var index = 0
++        while index < pipelineSteps.count {
++            let step = pipelineSteps[index].step
++            if case .sendApp = step {
++                guard index + 1 < pipelineSteps.count,
++                      case .installApp = pipelineSteps[index + 1].step else {
++                    throw OperationError.invalidParameters("Upload must be followed by installation.")
++                }
++                finalApp = try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++                    let preferIPA = UserDefaults.standard.preferResignedIPA
++                    _ = try await self.executeStep(.sendApp, context: context, appOperation: operation,
++                                                   group: group, downloadingApp: downloadingApp,
++                                                   permissionsMode: permissionsMode, progress: operationProgress,
++                                                   transaction: transaction, preferIPA: preferIPA)
++                    do {
++                        return try await self.executeStep(.installApp, context: context, appOperation: operation,
++                                                          group: group, downloadingApp: downloadingApp,
++                                                          permissionsMode: permissionsMode, progress: operationProgress,
++                                                          transaction: transaction, preferIPA: preferIPA)
++                    } catch {
++                        await CellularRefreshManager.shared.turnOnDataIfNeeded()
++                        throw error
++                    }
++                }
++                index += 2
++                continue
++            }
++            if case .uninstallApp = step {
++                let tail = Array(pipelineSteps[index...])
++                // The pinned deactivate/delete pipelines finalize their local
++                // records after uninstall. Keep the same reservation until save.
++                guard tail.dropFirst().allSatisfy({ item in
++                    switch item.step {
++                    case .markAppInactive, .removeBackupData, .removeApp: return true
++                    default: return false
++                    }
++                }) else {
++                    throw OperationError.invalidParameters("Unexpected uninstall pipeline.")
++                }
++                finalApp = try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++                    var result: InstalledApp?
++                    do {
++                        for item in tail {
++                            if let app = try await self.executeStep(item.step, context: context, appOperation: operation,
++                                                                   group: group, downloadingApp: downloadingApp,
++                                                                   permissionsMode: permissionsMode, progress: operationProgress,
++                                                                   transaction: transaction) {
++                                result = app
++                            }
++                        }
++                        let db = context.dbBackgroundContext
++                        try await db.perform { if db.hasChanges { try db.save() } }
++                        transaction.confirm()
++                        return result
++                    } catch {
++                        let db = context.dbBackgroundContext
++                        await db.perform { db.rollback() }
++                        throw error
++                    }
++                }
++                break
++            }
+             if let result = try await executeStep(
+-                pipelineStep.step,
+-                context: context,
+-                appOperation: operation,
+-                group: group,
+-                downloadingApp: downloadingApp,
+-                permissionsMode: permissionsMode,
+-                progress: operationProgress
++                step, context: context, appOperation: operation, group: group,
++                downloadingApp: downloadingApp, permissionsMode: permissionsMode, progress: operationProgress
+             ) {
+                 finalApp = result
+             }
++            index += 1
+         }
+-        
++
+         guard let resultApp = finalApp ?? context.installedApp ?? (operation.app as? InstalledApp) else {
+             throw OperationError.invalidParameters("Could not resolve installed app for '\(operation.app.name)'")
+         }
+@@ -57,7 +114,9 @@ final class PipelineExecutor: @unchecked Sendable {
+         group: RefreshGroup,
+         downloadingApp: AppProtocol,
+         permissionsMode: PermissionReviewMode,
+-        progress: Progress?
++        progress: Progress?,
++        transaction: ContinuumDeviceTransaction? = nil,
++        preferIPA: Bool = false
+     ) async throws -> InstalledApp? {
+         var result: Any? = "()"
+         var loggerType: any OperationLogging.Type
+@@ -163,14 +222,16 @@ final class PipelineExecutor: @unchecked Sendable {
+                 
+             case .sendApp:
+                 loggerType = SendAppOperation.self
++                guard let transaction else { throw OperationError.invalidParameters("Upload requires a transaction.") }
+                 let step = try SendAppOperation(context: context)
+-                result = try await step.execute(parentProgress: progress)
++                result = try await step.execute(parentProgress: progress, transaction: transaction, preferIPA: preferIPA)
+                 return nil
+                 
+             case .installApp:
+                 loggerType = InstallAppOperation.self
++                guard let transaction else { throw OperationError.invalidParameters("Installation requires a paired upload.") }
+                 let step = try InstallAppOperation(context: context, app: appOperation.app)
+-                let installedApp = try await step.execute(parentProgress: progress)
++                let installedApp = try await step.execute(parentProgress: progress, transaction: transaction, preferIPA: preferIPA)
+                 context.installedApp = installedApp
+                 result = installedApp
+                 if let index = UserDefaults.standard.legacySideloadedApps?.firstIndex(of: installedApp.bundleIdentifier) {
+@@ -227,8 +288,9 @@ final class PipelineExecutor: @unchecked Sendable {
+                 
+             case .uninstallApp:
+                 loggerType = UninstallAppOperation.self
++                guard let transaction else { throw OperationError.invalidParameters("Uninstall requires a transaction.") }
+                 let step = try UninstallAppOperation(context: context)
+-                let installedApp = try await step.execute(parentProgress: progress)
++                let installedApp = try await step.execute(parentProgress: progress, transaction: transaction)
+                 context.installedApp = installedApp
+                 result = installedApp
+                 return installedApp
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index 986dbc5..0b1d168 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -23,6 +23,10 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+     }
+     
+     override func execute(parentProgress: Progress?) async throws -> InstalledApp {
++        throw OperationError.invalidParameters("Installation requires a paired upload.")
++    }
++
++    func execute(parentProgress: Progress?, transaction: ContinuumDeviceTransaction, preferIPA: Bool) async throws -> InstalledApp {
+         let startTime = CFAbsoluteTimeGetCurrent()
+         debugLog("[InstallAppOperation] execute() started")
+         defer {
+@@ -61,6 +65,8 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         do {
+             let installedApp = try await installApp(
+                 in: backgroundContext,
++                transaction: transaction,
++                preferIPA: preferIPA,
+                 certificate: certificate,
+                 resignedAppBundle: resignedAppBundle,
+                 provisioningProfiles: provisioningProfiles,
+@@ -71,6 +77,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+             return installedApp
+         } catch {
++            await backgroundContext.perform { backgroundContext.rollback() }
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+             throw error
+         }
+@@ -89,36 +96,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+     }
+     
+-    private func installApp(in backgroundContext: NSManagedObjectContext,
+-                            certificate: ALTCertificate,
+-                            resignedAppBundle: ALTApplication,
+-                            provisioningProfiles: [String: ALTProvisioningProfile],
+-                            storeBuildVersion: String?,
+-                            authTeam: ALTTeam) async throws -> InstalledApp
+-    {
+-        // Reserve before preparing records. This integrated fork requires the
+-        // host's durable fence.
+-        try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
+-            do {
+-                return try await self.installApp(
+-                    in: backgroundContext,
+-                    transaction: transaction,
+-                    certificate: certificate,
+-                    resignedAppBundle: resignedAppBundle,
+-                    provisioningProfiles: provisioningProfiles,
+-                    storeBuildVersion: storeBuildVersion,
+-                    authTeam: authTeam
+-                )
+-            } catch {
+-                // Do not let a later save persist an install that was not confirmed.
+-                await backgroundContext.perform { backgroundContext.rollback() }
+-                throw error
+-            }
+-        }
+-    }
+-
+     private func installApp(in backgroundContext: NSManagedObjectContext,
+                             transaction: ContinuumDeviceTransaction,
++                            preferIPA: Bool,
+                             certificate: ALTCertificate,
+                             resignedAppBundle: ALTApplication,
+                             provisioningProfiles: [String: ALTProvisioningProfile],
+@@ -226,7 +206,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         try await ensureMinimuxerReady()
+-        try transaction.dispatch()
++        try transaction.continueDispatch()
+         self.setProgress(30)
+         
+         // Self-reinstall background suspension
+@@ -235,7 +215,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         // Phase 2: App installation
+-        if UserDefaults.standard.preferResignedIPA {
++        if preferIPA {
+             try await installIPA(bundleID)
+         } else {
+             try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
+@@ -243,10 +223,8 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         
+         // A self-install may replace the hosting process. Its reservation stays
+         // until the next launch matches the running copy to the staged record.
+-        if isSelfReinstall || self.context.bundleIdentifier == StoreApp.altstoreAppID || resignedAppBundle.isAltStoreApp {
++        if isSelfReinstall {
+             transaction.awaitReplacement()
+-        } else {
+-            transaction.confirm()
+         }
+         self.setProgress(90)
+         
+@@ -265,6 +243,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             }
+         }
+         
++        if !isSelfReinstall { transaction.confirm() }
+         self.setProgress(100)
+         return installedApp
+     }
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index fa90fc8..c61c2dc 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -65,7 +65,6 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+                 for (_, profile) in profiles.sorted(by: { $0.key < $1.key }) {
+                     try await installProvisioningProfiles(profile.data)
+                 }
+-                transaction.confirm()
+                 await CellularRefreshManager.shared.turnOnDataIfNeeded()
+             } catch {
+                 await CellularRefreshManager.shared.turnOnDataIfNeeded()
+@@ -74,7 +73,7 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+ 
+             self.setProgress(80)
+             // Completion releases the mutation exclusion, not verification of expiry.
+-            return try await dbContext.perform {
++            let committed = try await dbContext.perform {
+                 do {
+                     let updated = try self.updateInstalledApp(for: appBundle, mainProfile: mainProfile, profiles: profiles, in: dbContext)
+                     if dbContext.hasChanges {
+@@ -86,6 +85,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+                     throw error
+                 }
+             }
++            transaction.confirm()
++            return committed
+         }
+         self.setProgress(100)
+         return installedApp
+diff --git a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+index 5402373..824435d 100644
+--- a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+@@ -14,6 +14,10 @@ import SideSign
+ final class SendAppOperation: BasePipelineOperation<InstallAppOperationContext, ALTApplication>, @unchecked Sendable {
+     
+     override func execute(parentProgress: Progress?) async throws -> ALTApplication {
++        throw OperationError.invalidParameters("Upload requires a paired installation.")
++    }
++
++    func execute(parentProgress: Progress?, transaction: ContinuumDeviceTransaction, preferIPA: Bool) async throws -> ALTApplication {
+         let startTime = CFAbsoluteTimeGetCurrent()
+         debugLog("[SendAppOperation] execute() started")
+         defer {
+@@ -31,21 +35,21 @@ final class SendAppOperation: BasePipelineOperation<InstallAppOperationContext,
+         let appURL = resignedAppBundle.fileURL
+         verboseLog("[SendAppOperation] AFC App Bundle `fileURL`: \(appURL.absoluteString)")
+ 
+-        // The upload only stages files; nothing installed changes until
+-        // InstallAppOperation sends its request. It holds an unsent reservation,
+-        // so other writers and guests wait, and a failed upload releases it.
++        // The remote staging files are mutable and shared by bundle ID.
++        // Keep their reservation dispatched through the paired install.
+         do {
+-            try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { _ in
+-                await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-            
+-                if UserDefaults.standard.preferResignedIPA, let ipaURL = self.context.ipaURL {
+-                    debugLog("[SendAppOperation] Sending IPA at \(ipaURL.path) via AFC...")
+-                    let rawBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
+-                    try await sendIpaAfc(bundleIdentifier, rawBytes)
+-                } else {
+-                    debugLog("[SendAppOperation] Sending App Bundle at \(appURL.path) via AFC...")
+-                    try await sendAppBundleAfc(bundleIdentifier, at: appURL)
++            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await ensureMinimuxerReady()
++            if preferIPA {
++                guard let ipaURL = self.context.ipaURL else {
++                    throw OperationError.invalidParameters("Missing IPA for upload.")
+                 }
++                let rawBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
++                try transaction.dispatch()
++                try await sendIpaAfc(bundleIdentifier, rawBytes)
++            } else {
++                try transaction.dispatch()
++                try await sendAppBundleAfc(bundleIdentifier, at: appURL)
+             }
+             self.setProgress(100)
+         } catch {
+diff --git a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+index 52e51ee..0dc9ebe 100644
+--- a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+@@ -12,6 +12,10 @@ import CoreData
+ final class UninstallAppOperation: BasePipelineOperation<InstallAppOperationContext, InstalledApp>, @unchecked Sendable {
+     
+     override func execute(parentProgress: Progress?) async throws -> InstalledApp {
++        throw OperationError.invalidParameters("Uninstall requires a transaction.")
++    }
++
++    func execute(parentProgress: Progress?, transaction: ContinuumDeviceTransaction) async throws -> InstalledApp {
+         let startTime = CFAbsoluteTimeGetCurrent()
+         debugLog("[UninstallAppOperation] execute() started")
+         defer {
+@@ -37,18 +41,16 @@ final class UninstallAppOperation: BasePipelineOperation<InstallAppOperationCont
+         }
+         
+         // send uninstall payload to device
+-        try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
+-            do {
+-                await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-                try await ensureMinimuxerReady()
+-                try transaction.dispatch()
+-                try await removeApp(resignedBundleIdentifier)
+-                transaction.confirm()
+-                await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-            } catch {
+-                await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-                throw error
+-            }
++        do {
++            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await ensureMinimuxerReady()
++            try transaction.dispatch()
++            try await removeApp(resignedBundleIdentifier)
++            // The executor confirms after committing the local removal/inactive state.
++            await CellularRefreshManager.shared.turnOnDataIfNeeded()
++        } catch {
++            await CellularRefreshManager.shared.turnOnDataIfNeeded()
++            throw error
+         }
+         
+         self.setProgress(100)
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 87ec56f..8a1dee0 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -385,14 +385,20 @@ struct ContinuumFence: Sendable {
+     // Completes one exact dispatched reservation whose process has exited. The
+     // caller must already hold independent evidence of the device outcome;
+     // this only checks that the reservation is the one the evidence is about.
+-    func completeAfterVerifiedOutcome(_ token: String) throws {
++    func completeAfterVerifiedOutcome(_ token: String, committing: () throws -> Void = {}) throws {
+         guard UUID(uuidString: token) != nil else { throw FenceError.stale }
+         let url = ownerURL(token)
+         let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
+         guard fd >= 0 else { throw FenceError.stale }
+         defer { Darwin.close(fd) }
+         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
+-        try finishMaintenance(token)
++        try mutate(patience: Self.ownerPatience) { state in
++            guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
++            try committing()
++            state.maintenance = nil
++            state.maintenanceStage = nil
++        }
++        try? FileManager.default.removeItem(at: url)
+     }
+ 
+     // A dead writer does not prove a dispatched device request has ended.
+@@ -495,9 +501,9 @@ final class ContinuumDeviceTransaction: @unchecked Sendable {
+     // changes installed apps or profiles. May be called again after confirm().
+     func dispatch() throws {
+         try lock.withLock {
++            try Task.checkCancellation()
+             switch stage {
+             case .unsent:
+-                try Task.checkCancellation()
+                 try lease.markDispatched()
+             case .confirmed: break
+             case .sent, .awaitingReplacement: throw ContinuumFence.FenceError.stale
+@@ -506,8 +512,17 @@ final class ContinuumDeviceTransaction: @unchecked Sendable {
+         }
+     }
+ 
+-    // Every request sent so far returned success. A later local failure, such
+-    // as saving the database, no longer leaves the device outcome in doubt.
++    // Continue an already-dispatched compound operation (upload + install)
++    // without declaring its staging mutation complete or releasing the fence.
++    func continueDispatch() throws {
++        try lock.withLock {
++            guard stage == .sent else { throw ContinuumFence.FenceError.stale }
++            try Task.checkCancellation()
++        }
++    }
++
++    // Every request and its required local metadata commit succeeded.
++    // A subsequent unrelated failure does not invalidate that completion.
+     func confirm() {
+         lock.withLock { if stage == .sent { stage = .confirmed } }
+     }
+@@ -522,6 +537,7 @@ final class ContinuumDeviceTransaction: @unchecked Sendable {
+                            _ body: (ContinuumDeviceTransaction) async throws -> T) async throws -> T {
+         try await gate.enter()
+         defer { gate.leave() }
++        try Task.checkCancellation()
+         let transaction = ContinuumDeviceTransaction(lease: try fence.beginMaintenance())
+         do {
+             let value = try await body(transaction)
+diff --git a/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift b/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
+index 59ef137..38adc31 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
+@@ -46,10 +46,17 @@ final class DeactivateAppOperation: BasePipelineOperation<PipelineOperationConte
+ 
+         try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
+             try await self.removeProfiles(identifiers, transaction: transaction)
++            try await backgroundContext.perform {
++                do {
++                    installedApp.isActive = false
++                    if backgroundContext.hasChanges { try backgroundContext.save() }
++                } catch {
++                    backgroundContext.rollback()
++                    throw error
++                }
++            }
++            transaction.confirm()
+         }
+-
+-        // PipelineRunner saves this change before it reports success.
+-        await backgroundContext.perform { installedApp.isActive = false }
+         self.setProgress(100)
+         return installedApp
+     }
+@@ -71,7 +78,6 @@ final class DeactivateAppOperation: BasePipelineOperation<PipelineOperationConte
+                     self.setProgress(percent)
+                 }
+             }
+-            transaction.confirm()
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index f93bfe6..eddaada 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -75,14 +75,23 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             var notStarted = work.map(\.batch.bundleID)
+             do {
++                try await ensureMinimuxerReady()
+                 for (batch, update, appObjectID) in work {
++                    let identity = try await dbContext.perform {
++                        ContinuumRenewalPolicy.identity(for: try self.installedApp(appObjectID, bundleID: batch.bundleID, in: dbContext))
++                    }
++                    do { try policy.requireEligible([identity]) }
++                    catch {
++                        notStarted.removeFirst()
++                        self.onAppSkipped?(batch.bundleID, error)
++                        continue
++                    }
+                     debugLog("[InjectBatchProfilesOperation] Installing \(update.profiles.count) profile(s) for \(batch.bundleID)...")
+                     try transaction.dispatch()
+                     notStarted.removeFirst()
+                     for (_, profile) in update.profiles.sorted(by: { $0.key < $1.key }) {
+                         try await installProvisioningProfiles(profile.data)
+                     }
+-                    transaction.confirm()
+ 
+                     debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+                     try await dbContext.perform {
+@@ -106,6 +115,7 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+                         }
+                     }
+ 
++                    transaction.confirm()
+                     self.onAppCompleted?(batch.bundleID)
+                     debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
+                 }

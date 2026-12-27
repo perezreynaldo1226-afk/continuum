@@ -38,6 +38,7 @@ for script,opts in [
     ("run_warm_admission_tests.py",["--livecontainer",host]),
     ("run_guest_recovery_tests.py",["--livecontainer",host]),
     ("run_fence_tests.py",["--livecontainer",host,"--sidestore",store]),
+    ("run_device_transaction_tests.py",["--sidestore",store]),
     ("run_dashboard_tests.py",["--livecontainer",host,"--sidestore",store]),
     ("run_bridge_tests.py",["--livecontainer",host])
 ]:
