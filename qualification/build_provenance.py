@@ -122,15 +122,17 @@ def verify_artifacts(packages, package_roots):
     declared = declared_artifacts(package_roots)
     results, known = {}, set()
     for item in state["artifacts"]:
-        name, source = item["targetName"], item["source"]
+        # Separate packages may ship same-named targets, so names alone collide.
+        name = f'{item["packageRef"]["identity"].casefold()}/{item["targetName"]}'
+        source = item["source"]
         if source.get("type") != "remote":
             raise ValueError(f"{name}: binary artifact is not a checksummed download")
-        if declared.get((name, source["url"])) != source["checksum"]:
+        if declared.get((item["targetName"], source["url"])) != source["checksum"]:
             raise ValueError(f"{name}: no reviewed manifest declares {source['url']} with checksum {source['checksum']}")
         path = Path(item["path"]).resolve()
         if packages / "artifacts" not in path.parents or not path.is_dir():
             raise ValueError(f"{name}: artifact is missing or outside the package directory")
-        if name in results:
+        if name in results or path in known:
             raise ValueError(f"duplicate binary artifact: {name}")
         known.add(path)
         results[name] = {"checksum": source["checksum"], "tree": tree_digest(path)}
