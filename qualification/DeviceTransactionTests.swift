@@ -91,9 +91,10 @@ struct DeviceTransactionTests {
             try require(try fence.snapshot().maintenanceStage == .dispatched, "reservation kept")
         case "replace":
             var token = ""
-            try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
+            let error = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
                 token = t.identifier; try t.dispatch(); t.awaitReplacement()
-            }
+            } }
+            try require(error is ContinuumUnresolvedWrite, "self-replacement without readback must not report success")
             try require(try fence.snapshot().maintenance == token, "self-replacement stays pending")
         case "holdReplacement":
             try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in

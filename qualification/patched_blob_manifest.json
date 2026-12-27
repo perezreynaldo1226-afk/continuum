@@ -28,18 +28,18 @@
   "sidestore": {
     "AltStore/AppDelegate.swift": "06e7de9d4aaf49c97f4adbaf5280e283222ddf8a1f5b5a0b6d68854f89cb1e58",
     "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift": "0cad757dcbf82f5ff998dafecf13bb7374fb1cfa52d9ec9fa29ca70286378252",
-    "AltStore/Managing Apps/AppManager.swift": "ff8a5788d6c10669a46e037f9695f55ece195fc8c3c8b1925853109ccfdab132",
+    "AltStore/Managing Apps/AppManager.swift": "e61a8dbd9e22e8a00f373ce014e4fe13bcc999ae92409739bd0bf1061cb1f3e7",
     "AltStore/My Apps/MyAppsViewController.swift": "95da0debbf8ed8ab072056890801f01c521d972fafb78b70982cf94bdf108270",
     "SideStore/Core/DeviceApi/MinimuxerWrapper.swift": "7d2d5ed0551471755f6fe5e47d7de8a63815a72b453b36db2d794744d027770d",
     "SideStore/Core/Operations/PipelineExecutor.swift": "fd19754b6e7fef98eb96c9acc3c6801525909bea47cf8985b8aa6b66baa9c008",
     "SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift": "875b0f2107e59b45f4cba9824d75005f82a16fb09b5efea09543c7d207fefe6d",
-    "SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift": "bf1899303f7ad9f13f87bb06367d2de31d6efe1a54bc9b9cc2eb00c74c267941",
+    "SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift": "7748c9ee2bc48b12c7b7afec65cfad5c3777794edcbf79ebbb5aa7894fefe359",
     "SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift": "c56cd6fe4864e43be844fed3dabc8ffb321982f9748e42d7872b9f08bc571fda",
     "SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift": "e88c44e87f875d99ce129ff9f0fc004d1fe599b66f3b055c5cd35d593daee9a1",
     "SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift": "c3ebf7f1f287ac9576a27e4c3ae7bcd58583b9509eff8fbad811ce06259df01a",
-    "SideStore/Core/Operations/PipelineRunner.swift": "36aca6e20755a9d5a28f38e715e53de9baac59bce516897aa4e5a1fd39753c6e",
+    "SideStore/Core/Operations/PipelineRunner.swift": "b21c1fa84cc95493b7c3076d0c71ef5f02ec8f91a95be77b4ccd92d79b54eba5",
     "SideStore/Core/Operations/RefreshGroup.swift": "95b5570e929bc70e8764acf772eefc54eea841c20fb1a4b6becbc831c4b2565c",
-    "SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift": "414103dbe9f60883e494b5a9f5aafbb2a42771d1773aec63abbd0354f3420fb4",
+    "SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift": "b9195edd7ae17ae6826c3480987a0d5c814b8dd3f4ed0bd261578ae2093c7343",
     "SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift": "5c872cfb7506ec11cd7cbbcc2c5669f1516600c475944a701ec05a64b8a675ca",
     "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "b72ca8f0fa69f0f29d47d42a58a4457f57975c5f7ffbc4d257ab5bf0fdfd5b83"
   }
