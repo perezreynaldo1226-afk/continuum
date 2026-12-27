@@ -1,7 +1,7 @@
 """Mac-only native review tests; optional unsigned compile, never installs or signs."""
 import argparse,hashlib,json,pathlib,platform,shutil,subprocess,sys,tempfile
 from prepare_review import HERE
-from build_provenance import verify_project_lock, verify_checkouts
+from build_provenance import verify_project_lock, verify_checkouts, verify_artifacts
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--livecontainer",type=pathlib.Path,required=True)
 p.add_argument("--sidestore",type=pathlib.Path,required=True)
@@ -38,6 +38,7 @@ for script,opts in [
     ("run_warm_admission_tests.py",["--livecontainer",host]),
     ("run_guest_recovery_tests.py",["--livecontainer",host]),
     ("run_fence_tests.py",["--livecontainer",host,"--sidestore",store]),
+    ("run_device_transaction_tests.py",["--sidestore",store]),
     ("run_dashboard_tests.py",["--livecontainer",host,"--sidestore",store]),
     ("run_bridge_tests.py",["--livecontainer",host])
 ]:
@@ -59,6 +60,10 @@ with tempfile.TemporaryDirectory(prefix="continuum-build-") as tmp:
         verify_project_lock(key,roots[key],baseline)
         resolved=verify_checkouts(packages/"checkouts",pins)
         print(f"Verified {key} source packages: {json.dumps(resolved,sort_keys=True)}",flush=True)
+        # Local packages are pinned submodules, already checked above.
+        manifests=[p.parent for p in roots[key].glob("Dependencies/**/Package.swift")]+list((packages/"checkouts").iterdir())
+        binaries=verify_artifacts(packages,manifests)
+        print(f"Verified {key} binary artifacts: {json.dumps(binaries,sort_keys=True)}",flush=True)
         run("xcodebuild","-list",*args)
         verify_project_lock(key,roots[key],baseline)
         verify_checkouts(packages/"checkouts",pins)
@@ -68,7 +73,8 @@ with tempfile.TemporaryDirectory(prefix="continuum-build-") as tmp:
                 "CODE_SIGNING_ALLOWED=NO","build")
             verify_project_lock(key,roots[key],baseline)
             verify_checkouts(packages/"checkouts",pins)
-            print(f"Verified {key} package revisions after unsigned compilation.",flush=True)
+            if verify_artifacts(packages,manifests)!=binaries:p.error(f"{key}: binary artifacts changed during the build")
+            print(f"Verified {key} package revisions and binary artifacts after unsigned compilation.",flush=True)
 if a.build:
     print("Unsigned compile and package pin checks passed; no IPA or device installation.")
 else:

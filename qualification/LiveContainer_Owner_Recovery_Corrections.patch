@@ -1,0 +1,27 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index ed4c6d9..1119168 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -254,14 +254,20 @@ struct ContinuumFence: Sendable {
+     // Completes one exact dispatched reservation whose process has exited. The
+     // caller must already hold independent evidence of the device outcome;
+     // this only checks that the reservation is the one the evidence is about.
+-    func completeAfterVerifiedOutcome(_ token: String) throws {
++    func completeAfterVerifiedOutcome(_ token: String, committing: () throws -> Void = {}) throws {
+         guard UUID(uuidString: token) != nil else { throw FenceError.stale }
+         let url = ownerURL(token)
+         let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
+         guard fd >= 0 else { throw FenceError.stale }
+         defer { Darwin.close(fd) }
+         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
+-        try finishMaintenance(token)
++        try mutate(patience: Self.ownerPatience) { state in
++            guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
++            try committing()
++            state.maintenance = nil
++            state.maintenanceStage = nil
++        }
++        try? FileManager.default.removeItem(at: url)
+     }
+ 
+     // A dead writer does not prove a dispatched device request has ended.

@@ -1,18 +1,15 @@
-"""Verify SwiftPM lockfiles and actual package checkouts before/after an unsigned build."""
+"""Verify SwiftPM lockfiles, checkouts and binary artifacts around an unsigned build."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 
+# Paths only: the reviewed lock hashes live in baseline.json.
 LOCKS = {
-    "sidestore": (
-        "AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
-        "b9cf39520642819a7a90d0c49330783d3c5875df",
-    ),
-    "livecontainer": (
-        "LiveContainer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
-        "53c23c5d54ced4d8ec8e20143ae74205821819ad",
-    ),
+    "livecontainer": (0, "LiveContainer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"),
+    "sidestore": (1, "AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"),
 }
 
 def git_blob(data):
@@ -52,7 +49,8 @@ def package_pins(key, baseline):
     raise ValueError(f"unknown project: {key}")
 
 def verify_project_lock(key, root, baseline):
-    rel, sha = LOCKS[key]
+    index, rel = LOCKS[key]
+    sha = baseline["repositories"][index]["files"][rel]
     return verify_lock(Path(root) / rel, sha, package_pins(key, baseline))
 
 def verify_checkouts(checkouts, pins):
@@ -79,7 +77,66 @@ def verify_checkouts(checkouts, pins):
         expected = pins[ident]["state"]["revision"]
         if actual != expected:
             raise ValueError(f"{ident}: revision mismatch: {actual} != {expected}")
-        if git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"):
-            raise ValueError(f"{ident}: tracked package checkout is dirty")
+        # SwiftPM compiles by directory, so an added file matters as much as a changed one.
+        dirty = git("status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none")
+        if dirty:
+            raise ValueError(f"{ident}: package checkout has changed or added files: {dirty.splitlines()[:5]}")
         results[ident] = actual
+    return results
+
+BINARY_TARGET = re.compile(r'\.binaryTarget\(\s*name:\s*"([^"]+)",\s*url:\s*"([^"]+)",\s*checksum:\s*"([0-9a-f]{64})"\s*,?\s*\)')
+
+def declared_artifacts(package_roots):
+    """Checksums from reviewed manifests, keyed by (target name, URL)."""
+    result = {}
+    for root in package_roots:
+        for manifest in sorted(Path(root).glob("Package*.swift")):
+            code = "\n".join(l for l in manifest.read_text().splitlines() if not l.lstrip().startswith("//"))
+            for name, url, checksum in BINARY_TARGET.findall(code):
+                if result.setdefault((name, url), checksum) != checksum:
+                    raise ValueError(f"conflicting binary checksum: {name}")
+    return result
+
+def tree_digest(root):
+    digest = hashlib.sha256()
+    for path in sorted(Path(root).rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        rel = path.relative_to(root).as_posix().encode()
+        if path.is_symlink():
+            kind, data = b"L", os.readlink(path).encode()
+        elif path.is_file():
+            kind, data = b"F", path.read_bytes()
+        else:
+            continue
+        digest.update(kind + len(rel).to_bytes(8, "big") + rel + hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+def verify_artifacts(packages, package_roots):
+    """Match every resolved binary to a reviewed checksum and digest its files.
+
+    SwiftPM checks the downloaded archive against that checksum. The digest shows
+    whether the extracted files changed during the build; it does not show how
+    the publisher built the binary.
+    """
+    packages = Path(packages).resolve()
+    state = json.loads((packages / "workspace-state.json").read_text())["object"]
+    declared = declared_artifacts(package_roots)
+    results, known = {}, set()
+    for item in state["artifacts"]:
+        # Separate packages may ship same-named targets, so names alone collide.
+        name = f'{item["packageRef"]["identity"].casefold()}/{item["targetName"]}'
+        source = item["source"]
+        if source.get("type") != "remote":
+            raise ValueError(f"{name}: binary artifact is not a checksummed download")
+        if declared.get((item["targetName"], source["url"])) != source["checksum"]:
+            raise ValueError(f"{name}: no reviewed manifest declares {source['url']} with checksum {source['checksum']}")
+        path = Path(item["path"]).resolve()
+        if packages / "artifacts" not in path.parents or not path.is_dir():
+            raise ValueError(f"{name}: artifact is missing or outside the package directory")
+        if name in results or path in known:
+            raise ValueError(f"duplicate binary artifact: {name}")
+        known.add(path)
+        results[name] = {"checksum": source["checksum"], "tree": tree_digest(path)}
+    present = {p.resolve() for p in (packages / "artifacts").rglob("*.xcframework")}
+    if present - known:
+        raise ValueError(f"unrecorded binary artifacts: {sorted(p.name for p in present - known)}")
     return results

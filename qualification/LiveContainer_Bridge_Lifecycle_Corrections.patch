@@ -1,0 +1,1078 @@
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+index b62065c..1e42429 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
++++ b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+@@ -518,6 +518,24 @@ extension LCUtils {
+         }
+     }
+     
++    // Opening SideStore replaces this process and would cut off a background
++    // refresh. Reads the bridge's records (SideStoreSupport/SideStore.swift):
++    // a held lock means its process is alive; an ended request is not running.
++    static func sideStoreRefreshIsRunning(home: URL = LCPath.docPath.appendingPathComponent("SideStore")) -> Bool {
++        struct Receipt: Decodable { let phase: String }
++        let directory = home.appendingPathComponent("ContinuumBridge-v1", isDirectory: true)
++        let fd = open(directory.appendingPathComponent("peer.lock").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
++        guard fd >= 0 else { return false }
++        defer { close(fd) }
++        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return false }
++        guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return true }
++        return files.filter { $0.pathExtension == "json" }.contains { file in
++            guard let data = try? Data(contentsOf: file),
++                  let receipt = try? JSONDecoder().decode(Receipt.self, from: data) else { return true }
++            return receipt.phase != "succeeded" && receipt.phase != "failed"
++        }
++    }
++
+     static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
+         let sideStoreApp = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared, delegate: delegate)
+         
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 91bddd3..5d3fb6b 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -32,7 +32,7 @@ extension LCAppListViewController {
+ 
+     // Opening the signing manager replaces this process, and it cannot renew
+     // while a guest is reserved.
+-    private func canOpenSigningManager() -> Bool {
++    func canOpenSigningManager() -> Bool {
+         guard UserDefaults.sideStoreExist() else {
+             showError("Built-in signing manager unavailable.")
+             return false
+@@ -45,6 +45,10 @@ extension LCAppListViewController {
+             showError("Close all open apps before opening the signing manager. The Renewal tab lists them.")
+             return false
+         }
++        guard !LCUtils.sideStoreRefreshIsRunning() else {
++            showError("A background refresh is running. Wait for it to finish before opening the signing manager.")
++            return false
++        }
+         return true
+     }
+ 
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+index bdf24b6..a6921c9 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -236,6 +236,7 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+         let button = UIButton(type: .custom)
+         button.accessibilityLabel = "SideStore"
+         button.addAction(UIAction { [weak self] _ in
++            guard let self, self.canOpenSigningManager() else { return }
+             LCUtils.openSideStore(delegate: self)
+         }, for: .primaryActionTriggered)
+ 
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift b/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift
+index 362d3c0..70954af 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift
+@@ -218,6 +218,11 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
+             shareURL = packedIpaUrl
+             
+             if(result == 2) {
++                guard !LCUtils.sideStoreRefreshIsRunning() else {
++                    errorInfo = "A background refresh is running. Wait for it to finish, then try again."
++                    errorShow = true
++                    return
++                }
+                 let launchURLStr = packedIpaUrl.absoluteString
+                 let bookmark = try packedIpaUrl.bookmarkData(
+                     options: URL.BookmarkCreationOptions(rawValue: 1 << 11),
+diff --git a/SideStoreSupport/SideStore.swift b/SideStoreSupport/SideStore.swift
+index 58299ee..b0eeb7c 100644
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -13,9 +13,16 @@ import UserNotifications
+ func performIntentRefresh(identifier: String, mangledTypeName: String, intentProgress: Progress) async throws {
+     intentProgress.totalUnitCount = 100
+     if UserDefaults.isSideStore() {
++        // SideStore itself is open. Do not overlap a background refresh process.
++        let receipts = try bridgeReceipts()
++        try receipts.prepare()
++        guard let lease = try await receipts.residentLease(within: 3) else {
++            throw bridgeError("A background SideStore refresh is still open. Try again shortly.")
++        }
++        defer { lease.release() }
+         try await SideStoreIntentCaller.shared.callRefreshIntent(mangledTypeName: mangledTypeName)
+     } else {
+-        try await RefreshHandler(progress: intentProgress).startRefresh(identifier: identifier, mangledName: mangledTypeName)
++        try await RefreshHandler.refresh(identifier: identifier, mangledName: mangledTypeName, progress: intentProgress)
+     }
+ }
+ 
+@@ -116,12 +123,14 @@ func bridgeError(_ message: String) -> NSError {
+     NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+ }
+ 
+-// Process-local admission only. Ambiguous transport outcomes block subsequent
+-// bridge requests until restart; this is not durable reconciliation.
++// Process-local admission. An unresolved request blocks later ones until
++// evidence about that same request arrives. It never reserves maintenance:
++// the store's durable fence alone decides whether device writes may proceed.
+ final class BridgeAdmission: @unchecked Sendable {
+     private let lock = NSLock()
+     private var active = false
+     private var blocked = false
++    private var pending: String?
+ 
+     func acquire() -> Bool {
+         lock.lock()
+@@ -131,179 +140,683 @@ final class BridgeAdmission: @unchecked Sendable {
+         return true
+     }
+ 
+-    func release(ambiguous: Bool) {
++    func release(ambiguous: Bool, request: String? = nil) {
+         lock.lock()
+         defer { lock.unlock() }
+         guard active else { return }
+-        blocked = blocked || ambiguous
++        if ambiguous {
++            blocked = true
++            pending = request
++        }
+         active = false
+     }
++
++    var unresolvedRequest: String? {
++        lock.lock()
++        defer { lock.unlock() }
++        return pending
++    }
++
++    @discardableResult
++    func resolve(request: String) -> Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        guard blocked, pending == request else { return false }
++        blocked = false
++        pending = nil
++        return true
++    }
+ }
+-// END continuum bridge primitives
+ 
+-// Each operation owns its reporter and listener. An old connection's late
+-// callback cannot settle a new operation's continuation. The anonymous
+-// listener is not an authenticated security boundary.
+-final class RefreshHandler: NSObject, RefreshServer {
+-    private static let admission = BridgeAdmission()
+-    private let launch = BridgeCompletion()
+-    private let reply = BridgeCompletion()
+-    private let connectionLock = NSLock()
+-    private var connection: NSXPCConnection?
+-    private var client: RefreshClient?
+-    private var closed = false
+-    private let progress: Progress
++// Carried in the existing refresh selector's identifier argument, so both ends
++// agree on one request without changing the store's message receiver.
++struct BridgeRequest: Codable, Equatable, Sendable {
++    var schema = 1
++    let id: String
++    let intent: String
++    let receipts: String
+ 
+-    init(progress: Progress) {
+-        self.progress = progress
+-        super.init()
++    func encoded() throws -> String {
++        String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+     }
+ 
+-    private func transportFailed(_ error: any Error) {
+-        launch.resolve(.failure(error))
+-        reply.resolve(.failure(error))
++    static func decode(_ text: String) throws -> BridgeRequest {
++        guard let value = try? JSONDecoder().decode(BridgeRequest.self, from: Data(text.utf8)),
++              value.schema == 1, UUID(uuidString: value.id) != nil,
++              !value.intent.isEmpty, value.receipts.hasPrefix("/") else {
++            throw bridgeError("Refresh request is invalid. Nothing was started.")
++        }
++        return value
+     }
++}
+ 
+-    private func currentClient() -> RefreshClient? {
+-        connectionLock.lock()
+-        defer { connectionLock.unlock() }
+-        return closed ? nil : client
++// What the peer recorded about one request, plus a kernel-held lock showing
++// whether a refresh process is still alive. This reports application results;
++// it is not evidence of what is installed on the device.
++struct BridgeReceipts: Sendable {
++    enum Phase: String, Codable, Sendable { case offered, accepted, succeeded, failed }
++    enum Evidence: Equatable, Sendable { case running, neverStarted, peerExited, succeeded, failed }
++    private struct Receipt: Codable {
++        var schema = 1
++        let request: String
++        let phase: Phase
+     }
+ 
+-    private func closeConnection() {
+-        connectionLock.lock()
+-        closed = true
+-        let old = connection
+-        client = nil
+-        connection = nil
+-        connectionLock.unlock()
+-        old?.invalidate()
++    final class Lease: @unchecked Sendable {
++        private let lock = NSLock()
++        private var fd: Int32
++        fileprivate init(fd: Int32) { self.fd = fd }
++        deinit { release() }
++        func release() {
++            lock.lock()
++            defer { lock.unlock() }
++            if fd >= 0 { close(fd) }
++            fd = -1
++        }
++    }
++
++    let directory: URL
++
++    private func url(_ request: String) throws -> URL {
++        guard UUID(uuidString: request) != nil else { throw bridgeError("Refresh request identity is invalid.") }
++        return directory.appendingPathComponent(request + ".json")
++    }
++
++    // The parent must already exist: never create a SideStore home here.
++    func prepare() throws {
++        guard !FileManager.default.fileExists(atPath: directory.path) else { return }
++        do {
++            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
++        } catch let error as CocoaError where error.code == .fileWriteFileExists {}
+     }
+ 
+-    func startRefresh(identifier: String, mangledName: String) async throws {
+-        guard Self.admission.acquire() else {
+-            throw bridgeError("Another refresh is in progress or its outcome is unresolved.")
++    // nil means another process, or another holder in this one, has the lock.
++    func residentLease() throws -> Lease? {
++        let path = directory.appendingPathComponent("peer.lock").path
++        let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
++        guard fd >= 0 else { throw bridgeError("Refresh receipt storage is unavailable.") }
++        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return Lease(fd: fd) }
++        let reason = errno
++        close(fd)
++        guard reason == EWOULDBLOCK || reason == EAGAIN else {
++            throw bridgeError("Refresh receipt storage is unavailable.")
+         }
+-        // A launched-but-unconfirmed request may still be active. Never retry it
+-        // automatically or force-stop the extension to manufacture a terminal result.
+-        var launchAttempted = false
+-        var reportedCompletion = false
+-        var listener: NSXPCListener?
+-        defer {
+-            listener?.invalidate()
+-            closeConnection()
+-            Self.admission.release(ambiguous: launchAttempted && !reportedCompletion)
++        return nil
++    }
++
++    // Waits out a status check or a process that is exiting.
++    func residentLease(within seconds: TimeInterval) async throws -> Lease? {
++        let deadline = bridgeNow() + seconds
++        while true {
++            if let lease = try residentLease() { return lease }
++            guard bridgeNow() < deadline else { return nil }
++            try await Task.sleep(nanoseconds: 50_000_000)
+         }
++    }
+ 
+-        try Task.checkCancellation()
+-        guard let openedListener = startAnonymousListener(self) else {
+-            throw bridgeError("Unable to start refresh listener.")
++    private func write(_ request: String, _ phase: Phase) throws {
++        try JSONEncoder().encode(Receipt(request: request, phase: phase)).write(to: url(request), options: .atomic)
++    }
++
++    func phase(_ request: String) throws -> Phase? {
++        let file = try url(request)
++        guard let data = try? Data(contentsOf: file),
++              let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
++              receipt.schema == 1, receipt.request == request else { return nil }
++        return receipt.phase
++    }
++
++    // Host side, before sending. A new peer is offered work only once every
++    // earlier refresh process has gone; a reused peer holds the lock itself.
++    func offer(_ request: String, reusingPeer: Bool, within seconds: TimeInterval) async throws {
++        var lease: Lease?
++        if !reusingPeer {
++            lease = try await residentLease(within: seconds)
++            guard lease != nil else {
++                throw bridgeError("An earlier SideStore refresh process is still open. Try again shortly.")
++            }
+         }
+-        listener = openedListener
+-        guard let home = getenv("LC_HOME_PATH") else {
+-            throw bridgeError("LiveContainer home is unavailable.")
++        defer { lease?.release() }
++        for old in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
++            where old.pathExtension == "json" {
++            try FileManager.default.removeItem(at: old)
+         }
+-        let sideStoreHomeURL = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Documents/SideStore")
+-        guard let bookmarkData = bookmarkForURL(sideStoreHomeURL) else {
+-            throw bridgeError("Unable to create SideStore directory bookmark.")
++        try write(request, .offered)
++    }
++
++    func withdraw(_ request: String) {
++        if let url = try? url(request) { try? FileManager.default.removeItem(at: url) }
++    }
++
++    // Peer side, holding the lock. A withdrawn offer must never start late.
++    func accept(_ request: String) throws {
++        guard try phase(request) == .offered else {
++            throw bridgeError("Refresh request was withdrawn. Nothing was started.")
+         }
+-        let extensionItem = NSExtensionItem()
+-        extensionItem.userInfo = [
+-            "selected": "builtinSideStore",
+-            "bookmarks": [bookmarkData],
+-            "endpoint": openedListener.endpoint
+-        ]
++        try write(request, .accepted)
++    }
+ 
+-        guard let liveProcessURL = UserDefaults.lcMainBundle().builtInPlugInsURL?.appendingPathComponent("LiveProcess.appex"),
+-              let liveProcessBundle = Bundle(url: liveProcessURL),
+-              let bundleID = liveProcessBundle.bundleIdentifier else {
+-            throw bridgeError("Unable to locate LiveProcess bundle. Check the installed app extensions.")
++    func finish(_ request: String, succeeded: Bool) throws {
++        try write(request, succeeded ? .succeeded : .failed)
++    }
++
++    // Holding the lock while an offer is withdrawn is what makes
++    // `neverStarted` final: the peer cannot accept at the same moment.
++    func evidence(_ request: String) throws -> Evidence {
++        let lease = try residentLease()
++        defer { lease?.release() }
++        let recorded = try phase(request)
++        switch recorded {
++        case .succeeded: return .succeeded
++        case .failed: return .failed
++        case .offered where lease != nil:
++            try FileManager.default.removeItem(at: url(request))
++            return .neverStarted
++        default: return lease == nil ? .running : .peerExited
+         }
+-        guard let ext = try NSExtension(identifier: bundleID) else {
+-            throw bridgeError("Built-in SideStore extension unavailable.")
++    }
++}
++
++// Extension side: one request at a time. The lock is held until this process
++// exits, or until its host is gone and no request is running.
++final class BridgePeer: @unchecked Sendable {
++    private let lock = NSLock()
++    private var lease: BridgeReceipts.Lease?
++    private var running: String?
++    private var hostGone = false
++
++    private func claim(_ request: String) -> Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        guard running == nil, !hostGone else { return false }
++        running = request
++        return true
++    }
++
++    private var holdsLease: Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        return lease != nil
++    }
++
++    private func settle(keeping newLease: BridgeReceipts.Lease? = nil, running ended: Bool) {
++        lock.lock()
++        defer { lock.unlock() }
++        if let newLease { lease = newLease }
++        if ended { running = nil }
++        if hostGone, running == nil {
++            lease?.release()
++            lease = nil
+         }
+-        ext.setRequestInterruptionBlock { [weak self] _ in
+-            self?.transportFailed(bridgeError("Built-in SideStore interrupted; refresh status is unknown."))
++    }
++
++    func begin(_ request: String, receipts: BridgeReceipts) async throws {
++        guard claim(request) else {
++            throw bridgeError("Another refresh is already running. Nothing new was started.")
+         }
++        var acquired: BridgeReceipts.Lease?
++        do {
++            if !holdsLease {
++                acquired = try await receipts.residentLease(within: 3)
++                guard acquired != nil else {
++                    throw bridgeError("Another SideStore refresh process is open. Nothing was started.")
++                }
++            }
++            try receipts.accept(request)
++            settle(keeping: acquired, running: false)
++        } catch {
++            acquired?.release()
++            settle(running: true)
++            throw error
++        }
++    }
++
++    // The receipt precedes the reply, so a lost reply can still be recovered.
++    func end(_ request: String, receipts: BridgeReceipts, succeeded: Bool) {
++        try? receipts.finish(request, succeeded: succeeded)
++        settle(running: true)
++    }
++
++    func hostDisconnected() {
++        lock.lock()
++        hostGone = true
++        lock.unlock()
++        settle(running: false)
++    }
++}
++
++func bridgeNow() -> TimeInterval {
++    TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
++}
++
++struct BridgeLimits: Sendable {
++    var launch: TimeInterval = 300
++    var inactivity: TimeInterval = 300   // restarted whenever progress changes
++    var ceiling: TimeInterval = 3600
++    var settle: TimeInterval = 3
++    var retire: TimeInterval = 5
++}
++
++// One refresh process and its connection. Implementations report back through
++// the coordinator and must not block in start().
++protocol BridgeSession: AnyObject {
++    var isConnected: Bool { get }
++    func start() throws
++    func send(_ request: BridgeRequest, mangledName: String) throws
++    func terminate()
++    func close()
++}
++
++// Separates three endings that need different handling:
++//   not sent   - definite; nothing ran
++//   terminal   - the peer reported success or failure for this exact request
++//   unresolved - sent, but no report; later refreshes wait for evidence
++final class BridgeCoordinator: @unchecked Sendable {
++    private final class Operation: @unchecked Sendable {
++        let id = UUID().uuidString
++        let launch = BridgeCompletion()
++        let reply = BridgeCompletion()
++        let progress: (Double) -> Void
++        var launched: (any BridgeSession)?   // started for this request only
++        var sent = false
++        var outcome: Result<Void, any Error>?
++        var started: TimeInterval = 0
++        var active: TimeInterval = 0
++        var value: Double?
++        init(progress: @escaping (Double) -> Void) { self.progress = progress }
++    }
++
++    private let limits: BridgeLimits
++    private let admission = BridgeAdmission()
++    private let lock = NSLock()
++    private var operation: Operation?
++    private var session: (any BridgeSession)?
++    private var retirement = 0          // 0: none; otherwise the live ticket
++    private var tickets = 0
++    private var idleAfterSuccess = false
++
++    init(limits: BridgeLimits = BridgeLimits()) { self.limits = limits }
+ 
+-        launchAttempted = true
+-        let launchTimeout = DispatchWorkItem { [weak self] in
+-            self?.launch.resolve(.failure(bridgeError("Built-in SideStore launch timed out; status is unknown.")))
++    private func locked<T>(_ body: () throws -> T) rethrows -> T {
++        lock.lock()
++        defer { lock.unlock() }
++        return try body()
++    }
++
++    // MARK: Requests
++
++    func refresh(intent: String, mangledName: String, receipts: BridgeReceipts,
++                 makeSession: () throws -> any BridgeSession,
++                 progress: @escaping (Double) -> Void) async throws {
++        try Task.checkCancellation()
++        try admit(receipts)
++        let current = Operation(progress: progress)
++        do {
++            try receipts.prepare()
++            let reused = begin(current)
++            let peer = try await connect(current, reused: reused, makeSession: makeSession)
++            try await receipts.offer(current.id, reusingPeer: reused != nil, within: limits.settle)
++            try Task.checkCancellation()
++            let request = BridgeRequest(id: current.id, intent: intent, receipts: receipts.directory.path)
++            guard peer.isConnected else { throw bridgeError("Built-in SideStore closed before the refresh was sent.") }
++            locked {
++                current.sent = true
++                current.started = bridgeNow()
++                current.active = current.started
++            }
++            try peer.send(request, mangledName: mangledName)
++            try await reply(to: current)
++            conclude(current, unresolved: false)
++        } catch {
++            try await recover(current, from: error, receipts: receipts)
+         }
+-        DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: launchTimeout)
+-        defer { launchTimeout.cancel() }
++    }
+ 
+-        // The signal exists before the request. A synchronous/early callback is
+-        // retained and delivered to the waiter exactly once.
+-        _ = await ext.beginRequest(withInputItems: [extensionItem])
+-        try await withTaskCancellationHandler {
+-            try await self.launch.wait()
+-        } onCancel: {
+-            self.transportFailed(bridgeError("Refresh cancelled; status is unknown."))
++    private func admit(_ receipts: BridgeReceipts) throws {
++        if admission.acquire() { return }
++        if let pending = admission.unresolvedRequest,
++           let evidence = try? receipts.evidence(pending), evidence != .running {
++            admission.resolve(request: pending)
++            if admission.acquire() { return }
+         }
+-        launchTimeout.cancel()
+-        try Task.checkCancellation()
+-        guard let client = currentClient(), !reply.isResolved else {
+-            throw bridgeError("Refresh peer unavailable or disconnected; status is unknown.")
++        throw bridgeError("Another refresh is in progress or its outcome is unresolved.")
++    }
++
++    // A peer that is still connected is reused, never doubled.
++    private func begin(_ current: Operation) -> (any BridgeSession)? {
++        let (live, dead): ((any BridgeSession)?, (any BridgeSession)?) = locked {
++            operation = current
++            retirement = 0
++            guard let session else { return (nil, nil) }
++            if session.isConnected { return (session, nil) }
++            self.session = nil
++            return (nil, session)
+         }
++        dead?.close()
++        return live
++    }
+ 
+-        let replyTimeout = DispatchWorkItem { [weak self] in
+-            self?.reply.resolve(.failure(bridgeError("Refresh reply timed out; installation status is unknown.")))
++    private func connect(_ current: Operation, reused: (any BridgeSession)?,
++                         makeSession: () throws -> any BridgeSession) async throws -> any BridgeSession {
++        if let reused { return reused }
++        let created = try makeSession()
++        locked {
++            session = created
++            current.launched = created
++            idleAfterSuccess = false
++        }
++        let timeout = DispatchWorkItem {
++            current.launch.resolve(.failure(bridgeError("Built-in SideStore did not start in time. No refresh was sent.")))
+         }
+-        DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: replyTimeout)
+-        defer { replyTimeout.cancel() }
++        DispatchQueue.global().asyncAfter(deadline: .now() + limits.launch, execute: timeout)
++        defer { timeout.cancel() }
++        try created.start()
++        try await withTaskCancellationHandler {
++            try await current.launch.wait()
++        } onCancel: {
++            current.launch.resolve(.failure(CancellationError()))
++        }
++        return created
++    }
+ 
+-        // The per-operation result is already installed, even if the callback
+-        // happens before wait() is entered.
+-        client.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
++    private func reply(to current: Operation) async throws {
++        let watchdog = Task { [limits] in
++            while !Task.isCancelled {
++                let (idle, total) = self.locked { (current.active, current.started) }
++                let now = bridgeNow()
++                let remaining = min(idle + limits.inactivity, total + limits.ceiling) - now
++                guard remaining > 0 else {
++                    current.reply.resolve(.failure(bridgeError("Built-in SideStore stopped reporting progress. The refresh may still be running.")))
++                    return
++                }
++                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000) + 1_000_000)
++            }
++        }
++        defer { watchdog.cancel() }
+         try await withTaskCancellationHandler {
+-            try await self.reply.wait()
++            try await current.reply.wait()
+         } onCancel: {
+-            self.reply.resolve(.failure(bridgeError("Refresh cancelled; installation status is unknown.")))
++            // Only the waiting stops. Interrupting a running device write
++            // would leave its result unknown.
++            current.reply.resolve(.failure(bridgeError("Stopped waiting for the refresh. It may still be running.")))
++        }
++    }
++
++    // A terminal report that arrives before this point always wins.
++    @discardableResult
++    private func conclude(_ current: Operation, unresolved: Bool) -> Result<Void, any Error>? {
++        let (outcome, retire): (Result<Void, any Error>?, Bool) = locked {
++            let outcome = current.outcome
++            admission.release(ambiguous: unresolved && outcome == nil, request: current.id)
++            if let outcome {
++                if case .success = outcome { idleAfterSuccess = true } else { idleAfterSuccess = false }
++            }
++            return (outcome, idleAfterSuccess && (outcome != nil || !current.sent))
++        }
++        if retire { scheduleRetirement() }
++        return outcome
++    }
++
++    private func recover(_ current: Operation, from error: any Error, receipts: BridgeReceipts) async throws {
++        let (sent, outcome, peer) = locked { (current.sent, current.outcome, session) }
++        if let outcome {
++            conclude(current, unresolved: false)
++            return try outcome.get()
++        }
++        guard sent else {
++            receipts.withdraw(current.id)
++            // Nothing was sent, so a peer launched for this request is idle.
++            drop(locked { current.launched }, terminate: true)
++            conclude(current, unresolved: false)
++            throw error
++        }
++
++        // The peer may still be exiting, or its receipt may outlive its reply.
++        // Task cancellation must not shorten this check.
++        let deadline = bridgeNow() + (peer?.isConnected == true ? 0 : limits.settle)
++        var evidence = (try? receipts.evidence(current.id)) ?? .running
++        while evidence == .running, bridgeNow() < deadline {
++            await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
++                DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { next.resume() }
++            }
++            evidence = (try? receipts.evidence(current.id)) ?? .running
++        }
++        switch evidence {
++        case .succeeded:
++            record(.success(()), for: current)
++        case .failed:
++            record(.failure(bridgeError("SideStore reported that the refresh failed. Open SideStore for details.")), for: current)
++        case .running, .neverStarted, .peerExited:
++            break
++        }
++        if evidence == .peerExited { drop(peer, terminate: false) }
++        if let outcome = conclude(current, unresolved: evidence == .running) {
++            return try outcome.get()
++        }
++        switch evidence {
++        case .neverStarted: throw bridgeError("The refresh did not start. " + error.localizedDescription)
++        case .peerExited: throw bridgeError("SideStore closed during the refresh. Check app expiry in SideStore before retrying.")
++        default: throw error
++        }
++    }
++
++    private func record(_ outcome: Result<Void, any Error>, for current: Operation) {
++        locked { if current.outcome == nil { current.outcome = outcome } }
++    }
++
++    private func drop(_ peer: (any BridgeSession)?, terminate: Bool) {
++        guard let peer else { return }
++        locked { if session === peer { session = nil } }
++        if terminate { peer.terminate() }
++        peer.close()
++    }
++
++    // Upstream closes an idle peer five seconds after success. After a failure
++    // the peer stays available for reuse: ending it could cut off a write.
++    private func scheduleRetirement() {
++        let ticket: Int = locked {
++            tickets += 1
++            retirement = tickets
++            return tickets
+         }
+-        reportedCompletion = true
+-        // Do not kill a potentially active installation after an advisory reply.
+-        // Extension residency and the next launch must be qualified on device.
+-        _ = ext
++        DispatchQueue.global().asyncAfter(deadline: .now() + limits.retire) {
++            let peer: (any BridgeSession)? = self.locked {
++                guard self.retirement == ticket else { return nil }
++                self.retirement = 0
++                let peer = self.session
++                self.session = nil
++                return peer
++            }
++            peer?.terminate()
++            peer?.close()
++        }
++    }
++
++    // MARK: Peer reports
++
++    func peerLaunched(_ peer: any BridgeSession) {
++        let current = locked { session === peer ? operation : nil }
++        current?.launch.resolve(.success(()))
+     }
+ 
+-    func updateProgress(_ value: Double) {
+-        guard !reply.isResolved, value.isFinite, value >= 0, value <= 1 else { return }
+-        progress.completedUnitCount = Int64(value * 100)
++    func peerDisconnected(_ peer: any BridgeSession, _ error: any Error) {
++        let current = locked { session === peer ? operation : nil }
++        current?.launch.resolve(.failure(error))
++        current?.reply.resolve(.failure(error))
+     }
+ 
+-    func finish(_ error: String?) {
+-        if let error {
+-            reply.resolve(.failure(bridgeError(error)))
+-        } else {
+-            reply.resolve(.success(()))
++    func peerProgress(_ value: Double, request: String) {
++        guard value.isFinite, value >= 0, value <= 1 else { return }
++        let current: Operation? = locked {
++            guard let operation, operation.id == request, operation.sent,
++                  !operation.reply.isResolved else { return nil }
++            if operation.value != value {
++                operation.value = value
++                operation.active = bridgeNow()
++            }
++            return operation
+         }
++        current?.progress(value)
+     }
+ 
+-    func onConnection(_ newConnection: NSXPCConnection!) {
+-        guard let newConnection else { return }
+-        connectionLock.lock()
+-        guard !closed, connection == nil else {
+-            connectionLock.unlock()
+-            newConnection.invalidate()
+-            return
++    func peerFinished(_ request: String, error: String?) {
++        let outcome: Result<Void, any Error> = error.map { .failure(bridgeError($0)) } ?? .success(())
++        let (current, retire): (Operation?, Bool) = locked {
++            guard let operation, operation.id == request, operation.sent, operation.outcome == nil else { return (nil, false) }
++            operation.outcome = outcome
++            // The waiter may have given up already; this still settles it.
++            guard admission.resolve(request: request) else { return (operation, false) }
++            idleAfterSuccess = error == nil
++            return (operation, error == nil)
+         }
++        current?.reply.resolve(outcome)
++        if retire { scheduleRetirement() }
++    }
++}
++// END continuum bridge primitives
++
++// Shared with the SideStore home the peer is given access to. Living outside
++// the app group keeps the lock clear of suspension checks on shared files.
++func bridgeReceipts() throws -> BridgeReceipts {
++    BridgeReceipts(directory: try bridgeSideStoreHome().appendingPathComponent("ContinuumBridge-v1", isDirectory: true))
++}
++
++private func bridgeSideStoreHome() throws -> URL {
++    guard let home = getenv("LC_HOME_PATH") else {
++        throw bridgeError("LiveContainer home is unavailable.")
++    }
++    return URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Documents/SideStore", isDirectory: true)
++}
++
++// One LiveProcess launch and its connection. The anonymous listener is not an
++// authenticated security boundary.
++final class RefreshHandler: NSObject, RefreshServer, RefreshListenerOwner, BridgeSession, @unchecked Sendable {
++    private static let coordinator = BridgeCoordinator()
++
++    private let lock = NSLock()
++    private var listener: NSXPCListener?
++    private var connection: NSXPCConnection?
++    private var client: RefreshClient?
++    private var ext: NSExtension?
++    private var closed = false
++
++    static func refresh(identifier: String, mangledName: String, progress: Progress) async throws {
++        try await coordinator.refresh(intent: identifier, mangledName: mangledName, receipts: bridgeReceipts(),
++                                      makeSession: { RefreshHandler() }) { value in
++            progress.completedUnitCount = Int64(value * 100)
++        }
++    }
++
++    var isConnected: Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        return !closed && client != nil
++    }
++
++    func start() throws {
++        guard let listener = startAnonymousListener(self) else {
++            throw bridgeError("Unable to start refresh listener.")
++        }
++        lock.lock()
++        self.listener = listener
++        lock.unlock()
++        guard let bookmarkData = bookmarkForURL(try bridgeSideStoreHome()) else {
++            throw bridgeError("Unable to create SideStore directory bookmark.")
++        }
++        guard let liveProcessURL = UserDefaults.lcMainBundle().builtInPlugInsURL?.appendingPathComponent("LiveProcess.appex"),
++              let liveProcessBundle = Bundle(url: liveProcessURL),
++              let bundleID = liveProcessBundle.bundleIdentifier else {
++            throw bridgeError("Unable to locate LiveProcess bundle. Check the installed app extensions.")
++        }
++        let ext = try NSExtension(identifier: bundleID)
++        ext.setRequestInterruptionBlock { [weak self] _ in
++            self?.disconnected(bridgeError("Built-in SideStore was interrupted."))
++        }
++        lock.lock()
++        self.ext = ext
++        lock.unlock()
++
++        let extensionItem = NSExtensionItem()
++        extensionItem.userInfo = [
++            "selected": "builtinSideStore",
++            "bookmarks": [bookmarkData],
++            "endpoint": listener.endpoint
++        ]
++        // Not awaited by the caller: the launch limit and cancellation must
++        // still apply if the system never answers this request.
++        Task { _ = await ext.beginRequest(withInputItems: [extensionItem]) }
++    }
++
++    func send(_ request: BridgeRequest, mangledName: String) throws {
++        let payload = try request.encoded()
++        lock.lock()
++        let client = closed ? nil : self.client
++        lock.unlock()
++        guard let client else { throw bridgeError("Built-in SideStore closed before the refresh was sent.") }
++        client.refreshAllApps(withIdentifier: payload, mangledTypeName: mangledName)
++    }
++
++    func terminate() {
++        lock.lock()
++        let ext = self.ext
++        self.ext = nil
++        lock.unlock()
++        ext?._kill(SIGKILL)
++    }
++
++    func close() {
++        lock.lock()
++        closed = true
++        let oldConnection = connection
++        let oldListener = listener
++        client = nil
++        connection = nil
++        listener = nil
++        lock.unlock()
++        oldListener?.invalidate()
++        oldConnection?.invalidate()
++    }
++
++    private func disconnected(_ error: any Error) {
++        close()
++        Self.coordinator.peerDisconnected(self, error)
++    }
++
++    // MARK: RefreshListenerOwner
++
++    func acceptConnection(_ newConnection: NSXPCConnection!) -> Bool {
++        guard let newConnection else { return false }
++        lock.lock()
++        defer { lock.unlock() }
++        guard !closed, connection == nil else { return false }
+         newConnection.remoteObjectInterface = NSXPCInterface(with: RefreshClient.self)
+         newConnection.interruptionHandler = { [weak self] in
+-            self?.transportFailed(bridgeError("Refresh connection interrupted; status is unknown."))
++            self?.disconnected(bridgeError("The connection to built-in SideStore was interrupted."))
+         }
+         newConnection.invalidationHandler = { [weak self] in
+-            self?.transportFailed(bridgeError("Refresh connection invalidated; status is unknown."))
++            self?.disconnected(bridgeError("The connection to built-in SideStore closed."))
+         }
+         client = newConnection.remoteObjectProxyWithErrorHandler { [weak self] error in
+-            self?.transportFailed(error)
++            self?.disconnected(error)
+         } as? RefreshClient
+         connection = newConnection
+-        connectionLock.unlock()
++        return true
+     }
+ 
++    // MARK: RefreshServer
++
+     func finishedLaunching() {
+-        launch.resolve(.success(()))
++        Self.coordinator.peerLaunched(self)
++    }
++
++    func updateProgress(_ value: Double, request: String!) {
++        guard let request else { return }
++        Self.coordinator.peerProgress(value, request: request)
++    }
++
++    func finishRequest(_ request: String!, error: String?) {
++        guard let request else { return }
++        Self.coordinator.peerFinished(request, error: error)
+     }
+ 
+     func add(_ request: UNNotificationRequest) {
+diff --git a/SideStoreSupport/SideStoreClient.swift b/SideStoreSupport/SideStoreClient.swift
+index d03722f..91c90ec 100644
+--- a/SideStoreSupport/SideStoreClient.swift
++++ b/SideStoreSupport/SideStoreClient.swift
+@@ -86,26 +86,45 @@ struct SideStoreIntentCaller {
+     }
+ }
+ 
++private let bridgePeer: BridgePeer = {
++    let peer = BridgePeer()
++    observeBridgeHostDisconnect { peer.hostDisconnected() }
++    return peer
++}()
++
+ @available(iOS 17.0, *)
+ @objc extension SideStoreClient {
++    // `identifier` carries an encoded BridgeRequest.
+     @objc(performRefreshForRealWithIdentifier:mangledTypeName:server:)
+     func performRefreshForReal(identifier: String, mangledTypeName: String, server: any RefreshServer) {
+         Task {
++            guard let request = try? BridgeRequest.decode(identifier) else {
++                NSLog("Ignored an invalid SideStore refresh request.")
++                return
++            }
++            let receipts = BridgeReceipts(directory: URL(fileURLWithPath: request.receipts, isDirectory: true))
++            do {
++                try await bridgePeer.begin(request.id, receipts: receipts)
++            } catch {
++                server.finishRequest(request.id, error: error.localizedDescription)
++                return
++            }
++            var failure: String?
+             do {
+                 var obs: NSKeyValueObservation? = nil
+                 defer { obs?.invalidate() }
+-                try await SideStoreIntentCaller.shared.callRefreshIntent2(identifier: identifier, mangledTypeName: mangledTypeName) { progress in
++                try await SideStoreIntentCaller.shared.callRefreshIntent2(identifier: request.intent, mangledTypeName: mangledTypeName) { progress in
+                     obs = progress.observe(\.fractionCompleted, options: [.new]) { progress, change in
+                         if let newValue = change.newValue {
+-                            server.updateProgress(newValue)
++                            server.updateProgress(newValue, request: request.id)
+                         }
+                     }
+                 }
+-                obs?.invalidate()
+-                server.finish(nil)
+             } catch {
+-                server.finish(error.localizedDescription)
++                failure = error.localizedDescription
+             }
++            bridgePeer.end(request.id, receipts: receipts, succeeded: failure == nil)
++            server.finishRequest(request.id, error: failure)
+         }
+     }
+ 
+diff --git a/SideStoreSupport/SideStoreHooks.m b/SideStoreSupport/SideStoreHooks.m
+index 8541a3a..0350c14 100644
+--- a/SideStoreSupport/SideStoreHooks.m
++++ b/SideStoreSupport/SideStoreHooks.m
+@@ -249,3 +249,10 @@ void installSideStoreNotificationHooks(void) {
+             @selector(getNotificationSettingsWithCompletionHandler:),
+             @selector(lc_getNotificationSettingsWithCompletionHandler:));
+ }
++
++// The peer's connection back to its host. Runs only in LiveProcess.
++void observeBridgeHostDisconnect(void (^handler)(void)) {
++    NSXPCConnection* connection = [PrivClass(LiveProcessSideStoreHandler) shared].connection;
++    connection.interruptionHandler = handler;
++    connection.invalidationHandler = handler;
++}
+diff --git a/SideStoreSupport/XPCServer.h b/SideStoreSupport/XPCServer.h
+index a599bdf..ed0c5ce 100644
+--- a/SideStoreSupport/XPCServer.h
++++ b/SideStoreSupport/XPCServer.h
+@@ -10,15 +10,21 @@
+ 
+ __attribute__((swift_attr("@Sendable")))
+ @protocol RefreshServer
+-- (void)updateProgress:(double)value;
+-- (void)finish:(NSString*)error;
+-- (void)onConnection:(NSXPCConnection*)connection;
++// `request` names the refresh being reported; reports for any other are ignored.
++- (void)updateProgress:(double)value request:(NSString*)request NS_SWIFT_NAME(updateProgress(_:request:));
++- (void)finishRequest:(NSString*)request error:(NSString*)error NS_SWIFT_NAME(finishRequest(_:error:));
+ - (void)finishedLaunching;
+ - (void)addNotificationRequest:(UNNotificationRequest*)request;
+ - (void)removePendingNotificationRequestsWithIdentifiers:(NSArray<NSString*>*)identifiers;
+ @end
+ 
++// Local to the host. Not part of the interface exposed to the peer.
++@protocol RefreshListenerOwner
++- (BOOL)acceptConnection:(NSXPCConnection*)connection NS_SWIFT_NAME(acceptConnection(_:));
++@end
++
+ @protocol RefreshClient
++// `identifier` carries an encoded BridgeRequest (see SideStore.swift).
+ - (void)refreshAllAppsWithIdentifier:(NSString*)identifier mangledTypeName:(NSString *)mangledTypeName;
+ @end
+ 
+@@ -29,11 +35,12 @@ __attribute__((swift_attr("@Sendable")))
+ 
+ @end
+ 
+-NSXPCListener* startAnonymousListener(NSObject<RefreshServer>* reporter);
++NSXPCListener* startAnonymousListener(NSObject<RefreshServer, RefreshListenerOwner>* reporter);
+ NSData* bookmarkForURL(NSURL* url);
+ 
+ void installSideStoreHooks(void);
+ void installSideStoreNotificationHooks(void);
++void observeBridgeHostDisconnect(void (^handler)(void));
+ 
+ @interface SideStoreClient : NSObject<RefreshClient>
+ @property (class, readonly) SideStoreClient* shared;
+diff --git a/SideStoreSupport/XPCServer.m b/SideStoreSupport/XPCServer.m
+index 51520b6..743d9ab 100644
+--- a/SideStoreSupport/XPCServer.m
++++ b/SideStoreSupport/XPCServer.m
+@@ -7,9 +7,10 @@
+ 
+ #import <Foundation/Foundation.h>
+ #import "XPCServer.h"
++#import <objc/runtime.h>
+ 
+ @interface ServerDelegate : NSObject <NSXPCListenerDelegate>
+-@property NSObject<RefreshServer>* reporter;
++@property NSObject<RefreshServer, RefreshListenerOwner>* reporter;
+ @end
+ 
+ @implementation ServerDelegate
+@@ -17,21 +18,22 @@
+ - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)newConnection {
+     newConnection.exportedInterface = [NSXPCInterface interfaceWithProtocol:@protocol(RefreshServer)];
+     newConnection.exportedObject = self.reporter;
+-    [self.reporter onConnection:newConnection];
++    if(![self.reporter acceptConnection:newConnection]) return NO;
+     [newConnection resume];
+     return YES;
+ }
+ 
+ @end
+ 
+-ServerDelegate* staticDelegate = nil;
+-
+-NSXPCListener* startAnonymousListener(NSObject<RefreshServer>* reporter) {
++NSXPCListener* startAnonymousListener(NSObject<RefreshServer, RefreshListenerOwner>* reporter) {
+     ServerDelegate *delegate = [ServerDelegate new];
+-    staticDelegate = delegate;
+     delegate.reporter = reporter;
+     NSXPCListener *listener = [NSXPCListener anonymousListener];
+     listener.delegate = delegate;
++    // The listener holds its delegate weakly. Tie their lifetimes together so
++    // a newer listener cannot release this one's delegate.
++    static char delegateKey;
++    objc_setAssociatedObject(listener, &delegateKey, delegate, OBJC_ASSOCIATION_RETAIN);
+     [listener resume];
+     return listener;
+ }

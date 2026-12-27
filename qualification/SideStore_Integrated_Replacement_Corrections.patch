@@ -1,0 +1,74 @@
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index b9e5483..de24339 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -583,6 +583,7 @@ final class AppManager: ObservableObject, @unchecked Sendable
+             let recorded = reporter.complete { id in
+                 switch results[id] {
+                 case .some(.success): return .reportedSuccess
++                case .some(.failure(let error)) where error is ContinuumUnresolvedWrite: return .missingResult
+                 case .some(.failure): return .reportedFailure
+                 case .none: return .missingResult
+                 }
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index 0b1d168..e31e59d 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -225,6 +225,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         // until the next launch matches the running copy to the staged record.
+         if isSelfReinstall {
+             transaction.awaitReplacement()
++            // A returned installation request is not replacement evidence.
++            // Throw within this operation so its transient database changes roll back.
++            throw ContinuumReplacementPending()
+         }
+         self.setProgress(90)
+         
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index d36cd0a..a69faa1 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -364,7 +364,7 @@ final class PipelineRunner: Sendable
+             let isUnresolved = error is ContinuumUnresolvedWrite
+             if isUnresolved { group.hasUnresolvedWrite = true }
+             let isCancelled = !isUnresolved && (Task.isCancelled || error is CancellationError)
+-            let status = isCancelled ? "CANCELLED" : "FAILED"
++            let status = isUnresolved ? "UNRESOLVED" : (isCancelled ? "CANCELLED" : "FAILED")
+             if isCancelled {
+                 debugLog("[AppManager] performOperation: Execution CANCELLED for app: \(operation.bundleIdentifier)")
+             } else {
+@@ -378,7 +378,7 @@ final class PipelineRunner: Sendable
+                 return
+             }
+             
+-            let mappedError = logger.getMappedError(for: operation, error: error)
++            let mappedError = isUnresolved ? error : logger.getMappedError(for: operation, error: error)
+             
+             logger.log(error, operation: operation.loggedErrorOperation, app: operation.app)
+             
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 8a1dee0..664c28a 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -434,6 +434,12 @@ struct ContinuumFence: Sendable {
+ // BEGIN CONTINUUM DEVICE TRANSACTION
+ // The result of a device change is unknown. Its reservation stays in place and
+ // nothing is retried. An explicit error is not proof that the device stopped.
++struct ContinuumReplacementPending: LocalizedError {
++    var errorDescription: String? {
++        "Self-renewal is awaiting verification of the replacement profile."
++    }
++}
++
+ struct ContinuumUnresolvedWrite: LocalizedError {
+     let underlying: Error
+     var errorDescription: String? {
+@@ -567,7 +573,7 @@ final class ContinuumDeviceTransaction: @unchecked Sendable {
+         case .confirmed:
+             do { try lease.finish() } catch { throw ContinuumUnresolvedWrite(underlying: error) }
+         case .sent: throw ContinuumFence.FenceError.stale
+-        case .awaitingReplacement: break
++        case .awaitingReplacement: throw ContinuumUnresolvedWrite(underlying: ContinuumReplacementPending())
+         }
+     }
+ }

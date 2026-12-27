@@ -1,0 +1,1534 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index 857a6f1..f0558a6 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -826,11 +826,40 @@ int LiveContainerMain(int argc, char *argv[]) {
+ 
+     if([lcUserDefaults boolForKey:@"LCOpenSideStore"] || [selectedApp isEqualToString:@"builtinSideStore"]) {
+         if(sideStoreExist) {
+-            isSideStore = true;
++            if(!isLiveProcess) {
++                NSString *denial = [LCSharedUtils continuumDirectLaunchDenialForSigningManager:YES];
++                if(denial) {
++                    [lcUserDefaults setBool:NO forKey:@"LCOpenSideStore"];
++                    [lcUserDefaults removeObjectForKey:@"selected"];
++                    [lcUserDefaults removeObjectForKey:@"selectedContainer"];
++                    [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
++                    [lcUserDefaults setObject:denial forKey:@"error"];
++                    selectedApp = nil;
++                    selectedContainer = nil;
++                    launchUrl = nil;
++                } else {
++                    isSideStore = true;
++                }
++            } else {
++                isSideStore = true;
++            }
+         } else {
+             [lcUserDefaults setBool:NO forKey:@"LCOpenSideStore"];
+         }
+     }
++
++    if(!isLiveProcess && selectedApp && !isSideStore) {
++        NSString *denial = [LCSharedUtils continuumDirectLaunchDenialForSigningManager:NO];
++        if(denial) {
++            [lcUserDefaults removeObjectForKey:@"selected"];
++            [lcUserDefaults removeObjectForKey:@"selectedContainer"];
++            [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
++            [lcUserDefaults setObject:denial forKey:@"error"];
++            selectedApp = nil;
++            selectedContainer = nil;
++            launchUrl = nil;
++        }
++    }
+     
+     if(selectedApp && !isSideStore && !selectedContainer) {
+         selectedContainer = [LCSharedUtils findDefaultContainerWithBundleId:selectedApp];
+diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
+index daf7b7b..9e16e46 100644
+--- a/LiveContainer/LCSharedUtils.h
++++ b/LiveContainer/LCSharedUtils.h
+@@ -5,6 +5,8 @@
+ + (NSString *)appGroupID;
+ + (NSURL*) appGroupPath;
+ + (NSString *)certificatePassword;
+++ (NSString *)continuumMaintenanceDenial;
+++ (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager;
+ + (BOOL)launchToGuestAppWithClassicMode:(NSUInteger)classicMode;
+ + (BOOL)launchToGuestAppWithURL:(NSURL *)url;
+ + (void)setWebPageUrlForNextLaunch:(NSString*)urlString;
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index 902ea83..e2e6626 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -2,6 +2,10 @@
+ #import "FoundationPrivate.h"
+ #import "UIKitPrivate.h"
+ #import "utils.h"
++#import <errno.h>
++#import <fcntl.h>
++#import <sys/stat.h>
++#import <unistd.h>
+ @import MachO;
+ 
+ extern NSUserDefaults *lcUserDefaults;
+@@ -123,7 +127,99 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+     return [nud objectForKey:@"LCCertificatePassword"];
+ }
+ 
+++ (NSString *)continuumFenceDenialRequireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager {
++    NSURL *root = [self appGroupPath];
++    if (!root) {
++        return @"Shared app storage could not be read. Try again.";
++    }
++    NSURL *stateURL = [root URLByAppendingPathComponent:@"ContinuumFence-v1.json"];
++    NSURL *lockURL = [root URLByAppendingPathComponent:@"ContinuumFence-v1.lock"];
++    errno = 0;
++    int fd = open(stateURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0) {
++        if (errno == ENOENT) {
++            struct stat lockStat;
++            errno = 0;
++            if (lstat(lockURL.path.fileSystemRepresentation, &lockStat) == 0 || errno != ENOENT) {
++                return @"Shared app storage could not be read. Try again.";
++            }
++            // Fence has never been initialized on this host.
++            return nil;
++        }
++        return @"Shared app storage could not be read. Try again.";
++    }
++    struct stat st;
++    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 16384) {
++        close(fd);
++        return @"Shared app storage could not be read. Try again.";
++    }
++    NSMutableData *data = [NSMutableData data];
++    uint8_t buffer[4096];
++    for (;;) {
++        ssize_t count = read(fd, buffer, sizeof(buffer));
++        if (count < 0) {
++            if (errno == EINTR) continue;
++            close(fd);
++            return @"Shared app storage could not be read. Try again.";
++        }
++        if (count == 0) break;
++        if ((NSUInteger)data.length + (NSUInteger)count > 16384) {
++            close(fd);
++            return @"Shared app storage could not be read. Try again.";
++        }
++        [data appendBytes:buffer length:(NSUInteger)count];
++    }
++    close(fd);
++
++    NSError *jsonError = nil;
++    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
++    if (jsonError || ![parsed isKindOfClass:NSDictionary.class]) {
++        return @"Shared app storage could not be read. Try again.";
++    }
++    NSDictionary *state = (NSDictionary *)parsed;
++    id schema = state[@"schema"];
++    id guests = state[@"guests"];
++    id maintenance = state[@"maintenance"];
++    if (![schema isKindOfClass:NSNumber.class] || [(NSNumber *)schema integerValue] != 1 ||
++        ![guests isKindOfClass:NSDictionary.class]) {
++        return @"Shared app storage could not be read. Try again.";
++    }
++    if (maintenance && maintenance != NSNull.null) {
++        if (![maintenance isKindOfClass:NSString.class]) {
++            return @"Shared app storage could not be read. Try again.";
++        }
++        return @"Renewal or installation is pending. Check the Renewal tab before opening an app.";
++    }
++    if (requireNoGuests && [(NSDictionary *)guests count] > 0) {
++        return forSigningManager
++            ? @"Close all open apps before opening the signing manager. The Renewal tab lists them."
++            : @"Close all open apps before launching in single-app mode. The Renewal tab lists them.";
++    }
++    return nil;
++}
++
+++ (NSString *)continuumMaintenanceDenial {
++    return [self continuumFenceDenialRequireNoGuests:NO forSigningManager:NO];
++}
++
+++ (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager {
++    return [self continuumFenceDenialRequireNoGuests:YES forSigningManager:forSigningManager];
++}
++
+ + (BOOL)launchToGuestAppWithClassicMode:(NSUInteger)classicMode {
++    NSUserDefaults *defaults = lcUserDefaults ?: NSUserDefaults.standardUserDefaults;
++    BOOL isSigningManager = [defaults boolForKey:@"LCOpenSideStore"] ||
++        [[defaults stringForKey:@"selected"] isEqualToString:@"builtinSideStore"];
++    NSString *denial = [self continuumDirectLaunchDenialForSigningManager:isSigningManager];
++    if (denial) {
++        [defaults setBool:NO forKey:@"LCOpenSideStore"];
++        [defaults removeObjectForKey:@"selected"];
++        [defaults removeObjectForKey:@"selectedContainer"];
++        [defaults removeObjectForKey:@"launchAppUrlScheme"];
++        [defaults setObject:denial forKey:@"error"];
++        return NO;
++    }
++
+     void (^completionHandler)(BOOL) = ^(BOOL success) {
+         // syscall(SYS_ptrace, PT_DENY_ATTACH, 0, 0, 0);
+         __asm__ __volatile__ (
+@@ -186,13 +282,20 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+         }
+     }
+     if(launchBundleId) {
++        NSUserDefaults *defaults = lcUserDefaults ?: NSUserDefaults.standardUserDefaults;
++        BOOL isSigningManager = [launchBundleId isEqualToString:@"builtinSideStore"];
++        NSString *denial = [self continuumDirectLaunchDenialForSigningManager:isSigningManager];
++        if (denial) {
++            [defaults setObject:denial forKey:@"error"];
++            return NO;
++        }
+         if (openUrl) {
+-            [lcUserDefaults setObject:openUrl forKey:@"launchAppUrlScheme"];
++            [defaults setObject:openUrl forKey:@"launchAppUrlScheme"];
+         }
+         
+         // Attempt to restart LiveContainer with the selected guest app
+-        [lcUserDefaults setObject:launchBundleId forKey:@"selected"];
+-        [lcUserDefaults setObject:containerFolderName forKey:@"selectedContainer"];
++        [defaults setObject:launchBundleId forKey:@"selected"];
++        [defaults setObject:containerFolderName forKey:@"selectedContainer"];
+         bool isSharedApp = false;
+         NSBundle *appBundle = [self findBundleWithBundleId:launchBundleId isSharedAppOut:&isSharedApp];
+         NSDictionary *appInfo = [NSDictionary dictionaryWithContentsOfFile:
+diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
+index c8bfdb5..3882f89 100644
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -244,7 +244,14 @@ public class LCAppModel: NSObject, ObservableObject {
+         let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
+         
+         let classicMode = appInfo.defaultClassicMode
+-        let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
++        let isSigningManager = (bundleIdOverride == "builtinSideStore")
++        let multitask = isSigningManager ? false : (classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false)
++
++        if isSigningManager {
++            if let reason = MultitaskManager.admissionFailureForSigningManager() {
++                throw reason
++            }
++        }
+         
+         if MultitaskManager.isMultitasking() || multitask,
+            let currentDataFolder {
+@@ -280,9 +287,9 @@ public class LCAppModel: NSObject, ObservableObject {
+             }
+         }
+         
+-        // find a free lc to run non-multitasking shared app. If none, ask user if they want to terminate all multitasking apps
++        // find a free lc to run non-multitasking shared app. If none, deny rather than replacing an active host.
+         if MultitaskManager.isMultitasking() && !multitask {
+-            if self.uiIsShared {
++            if self.uiIsShared && !isSigningManager {
+                 var freeScheme: String? = nil
+                 LCUtils.forEachInstalledLC(isFree: true) { scheme, shouldBreak in
+                     freeScheme = scheme
+@@ -318,8 +325,17 @@ public class LCAppModel: NSObject, ObservableObject {
+                 }
+             }
+             
+-            guard let ans = await delegate?.showRunWhenMultitaskAlert(), ans else {
+-                return
++            if let reason = isSigningManager
++                ? MultitaskManager.admissionFailureForSigningManager()
++                : MultitaskManager.admissionFailureForDirectLaunch() {
++                throw reason
++            }
++        }
++        if !multitask {
++            if let reason = isSigningManager
++                ? MultitaskManager.admissionFailureForSigningManager()
++                : MultitaskManager.admissionFailureForDirectLaunch() {
++                throw reason
+             }
+         }
+         
+@@ -332,6 +348,14 @@ public class LCAppModel: NSObject, ObservableObject {
+             }}
+         }
+         try await signApp(force: false)
++
++        if !multitask {
++            if let reason = isSigningManager
++                ? MultitaskManager.admissionFailureForSigningManager()
++                : MultitaskManager.admissionFailureForDirectLaunch() {
++                throw reason
++            }
++        }
+         
+         if let bundleIdOverride {
+             UserDefaults.standard.set(bundleIdOverride, forKey: "selected")
+@@ -383,6 +407,14 @@ public class LCAppModel: NSObject, ObservableObject {
+         } else if multitask, #available(iOS 16.0, *) {
+             try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
+         } else {
++            if let reason = isSigningManager
++                ? MultitaskManager.admissionFailureForSigningManager()
++                : MultitaskManager.admissionFailureForDirectLaunch() {
++                UserDefaults.standard.removeObject(forKey: "selected")
++                UserDefaults.standard.removeObject(forKey: "selectedContainer")
++                UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
++                throw reason
++            }
+             if #available(iOS 26.0, *), FileManager.default.fileExists(atPath: "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE") {
+                 let fileContents = "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE".data(using: .utf8)
+                 let fileURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("preloadLibraries.txt")
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+index a226d70..92b49e3 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+@@ -95,7 +95,7 @@
+     }.mutableCopy;
+     
+     NSString* launchAppUrlScheme = [NSUserDefaults.standardUserDefaults stringForKey:@"launchAppUrlScheme"];
+-    [NSUserDefaults.lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
++    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
+     if(launchAppUrlScheme) {
+         [userInfo setValue:launchAppUrlScheme forKey:@"launchAppUrlScheme"];
+     }
+@@ -138,6 +138,7 @@
+     // From here on a guest may exist, so the reservation can only be released
+     // after its termination has been observed.
+     if(![MultitaskManager markRequestedForContainer:self.dataUUID token:self.warmSessionToken]) {
++        [MultitaskManager clearCloseHandlerForContainer:self.dataUUID token:self.warmSessionToken];
+         [MultitaskManager releaseContainer:self.dataUUID token:self.warmSessionToken];
+         self.warmSessionToken = nil;
+         NSError* launchError = [NSError errorWithDomain:@"ContinuumWarmApps" code:2 userInfo:@{NSLocalizedDescriptionKey: @"The app was not started because its session could not be saved. Check free storage and try again."}];
+@@ -146,13 +147,28 @@
+         });
+         return self;
+     }
+-    [MultitaskManager setCloseHandlerForContainer:self.dataUUID handler:^{
+-        AppSceneViewController* controller = weakSelf;
+-        id owner = controller.delegate;
+-        if([owner isKindOfClass:DecoratedAppSceneViewController.class]) {
+-            [(DecoratedAppSceneViewController*)owner closeWindow];
++    NSString* sessionToken = self.warmSessionToken;
++    NSString* sessionContainer = self.dataUUID;
++    [MultitaskManager setCloseHandlerForContainer:sessionContainer token:sessionToken handler:^{
++        void (^dispatchClose)(void) = ^{
++            AppSceneViewController* controller = weakSelf;
++            if(!controller || ![controller.warmSessionToken isEqualToString:sessionToken]) return;
++            controller.warmCloseRequested = YES;
++            id owner = controller.delegate;
++            SEL closeSelector = NSSelectorFromString(@"appSceneVCDidRequestClose:");
++            if([owner isKindOfClass:DecoratedAppSceneViewController.class]) {
++                [(DecoratedAppSceneViewController*)owner closeWindow];
++            } else if([owner respondsToSelector:closeSelector]) {
++                void (*closeImp)(id, SEL, id) = (void (*)(id, SEL, id))[owner methodForSelector:closeSelector];
++                closeImp(owner, closeSelector, controller);
++            } else {
++                [controller terminate];
++            }
++        };
++        if(NSThread.isMainThread) {
++            dispatchClose();
+         } else {
+-            [controller terminate];
++            dispatch_async(dispatch_get_main_queue(), dispatchClose);
+         }
+     }];
+     [_extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
+@@ -180,6 +196,9 @@
+                     [self setUpAppPresenter];
+                     return;
+                 }
++                // Identity could not be persisted or session is no longer active;
++                // ask the extension to end while keeping the reservation until proven gone.
++                [self terminate];
+             }
+             if(!self.isAppTerminationCleanUpCalled) {
+                 NSError* launchError = [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: @"The app did not start correctly. Its slot stays reserved until it is known to have ended. If it does not free up, restart this device."}];
+@@ -325,9 +344,20 @@
+                 [MultitaskManager reconcileSessions];
+             });
+         }
+-    } else if(self.warmSessionToken && self.pid <= 0) {
+-        // Still starting: finish the close once the guest can be identified.
++    } else if(self.warmSessionToken) {
++        // Still starting or already exited: mark close intent and do not release without proof.
+         self.warmCloseRequested = YES;
++        if(self.identifier) {
++            if(self.pid > 0) {
++                [self reconcileWarmTermination];
++            } else {
++                SEL cancelSelector = NSSelectorFromString(@"cancelExtensionRequestWithIdentifier:");
++                if([self.extension respondsToSelector:cancelSelector]) {
++                    void (*cancelImp)(id, SEL, NSUUID *) = (void (*)(id, SEL, NSUUID *))[self.extension methodForSelector:cancelSelector];
++                    cancelImp(self.extension, cancelSelector, self.identifier);
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -430,6 +460,7 @@
+     if(_isAppTerminationCleanUpCalled) return;
+     _isAppTerminationCleanUpCalled = true;
+     if(self.warmSessionToken) {
++        [MultitaskManager clearCloseHandlerForContainer:self.dataUUID token:self.warmSessionToken];
+         [MultitaskManager markUnknownForContainer:self.dataUUID token:self.warmSessionToken];
+     }
+     dispatch_async(dispatch_get_main_queue(), ^{
+@@ -472,8 +503,8 @@
+     NSString* token = self.warmSessionToken;
+     NSString* container = self.dataUUID;
+     pid_t pid = self.pid;
+-    if(!token || !container.length || pid <= 0 || !self.identifier ||
+-       ![self.identifier isEqual:self.warmTerminalRequestID]) return;
++    BOOL hasCloseOrTerminal = self.warmCloseRequested || [self.identifier isEqual:self.warmTerminalRequestID];
++    if(!token || !container.length || pid <= 0 || !self.identifier || !hasCloseOrTerminal) return;
+     for(NSNumber* delay in @[@0, @1, @3, @6]) {
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+             errno = 0;
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+index df109bc..f74f647 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+@@ -8,6 +8,10 @@
+ #import "../../LiveContainer/Localization.h"
+ #import "utils.h"
+ 
++@interface AppSceneViewController(ContinuumWarmClose)
++@property(nonatomic, readonly, copy) NSString *warmSessionToken;
++@end
++
+ @interface DecoratedAppSceneViewController()
+ @property(nonatomic) NSArray* activatedVerticalConstraints;
+ @property(nonatomic) NSString* dataUUID;
+@@ -15,12 +19,16 @@
+ @property(nonatomic) CGRect originalFrame;
+ @property(nonatomic) UIBarButtonItem *maximizeButton;
+ @property(nonatomic) bool isAppTerminationRequested;
++@property(nonatomic) BOOL didStartSuccessfully;
++@property(nonatomic) BOOL isClosing;
+ @end
+ 
+ @implementation DecoratedAppSceneViewController
+ - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
+     self = [super initWithNibName:nil bundle:nil];
+     self.view = [[UIStackView alloc] initWithFrame:self.view.frame];
++    // Keep window hidden and out of the dock until guest admission succeeds.
++    self.view.hidden = YES;
+     [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
+     [rootVC addChildViewController:self];
+     
+@@ -31,8 +39,6 @@
+     self.title = windowName;
+     [self setupDecoratedView];
+     
+-    [MultitaskDockManager.shared addRunningApp:windowName appUUID:dataUUID view:self.view];
+-    
+     NSArray *menuItems = @[
+         [UIAction actionWithTitle:@"lc.multitask.copyPid".loc image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction * _Nonnull action) {
+             UIPasteboard.generalPasteboard.string = @(self.appSceneVC.pid).stringValue;
+@@ -52,7 +58,11 @@
+ 
+     __weak typeof(self) weakSelf = self;
+     [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
+-        if(!weakSelf.appSceneVC.isAppRunning) {
++        if(weakSelf.isClosing) {
++            return [UIMenu menuWithTitle:@"Closing…" children:@[]];
++        } else if(!weakSelf.didStartSuccessfully && !weakSelf.appSceneVC.isAppRunning) {
++            return [UIMenu menuWithTitle:@"Starting…" children:@[]];
++        } else if(!weakSelf.appSceneVC.isAppRunning) {
+             return [UIMenu menuWithTitle:NSLocalizedString(@"lc.multitaskAppWindow.appTerminated", nil) children:@[]];
+         } else {
+             NSString *pidText = [NSString stringWithFormat:@"PID: %d", weakSelf.pid];
+@@ -241,11 +251,14 @@
+ 
+ - (void)closeWindow {
+     _isAppTerminationRequested = true;
+-    if([_appSceneVC isAppRunning]) {
+-        [_appSceneVC terminate];
+-    } else {
+-        // A guest that is still starting must not outlive its window.
+-        [_appSceneVC terminate];
++    self.isClosing = YES;
++    if(self.title.length) {
++        self.navigationItem.title = [NSString stringWithFormat:@"%@ — Closing…", self.title];
++    }
++    [_appSceneVC terminate];
++    // Wait for exit confirmation when a reservation exists instead of tearing
++    // down the window prematurely while the guest may still be starting or alive.
++    if(!_didStartSuccessfully && !_appSceneVC.warmSessionToken) {
+         [self appSceneVCAppDidExit:self.appSceneVC];
+     }
+ }
+@@ -328,16 +341,24 @@
+ - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
+     BOOL isManual = _isAppTerminationRequested;
+-    if(isManual || skipTerminationScreen) {
++    BOOL neverStarted = !_didStartSuccessfully;
++    if(isManual || skipTerminationScreen || neverStarted) {
+         
+         MultitaskDockManager *dock = [MultitaskDockManager shared];
+         [dock removeRunningApp:self.dataUUID];
+         
++        if(neverStarted) {
++            [self.view removeFromSuperview];
++            [self removeFromParentViewController];
++            return;
++        }
++
+         self.view.layer.masksToBounds = NO;
+         [UIView transitionWithView:self.view duration:0.4 options:UIViewAnimationOptionTransitionCurlUp animations:^{
+             self.view.hidden = YES;
+         } completion:^(BOOL b){
+             [self.view removeFromSuperview];
++            [self removeFromParentViewController];
+         }];
+         
+         if(skipTerminationScreen) {
+@@ -361,16 +382,25 @@
+                 self.pidAvailableHandler(nil, error);
+                 self.pidAvailableHandler = nil;
+             }
++            UIViewController *presenter = self.didStartSuccessfully ? self : (self.parentViewController ?: self);
+             [vc appTerminationCleanUp];
++            if(!self.didStartSuccessfully) {
++                [[MultitaskDockManager shared] removeRunningApp:self.dataUUID];
++                [self.view removeFromSuperview];
++                [self removeFromParentViewController];
++            }
+             if(self.isAppTerminationRequested) return;
+             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
+             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:nil]];
+             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.copy".loc style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+                 UIPasteboard.generalPasteboard.string = error.localizedDescription;
+             }]];
+-            [self presentViewController:alert animated:YES completion:nil];
++            [presenter presentViewController:alert animated:YES completion:nil];
+         } else {
++            self.didStartSuccessfully = YES;
+             self.pid = vc.pid;
++            self.view.hidden = NO;
++            [MultitaskDockManager.shared addRunningApp:self.title ?: @"" appUUID:self.dataUUID view:self.view];
+             [self updateOriginalFrame];
+             if (self.pidAvailableHandler) {
+                 self.pidAvailableHandler(@(self.pid), nil);
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift
+index a3c4044..8db6a6e 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift
+@@ -23,13 +23,22 @@ struct MultitaskAppInfo {
+ @objc class MultitaskWindowManager: NSObject {
+     @Environment(\.openWindow) static var openWindow
+     static var appDict: [String: MultitaskAppInfo] = [:]
++    private static let pidCallbacks = WarmPIDCallbackRegistry()
+     
+     @objc class func openAppWindow(displayName: String, dataUUID: String, bundleId: String, pidCallback: ((NSNumber, Error?) -> Void)?) {
+         DataManager.shared.model.enableMultipleWindow = true
+-        DataManager.shared.model.pidCallback = pidCallback
++        pidCallbacks.set(dataUUID: dataUUID, callback: pidCallback.map { callback in
++            { pid, error in
++                callback(NSNumber(value: pid), error)
++            }
++        })
+         appDict[dataUUID] = MultitaskAppInfo(displayName: displayName, dataUUID: dataUUID, bundleId: bundleId)
+         openWindow(id: "appView", value: dataUUID)
+     }
++
++    static func completePIDCallback(dataUUID: String, pid: Int32, error: Error?) {
++        _ = pidCallbacks.complete(dataUUID: dataUUID, pid: pid, error: error)
++    }
+     
+     @objc class func openExistingAppWindow(dataUUID: String) -> Bool {
+         for a in appDict {
+@@ -49,18 +58,26 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
+     let dataUUID: String
+     let initSize: CGSize
+     let onAppInitialize: (Int32, Error?) -> Void
++    let onCloseRequest: () -> Void
+     
+     class Coordinator: NSObject, AppSceneViewControllerDelegate {
+         let onExit: () -> Void
+         let onAppInitialize: (Int32, Error?) -> Void
+-        init(onAppInitialize: @escaping (Int32, Error?) -> Void, onExit: @escaping () -> Void) {
++        let onCloseRequest: () -> Void
++        init(onAppInitialize: @escaping (Int32, Error?) -> Void, onExit: @escaping () -> Void, onCloseRequest: @escaping () -> Void) {
+             self.onAppInitialize = onAppInitialize
+             self.onExit = onExit
++            self.onCloseRequest = onCloseRequest
+         }
+         
+         func appSceneVCAppDidExit(_: AppSceneViewController!) {
+             onExit()
+         }
++
++        @objc func appSceneVCDidRequestClose(_ vc: AppSceneViewController!) {
++            onCloseRequest()
++            vc.terminate()
++        }
+         
+         func appSceneVC(_ vc: AppSceneViewController!, didInitializeWithError error: (any Error)!) {
+             DispatchQueue.main.async {
+@@ -102,7 +119,7 @@ struct AppSceneViewSwiftUI: UIViewControllerRepresentable {
+     func makeCoordinator() -> Coordinator {
+         Coordinator(onAppInitialize: onAppInitialize, onExit: {
+             show = false
+-        })
++        }, onCloseRequest: onCloseRequest)
+     }
+     
+     func makeUIViewController(context: Context) -> UIViewController {
+@@ -147,11 +164,16 @@ struct MultitaskAppWindow: View {
+                     DispatchQueue.main.async {
+                         if error == nil {
+                             self.pid = Int(pid)
++                            MultitaskDockManager.shared.addRunningApp(appInfo.displayName, appUUID: appInfo.dataUUID, view: nil)
+                         } else {
+                             self.errorMessage = error?.localizedDescription
++                            MultitaskDockManager.shared.removeRunningApp(appInfo.dataUUID)
+                         }
+-                        DataManager.shared.model.pidCallback?(NSNumber(value: pid), error)
+-                        DataManager.shared.model.pidCallback = nil
++                        MultitaskWindowManager.completePIDCallback(dataUUID: appInfo.dataUUID, pid: pid, error: error)
++                    }
++                }, onCloseRequest: {
++                    DispatchQueue.main.async {
++                        didRequestManualClose = true
+                     }
+                 })
+                 .background(.black)
+@@ -161,6 +183,8 @@ struct MultitaskAppWindow: View {
+             .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
+             .onReceive(pub) { out in
+                 if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
++                    MultitaskDockManager.shared.removeRunningApp(appInfo.dataUUID)
++                    MultitaskWindowManager.completePIDCallback(dataUUID: appInfo.dataUUID, pid: 0, error: nil)
+                     show = false
+                 }
+             }
+@@ -169,6 +193,9 @@ struct MultitaskAppWindow: View {
+             Color.clear
+                 .ignoresSafeArea(.all, edges: .all)
+                 .onAppear {
++                    if let appInfo {
++                        MultitaskDockManager.shared.removeRunningApp(appInfo.dataUUID)
++                    }
+                     guard !didRequestManualClose else { return }
+                     if let appInfo {
+                         MultitaskRelaunchManager.scheduleRelaunchIfNeeded(bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, isManualTermination: false)
+@@ -201,6 +228,9 @@ struct MultitaskAppWindow: View {
+                 // appInfo == nil indicates this is the first scene opened in this launch. We don't want this so we open lc's main scene and close this view
+                 // however lc's main view may already be starting in another scene so we wait a bit before opening the main view
+                 // also we have to keep the view open for a little bit otherwise lc will be killed by iOS
++                if let appInfo {
++                    MultitaskDockManager.shared.removeRunningApp(appInfo.dataUUID)
++                }
+                 if appInfo == nil {
+                     if DataManager.shared.model.mainWindowOpened {
+                         requestSceneDestruction()
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 1119168..2192c70 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -316,6 +316,11 @@ struct ContinuumBootStamp: Codable, Equatable, Sendable {
+     let bootID: String?
+     let uptime: Double
+ 
++    init(bootID: String?, uptime: Double) {
++        self.bootID = bootID
++        self.uptime = uptime
++    }
++
+     init(_ probe: ContinuumProbe) {
+         bootID = probe.bootID
+         uptime = probe.uptime()
+@@ -323,27 +328,191 @@ struct ContinuumBootStamp: Codable, Equatable, Sendable {
+ 
+     // The clock must be sampled after the stamp was read: another process may
+     // have written it a moment ago. A later uptime is inconclusive, not proof
+-    // that the device is still in the same boot.
++    // that the device is still in the same boot. Mismatched availability of
++    // bootID is also inconclusive: never imply a restart from it.
+     func predatesRestart(_ probe: ContinuumProbe) -> Bool {
+         if let bootID, let current = probe.bootID { return bootID != current }
++        if bootID != nil || probe.bootID != nil { return false }
+         return probe.uptime() < uptime
+     }
+ }
+ 
++fileprivate enum ContinuumFileIO {
++    struct ReadResult {
++        let exists: Bool
++        let data: Data?
++    }
++
++    static func readRegularFile(at url: URL, maxBytes: Int) -> ReadResult {
++        guard maxBytes >= 0 else { return ReadResult(exists: true, data: nil) }
++        errno = 0
++        let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
++        if fd < 0 {
++            return ReadResult(exists: errno != ENOENT, data: nil)
++        }
++        defer { Darwin.close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
++            return ReadResult(exists: true, data: nil)
++        }
++        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
++            return ReadResult(exists: true, data: nil)
++        }
++        var data = Data()
++        let chunkSize = min(max(maxBytes, 1), 4096)
++        var buffer = [UInt8](repeating: 0, count: chunkSize)
++        while true {
++            let n = buffer.withUnsafeMutableBytes { raw -> Int in
++                Darwin.read(fd, raw.baseAddress, raw.count)
++            }
++            if n < 0 {
++                if errno == EINTR { continue }
++                return ReadResult(exists: true, data: nil)
++            }
++            if n == 0 { break }
++            if data.count + n > maxBytes {
++                return ReadResult(exists: true, data: nil)
++            }
++            data.append(contentsOf: buffer[..<n])
++        }
++        return ReadResult(exists: true, data: data)
++    }
++}
++
++final class WarmCloseRegistry: @unchecked Sendable {
++    private struct Entry {
++        let token: String
++        let handler: () -> Void
++    }
++    private let lock = NSLock()
++    private var entries: [String: Entry] = [:]
++
++    func set(container: String, token: String, handler: @escaping () -> Void) {
++        guard !container.isEmpty, !token.isEmpty else { return }
++        lock.lock()
++        entries[container] = Entry(token: token, handler: handler)
++        lock.unlock()
++    }
++
++    func clear(container: String, token: String) {
++        lock.lock()
++        if entries[container]?.token == token {
++            entries.removeValue(forKey: container)
++        }
++        lock.unlock()
++    }
++
++    @discardableResult
++    func requestClose(container: String) -> Bool {
++        lock.lock()
++        let entry = entries[container]
++        lock.unlock()
++        guard let entry else { return false }
++        entry.handler()
++        return true
++    }
++
++    func hasHandler(container: String, token: String? = nil) -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        guard let entry = entries[container] else { return false }
++        return token.map { entry.token == $0 } ?? true
++    }
++}
++
++final class WarmPIDCallbackRegistry: @unchecked Sendable {
++    private let lock = NSLock()
++    private var callbacks: [String: (Int32, Error?) -> Void] = [:]
++
++    func set(dataUUID: String, callback: ((Int32, Error?) -> Void)?) {
++        guard !dataUUID.isEmpty else { return }
++        lock.lock()
++        if let callback {
++            callbacks[dataUUID] = callback
++        } else {
++            callbacks.removeValue(forKey: dataUUID)
++        }
++        lock.unlock()
++    }
++
++    @discardableResult
++    func complete(dataUUID: String, pid: Int32, error: Error?) -> Bool {
++        lock.lock()
++        let callback = callbacks.removeValue(forKey: dataUUID)
++        lock.unlock()
++        guard let callback else { return false }
++        callback(pid, error)
++        return true
++    }
++
++    func hasPending(dataUUID: String) -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        return callbacks[dataUUID] != nil
++    }
++}
++
++enum WarmClosePoll {
++    // A nil status means the read failed or a reload was skipped; never treat
++    // that as proof that any target session ended.
++    static func allTargetsClosed(targets: [String], status: WarmSessionCoordinator.Status?) -> Bool {
++        guard let status else { return false }
++        let active = Set(status.sessions.map(\.id))
++        return targets.allSatisfy { !active.contains($0) }
++    }
++}
++
++struct WarmLaunchAdmission {
++    enum Mode: Equatable, Sendable {
++        case signingManager
++        case directLaunch
++    }
++
++    let sideStoreAvailable: () -> Bool
++    let coordinatorDenial: (Mode) -> WarmSessionCoordinator.Denial?
++
++    func failureMessage(for mode: Mode) -> String? {
++        if mode == .signingManager && !sideStoreAvailable() {
++            return "Built-in signing manager unavailable."
++        }
++        guard let denial = coordinatorDenial(mode) else { return nil }
++        switch denial {
++        case .storage:
++            return "Shared app storage could not be read. Try again."
++        case .maintenance:
++            return WarmSessionCoordinator.Denial.maintenance.localizedDescription
++        case .inUse, .capacity:
++            return mode == .signingManager
++                ? "Close all open apps before opening the signing manager. The Renewal tab lists them."
++                : "Close all open apps before launching in single-app mode. The Renewal tab lists them."
++        case .invalid:
++            return WarmSessionCoordinator.Denial.invalid.localizedDescription
++        }
++    }
++}
++
+ extension ContinuumFence {
+     // Caller must hold restart evidence for exactly this token.
+     fileprivate func clearMaintenanceAfterRestart(_ token: String) throws {
+         let url = ownerURL(token)
+-        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        errno = 0
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW | O_NONBLOCK) }
+         defer { if fd >= 0 { Darwin.close(fd) } }
+-        // A live owner contradicts the evidence. Keep the marker.
+-        if fd >= 0, flock(fd, LOCK_EX | LOCK_NB) != 0 { throw FenceError.conflict }
++        if fd >= 0 {
++            var st = stat()
++            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw FenceError.corrupt }
++            // A live owner contradicts the evidence. Keep the marker.
++            if flock(fd, LOCK_EX | LOCK_NB) != 0 {
++                throw (errno == EWOULDBLOCK || errno == EAGAIN) ? FenceError.conflict : FenceError.storage
++            }
++        } else if errno != ENOENT {
++            // Symlink (ELOOP), permission error, FD exhaustion, etc. must fail closed.
++            throw FenceError.storage
++        }
+         try mutate { state in
+             guard state.maintenance == token else { throw FenceError.stale }
+             state.maintenance = nil
+             state.maintenanceStage = nil
+         }
+-        try? FileManager.default.removeItem(at: url)
++        if fd >= 0 { try? FileManager.default.removeItem(at: url) }
+     }
+ }
+ 
+@@ -397,15 +566,20 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     private let fence: ContinuumFence
+     private let probe: ContinuumProbe
+     private let admission = WarmAdmission()
++    private let onSessionEnded: ((String, String) -> Void)?
+     // Covers local and shared state together, so a sweep cannot observe a
+     // reservation that is only half made.
+     private let gate = NSRecursiveLock()
+     private var own: [String: Record] = [:]
+ 
+-    init(root: URL, probe: ContinuumProbe) {
++    private static let maxRecordBytes = 65_536
++    private static let maxObservationBytes = 16_384
++
++    init(root: URL, probe: ContinuumProbe, onSessionEnded: ((String, String) -> Void)? = nil) {
+         self.root = root
+         self.fence = ContinuumFence(root: root)
+         self.probe = probe
++        self.onSessionEnded = onSessionEnded
+     }
+ 
+     private var recordsURL: URL { root.appendingPathComponent("ContinuumGuests-v1", isDirectory: true) }
+@@ -435,7 +609,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         let files = (try? FileManager.default.contentsOfDirectory(at: recordsURL, includingPropertiesForKeys: nil)) ?? []
+         var records: [String: Record] = [:]
+         for file in files where file.pathExtension == "json" {
+-            guard let data = try? Data(contentsOf: file),
++            let result = ContinuumFileIO.readRegularFile(at: file, maxBytes: Self.maxRecordBytes)
++            guard let data = result.data,
+                   let record = try? JSONDecoder().decode(Record.self, from: data),
+                   record.schema == 1, UUID(uuidString: record.token) != nil,
+                   record.token == file.deletingPathExtension().lastPathComponent else { continue }
+@@ -445,11 +620,20 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         return records.merging(own) { _, mine in mine }
+     }
+ 
+-    private func discard(_ token: String) {
+-        own[token] = nil
++    private func discardLocked(_ token: String, ended: inout [(String, String)]) {
++        if let record = own.removeValue(forKey: token) {
++            ended.append((record.container, token))
++        }
+         try? FileManager.default.removeItem(at: recordURL(token))
+     }
+ 
++    private func notifyEnded(_ ended: [(String, String)]) {
++        guard let onSessionEnded else { return }
++        for (container, token) in ended {
++            onSessionEnded(container, token)
++        }
++    }
++
+     private func isTerminated(_ record: Record, local: Bool) -> Bool {
+         if record.boot.predatesRestart(probe) { return true }
+         switch record.stage {
+@@ -478,22 +662,46 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             admission.release(container, token: token)
+             own[token] = nil
+             // Keep the record unless the shared state is known not to hold it.
+-            if let current = try? state(), current.guests[container] != token { discard(token) }
++            if let current = try? state(), current.guests[container] != token {
++                try? FileManager.default.removeItem(at: recordURL(token))
++            }
+             throw (error as? ContinuumFence.FenceError) == .conflict ? Denial.maintenance : Denial.storage
+         }
+     }
+ 
+     func denial(_ container: String) -> Denial? {
+-        gate.lock(); defer { gate.unlock() }
+-        guard !container.isEmpty else { return .invalid }
+-        reconcile()
+-        guard let current = try? state() else { return .storage }
+-        if current.maintenance != nil { return .maintenance }
+-        if current.guests[container] != nil || admission.isUsing(container) { return .inUse }
+-        if max(current.guests.count, admission.count()) >= admission.limit { return .capacity }
+-        return nil
++        var ended: [(String, String)] = []
++        let result: Denial? = {
++            gate.lock(); defer { gate.unlock() }
++            guard !container.isEmpty else { return .invalid }
++            reconcileLocked(ended: &ended)
++            guard let current = try? state() else { return .storage }
++            if current.maintenance != nil { return .maintenance }
++            if current.guests[container] != nil || admission.isUsing(container) { return .inUse }
++            if max(current.guests.count, admission.count()) >= admission.limit { return .capacity }
++            return nil
++        }()
++        notifyEnded(ended)
++        return result
++    }
++
++    func hostExclusiveDenial() -> Denial? {
++        var ended: [(String, String)] = []
++        let result: Denial? = {
++            gate.lock(); defer { gate.unlock() }
++            reconcileLocked(ended: &ended)
++            guard let current = try? state() else { return .storage }
++            if current.maintenance != nil { return .maintenance }
++            if !current.guests.isEmpty || admission.count() > 0 { return .inUse }
++            return nil
++        }()
++        notifyEnded(ended)
++        return result
+     }
+ 
++    func signingManagerDenial() -> Denial? { hostExclusiveDenial() }
++    func directLaunchDenial() -> Denial? { hostExclusiveDenial() }
++
+     // Must succeed before the launch request is sent.
+     func markRequested(_ container: String, token: String) -> Bool {
+         gate.lock(); defer { gate.unlock() }
+@@ -509,9 +717,15 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         guard pid > 0, var record = own[token], record.container == container, record.stage == .requested else { return false }
+         record.stage = .identified
+         record.guestPID = pid
++        // Persist identity before advancing in-memory state so disk and memory stay consistent.
++        do {
++            try save(record)
++        } catch {
++            NSLog("[Continuum] Guest identity could not be saved.")
++            return false
++        }
+         own[token] = record
+-        // Record the identity even when the session was abandoned meanwhile.
+-        do { try save(record) } catch { NSLog("[Continuum] Guest identity could not be saved.") }
++        // Keep the saved identity even when the session was abandoned meanwhile.
+         return admission.markRunning(container, token: token)
+     }
+ 
+@@ -520,7 +734,16 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     // Only for a request that was never sent, or an observed termination.
+     @discardableResult
+     func release(_ container: String, token: String) -> Bool {
+-        gate.lock(); defer { gate.unlock() }
++        var ended: [(String, String)] = []
++        let ok: Bool = {
++            gate.lock(); defer { gate.unlock() }
++            return releaseLocked(container, token: token, ended: &ended)
++        }()
++        notifyEnded(ended)
++        return ok
++    }
++
++    private func releaseLocked(_ container: String, token: String, ended: inout [(String, String)]) -> Bool {
+         do {
+             try retrying { try fence.releaseGuest(container, token: token) }
+         } catch ContinuumFence.FenceError.stale {
+@@ -530,87 +753,141 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             return false
+         }
+         admission.release(container, token: token)
+-        discard(token)
++        discardLocked(token, ended: &ended)
++        ended.append((container, token))
+         return true
+     }
+ 
+     func reconcile() {
+-        gate.lock(); defer { gate.unlock() }
++        var ended: [(String, String)] = []
++        gate.lock()
++        reconcileLocked(ended: &ended)
++        gate.unlock()
++        notifyEnded(ended)
++    }
++
++    private func reconcileLocked(ended: inout [(String, String)]) {
+         guard let current = try? state() else { return }
+         let records = loadRecords()
+         let local = admission.snapshot()
+         for (container, token) in current.guests {
+             guard let record = records[token], record.container == container else { continue }
+-            if isTerminated(record, local: local[container]?.token == token) { release(container, token: token) }
++            if isTerminated(record, local: local[container]?.token == token) {
++                _ = releaseLocked(container, token: token, ended: &ended)
++            }
+         }
+         for (container, session) in local where current.guests[container] != session.token {
+             admission.release(container, token: session.token)
+-            discard(session.token)
++            discardLocked(session.token, ended: &ended)
++            ended.append((container, session.token))
+         }
+         for (token, record) in records where !current.guests.values.contains(token) {
+             // A live host may be between saving its record and reserving.
+-            if local[record.container]?.token != token, isFormerHost(record.hostPID) { discard(token) }
++            if local[record.container]?.token != token, isFormerHost(record.hostPID) {
++                discardLocked(token, ended: &ended)
++            }
+         }
+     }
+ 
+     func isUsing(_ container: String) -> Bool {
+-        gate.lock(); defer { gate.unlock() }
+-        reconcile()
+-        return admission.isUsing(container) || (try? state())?.guests[container] != nil
++        var ended: [(String, String)] = []
++        let using: Bool = {
++            gate.lock(); defer { gate.unlock() }
++            reconcileLocked(ended: &ended)
++            return admission.isUsing(container) || (try? state())?.guests[container] != nil
++        }()
++        notifyEnded(ended)
++        return using
+     }
+ 
+     func isMultitasking() -> Bool {
+-        gate.lock(); defer { gate.unlock() }
+-        reconcile()
+-        return admission.count() > 0 || (try? state())?.guests.isEmpty == false
++        var ended: [(String, String)] = []
++        let active: Bool = {
++            gate.lock(); defer { gate.unlock() }
++            reconcileLocked(ended: &ended)
++            return admission.count() > 0 || (try? state())?.guests.isEmpty == false
++        }()
++        notifyEnded(ended)
++        return active
+     }
+ 
+     func status() throws -> Status {
+-        gate.lock(); defer { gate.unlock() }
+-        reconcile()
+-        _ = try state()
+-        // Fails when the owner evidence is missing: the marker then stays, but
+-        // must not hide the rest of the status.
+-        let recovery = try? retrying { try fence.recoverAbandonedReservation() }
+-        let current = try state()
+-        let records = loadRecords()
+-        let local = admission.snapshot()
+-        let sessions = current.guests.map { container, token -> Session in
+-            let identified = records[token]?.stage == .identified
+-            let mine = local[container]?.token == token
+-            let phase: Session.Phase
+-            switch (mine, local[container]?.phase) {
+-            case (true, .running?): phase = .running
+-            case (true, .starting?): phase = .starting
+-            case (true, _): phase = identified ? .closing : .needsRestart
+-            default: phase = identified ? .elsewhere : .needsRestart
++        var ended: [(String, String)] = []
++        let result: Status = try {
++            gate.lock(); defer { gate.unlock() }
++            reconcileLocked(ended: &ended)
++            _ = try state()
++            // Fails when the owner evidence is missing: the marker then stays, but
++            // must not hide the rest of the status.
++            let recovery = try? retrying { try fence.recoverAbandonedReservation() }
++            let current = try state()
++            let records = loadRecords()
++            let local = admission.snapshot()
++            let sessions = current.guests.map { container, token -> Session in
++                let identified = records[token]?.stage == .identified
++                let mine = local[container]?.token == token
++                let phase: Session.Phase
++                switch (mine, local[container]?.phase) {
++                case (true, .running?): phase = .running
++                case (true, .starting?): phase = .starting
++                case (true, _): phase = identified ? .closing : .needsRestart
++                default: phase = identified ? .elsewhere : .needsRestart
++                }
++                return Session(id: container, phase: phase, ownedHere: mine)
++            }.sorted { $0.id < $1.id }
++            let maintenance: Maintenance
++            if current.maintenance == nil {
++                maintenance = recovery == .recoveredBeforeDispatch ? .recoveredBeforeDispatch : .idle
++            } else if current.maintenanceStage == .reserved, recovery != nil {
++                maintenance = .reserved
++            } else {
++                maintenance = .unresolved(restartObserved: observeRestart(current))
+             }
+-            return Session(id: container, phase: phase, ownedHere: mine)
+-        }.sorted { $0.id < $1.id }
+-        let maintenance: Maintenance
+-        if current.maintenance == nil {
+-            maintenance = recovery == .recoveredBeforeDispatch ? .recoveredBeforeDispatch : .idle
+-        } else if current.maintenanceStage == .reserved, recovery != nil {
+-            maintenance = .reserved
+-        } else {
+-            maintenance = .unresolved(restartObserved: observeRestart(current))
+-        }
+-        return Status(sessions: sessions, maintenance: maintenance)
++            return Status(sessions: sessions, maintenance: maintenance)
++        }()
++        notifyEnded(ended)
++        return result
+     }
+ 
+     // A dispatched write has no completion receipt. A device restart after the
+     // marker was seen pending proves it is no longer in flight, not that it
+-    // succeeded.
++    // succeeded. Preserve the earliest reliable observation and never infer a
++    // restart from unreadable, symlinked, corrupt, or inconclusive evidence.
+     private func observeRestart(_ current: ContinuumFence.State) -> Bool {
+         guard let token = current.maintenance else { return false }
+-        var latest = MaintenanceObservation(token: token, boot: ContinuumBootStamp(probe))
+-        if let data = try? Data(contentsOf: observationURL),
+-           let seen = try? JSONDecoder().decode(MaintenanceObservation.self, from: data),
+-           seen.schema == 1, seen.token == token {
+-            latest.restarted = seen.restarted || seen.boot.predatesRestart(probe)
++        let read = ContinuumFileIO.readRegularFile(at: observationURL, maxBytes: Self.maxObservationBytes)
++        if read.exists {
++            guard let data = read.data,
++                  let seen = try? JSONDecoder().decode(MaintenanceObservation.self, from: data),
++                  seen.schema == 1 else {
++                // Fail closed without clobbering unexpected/corrupt/symlinked evidence.
++                return false
++            }
++            if seen.token == token {
++                if seen.restarted { return true }
++                // Sample probe AFTER reading the persisted stamp.
++                let restarted = seen.boot.predatesRestart(probe)
++                if restarted {
++                    let updated = MaintenanceObservation(token: token, boot: seen.boot, restarted: true)
++                    try? JSONEncoder().encode(updated).write(to: observationURL, options: .atomic)
++                    return true
++                }
++                // Upgrade a nil-bootID record only if we now have a reliable bootID;
++                // never erase an existing bootID or advance an earlier uptime watermark.
++                if seen.boot.bootID == nil, let currentBootID = probe.bootID {
++                    let upgraded = MaintenanceObservation(
++                        token: token,
++                        boot: ContinuumBootStamp(bootID: currentBootID, uptime: probe.uptime()),
++                        restarted: false
++                    )
++                    try? JSONEncoder().encode(upgraded).write(to: observationURL, options: .atomic)
++                }
++                return false
++            }
+         }
+-        try? JSONEncoder().encode(latest).write(to: observationURL, options: .atomic)
+-        return latest.restarted
++        let initial = MaintenanceObservation(token: token, boot: ContinuumBootStamp(probe), restarted: false)
++        try? JSONEncoder().encode(initial).write(to: observationURL, options: .atomic)
++        return false
+     }
+ 
+     func clearMaintenanceAfterRestart() throws {
+@@ -641,10 +918,19 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             return getpgid(pid) == -1 && errno == ESRCH
+         }
+     )
++    private static let closeRegistry = WarmCloseRegistry()
+     private static let coordinator: WarmSessionCoordinator? = LCSharedUtils.appGroupPath().map {
+-        WarmSessionCoordinator(root: $0, probe: probe)
+-    }
+-    private static var closeHandlers: [String: () -> Void] = [:]
++        WarmSessionCoordinator(root: $0, probe: probe, onSessionEnded: { container, token in
++            closeRegistry.clear(container: container, token: token)
++        })
++    }
++    private static let launchAdmission = WarmLaunchAdmission(
++        sideStoreAvailable: { UserDefaults.sideStoreExist() },
++        coordinatorDenial: { mode in
++            guard let coordinator else { return .storage }
++            return mode == .signingManager ? coordinator.signingManagerDenial() : coordinator.directLaunchDenial()
++        }
++    )
+ 
+     // nil means the container may be opened now.
+     @objc(admissionFailureForContainer:)
+@@ -653,6 +939,16 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         return coordinator.denial(container)?.localizedDescription
+     }
+ 
++    @objc(admissionFailureForSigningManager)
++    class func admissionFailureForSigningManager() -> String? {
++        launchAdmission.failureMessage(for: .signingManager)
++    }
++
++    @objc(admissionFailureForDirectLaunch)
++    class func admissionFailureForDirectLaunch() -> String? {
++        launchAdmission.failureMessage(for: .directLaunch)
++    }
++
+     @objc(reserveContainer:)
+     class func reserve(container: String) -> String? { try? coordinator?.reserve(container) }
+ 
+@@ -690,11 +986,17 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         try coordinator.clearMaintenanceAfterRestart()
+     }
+ 
+-    // Main thread only, like the controllers that register here.
+-    @objc(setCloseHandlerForContainer:handler:)
+-    class func setCloseHandler(container: String, handler: @escaping () -> Void) {
+-        closeHandlers[container] = handler
++    @objc(setCloseHandlerForContainer:token:handler:)
++    class func setCloseHandler(container: String, token: String, handler: @escaping () -> Void) {
++        closeRegistry.set(container: container, token: token, handler: handler)
+     }
+ 
+-    @MainActor class func requestClose(container: String) { closeHandlers[container]?() }
++    @objc(clearCloseHandlerForContainer:token:)
++    class func clearCloseHandler(container: String, token: String) {
++        closeRegistry.clear(container: container, token: token)
++    }
++
++    @MainActor class func requestClose(container: String) {
++        _ = closeRegistry.requestClose(container: container)
++    }
+ }
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtils.m b/LiveContainerSwiftUI/Utilities/LCUtils.m
+index 2dccb6d..93d03a0 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtils.m
++++ b/LiveContainerSwiftUI/Utilities/LCUtils.m
+@@ -82,8 +82,6 @@
+         if (@available(iOS 16.1, *)) {
+             if(UIApplication.sharedApplication.supportsMultipleScenes && [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode"] == 1) {
+                 [MultitaskWindowManager openAppWindowWithDisplayName:displayName dataUUID:dataUUID bundleId:bundleId pidCallback:completionHandler];
+-                MultitaskDockManager *dock = [MultitaskDockManager shared];
+-                [dock addRunningApp:displayName appUUID:dataUUID view:nil];
+                 return;
+             }
+         }
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+index 1e42429..1f4f54b 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
++++ b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+@@ -213,8 +213,11 @@ extension LCUtils {
+         // if LiveContainer is installed by TrollStore
+         let tsPath = "\(Bundle.main.bundlePath)/../_TrollStore"
+         if (access((tsPath as NSString).utf8String, 0) == 0) {
+-            LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
+-            return true
++            if let reason = MultitaskManager.admissionFailureForDirectLaunch() {
++                onServerMessage?(reason)
++                return false
++            }
++            return LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
+         }
+         
+         guard let groupUserDefaults = UserDefaults(suiteName: LCSharedUtils.appGroupID()),
+@@ -536,11 +539,28 @@ extension LCUtils {
+         }
+     }
+ 
+-    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
++    static func signingManagerAdmissionFailure() -> String? {
++        if let reason = MultitaskManager.admissionFailureForSigningManager() { return reason }
++        if sideStoreRefreshIsRunning() {
++            return "A background refresh is running. Wait for it to finish before opening the signing manager."
++        }
++        return nil
++    }
++
++    @discardableResult
++    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) -> String? {
++        if let reason = signingManagerAdmissionFailure() {
++            return reason
++        }
+         let sideStoreApp = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared, delegate: delegate)
+         
+         Task {
+-            try await sideStoreApp.runApp(multitask: false, bundleIdOverride: "builtinSideStore", urlStr: urlStr)
++            do {
++                try await sideStoreApp.runApp(multitask: false, bundleIdOverride: "builtinSideStore", urlStr: urlStr)
++            } catch {
++                NSLog("[Continuum] Failed to open signing manager: \(error.localizedDescription)")
++            }
+         }
++        return nil
+     }
+ }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 5d3fb6b..af05301 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -26,27 +26,17 @@ extension LCAppListViewController {
+         case .manageSigning:
+             guard canOpenSigningManager() else { return }
+             // Reuse the existing UI delegate; no fabricated URL or signing command.
+-            LCUtils.openSideStore(delegate: self)
++            if let reason = LCUtils.openSideStore(delegate: self) {
++                showError(reason)
++            }
+         }
+     }
+ 
+     // Opening the signing manager replaces this process, and it cannot renew
+-    // while a guest is reserved.
++    // while a guest is reserved or maintenance is pending.
+     func canOpenSigningManager() -> Bool {
+-        guard UserDefaults.sideStoreExist() else {
+-            showError("Built-in signing manager unavailable.")
+-            return false
+-        }
+-        guard let status = try? MultitaskManager.status() else {
+-            showError("Shared app storage could not be read. Try again.")
+-            return false
+-        }
+-        guard status.sessions.isEmpty else {
+-            showError("Close all open apps before opening the signing manager. The Renewal tab lists them.")
+-            return false
+-        }
+-        guard !LCUtils.sideStoreRefreshIsRunning() else {
+-            showError("A background refresh is running. Wait for it to finish before opening the signing manager.")
++        if let reason = LCUtils.signingManagerAdmissionFailure() {
++            showError(reason)
+             return false
+         }
+         return true
+@@ -563,7 +553,10 @@ extension LCAppListViewController {
+             // Check first: a leftover URL would be handed to the next guest.
+             guard canOpenSigningManager() else { return }
+             UserDefaults.standard.setValue(url.absoluteString, forKey: "launchAppUrlScheme")
+-            LCUtils.openSideStore(delegate: self)
++            if let reason = LCUtils.openSideStore(delegate: self) {
++                UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
++                showError(reason)
++            }
+             return
+         }
+ 
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift
+index 755ad42..711ca79 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift
+@@ -117,9 +117,24 @@ extension LCAppListViewController {
+         }
+         sharedModel.isJITModalOpen = false
+         if launch {
+-            LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
++            if let reason = MultitaskManager.admissionFailureForDirectLaunch() {
++                UserDefaults.standard.removeObject(forKey: "selected")
++                UserDefaults.standard.removeObject(forKey: "selectedContainer")
++                UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
++                enableJIT.cancel()
++                showError(reason)
++                return
++            }
++            if !LCSharedUtils.launchToGuestApp(withClassicMode: classicMode) {
++                UserDefaults.standard.removeObject(forKey: "selected")
++                UserDefaults.standard.removeObject(forKey: "selectedContainer")
++                UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
++                showError("The app could not be opened right now. Check the Renewal tab and try again.")
++            }
+         } else {
+             UserDefaults.standard.removeObject(forKey: "selected")
++            UserDefaults.standard.removeObject(forKey: "selectedContainer")
++            UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
+             enableJIT.cancel()
+         }
+     }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+index a6921c9..f092b55 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -237,7 +237,9 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+         button.accessibilityLabel = "SideStore"
+         button.addAction(UIAction { [weak self] _ in
+             guard let self, self.canOpenSigningManager() else { return }
+-            LCUtils.openSideStore(delegate: self)
++            if let reason = LCUtils.openSideStore(delegate: self) {
++                self.showError(reason)
++            }
+         }, for: .primaryActionTriggered)
+ 
+         let icon = BuiltInSideStoreAppInfo.shared.iconIsDarkIcon(darkIcon)
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 8422945..5dc14f7 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -390,7 +390,7 @@ private struct ContinuumRenewalDashboard: View {
+                     }
+                     Button(action: openManager) {
+                         Label("Manage signed apps", systemImage: "arrow.right.circle")
+-                    }.disabled(readout?.status == nil || !sessions.isEmpty)
++                    }.disabled(readout?.status == nil || !sessions.isEmpty || isMaintenancePending)
+                     Text("Reported records are not verified device capacity or expiry. Pausing an app does not free a slot.")
+                         .font(.caption).foregroundColor(.secondary)
+                 }
+@@ -419,6 +419,11 @@ private struct ContinuumRenewalDashboard: View {
+         }
+     }
+ 
++    private var isMaintenancePending: Bool {
++        guard let maintenance = readout?.status?.maintenance else { return true }
++        return maintenance != .idle && maintenance != .recoveredBeforeDispatch
++    }
++
+     private var summary: (title: String, detail: String) {
+         guard let readout else { return ("Not checked", "Checking the latest recorded state.") }
+         guard let status = readout.status else {
+@@ -481,35 +486,48 @@ private struct ContinuumRenewalDashboard: View {
+ 
+     // A close request is not proof of termination; wait for the reservations.
+     private func close(_ targets: [WarmSessionCoordinator.Session]) {
++        let targetIDs = targets.map(\.id)
+         closing = true
+-        targets.forEach { MultitaskManager.requestClose(container: $0.id) }
++        targetIDs.forEach { MultitaskManager.requestClose(container: $0) }
+         Task {
+             defer { closing = false }
+             for _ in 0..<10 {
+                 try? await Task.sleep(nanoseconds: 1_000_000_000)
+-                await reload()
+-                if !sessions.contains(where: { session in targets.contains { $0.id == session.id } }) { return }
++                let latest = await reload()
++                // Never treat unavailable status or a skipped poll as closed.
++                if WarmClosePoll.allTargetsClosed(targets: targetIDs, status: latest) { return }
+             }
+             actionError = "Some apps have not closed yet. Wait a moment, then check status again."
+         }
+     }
+ 
+     private func clearPending() {
+-        do { try MultitaskManager.clearMaintenanceAfterRestart() } catch { actionError = error.localizedDescription }
+-        Task { await reload() }
++        Task {
++            do {
++                try await Task.detached {
++                    try MultitaskManager.clearMaintenanceAfterRestart()
++                }.value
++            } catch {
++                actionError = error.localizedDescription
++            }
++            await reload()
++        }
+     }
+ 
+     private func valueRow(_ name: String, _ value: String) -> some View {
+         HStack { Text(name); Spacer(); Text(value).foregroundColor(.secondary).monospacedDigit() }
+     }
+ 
+-    private func reload() async {
+-        guard !updating else { return }
++    @discardableResult
++    private func reload() async -> WarmSessionCoordinator.Status? {
++        guard !updating else { return nil }
+         updating = true
+         defer { updating = false }
+-        readout = await Task.detached { () -> ContinuumDashboardReadout in
++        let next = await Task.detached { () -> ContinuumDashboardReadout in
+             let inventory = LCSharedUtils.appGroupPath().flatMap { try? ContinuumDashboardSnapshot.read(root: $0) }
+             return ContinuumDashboardReadout(snapshot: inventory, status: try? MultitaskManager.status())
+         }.value
++        readout = next
++        return next.status
+     }
+ }
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift b/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift
+index 70954af..d012da3 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift
+@@ -218,8 +218,8 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
+             shareURL = packedIpaUrl
+             
+             if(result == 2) {
+-                guard !LCUtils.sideStoreRefreshIsRunning() else {
+-                    errorInfo = "A background refresh is running. Wait for it to finish, then try again."
++                if let reason = LCUtils.signingManagerAdmissionFailure() {
++                    errorInfo = reason
+                     errorShow = true
+                     return
+                 }
+@@ -230,7 +230,11 @@ struct LCMultiLCManagementView : View, InstallAnotherLCButtonDelegate {
+                     relativeTo: nil
+                 )
+                 LCUtils.appGroupUserDefault.set(bookmark, forKey: "LCLaunchExtensionFileBookmark")
+-                LCUtils.openSideStore(urlStr: launchURLStr)
++                if let reason = LCUtils.openSideStore(urlStr: launchURLStr) {
++                    LCUtils.appGroupUserDefault.removeObject(forKey: "LCLaunchExtensionFileBookmark")
++                    errorInfo = reason
++                    errorShow = true
++                }
+                 return
+             }
+             
+diff --git a/ShareExtension/ShareExtensionViewModel.swift b/ShareExtension/ShareExtensionViewModel.swift
+index d3d798e..e4c29db 100644
+--- a/ShareExtension/ShareExtensionViewModel.swift
++++ b/ShareExtension/ShareExtensionViewModel.swift
+@@ -353,6 +353,11 @@ final class ShareExtensionViewModel: ObservableObject {
+                 return
+             }
+ 
++            if LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) == nil,
++               let denial = LCSharedUtils.continuumMaintenanceDenial() {
++                throw ShareExtensionError(denial)
++            }
++
+             let item = ShareLaunchItem(app: app, container: container)
+             let launchURLString = try preparePayloadForLaunch()
+             guard let launchURL = buildLaunchURL(for: item, launchURLString: launchURLString) else {
+@@ -420,6 +425,9 @@ final class ShareExtensionViewModel: ObservableObject {
+     }
+ 
+     private func launchBuiltInSideStore(context: NSExtensionContext?) throws {
++        if let denial = LCSharedUtils.continuumDirectLaunchDenial(forSigningManager: true) {
++            throw ShareExtensionError(denial)
++        }
+         let launchURLString = try preparePayloadForLaunch()
+ 
+         sharedDefaults?.set("livecontainer", forKey: "LCLaunchExtensionScheme")
