@@ -6,7 +6,10 @@
     "LiveContainer_Cooperative_Maintenance_Gate.patch",
     "LiveContainer_Safe_Reservation_Recovery.patch",
     "LiveContainer_Unified_Dashboard.patch",
-    "LiveContainer_Local_Artifact_Packaging.patch"
+    "LiveContainer_Local_Artifact_Packaging.patch",
+    "WorkA_Bridge_Completion.patch",
+    "LiveContainer_Warm_Session_Recovery.patch",
+    "LiveContainer_Dashboard_Session_Controls.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
@@ -15,6 +18,8 @@
     "SideStore_Selective_Renewal.patch",
     "SideStore_Cooperative_Maintenance_Gate.patch",
     "SideStore_Safe_Reservation_Recovery.patch",
-    "SideStore_Dashboard_Summary.patch"
+    "SideStore_Dashboard_Summary.patch",
+    "SideStore_Renewal_Transaction_Hardening.patch",
+    "SideStore_Recovery_Policy_Concurrency.patch"
   ]
 }

@@ -47,6 +47,30 @@ struct JournalTests {
             try Data("malformed".utf8).write(to: directory.appendingPathComponent("bad.json"))
             let corrupt = try j.scan()
             try require(corrupt.unfinished == 1 && corrupt.reportedUnverified == 3 && corrupt.unreadable == 1, "corruption visible")
+            let oversizedURL = directory.appendingPathComponent(UUID().uuidString + ".json")
+            try Data(repeating: 0x20, count: 1_048_577).write(to: oversizedURL)
+            let linkTarget = directory.appendingPathComponent("link-target.txt")
+            try Data("{}".utf8).write(to: linkTarget)
+            let symlinkURL = directory.appendingPathComponent(UUID().uuidString + ".json")
+            try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: linkTarget)
+            let hardened = try j.scan()
+            try require(hardened.unfinished == 1 && hardened.reportedUnverified == 3 && hardened.unreadable == 3, "oversized and symlink records unreadable")
+            let altered = try j.begin(targets: [target])
+            let otherTarget = ContinuumRefreshJournal.Target(originalID: "test.other", installedID: "test.other.signed",
+                                                             previousExpiry: target.previousExpiry)
+            let alteredURL = directory.appendingPathComponent(altered.id.uuidString + ".json")
+            let alteredTargets = ContinuumRefreshJournal.Attempt(schema: altered.schema, id: altered.id,
+                                                                 startedAt: altered.startedAt, targets: [otherTarget], reports: nil)
+            try JSONEncoder().encode(alteredTargets).write(to: alteredURL, options: .atomic)
+            try rejects("tampered targets rejected") { try j.record(altered, reports: [target.originalID: .reportedSuccess]) }
+            let shifted = ContinuumRefreshJournal.Attempt(schema: altered.schema, id: altered.id,
+                                                          startedAt: altered.startedAt.addingTimeInterval(1),
+                                                          targets: altered.targets, reports: nil)
+            try JSONEncoder().encode(shifted).write(to: alteredURL, options: .atomic)
+            try rejects("tampered startedAt rejected") { try j.record(altered, reports: [target.originalID: .reportedSuccess]) }
+            try FileManager.default.removeItem(at: alteredURL)
+            try FileManager.default.createSymbolicLink(at: alteredURL, withDestinationURL: linkTarget)
+            try rejects("symlink record target rejected") { try j.record(altered, reports: [target.originalID: .reportedSuccess]) }
             let file = directory.appendingPathComponent("not-a-directory")
             try Data().write(to: file)
             let blocked = ContinuumRefreshJournal(directory: file)

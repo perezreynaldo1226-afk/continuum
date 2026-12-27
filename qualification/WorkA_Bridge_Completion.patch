@@ -1,0 +1,430 @@
+diff --git a/SideStoreSupport/SideStore.swift b/SideStoreSupport/SideStore.swift
+index 50cb1dc..58299ee 100644
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -15,8 +15,7 @@ func performIntentRefresh(identifier: String, mangledTypeName: String, intentPro
+     if UserDefaults.isSideStore() {
+         try await SideStoreIntentCaller.shared.callRefreshIntent(mangledTypeName: mangledTypeName)
+     } else {
+-        RefreshHandler.shared.progress = intentProgress
+-        try await RefreshHandler.shared.startRefresh(identifier: identifier, mangledName: mangledTypeName)
++        try await RefreshHandler(progress: intentProgress).startRefresh(identifier: identifier, mangledName: mangledTypeName)
+     }
+ }
+ 
+@@ -67,141 +66,253 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
+ }
+ 
+ 
+-class RefreshHandler: NSObject, RefreshServer {
+-    var c: UnsafeContinuation<(), any Error>? = nil
+-    var launchContinuation: UnsafeContinuation<(), any Error>? = nil
+-    var progress: Progress? = nil
+-    var listener: NSXPCListener? = nil
+-    var sideStorePid: Int32 = 0
+-    var client: RefreshClient? = nil
+-    var ext: NSExtension? = nil
+-    
+-    static var shared = RefreshHandler()
+-    
+-    func startRefresh(identifier: String, mangledName: String) async throws {
+-        if sideStorePid <= 0 || getpgid(sideStorePid) <= 0, let c {
+-            c.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
+-            self.c = nil
+-        }
+-        
+-        if c != nil {
+-            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Another refresh task is in progress."])
+-        }
+-        
+-        if listener == nil {
+-            guard let listener = startAnonymousListener(self) else {
+-                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to start refresh listener."])
+-            }
+-            self.listener = listener
+-        }
+-        guard let listener = self.listener else {
+-            throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Refresh listener unavailable."])
+-        }
+-
+-        // launch SideStore if it's not running
+-        if (sideStorePid <= 0 || getpgid(sideStorePid) <= 0) && launchContinuation == nil {
+-            let lcHome = String(cString:getenv("LC_HOME_PATH"))
+-            let sideStoreHomeURL = URL(fileURLWithPath: lcHome).appendingPathComponent("Documents/SideStore")
+-            let bookmarkData = bookmarkForURL(sideStoreHomeURL)!
+-
+-            // start LiveProcess
+-            let extensionItem = NSExtensionItem()
+-            extensionItem.userInfo = [
+-                "selected": "builtinSideStore",
+-                "bookmarks": [bookmarkData],
+-                "endpoint": listener.endpoint
+-            ]
+-
+-            guard let liveProcessURL = UserDefaults.lcMainBundle().builtInPlugInsURL?.appendingPathComponent("LiveProcess.appex"),
+-                  let liveProcessBundle = Bundle(url: liveProcessURL)
+-            else {
+-                NSLog("Unable to locate LiveProcess bundle")
+-                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to locate LiveProcess bundle. To use the Refresh All Apps shortcut, reinstall LiveContainer+SideStore with LiveProcess installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use PlumeImpactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension."])
+-            }
+-            
+-            var ext : NSExtension?
+-            do {
+-                ext = try NSExtension(identifier: liveProcessBundle.bundleIdentifier)
+-            } catch {
+-                NSLog("Failed to start extension \(error)")
+-                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to start extension \(error). To use the Refresh All Apps shortcut, reinstall LiveContainer+SideStore with LiveProcess installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use Impactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension."])
+-            }
+-            guard let ext else {
+-                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore extension unavailable."])
+-            }
+-            self.ext = ext
+-            
+-            ext.setRequestInterruptionBlock { uuid in
+-                self.c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore quit unexpectedly"]))
+-                self.c = nil
+-                self.sideStorePid = 0
+-                self.launchContinuation = nil
++// BEGIN continuum bridge primitives
++// One operation, one result, one waiter. Completion may race registration.
++final class BridgeCompletion: @unchecked Sendable {
++    private let lock = NSLock()
++    private var result: Result<Void, any Error>?
++    private var waiter: CheckedContinuation<Void, any Error>?
++    private var registered = false
++
++    func wait() async throws {
++        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
++            lock.lock()
++            if registered {
++                lock.unlock()
++                continuation.resume(throwing: bridgeError("Refresh waiter already registered."))
++                return
+             }
+-            
+-            let uuid = await ext.beginRequest(withInputItems: [extensionItem])
+-            sideStorePid = ext.pid(forRequestIdentifier: uuid)
+-            
+-            try await withUnsafeThrowingContinuation { c in
+-                self.launchContinuation = c
+-                DispatchQueue.main.asyncAfter(deadline: .now() + 300) {
+-                    if let c = self.launchContinuation {
+-                        c.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Built-in SideStore failed to start in reasonable time"]))
+-                        self.launchContinuation = nil
+-                        ext._kill(9)
+-                    }
+-                }
++            registered = true
++            if let result {
++                lock.unlock()
++                continuation.resume(with: result)
++            } else {
++                waiter = continuation
++                lock.unlock()
+             }
+         }
+-        self.client?.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
+-        
+-        try await withUnsafeThrowingContinuation { c in
+-            self.c = c
++    }
++
++    @discardableResult
++    func resolve(_ value: Result<Void, any Error>) -> Bool {
++        lock.lock()
++        guard result == nil else { lock.unlock(); return false }
++        result = value
++        let continuation = waiter
++        waiter = nil
++        lock.unlock()
++        continuation?.resume(with: value)
++        return true
++    }
++
++    var isResolved: Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        return result != nil
++    }
++}
++
++func bridgeError(_ message: String) -> NSError {
++    NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
++}
++
++// Process-local admission only. Ambiguous transport outcomes block subsequent
++// bridge requests until restart; this is not durable reconciliation.
++final class BridgeAdmission: @unchecked Sendable {
++    private let lock = NSLock()
++    private var active = false
++    private var blocked = false
++
++    func acquire() -> Bool {
++        lock.lock()
++        defer { lock.unlock() }
++        guard !active, !blocked else { return false }
++        active = true
++        return true
++    }
++
++    func release(ambiguous: Bool) {
++        lock.lock()
++        defer { lock.unlock() }
++        guard active else { return }
++        blocked = blocked || ambiguous
++        active = false
++    }
++}
++// END continuum bridge primitives
++
++// Each operation owns its reporter and listener. An old connection's late
++// callback cannot settle a new operation's continuation. The anonymous
++// listener is not an authenticated security boundary.
++final class RefreshHandler: NSObject, RefreshServer {
++    private static let admission = BridgeAdmission()
++    private let launch = BridgeCompletion()
++    private let reply = BridgeCompletion()
++    private let connectionLock = NSLock()
++    private var connection: NSXPCConnection?
++    private var client: RefreshClient?
++    private var closed = false
++    private let progress: Progress
++
++    init(progress: Progress) {
++        self.progress = progress
++        super.init()
++    }
++
++    private func transportFailed(_ error: any Error) {
++        launch.resolve(.failure(error))
++        reply.resolve(.failure(error))
++    }
++
++    private func currentClient() -> RefreshClient? {
++        connectionLock.lock()
++        defer { connectionLock.unlock() }
++        return closed ? nil : client
++    }
++
++    private func closeConnection() {
++        connectionLock.lock()
++        closed = true
++        let old = connection
++        client = nil
++        connection = nil
++        connectionLock.unlock()
++        old?.invalidate()
++    }
++
++    func startRefresh(identifier: String, mangledName: String) async throws {
++        guard Self.admission.acquire() else {
++            throw bridgeError("Another refresh is in progress or its outcome is unresolved.")
++        }
++        // A launched-but-unconfirmed request may still be active. Never retry it
++        // automatically or force-stop the extension to manufacture a terminal result.
++        var launchAttempted = false
++        var reportedCompletion = false
++        var listener: NSXPCListener?
++        defer {
++            listener?.invalidate()
++            closeConnection()
++            Self.admission.release(ambiguous: launchAttempted && !reportedCompletion)
+         }
+-        
+ 
+-        if let ext {
+-            // kill sidestore after 5s so it won't stay in the background #1821
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+-                ext._kill(9)
+-            }
++        try Task.checkCancellation()
++        guard let openedListener = startAnonymousListener(self) else {
++            throw bridgeError("Unable to start refresh listener.")
++        }
++        listener = openedListener
++        guard let home = getenv("LC_HOME_PATH") else {
++            throw bridgeError("LiveContainer home is unavailable.")
++        }
++        let sideStoreHomeURL = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Documents/SideStore")
++        guard let bookmarkData = bookmarkForURL(sideStoreHomeURL) else {
++            throw bridgeError("Unable to create SideStore directory bookmark.")
++        }
++        let extensionItem = NSExtensionItem()
++        extensionItem.userInfo = [
++            "selected": "builtinSideStore",
++            "bookmarks": [bookmarkData],
++            "endpoint": openedListener.endpoint
++        ]
++
++        guard let liveProcessURL = UserDefaults.lcMainBundle().builtInPlugInsURL?.appendingPathComponent("LiveProcess.appex"),
++              let liveProcessBundle = Bundle(url: liveProcessURL),
++              let bundleID = liveProcessBundle.bundleIdentifier else {
++            throw bridgeError("Unable to locate LiveProcess bundle. Check the installed app extensions.")
++        }
++        guard let ext = try NSExtension(identifier: bundleID) else {
++            throw bridgeError("Built-in SideStore extension unavailable.")
++        }
++        ext.setRequestInterruptionBlock { [weak self] _ in
++            self?.transportFailed(bridgeError("Built-in SideStore interrupted; refresh status is unknown."))
++        }
++
++        launchAttempted = true
++        let launchTimeout = DispatchWorkItem { [weak self] in
++            self?.launch.resolve(.failure(bridgeError("Built-in SideStore launch timed out; status is unknown.")))
++        }
++        DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: launchTimeout)
++        defer { launchTimeout.cancel() }
++
++        // The signal exists before the request. A synchronous/early callback is
++        // retained and delivered to the waiter exactly once.
++        _ = await ext.beginRequest(withInputItems: [extensionItem])
++        try await withTaskCancellationHandler {
++            try await self.launch.wait()
++        } onCancel: {
++            self.transportFailed(bridgeError("Refresh cancelled; status is unknown."))
++        }
++        launchTimeout.cancel()
++        try Task.checkCancellation()
++        guard let client = currentClient(), !reply.isResolved else {
++            throw bridgeError("Refresh peer unavailable or disconnected; status is unknown.")
++        }
++
++        let replyTimeout = DispatchWorkItem { [weak self] in
++            self?.reply.resolve(.failure(bridgeError("Refresh reply timed out; installation status is unknown.")))
+         }
+-        
++        DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: replyTimeout)
++        defer { replyTimeout.cancel() }
++
++        // The per-operation result is already installed, even if the callback
++        // happens before wait() is entered.
++        client.refreshAllApps(withIdentifier: identifier, mangledTypeName: mangledName)
++        try await withTaskCancellationHandler {
++            try await self.reply.wait()
++        } onCancel: {
++            self.reply.resolve(.failure(bridgeError("Refresh cancelled; installation status is unknown.")))
++        }
++        reportedCompletion = true
++        // Do not kill a potentially active installation after an advisory reply.
++        // Extension residency and the next launch must be qualified on device.
++        _ = ext
+     }
+-    
++
+     func updateProgress(_ value: Double) {
+-        progress?.completedUnitCount = Int64(value*100)
++        guard !reply.isResolved, value.isFinite, value >= 0, value <= 1 else { return }
++        progress.completedUnitCount = Int64(value * 100)
+     }
+-    
++
+     func finish(_ error: String?) {
+         if let error {
+-            c?.resume(throwing: NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: error]))
+-            c = nil
++            reply.resolve(.failure(bridgeError(error)))
+         } else {
+-            c?.resume()
+-            c = nil
++            reply.resolve(.success(()))
+         }
+     }
+-    
+-    func onConnection(_ connection: NSXPCConnection!) {
+-        connection.remoteObjectInterface = NSXPCInterface(with: RefreshClient.self)
+-        client = connection.remoteObjectProxy as? RefreshClient
++
++    func onConnection(_ newConnection: NSXPCConnection!) {
++        guard let newConnection else { return }
++        connectionLock.lock()
++        guard !closed, connection == nil else {
++            connectionLock.unlock()
++            newConnection.invalidate()
++            return
++        }
++        newConnection.remoteObjectInterface = NSXPCInterface(with: RefreshClient.self)
++        newConnection.interruptionHandler = { [weak self] in
++            self?.transportFailed(bridgeError("Refresh connection interrupted; status is unknown."))
++        }
++        newConnection.invalidationHandler = { [weak self] in
++            self?.transportFailed(bridgeError("Refresh connection invalidated; status is unknown."))
++        }
++        client = newConnection.remoteObjectProxyWithErrorHandler { [weak self] error in
++            self?.transportFailed(error)
++        } as? RefreshClient
++        connection = newConnection
++        connectionLock.unlock()
+     }
+-    
++
+     func finishedLaunching() {
+-        launchContinuation?.resume()
+-        launchContinuation = nil
++        launch.resolve(.success(()))
+     }
+ 
+     func add(_ request: UNNotificationRequest) {
+         UNUserNotificationCenter.current().add(request) { error in
+-            if let error {
+-                NSLog("Failed to add SideStore notification: \(error)")
+-            }
++            if let error { NSLog("Failed to add SideStore notification: \(error)") }
+         }
+     }
+ 
+     func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
+         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
+     }
+-    
+ }
+diff --git a/SideStoreSupport/SideStoreClient.swift b/SideStoreSupport/SideStoreClient.swift
+index cd6c49a..d03722f 100644
+--- a/SideStoreSupport/SideStoreClient.swift
++++ b/SideStoreSupport/SideStoreClient.swift
+@@ -66,23 +66,23 @@ struct SideStoreIntentCaller {
+     
+     // call this when no IntentContext exists (when sidestore is loaded in LiveProcess)
+     func callRefreshIntent2(identifier: String, mangledTypeName: String, progressCallback: (Progress)->Void ) async throws {
+-        try await withUnsafeThrowingContinuation { (c: UnsafeContinuation<(), any Error>) in
+-            let parent = PrivateIntentRunner.run(
+-                        identifier: identifier,
+-                        mangledTypeName: mangledTypeName
+-                    ) { result, error in
+-                        print("performAction result=\(String(describing: result)), " +
+-                              "error=\(String(describing: error))")
+-                        if let error {
+-                            c.resume(throwing: error)
+-                        } else {
+-                            c.resume()
+-                        }
+-                    }
+-            if let parent {
+-                progressCallback(parent)
++        let completion = BridgeCompletion()
++        let parent = PrivateIntentRunner.run(
++            identifier: identifier,
++            mangledTypeName: mangledTypeName
++        ) { _, error in
++            if let error {
++                completion.resolve(.failure(error))
++            } else {
++                completion.resolve(.success(()))
+             }
+         }
++        if let parent {
++            progressCallback(parent)
++        } else {
++            completion.resolve(.failure(bridgeError("Refresh invocation did not produce a progress handle.")))
++        }
++        try await completion.wait()
+     }
+ }
+ 
+@@ -93,6 +93,7 @@ struct SideStoreIntentCaller {
+         Task {
+             do {
+                 var obs: NSKeyValueObservation? = nil
++                defer { obs?.invalidate() }
+                 try await SideStoreIntentCaller.shared.callRefreshIntent2(identifier: identifier, mangledTypeName: mangledTypeName) { progress in
+                     obs = progress.observe(\.fractionCompleted, options: [.new]) { progress, change in
+                         if let newValue = change.newValue {

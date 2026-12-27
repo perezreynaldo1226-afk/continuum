@@ -1,6 +1,7 @@
 """Mac-only native review tests; optional unsigned compile, never installs or signs."""
 import argparse,hashlib,json,pathlib,platform,shutil,subprocess,sys,tempfile
 from prepare_review import HERE
+from build_provenance import verify_project_lock, verify_checkouts
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--livecontainer",type=pathlib.Path,required=True)
 p.add_argument("--sidestore",type=pathlib.Path,required=True)
@@ -14,7 +15,8 @@ if a.build and not (a.host_scheme and a.store_scheme):
     p.error("specify both reviewed schemes from xcodebuild -list")
 roots={"livecontainer":a.livecontainer.resolve(),"sidestore":a.sidestore.resolve()}
 expected=json.loads((HERE/"patched_blob_manifest.json").read_text())
-specs=json.loads((HERE/"baseline.json").read_text())["repositories"]
+baseline=json.loads((HERE/"baseline.json").read_text())
+specs=baseline["repositories"]
 for key,spec in zip(roots,specs):
     root=roots[key]
     head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"]).decode().strip()
@@ -28,25 +30,46 @@ for key,spec in zip(roots,specs):
     submods=subprocess.check_output(["git","-C",str(root),"submodule","status","--recursive"]).decode().splitlines()
     if any(not line.startswith(" ") for line in submods):p.error(f"{key} submodules not at pinned revisions")
 def run(*args):subprocess.run(args,check=True)
+run(sys.executable,str(HERE/"test_build_provenance.py"))
 host=str(roots["livecontainer"]);store=str(roots["sidestore"])
 for script,opts in [
     ("run_journal_tests.py",["--sidestore",store]),
     ("run_renewal_policy_tests.py",["--sidestore",store]),
     ("run_warm_admission_tests.py",["--livecontainer",host]),
+    ("run_guest_recovery_tests.py",["--livecontainer",host]),
     ("run_fence_tests.py",["--livecontainer",host,"--sidestore",store]),
-    ("run_dashboard_tests.py",["--livecontainer",host,"--sidestore",store])
+    ("run_dashboard_tests.py",["--livecontainer",host,"--sidestore",store]),
+    ("run_bridge_tests.py",["--livecontainer",host])
 ]:
     run(sys.executable,str(HERE/script),*opts)
 run("sh",str(HERE/"run_profile_tests.sh"))
 print("Native core tests passed; not full app compilation.")
-projects=[(roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),(roots["livecontainer"]/"LiveContainer.xcodeproj",a.host_scheme)]
-for project,scheme in projects:
-    run("xcodebuild","-list","-project",str(project))
+projects=[("sidestore",roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),
+          ("livecontainer",roots["livecontainer"]/"LiveContainer.xcodeproj",a.host_scheme)]
+# Use fresh, per-project package directories and the exact recorded lockfiles.
+# Apple's CI guidance recommends -disableAutomaticPackageResolution:
+# https://developer.apple.com/documentation/xcode/building-swift-packages-or-apps-that-use-them-in-continuous-integration-workflows
+with tempfile.TemporaryDirectory(prefix="continuum-build-") as tmp:
+    for key,project,scheme in projects:
+        pins=verify_project_lock(key,roots[key],baseline)
+        packages=pathlib.Path(tmp)/key/"SourcePackages"
+        args=["-project",str(project),"-clonedSourcePackagesDirPath",str(packages),
+              "-disableAutomaticPackageResolution"]
+        run("xcodebuild","-resolvePackageDependencies",*args)
+        verify_project_lock(key,roots[key],baseline)
+        resolved=verify_checkouts(packages/"checkouts",pins)
+        print(f"Verified {key} source packages: {json.dumps(resolved,sort_keys=True)}",flush=True)
+        run("xcodebuild","-list",*args)
+        verify_project_lock(key,roots[key],baseline)
+        verify_checkouts(packages/"checkouts",pins)
+        if a.build:
+            run("xcodebuild",*args,"-scheme",scheme,"-destination","generic/platform=iOS",
+                "-configuration","Debug","-derivedDataPath",str(pathlib.Path(tmp)/key/"DerivedData"),
+                "CODE_SIGNING_ALLOWED=NO","build")
+            verify_project_lock(key,roots[key],baseline)
+            verify_checkouts(packages/"checkouts",pins)
+            print(f"Verified {key} package revisions after unsigned compilation.",flush=True)
 if a.build:
-    with tempfile.TemporaryDirectory(prefix="continuum-build-") as tmp:
-        for i,(project,scheme) in enumerate(projects):
-            run("xcodebuild","-project",str(project),"-scheme",scheme,"-destination","generic/platform=iOS",
-                "-configuration","Debug","-derivedDataPath",str(pathlib.Path(tmp)/str(i)),"CODE_SIGNING_ALLOWED=NO","build")
-    print("Unsigned compile passed; no IPA or device installation.")
+    print("Unsigned compile and package pin checks passed; no IPA or device installation.")
 else:
-    print("Scheme listing only; run --build with reviewed schemes to compile.")
+    print("Scheme listing and package pin checks only; run --build with reviewed schemes to compile.")
