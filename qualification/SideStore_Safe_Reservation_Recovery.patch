@@ -1,0 +1,272 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index e3d147e..9d57d48 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -183,6 +183,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+                 await Self.reconcileSelfReinstallationIfNeeded()
+                 debugLog("Reconcile any staged drafts completed.")
+                 ContinuumRefreshJournal.reportRecoverySummary()
++                do {
++                    let recovery = try ContinuumFence.integratedLocation().recoverAbandonedReservation()
++                    debugLog("[Continuum] Maintenance recovery: \(recovery)")
++                } catch {
++                    debugLog("[Continuum] Maintenance recovery unavailable; keep unresolved state.")
++                }
+                 
+                 await WidgetDataManager.publishCurrentInstalledAppsIfNeeded(in: DatabaseManager.shared.viewContext)
+                 
+diff --git a/AltStore/My Apps/MyAppsViewController.swift b/AltStore/My Apps/MyAppsViewController.swift
+index 053e025..919ee74 100644
+--- a/AltStore/My Apps/MyAppsViewController.swift	
++++ b/AltStore/My Apps/MyAppsViewController.swift	
+@@ -86,10 +86,50 @@ class MyAppsViewController: UICollectionViewController
+         }
+     }
+     
++    @objc private func showContinuumRenewalStatus() {
++        Task { @MainActor in
++            let message = await Task.detached { () -> String in
++                do {
++                    let fence = try ContinuumFence.integratedLocation()
++                    let recovery = try fence.recoverAbandonedReservation()
++                    let state = try fence.snapshot()
++                    let headline: String
++                    if state.maintenance != nil {
++                        headline = state.maintenanceStage == .reserved
++                            ? "Maintenance reserved. Wait for the current operation."
++                            : "Maintenance outcome unknown. Independent terminal evidence is required; no new write will start."
++                    } else if !state.guests.isEmpty {
++                        headline = "Guest sessions reserved: \(state.guests.count). Close them and wait for termination before maintenance."
++                    } else {
++                        headline = recovery == .recoveredBeforeDispatch
++                            ? "An abandoned, unsent maintenance reservation was recovered. No renewal was retried."
++                            : "No maintenance or guest reservation was recorded."
++                    }
++                    do {
++                        let journal = try ContinuumRefreshJournal.sharedLocation().scan()
++                        return headline + "\n\nRefresh attempts without a persisted result: \(journal.unfinished)\nReported but unverified: \(journal.reportedUnverified)\nUnreadable: \(journal.unreadable)\n\nThis status does not verify app expiry."
++                    } catch {
++                        return headline + "\n\nRefresh history unavailable. Installed expiry remains unverified."
++                    }
++                } catch {
++                    return "Coordination status unavailable. No automatic unlock or replay was attempted."
++                }
++            }.value
++            let alert = UIAlertController(title: "Renewal Status", message: message, preferredStyle: .alert)
++            alert.addAction(UIAlertAction(title: "Done", style: .default))
++            self.present(alert, animated: true)
++        }
++    }
++
+     override func viewDidLoad()
+     {
+         super.viewDidLoad()
+         
++        let renewalStatus = UIBarButtonItem(image: UIImage(systemName: "shield.checkered"), style: .plain,
++                                            target: self, action: #selector(showContinuumRenewalStatus))
++        renewalStatus.accessibilityLabel = "Renewal status"
++        self.navigationItem.rightBarButtonItems = (self.navigationItem.rightBarButtonItems ?? []) + [renewalStatus]
++
+         // Allows us to intercept delegate callbacks.
+         self.updatesDataSource.fetchedResultsController.delegate = self
+         self.activeAppsDataSource.fetchedResultsController.delegate = self
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index c9cd56c..449efcb 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -99,7 +99,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         // Conservatively reserve before staging or mutating any installed app.
+         // This integrated fork requires the host's durable fence.
+         let fence = try ContinuumFence.integratedLocation()
+-        let maintenanceToken = try fence.beginMaintenance()
++        let maintenance = try fence.beginMaintenance()
++        defer { withExtendedLifetime(maintenance) {} }
++        try maintenance.markDispatched()
+         let (installedApp, isDifferentSideStore, bundleID, isSelfReinstall, isSideBackup) = try await backgroundContext.perform {
+             let utis = resignedAppBundle.infoPlist[Bundle.Info.exportedUTIs] as? [[String: Any]]
+             let isSideBackup = utis?.first?["UTTypeDescription"] as? String == "SideStore Backup App"
+@@ -207,7 +209,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         // A self-install may replace the hosting process. Keep its marker
+         // pending until a future independently trusted reconciliation path.
+         if !isSelfReinstall && self.context.bundleIdentifier != StoreApp.altstoreAppID {
+-            try fence.finishMaintenance(maintenanceToken)
++            try maintenance.finish()
+         }
+         self.setProgress(100)
+         return installedApp
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index b8bb9a4..ad826a4 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -52,7 +52,9 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         let fence = try ContinuumFence.integratedLocation()
+-        let maintenanceToken = try fence.beginMaintenance()
++        let maintenance = try fence.beginMaintenance()
++        defer { withExtendedLifetime(maintenance) {} }
++        try maintenance.markDispatched()
+         do {
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             for p in profiles {
+@@ -72,7 +74,7 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         // Completion releases the mutation exclusion, not verification of expiry.
+-        try fence.finishMaintenance(maintenanceToken)
++        try maintenance.finish()
+         self.setProgress(100)
+         return installedApp
+     }
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index c9a19c4..f294c26 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -171,14 +171,36 @@ struct ContinuumFence: Sendable {
+             }
+         }
+     }
++    enum Stage: String, Codable, Equatable, Sendable { case reserved, dispatched }
+     struct State: Codable, Equatable, Sendable {
+         var schema = 1
+         var guests: [String: String] = [:]
+         var maintenance: String? = nil
++        // Legacy markers have no stage; never infer they were unsent.
++        var maintenanceStage: Stage? = nil
++    }
++    enum Recovery: Equatable, Sendable {
++        case idle, activeOrBusy, recoveredBeforeDispatch, needsTerminalEvidence
++    }
++    final class Lease: @unchecked Sendable {
++        private let fence: ContinuumFence
++        private let token: String
++        private let ownerFD: Int32
++        fileprivate init(fence: ContinuumFence, token: String, ownerFD: Int32) {
++            self.fence = fence
++            self.token = token
++            self.ownerFD = ownerFD
++        }
++        deinit { Darwin.close(ownerFD) }
++        func markDispatched() throws { try fence.markDispatched(token) }
++        func finish() throws { try fence.finishMaintenance(token) }
+     }
+     let root: URL
+     private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
+     private var stateURL: URL { root.appendingPathComponent("ContinuumFence-v1.json") }
++    private func ownerURL(_ token: String) -> URL {
++        root.appendingPathComponent("ContinuumFence-v1-owner-" + token + ".lock")
++    }
+ 
+     private func mutate<T>(bootstrap: Bool = false, _ body: (inout State) throws -> T) throws -> T {
+         var created = false
+@@ -222,6 +244,7 @@ struct ContinuumFence: Sendable {
+               state.guests.allSatisfy({ !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }),
+               Set(state.guests.values).count == state.guests.count,
+               state.maintenance.map({ UUID(uuidString: $0) != nil }) ?? true,
++              state.maintenance != nil || state.maintenanceStage == nil,
+               state.maintenance == nil || state.guests.isEmpty else { throw FenceError.corrupt }
+         let before = state
+         let result = try body(&state)
+@@ -246,21 +269,69 @@ struct ContinuumFence: Sendable {
+             state.guests.removeValue(forKey: container)
+         }
+     }
+-    func beginMaintenance() throws -> String {
++    func beginMaintenance() throws -> Lease {
++        let token = UUID().uuidString
++        let url = ownerURL(token)
++        var fd: Int32 = -1
++        do {
++            try mutate { state in
++                guard state.guests.isEmpty, state.maintenance == nil else { throw FenceError.conflict }
++                // Hold a kernel-owned lock BEFORE publishing the reservation.
++                fd = url.path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600)) }
++                guard fd >= 0 else { throw FenceError.storage }
++                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
++                state.maintenance = token
++                state.maintenanceStage = .reserved
++            }
++            return Lease(fence: self, token: token, ownerFD: fd)
++        } catch {
++            if fd >= 0 { Darwin.close(fd) }
++            // Preserve the owner file: the state write may be uncertain.
++            throw error
++        }
++    }
++    private func markDispatched(_ token: String) throws {
+         try mutate { state in
+-            guard state.guests.isEmpty, state.maintenance == nil else { throw FenceError.conflict }
+-            let token = UUID().uuidString
+-            state.maintenance = token
+-            return token
++            guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
++            // MUST succeed before any mutating request or self-install staging.
++            state.maintenanceStage = .dispatched
+         }
+     }
+-    // Only the owning operation may release after a known completed write.
+-    // No restart/timeout/clock based deletion or auto-replay.
+-    func finishMaintenance(_ token: String) throws {
++    private func finishMaintenance(_ token: String) throws {
+         try mutate { state in
+-            guard state.maintenance == token else { throw FenceError.stale }
++            guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
+             state.maintenance = nil
++            state.maintenanceStage = nil
+         }
++        try? FileManager.default.removeItem(at: ownerURL(token))
++    }
++
++    // A dead writer does not prove a dispatched device request has ended.
++    // Only an unsent reservation whose original owner lock can be acquired
++    // is automatically recoverable. Revalidate token and stage under the fence.
++    func recoverAbandonedReservation() throws -> Recovery {
++        let observed = try snapshot()
++        guard let token = observed.maintenance else { return .idle }
++        guard observed.maintenanceStage == .reserved else { return .needsTerminalEvidence }
++        let url = ownerURL(token)
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        guard fd >= 0 else { throw FenceError.storage }
++        defer { Darwin.close(fd) }
++        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
++            if errno == EWOULDBLOCK || errno == EAGAIN { return .activeOrBusy }
++            throw FenceError.storage
++        }
++        defer { flock(fd, LOCK_UN) }
++        let result: Recovery = try mutate { state in
++            guard state.maintenance == token, state.maintenanceStage == .reserved else { return .activeOrBusy }
++            state.maintenance = nil
++            state.maintenanceStage = nil
++            return .recoveredBeforeDispatch
++        }
++        if result == .recoveredBeforeDispatch {
++            try? FileManager.default.removeItem(at: url)
++        }
++        return result
+     }
+ }
+ // END CONTINUUM COORDINATION FENCE
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index 46684e4..cb1e979 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -41,7 +41,9 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+         debugLog("[InjectBatchProfilesOperation] Running batch injection for \(self.batches.count) app(s)")
+ 
+         let fence = try ContinuumFence.integratedLocation()
+-        let maintenanceToken = try fence.beginMaintenance()
++        let maintenance = try fence.beginMaintenance()
++        defer { withExtendedLifetime(maintenance) {} }
++        try maintenance.markDispatched()
+         await CellularRefreshManager.shared.turnOffDataIfNeeded()
+         do {
+             for batch in self.batches {
+@@ -71,7 +73,7 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+             throw error
+         }
+         await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-        try fence.finishMaintenance(maintenanceToken)
++        try maintenance.finish()
+         debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")
+         self.setProgress(100)
+     }

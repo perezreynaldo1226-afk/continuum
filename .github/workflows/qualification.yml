@@ -1,0 +1,69 @@
+name: Native qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'qualification/**'
+      - '.github/workflows/qualification.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-qualification
+  cancel-in-progress: false
+jobs:
+  qualify:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Obtain exact public revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
+          fi
+          xcodebuild -version
+          swiftc --version
+          xcodebuild -version | grep -qx 'Xcode 27.2'
+      - name: Fetch pinned upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          specs = json.loads(pathlib.Path('qualification/baseline.json').read_text())['repositories']
+          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'upstream'
+          root.mkdir()
+          for spec, name in zip(specs, ['LiveContainer', 'SideStore']):
+              target = root / name
+              subprocess.run(['git', 'init', str(target)], check=True)
+              def git(*args):
+                  subprocess.run(['git', '-C', str(target), *args], check=True)
+              git('remote', 'add', 'origin', 'https://github.com/' + spec['repo'] + '.git')
+              git('fetch', '--depth=1', 'origin', spec['commit'])
+              git('checkout', '--detach', spec['commit'])
+              git('submodule', 'update', '--init', '--recursive')
+          PY
+      - name: Verify and apply reviewed patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 qualification/prepare_review.py --livecontainer "$RUNNER_TEMP/upstream/LiveContainer" --sidestore "$RUNNER_TEMP/upstream/SideStore"
+          python3 qualification/prepare_review.py --livecontainer "$RUNNER_TEMP/upstream/LiveContainer" --sidestore "$RUNNER_TEMP/upstream/SideStore" --apply
+      - name: Native core tests and unsigned builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u qualification/run_native_checks.py --livecontainer "$RUNNER_TEMP/upstream/LiveContainer" --sidestore "$RUNNER_TEMP/upstream/SideStore" --build --host-scheme LiveContainer --store-scheme SideStore

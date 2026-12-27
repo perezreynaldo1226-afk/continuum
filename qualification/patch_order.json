@@ -1,0 +1,20 @@
+{
+  "livecontainer": [
+    "LiveContainer_Refresh_Error_Propagation.patch",
+    "LiveContainer_Refresh_Recovery_Incremental.patch",
+    "LiveContainer_Warm_Session_Admission.patch",
+    "LiveContainer_Cooperative_Maintenance_Gate.patch",
+    "LiveContainer_Safe_Reservation_Recovery.patch",
+    "LiveContainer_Unified_Dashboard.patch",
+    "LiveContainer_Local_Artifact_Packaging.patch"
+  ],
+  "sidestore": [
+    "SideStore_Refresh_Reliability.patch",
+    "SideStore_Refresh_Recovery_Incremental.patch",
+    "SideStore_Primary_Profile_Selection.patch",
+    "SideStore_Selective_Renewal.patch",
+    "SideStore_Cooperative_Maintenance_Gate.patch",
+    "SideStore_Safe_Reservation_Recovery.patch",
+    "SideStore_Dashboard_Summary.patch"
+  ]
+}

@@ -1,0 +1,230 @@
+diff --git a/LiveContainerSwiftUI/Models/LCTab.swift b/LiveContainerSwiftUI/Models/LCTab.swift
+index f9efd1f..1adc3db 100644
+--- a/LiveContainerSwiftUI/Models/LCTab.swift
++++ b/LiveContainerSwiftUI/Models/LCTab.swift
+@@ -55,6 +55,9 @@ extension SharedModel {
+             LCTab(id: $0.tag, title: $0.tabBarText, systemImage: $0.tabBarSystemImage, addOnItem: $0)
+         }
+         items.append(LCTab(id: "apps", title: "lc.tabView.apps".loc, systemImage: "square.stack.3d.up.fill"))
++        if UserDefaults.sideStoreExist() {
++            items.append(LCTab(id: "renewal", title: "Renewal", systemImage: "arrow.triangle.2.circlepath"))
++        }
+         if multiLCStatus == 0 {
+             items.append(LCTab(id: "tweaks", title: "lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver"))
+         }
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index 6e0ce4f..4be91f5 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -63,6 +63,7 @@ class SharedModel: ObservableObject {
+     enum AppRequest: Equatable {
+         case open(URL)
+         case install(URL)
++        case manageSigning
+     }
+ 
+     @Published var appRequest: AppRequest?
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 82dc67b..cffdfea 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -23,6 +23,19 @@ extension LCAppListViewController {
+             handleURL(url: url)
+         case .install(let url):
+             Task { await installFromUrl(urlStr: url.absoluteString) }
++        case .manageSigning:
++            guard UserDefaults.sideStoreExist() else {
++                showError("Built-in signing manager unavailable.")
++                return
++            }
++            guard let root = LCSharedUtils.appGroupPath(),
++                  let state = try? ContinuumFence(root: root).snapshot(),
++                  state.guests.isEmpty else {
++                showError("Close guest sessions or check coordination status before opening the signing manager.")
++                return
++            }
++            // Reuse the existing UI delegate; no fabricated URL or signing command.
++            LCUtils.openSideStore(delegate: self)
+         }
+     }
+ 
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 893d589..cce91ec 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -90,6 +90,10 @@ struct LCTabView: View {
+             checkAndSaveBundleId()
+             checkGetTaskAllow()
+             checkPrivateContainerBookmark()
++            // Host-only bootstrap: missing/corrupt prior state remains blocked.
++            if let root = LCSharedUtils.appGroupPath() {
++                try? ContinuumFence(root: root).initializeHost()
++            }
+         }
+         .onReceive(pub) { out in
+             if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
+@@ -114,6 +118,10 @@ struct LCTabView: View {
+         case "apps":
+             LCAppListView()
+                 .ignoresSafeArea(.container)
++        case "renewal":
++            ContinuumRenewalDashboard {
++                openAppsPage(.manageSigning)
++            }
+         case "tweaks":
+             LCTweaksView()
+         case "settings":
+@@ -278,3 +286,153 @@ struct LCTabView: View {
+         LCUtils.appGroupUserDefault.set(bookmark, forKey: "LCLaunchExtensionPrivateDocBookmark")
+     }
+ }
++
++// BEGIN CONTINUUM DASHBOARD SNAPSHOT
++// Advisory metadata only; no app names, identifiers, credentials, or commands.
++struct ContinuumDashboardSnapshot: Codable, Sendable {
++    let schema: Int
++    let generatedAt: Date
++    let activeNativeRecords: Int
++    let inactiveNativeRecords: Int
++    let pausedNativeRecords: Int
++    let unreadablePreferences: Int
++    let earliestReportedExpiry: Date?
++
++    static let filename = "ContinuumDashboard-v1.json"
++
++    static func read(root: URL, now: Date = Date()) throws -> Self {
++        let data = try Data(contentsOf: root.appendingPathComponent(filename))
++        guard data.count <= 8192 else { throw CocoaError(.fileReadCorruptFile) }
++        let value = try JSONDecoder().decode(Self.self, from: data)
++        guard value.schema == 1, value.generatedAt <= now.addingTimeInterval(60),
++              (0...10000).contains(value.activeNativeRecords),
++              (0...10000).contains(value.inactiveNativeRecords),
++              (0...10000).contains(value.pausedNativeRecords),
++              (0...10000).contains(value.unreadablePreferences),
++              value.pausedNativeRecords + value.unreadablePreferences <= value.activeNativeRecords + value.inactiveNativeRecords
++        else { throw CocoaError(.fileReadCorruptFile) }
++        return value
++    }
++}
++// END CONTINUUM DASHBOARD SNAPSHOT
++
++private struct ContinuumDashboardReadout: Sendable {
++    let snapshot: ContinuumDashboardSnapshot?
++    let guestCount: Int?
++    let maintenanceStatus: String
++    let detail: String
++}
++
++@MainActor
++private struct ContinuumRenewalDashboard: View {
++    let openManager: () -> Void
++    @State private var snapshot: ContinuumDashboardSnapshot?
++    @State private var guestCount: Int?
++    @State private var maintenanceStatus = "Not checked"
++    @State private var statusDetail = "Check status to see the latest recorded state."
++    @State private var updating = false
++    @Environment(\.scenePhase) private var scenePhase
++
++    var body: some View {
++        NavigationView {
++            List {
++                Section(header: Text("Renewal")) {
++                    VStack(alignment: .leading, spacing: 6) {
++                        Text(maintenanceStatus).font(.title2.bold())
++                        Text(statusDetail).font(.subheadline).foregroundColor(.secondary)
++                    }.padding(.vertical, 4)
++                    if let count = guestCount {
++                        HStack {
++                            Label("Guest reservations", systemImage: "square.stack")
++                            Spacer()
++                            Text("\(count) / 3").monospacedDigit()
++                        }
++                    } else {
++                        Text("Guest count unavailable").foregroundColor(.secondary)
++                    }
++                    Button(action: { Task { await reload() } }) {
++                        Label(updating ? "Checking…" : "Check status", systemImage: "arrow.clockwise")
++                    }.disabled(updating)
++                }
++                Section(header: Text("Signed apps")) {
++                    if let snapshot {
++                        valueRow("Active records", String(snapshot.activeNativeRecords))
++                        valueRow("Inactive records", String(snapshot.inactiveNativeRecords))
++                        valueRow("Renewal paused", String(snapshot.pausedNativeRecords))
++                        if snapshot.unreadablePreferences > 0 {
++                            valueRow("Unreadable preferences", String(snapshot.unreadablePreferences))
++                        }
++                        if let expiry = snapshot.earliestReportedExpiry {
++                            HStack {
++                                Text("Earliest reported expiry")
++                                Spacer()
++                                Text(expiry, style: .date).foregroundColor(.secondary)
++                            }
++                        }
++                        HStack {
++                            Text("Last reported")
++                            Spacer()
++                            Text(snapshot.generatedAt, style: .relative).foregroundColor(.secondary)
++                        }
++                    } else {
++                        Text("No signed-app summary received. Open the signing manager to load it.")
++                            .foregroundColor(.secondary)
++                    }
++                    Button(action: openManager) {
++                        Label("Manage signed apps", systemImage: "arrow.right.circle")
++                    }.disabled((guestCount ?? 1) > 0)
++                    Text("Reported records are not verified device capacity or expiry. Pausing an app does not free a slot.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++                Section(header: Text("About this build")) {
++                    Text("Review build. Guest reservations and installation reports are advisory; verified device readback and signer isolation are not yet available.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++            }
++            .navigationTitle("Renewal")
++        }
++        .navigationViewStyle(StackNavigationViewStyle())
++        .task { await reload() }
++        .onChange(of: scenePhase) { phase in
++            if phase == .active { Task { await reload() } }
++        }
++    }
++
++    private func valueRow(_ name: String, _ value: String) -> some View {
++        HStack { Text(name); Spacer(); Text(value).foregroundColor(.secondary).monospacedDigit() }
++    }
++
++    private func reload() async {
++        guard !updating else { return }
++        updating = true
++        defer { updating = false }
++        let result = await Task.detached { () -> ContinuumDashboardReadout in
++            guard let root = LCSharedUtils.appGroupPath() else {
++                return ContinuumDashboardReadout(snapshot: nil, guestCount: nil, maintenanceStatus: "Unavailable", detail: "Shared coordination storage is unavailable.")
++            }
++            let inventory = try? ContinuumDashboardSnapshot.read(root: root)
++            do {
++                let fence = ContinuumFence(root: root)
++                let recovery = try fence.recoverAbandonedReservation()
++                let state = try fence.snapshot()
++                if state.maintenance != nil {
++                    let detail = state.maintenanceStage == .reserved
++                        ? "Maintenance is reserved. Wait for the owning operation."
++                        : "A write may have started. Independent terminal evidence is still required."
++                    return ContinuumDashboardReadout(snapshot: inventory, guestCount: state.guests.count, maintenanceStatus: "Maintenance pending", detail: detail)
++                }
++                if !state.guests.isEmpty {
++                    return ContinuumDashboardReadout(snapshot: inventory, guestCount: state.guests.count, maintenanceStatus: "Guest sessions reserved", detail: "Close guest apps and wait for confirmed termination before renewal.")
++                }
++                return ContinuumDashboardReadout(snapshot: inventory, guestCount: 0, maintenanceStatus: "No reservation recorded",
++                               detail: recovery == .recoveredBeforeDispatch ? "An abandoned unsent reservation was recovered. Nothing was renewed." : "Device state and renewal validity are unverified.")
++            } catch {
++                return ContinuumDashboardReadout(snapshot: inventory, guestCount: nil, maintenanceStatus: "Status unavailable", detail: "Coordination storage could not be read. Do not assume renewal is safe.")
++            }
++        }.value
++        snapshot = result.snapshot
++        guestCount = result.guestCount
++        maintenanceStatus = result.maintenanceStatus
++        statusDetail = result.detail
++    }
++}

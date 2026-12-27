@@ -1,0 +1,114 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index 9d57d48..f41543d 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -191,6 +191,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+                 }
+                 
+                 await WidgetDataManager.publishCurrentInstalledAppsIfNeeded(in: DatabaseManager.shared.viewContext)
++                await ContinuumDashboardPublisher.publish()
+                 
+                 if isFirstLaunch
+                 {
+diff --git a/AltStore/My Apps/MyAppsViewController.swift b/AltStore/My Apps/MyAppsViewController.swift
+index 919ee74..22dae30 100644
+--- a/AltStore/My Apps/MyAppsViewController.swift	
++++ b/AltStore/My Apps/MyAppsViewController.swift	
+@@ -759,6 +759,7 @@ private extension MyAppsViewController
+                 defer {
+                     self.refreshGroup = nil
+                     completionHandler(results)
++                    Task { await ContinuumDashboardPublisher.publish() }
+                 }
+                 let failures = results.compactMapValues { (result) -> Error? in
+                     switch result
+@@ -2140,6 +2141,7 @@ extension MyAppsViewController
+                 do {
+                     try ContinuumRenewalPolicy.sharedLocation().setPaused(!paused, for: renewalIdentity)
+                     self.reconfigureVisibleCells()
++                    Task { await ContinuumDashboardPublisher.publish() }
+                 } catch {
+                     ToastView(error: error).show(in: self)
+                 }
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index f294c26..75bcade 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -535,6 +535,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+                 ))
+             }
+             self.scheduleFinishedRefreshingNotification(for: .success(results), delay: 0)
++            await ContinuumDashboardPublisher.publish()
+             return results
+         } catch {
+             self.scheduleFinishedRefreshingNotification(for: .failure(error), delay: 0)
+@@ -675,3 +676,69 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [self.refreshIdentifier])
+     }
+ }
++
++// BEGIN CONTINUUM DASHBOARD SNAPSHOT
++// Advisory metadata only; no app names, identifiers, credentials, or commands.
++struct ContinuumDashboardSnapshot: Codable, Sendable {
++    let schema: Int
++    let generatedAt: Date
++    let activeNativeRecords: Int
++    let inactiveNativeRecords: Int
++    let pausedNativeRecords: Int
++    let unreadablePreferences: Int
++    let earliestReportedExpiry: Date?
++
++    static let filename = "ContinuumDashboard-v1.json"
++
++    static func read(root: URL, now: Date = Date()) throws -> Self {
++        let data = try Data(contentsOf: root.appendingPathComponent(filename))
++        guard data.count <= 8192 else { throw CocoaError(.fileReadCorruptFile) }
++        let value = try JSONDecoder().decode(Self.self, from: data)
++        guard value.schema == 1, value.generatedAt <= now.addingTimeInterval(60),
++              (0...10000).contains(value.activeNativeRecords),
++              (0...10000).contains(value.inactiveNativeRecords),
++              (0...10000).contains(value.pausedNativeRecords),
++              (0...10000).contains(value.unreadablePreferences),
++              value.pausedNativeRecords + value.unreadablePreferences <= value.activeNativeRecords + value.inactiveNativeRecords
++        else { throw CocoaError(.fileReadCorruptFile) }
++        return value
++    }
++}
++// END CONTINUUM DASHBOARD SNAPSHOT
++
++enum ContinuumDashboardPublisher {
++    static func publish() async {
++        do {
++            let root = try ContinuumFence.integratedLocation().root
++            let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++            let summary = try await context.perform {
++                let request = InstalledApp.fetchRequest() as NSFetchRequest<InstalledApp>
++                let apps = try context.fetch(request)
++                let policy = try? ContinuumRenewalPolicy.sharedLocation()
++                var active = 0, inactive = 0, paused = 0, unknown = 0
++                var expiry: Date?
++                for app in apps {
++                    if app.isActive {
++                        active += 1
++                        expiry = expiry.map { min($0, app.expirationDate) } ?? app.expirationDate
++                    } else { inactive += 1 }
++                    let identity = ContinuumRenewalPolicy.identity(for: app)
++                    guard let policy else {
++                        if !identity.protected { unknown += 1 }
++                        continue
++                    }
++                    do {
++                        if try policy.isPaused(identity) { paused += 1 }
++                    } catch { unknown += 1 }
++                }
++                return ContinuumDashboardSnapshot(schema: 1, generatedAt: Date(),
++                    activeNativeRecords: active, inactiveNativeRecords: inactive,
++                    pausedNativeRecords: paused, unreadablePreferences: unknown,
++                    earliestReportedExpiry: expiry)
++            }
++            try JSONEncoder().encode(summary).write(to: root.appendingPathComponent(ContinuumDashboardSnapshot.filename), options: .atomic)
++        } catch {
++            debugLog("[Continuum] Dashboard summary publication failed.")
++        }
++    }
++}

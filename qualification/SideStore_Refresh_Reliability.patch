@@ -1,0 +1,223 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index eb41f3e..0215e1d 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -456,6 +456,8 @@ extension AppDelegate
+     func performBackgroundFetch(backgroundFetchCompletionHandler: @escaping (UIBackgroundFetchResult) -> Void,
+                                 refreshAppsCompletionHandler: @escaping (Result<[String: Result<InstalledApp, Error>], Error>) -> Void)
+     {
++        // Capture one policy decision for both callback paths.
++        let refreshEnabled = UserDefaults.standard.isBackgroundRefreshEnabled
+         self.fetchSources { (result) in
+             switch result
+             {
+@@ -463,17 +465,24 @@ extension AppDelegate
+             case .success: backgroundFetchCompletionHandler(.newData)
+             }
+             
+-            if !UserDefaults.standard.isBackgroundRefreshEnabled
++            if !refreshEnabled
+             {
+                 refreshAppsCompletionHandler(.success([:]))
+             }
+         }
+-        
+-        guard UserDefaults.standard.isBackgroundRefreshEnabled else { return }
+-        
++
++        guard refreshEnabled else { return }
++
+         let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+-        let installedApps = InstalledApp.fetchAppsForBackgroundRefresh(in: context)
+-        _ = try? AppManager.shared.backgroundRefresh(installedApps, completionHandler: refreshAppsCompletionHandler)
++        context.perform {
++            let installedApps = InstalledApp.fetchAppsForBackgroundRefresh(in: context)
++            do {
++                _ = try AppManager.shared.backgroundRefresh(installedApps, completionHandler: refreshAppsCompletionHandler)
++            } catch {
++                // No operation was scheduled, so deliver its construction failure.
++                refreshAppsCompletionHandler(.failure(error))
++            }
++        }
+     }
+ }
+ 
+diff --git a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift
+index 11b9bfb..78c9b92 100644
+--- a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
++++ b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
+@@ -194,41 +194,35 @@ private extension RefreshAllAppsIntent
+         let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+         let installedApps = await context.perform { InstalledApp.fetchAppsForRefreshingAll(in: context) }
+         
+-        try await withCheckedThrowingContinuation { continuation in
+-            let operation = try? AppManager.shared.backgroundRefresh(installedApps, presentsNotifications: self.presentsNotifications) { (result) in
+-                do
+-                {
+-                    let results = try result.get()
+-                    
+-                    for (_, result) in results
+-                    {
+-                        guard case let .failure(error) = result else { continue }
+-                        throw error
++        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
++            do {
++                let operation = try AppManager.shared.backgroundRefresh(
++                    installedApps,
++                    presentsNotifications: self.presentsNotifications,
++                    ignoresServerNotFoundError: false
++                ) { result in
++                    do {
++                        let results = try result.get()
++                        guard !results.isEmpty else {
++                            throw OperationError.noInstalledApps
++                        }
++                        for (_, result) in results {
++                            if case let .failure(error) = result {
++                                throw error
++                            }
++                        }
++                        continuation.resume()
++                    } catch {
++                        continuation.resume(throwing: error)
+                     }
+-                    
+-                    continuation.resume()
+-                }
+-                catch OperationError.noInstalledApps
+-                {
+-                    continuation.resume()
+                 }
+-                catch
+-                {
+-                    continuation.resume(throwing: error)
++                self.progress.addChild(operation.progress, withPendingUnitCount: 1)
++                Task {
++                    await self.operationActor.set(operation)
+                 }
+-            }
+-            
+-            guard let operation else {
+-                debugLog("[RefreshAllAppsIntent] backgroundRefresh instance is nil")
+-                return 
+-            }
+-            
+-            operation.ignoresServerNotFoundError = false
+-            
+-            self.progress.addChild(operation.progress, withPendingUnitCount: 1)
+-            
+-            Task {
+-                await self.operationActor.set(operation)
++            } catch {
++                // Construction threw before scheduling a completion callback.
++                continuation.resume(throwing: error)
+             }
+         }
+     }
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 9397828..f9977ad 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -550,7 +550,8 @@ final class AppManager: ObservableObject, @unchecked Sendable
+     func refresh(_ installedApps: [InstalledApp],
+                  presentingViewController: UIViewController?,
+                  dbContext: NSManagedObjectContext? = nil,
+-                 group: RefreshGroup? = nil) -> RefreshGroup
++                 group: RefreshGroup? = nil,
++                 configureGroup: ((RefreshGroup) -> Void)? = nil) -> RefreshGroup
+     {
+         debugLog("[AppManager] refresh() called for apps: \(installedApps.map { $0.bundleIdentifier })")
+         let pipelineHandler = self.makePipelineHandler(presentingViewController: presentingViewController)
+@@ -563,6 +564,8 @@ final class AppManager: ObservableObject, @unchecked Sendable
+             actualGroup = RefreshGroup(dbContext: context)
+         }
+         
++        // Register callbacks before the detached pipeline can complete.
++        configureGroup?(actualGroup)
+         actualGroup.activeTask = Task.detached {
+             do {
+                 try await self.pipelineRunner.perform(installedApps.map { .refresh($0) }, handler: pipelineHandler, group: actualGroup)
+@@ -683,15 +686,17 @@ final class AppManager: ObservableObject, @unchecked Sendable
+     @discardableResult
+     func backgroundRefresh(_ installedApps: [InstalledApp],
+                            presentsNotifications: Bool = false,
++                           ignoresServerNotFoundError: Bool = true,
+                            completionHandler: @escaping (Result<[String: Result<InstalledApp, Error>], Error>) -> Void) throws -> BackgroundRefreshAppsOperation
+     {
+         let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+         let context = StandaloneOperationContext(steps: .backgroundRefreshApps, dbBackgroundContext: dbBackgroundContext)
+         let backgroundRefreshAppsOperation = try BackgroundRefreshAppsOperation(installedApps: installedApps, context: context)
++        // Configure before scheduling, not after operation admission.
++        backgroundRefreshAppsOperation.presentsFinishedNotification = presentsNotifications
++        backgroundRefreshAppsOperation.ignoresServerNotFoundError = ignoresServerNotFoundError
+         Task.detached {
+             do {
+-                backgroundRefreshAppsOperation.presentsFinishedNotification = presentsNotifications
+-                
+                 let result = try await backgroundRefreshAppsOperation.execute()
+                 completionHandler(.success(result))
+             } catch {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 470bddb..5492dee 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -88,15 +88,26 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+             // b) give other processes a chance to respond to requestAppState notification
+             try? await Task.sleep(nanoseconds: 1_000_000_000)
+ 
+-            let filteredApps = await dbContext.perform {
+-                return self.installedApps.filter { !self.runningApplications.contains($0.bundleIdentifier) }
++            let (filteredApps, requestedIDs) = await dbContext.perform {
++                let requested = Set(self.installedApps.map { $0.bundleIdentifier })
++                let filtered = self.installedApps.filter { !self.runningApplications.contains($0.bundleIdentifier) }
++                return (filtered, requested)
+             }
+ 
+             if !self.runningApplications.isEmpty {
+                 self.verboseLog("[BackgroundRefreshAppsOperation] Skipping refreshing running apps: \(self.runningApplications)")
+             }
+ 
+-            let results = try await self.refresh(filteredApps)
++            var results: [String: Result<InstalledApp, Error>] = [:]
++            if !filteredApps.isEmpty {
++                results = try await self.refresh(filteredApps)
++            }
++            // A skipped app or absent result is not a successful refresh.
++            for id in requestedIDs where results[id] == nil {
++                results[id] = .failure(OperationError.invalidParameters(
++                    "No completed refresh result for \(id). The app may have been skipped because it was running."
++                ))
++            }
+             self.scheduleFinishedRefreshingNotification(for: .success(results), delay: 0)
+             return results
+         } catch {
+@@ -107,23 +118,13 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+ 
+     private func refresh(_ apps: [InstalledApp]) async throws -> [String: Result<InstalledApp, Error>] {
+         return try await withCheckedThrowingContinuation { continuation in
+-            let group = AppManager.shared.refresh(apps, presentingViewController: nil)
+-            group.beginInstallationHandler = { [weak self] (installedApp) in
+-                guard let self = self else { return }
+-                guard installedApp.bundleIdentifier == StoreApp.altstoreAppID else { return }
+-                
+-                if let error = group.context.error {
+-                    self.scheduleFinishedRefreshingNotification(for: .failure(error))
+-                } else {
+-                    var results = group.results
+-                    results[installedApp.bundleIdentifier] = .success(installedApp)
+-                    self.scheduleFinishedRefreshingNotification(for: .success(results))
++            _ = AppManager.shared.refresh(apps, presentingViewController: nil, configureGroup: { group in
++                // Do not announce successful self-reinstallation before installation returns.
++                group.completionHandler = { results in
++                    self.setProgress(100)
++                    continuation.resume(returning: results)
+                 }
+-            }
+-            group.completionHandler = { (results) in
+-                self.setProgress(100)
+-                continuation.resume(returning: results)
+-            }
++            })
+         }
+     }
+     

@@ -1,0 +1,128 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 36c6e13..1cae0a0 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -88,14 +88,36 @@ struct ContinuumFence: Sendable {
+             }
+         }
+     }
++    enum Stage: String, Codable, Equatable, Sendable { case reserved, dispatched }
+     struct State: Codable, Equatable, Sendable {
+         var schema = 1
+         var guests: [String: String] = [:]
+         var maintenance: String? = nil
++        // Legacy markers have no stage; never infer they were unsent.
++        var maintenanceStage: Stage? = nil
++    }
++    enum Recovery: Equatable, Sendable {
++        case idle, activeOrBusy, recoveredBeforeDispatch, needsTerminalEvidence
++    }
++    final class Lease: @unchecked Sendable {
++        private let fence: ContinuumFence
++        private let token: String
++        private let ownerFD: Int32
++        fileprivate init(fence: ContinuumFence, token: String, ownerFD: Int32) {
++            self.fence = fence
++            self.token = token
++            self.ownerFD = ownerFD
++        }
++        deinit { Darwin.close(ownerFD) }
++        func markDispatched() throws { try fence.markDispatched(token) }
++        func finish() throws { try fence.finishMaintenance(token) }
+     }
+     let root: URL
+     private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
+     private var stateURL: URL { root.appendingPathComponent("ContinuumFence-v1.json") }
++    private func ownerURL(_ token: String) -> URL {
++        root.appendingPathComponent("ContinuumFence-v1-owner-" + token + ".lock")
++    }
+ 
+     private func mutate<T>(bootstrap: Bool = false, _ body: (inout State) throws -> T) throws -> T {
+         var created = false
+@@ -139,6 +161,7 @@ struct ContinuumFence: Sendable {
+               state.guests.allSatisfy({ !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }),
+               Set(state.guests.values).count == state.guests.count,
+               state.maintenance.map({ UUID(uuidString: $0) != nil }) ?? true,
++              state.maintenance != nil || state.maintenanceStage == nil,
+               state.maintenance == nil || state.guests.isEmpty else { throw FenceError.corrupt }
+         let before = state
+         let result = try body(&state)
+@@ -163,21 +186,69 @@ struct ContinuumFence: Sendable {
+             state.guests.removeValue(forKey: container)
+         }
+     }
+-    func beginMaintenance() throws -> String {
++    func beginMaintenance() throws -> Lease {
++        let token = UUID().uuidString
++        let url = ownerURL(token)
++        var fd: Int32 = -1
++        do {
++            try mutate { state in
++                guard state.guests.isEmpty, state.maintenance == nil else { throw FenceError.conflict }
++                // Hold a kernel-owned lock BEFORE publishing the reservation.
++                fd = url.path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600)) }
++                guard fd >= 0 else { throw FenceError.storage }
++                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
++                state.maintenance = token
++                state.maintenanceStage = .reserved
++            }
++            return Lease(fence: self, token: token, ownerFD: fd)
++        } catch {
++            if fd >= 0 { Darwin.close(fd) }
++            // Preserve the owner file: the state write may be uncertain.
++            throw error
++        }
++    }
++    private func markDispatched(_ token: String) throws {
+         try mutate { state in
+-            guard state.guests.isEmpty, state.maintenance == nil else { throw FenceError.conflict }
+-            let token = UUID().uuidString
+-            state.maintenance = token
+-            return token
++            guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
++            // MUST succeed before any mutating request or self-install staging.
++            state.maintenanceStage = .dispatched
+         }
+     }
+-    // Only the owning operation may release after a known completed write.
+-    // No restart/timeout/clock based deletion or auto-replay.
+-    func finishMaintenance(_ token: String) throws {
++    private func finishMaintenance(_ token: String) throws {
+         try mutate { state in
+-            guard state.maintenance == token else { throw FenceError.stale }
++            guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
+             state.maintenance = nil
++            state.maintenanceStage = nil
+         }
++        try? FileManager.default.removeItem(at: ownerURL(token))
++    }
++
++    // A dead writer does not prove a dispatched device request has ended.
++    // Only an unsent reservation whose original owner lock can be acquired
++    // is automatically recoverable. Revalidate token and stage under the fence.
++    func recoverAbandonedReservation() throws -> Recovery {
++        let observed = try snapshot()
++        guard let token = observed.maintenance else { return .idle }
++        guard observed.maintenanceStage == .reserved else { return .needsTerminalEvidence }
++        let url = ownerURL(token)
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        guard fd >= 0 else { throw FenceError.storage }
++        defer { Darwin.close(fd) }
++        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
++            if errno == EWOULDBLOCK || errno == EAGAIN { return .activeOrBusy }
++            throw FenceError.storage
++        }
++        defer { flock(fd, LOCK_UN) }
++        let result: Recovery = try mutate { state in
++            guard state.maintenance == token, state.maintenanceStage == .reserved else { return .activeOrBusy }
++            state.maintenance = nil
++            state.maintenanceStage = nil
++            return .recoveredBeforeDispatch
++        }
++        if result == .recoveredBeforeDispatch {
++            try? FileManager.default.removeItem(at: url)
++        }
++        return result
+     }
+ }
+ // END CONTINUUM COORDINATION FENCE

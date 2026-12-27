@@ -1,0 +1,355 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+index 35ba2c9..ee680e0 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+@@ -12,6 +12,7 @@
+ #import "Localization.h"
+ #import "LCSharedUtils.h"
+ #import "utils.h"
++#import <errno.h>
+ #import "UIKitPrivate+MultitaskSupport.h"
+ 
+ @interface AppSceneViewController()
+@@ -20,6 +21,8 @@
+ @property CGPoint normalizedOrigin;
+ @property bool isNativeWindow;
+ @property NSUUID* identifier;
++@property(nonatomic, copy) NSString* warmSessionToken;
++@property(nonatomic, copy) NSUUID* warmTerminalRequestID;
+ @end
+ 
+ @interface AppSceneViewController()
+@@ -27,6 +30,8 @@
+ @property(nonatomic) NSString *sceneID;
+ @property(nonatomic) NSExtension* extension;
+ @property(nonatomic) bool isAppTerminationCleanUpCalled;
++- (void)reconcileWarmTermination;
++- (void)noteWarmTerminalRequest:(NSUUID*)requestID;
+ @end
+ 
+ @implementation AppSceneViewController
+@@ -46,12 +51,31 @@
+         UIKitFixesInit();
+     });
+     
++    // Count the starting session before asking the extension to launch.
++    self.warmSessionToken = dataUUID.length ? [MultitaskManager reserveContainer:dataUUID] : nil;
++    if(!self.warmSessionToken) {
++        NSError* admissionError = [NSError errorWithDomain:@"ContinuumWarmApps" code:1 userInfo:@{
++            NSLocalizedDescriptionKey: @"Three warm sessions are already reserved, or this container is already in use. Close an app and wait for it to finish."
++        }];
++        // The decorated/native window delegates need a valid controller to
++        // present the failure; this controller never starts an extension.
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [delegate appSceneVC:self didInitializeWithError:admissionError];
++        });
++        return self;
++    }
++
+     // init extension
+     NSError* error = nil;
+     _extension = [NSExtension extensionWithIdentifier:LCUtils.liveProcessBundleIdentifier error:&error];
+-    if(error) {
+-        [delegate appSceneVC:self didInitializeWithError:error];
+-        return nil;
++    if(error || !_extension) {
++        [MultitaskManager releaseContainer:self.dataUUID token:self.warmSessionToken];
++        self.warmSessionToken = nil;
++        NSError* launchError = error ?: [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Unable to prepare the guest extension."}];
++        dispatch_async(dispatch_get_main_queue(), ^{
++            [delegate appSceneVC:self didInitializeWithError:launchError];
++        });
++        return self;
+     }
+     _extension.preferredLanguages = @[];
+     
+@@ -94,27 +118,43 @@
+     
+     __weak typeof(self) weakSelf = self;
+     [_extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
+-        [weakSelf appTerminationCleanUp];
+-        [weakSelf.delegate appSceneVC:weakSelf didInitializeWithError:error];
++        dispatch_async(dispatch_get_main_queue(), ^{
++            AppSceneViewController* controller = weakSelf;
++            if(!controller || (controller.identifier && ![controller.identifier isEqual:uuid])) return;
++            BOOL alreadyCleaning = controller.isAppTerminationCleanUpCalled;
++            [controller noteWarmTerminalRequest:uuid];
++            if(alreadyCleaning) return;
++            [controller.delegate appSceneVC:controller didInitializeWithError:error ?: [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Guest launch cancelled."}]];
++        });
+     }];
+     [_extension setRequestInterruptionBlock:^(NSUUID *uuid) {
+-        [weakSelf appTerminationCleanUp];
++        [weakSelf noteWarmTerminalRequest:uuid];
+     }];
+     [_extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
+-        if(identifier) {
+-            [MultitaskManager registerMultitaskContainerWithContainer:self.dataUUID];
+-            self.identifier = identifier;
+-            self.pid = [self.extension pidForRequestIdentifier:self.identifier];
+-            [delegate appSceneVC:self didInitializeWithError:nil];
+-            dispatch_async(dispatch_get_main_queue(), ^{
+-                [self setUpAppPresenter];
+-            });
+-        } else {
+-            NSError* error = [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Failed to start app. Child process has unexpectedly crashed"}];
+-            [delegate appSceneVC:self didInitializeWithError:error];
+-        }
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if(identifier) {
++                self.identifier = identifier;
++                self.pid = [self.extension pidForRequestIdentifier:self.identifier];
++                // An interruption can precede the completion callback. Do not
++                // revive the stale window or claim a slot has been freed.
++                if(self.isAppTerminationCleanUpCalled) {
++                    [self reconcileWarmTermination];
++                    return;
++                }
++                if(self.pid > 0 && [MultitaskManager markRunningForContainer:self.dataUUID token:self.warmSessionToken]) {
++                    [delegate appSceneVC:self didInitializeWithError:nil];
++                    [self setUpAppPresenter];
++                    return;
++                }
++            }
++            if(!self.isAppTerminationCleanUpCalled) {
++                NSError* launchError = [NSError errorWithDomain:@"LiveProcess" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Guest launch could not be confirmed. Its slot stays reserved until termination is observed."}];
++                [self appTerminationCleanUp];
++                [delegate appSceneVC:self didInitializeWithError:launchError];
++            }
++        });
+     }];
+-    
++
+     return self;
+ }
+ 
+@@ -230,7 +270,7 @@
+     
+     __weak typeof(self) weakSelf = self;
+     [self.extension setRequestInterruptionBlock:^(NSUUID *uuid) {
+-        [weakSelf appTerminationCleanUp];
++        [weakSelf noteWarmTerminalRequest:uuid];
+     }];
+     self.contentView.layer.anchorPoint = CGPointMake(0, 0);
+     self.contentView.layer.position = CGPointMake(0, 0);
+@@ -339,10 +379,15 @@
+ }
+ 
+ - (void)appTerminationCleanUp {
+-    if(_isAppTerminationCleanUpCalled) {
++    if(!NSThread.isMainThread) {
++        dispatch_async(dispatch_get_main_queue(), ^{ [self appTerminationCleanUp]; });
+         return;
+     }
++    if(_isAppTerminationCleanUpCalled) return;
+     _isAppTerminationCleanUpCalled = true;
++    if(self.warmSessionToken) {
++        [MultitaskManager markUnknownForContainer:self.dataUUID token:self.warmSessionToken];
++    }
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if(self.sceneID) {
+             [[PrivClass(FBSceneManager) sharedInstance] destroyScene:self.sceneID withTransitionContext:nil];
+@@ -359,11 +404,42 @@
+         }
+         self.presenter = nil;
+         
++        [self reconcileWarmTermination];
+         [self.delegate appSceneVCAppDidExit:self];
+-        [MultitaskManager unregisterMultitaskContainerWithContainer:self.dataUUID];
+     });
+ }
+ 
++// A terminal extension notification must be correlated with the request.
++// If it arrives before the launch receipt, wait for that receipt to match.
++- (void)noteWarmTerminalRequest:(NSUUID*)requestID {
++    if(!NSThread.isMainThread) {
++        dispatch_async(dispatch_get_main_queue(), ^{ [self noteWarmTerminalRequest:requestID]; });
++        return;
++    }
++    if(self.identifier && ![self.identifier isEqual:requestID]) return;
++    self.warmTerminalRequestID = requestID;
++    [self appTerminationCleanUp];
++    [self reconcileWarmTermination];
++}
++
++// Bounded, read-only liveness checks. Never release on a close request,
++// missing PID, ambiguous error, or a stale generation.
++- (void)reconcileWarmTermination {
++    NSString* token = self.warmSessionToken;
++    NSString* container = self.dataUUID;
++    pid_t pid = self.pid;
++    if(!token || !container.length || pid <= 0 || !self.identifier ||
++       ![self.identifier isEqual:self.warmTerminalRequestID]) return;
++    for(NSNumber* delay in @[@0, @1, @3, @6]) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++            errno = 0;
++            if(getpgid(pid) == -1 && errno == ESRCH) {
++                [MultitaskManager releaseContainer:container token:token];
++            }
++        });
++    }
++}
++
+ - (void)setBackgroundNotificationEnabled:(bool)enabled {
+     if(self.usesHostingControllerAPI) {
+         /// Issue with new API: FBSSceneObserver takes priority over to send UIApplicationWillResignActiveNotification regressed #942,
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+index 720281a..8f3c860 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+@@ -355,6 +355,10 @@
+ - (void)appSceneVC:(AppSceneViewController*)vc didInitializeWithError:(NSError *)error {
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if(error) {
++            if(self.pidAvailableHandler) {
++                self.pidAvailableHandler(nil, error);
++                self.pidAvailableHandler = nil;
++            }
+             [vc appTerminationCleanUp];
+             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
+             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:nil]];
+@@ -367,6 +371,7 @@
+             [self updateOriginalFrame];
+             if (self.pidAvailableHandler) {
+                 self.pidAvailableHandler(@(self.pid), nil);
++                self.pidAvailableHandler = nil;
+             }
+         }
+     });
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index e02cd57..704b989 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -10,26 +10,92 @@ enum MultitaskMode : Int {
+     case nativeWindow = 1
+ }
+ 
++import Foundation
++
++// BEGIN CONTINUUM WARM ADMISSION
++// Host-local lifecycle bookkeeping, not an OS residency or security guarantee.
++final class WarmAdmission: @unchecked Sendable {
++    private enum Phase: Equatable { case starting, running, unknown }
++    private struct Session {
++        let token: String
++        var phase: Phase
++    }
++    private let lock = NSLock()
++    private var sessions: [String: Session] = [:]
++    let limit = 3
++
++    func canReserve(_ container: String) -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        return !container.isEmpty && sessions[container] == nil && sessions.count < limit
++    }
++
++    func reserve(_ container: String) -> String? {
++        lock.lock(); defer { lock.unlock() }
++        guard !container.isEmpty, sessions[container] == nil, sessions.count < limit else { return nil }
++        let token = UUID().uuidString
++        sessions[container] = Session(token: token, phase: .starting)
++        return token
++    }
++
++    func markRunning(_ container: String, token: String) -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        guard var session = sessions[container], session.token == token, session.phase == .starting else { return false }
++        session.phase = .running
++        sessions[container] = session
++        return true
++    }
++
++    func markUnknown(_ container: String, token: String) {
++        lock.lock(); defer { lock.unlock() }
++        guard var session = sessions[container], session.token == token else { return }
++        session.phase = .unknown
++        sessions[container] = session
++    }
++
++    // Only used before a request is sent, or after an independent termination
++    // observation. A request to close and a vanished window are not proof.
++    func release(_ container: String, token: String) {
++        lock.lock(); defer { lock.unlock() }
++        guard sessions[container]?.token == token else { return }
++        sessions.removeValue(forKey: container)
++    }
++
++    func isUsing(_ container: String) -> Bool {
++        lock.lock(); defer { lock.unlock() }
++        return sessions[container] != nil
++    }
++
++    func count() -> Int {
++        lock.lock(); defer { lock.unlock() }
++        return sessions.count
++    }
++}
++// END CONTINUUM WARM ADMISSION
++
+ @objc class MultitaskManager : NSObject {
+-    static private var usingMultitaskContainers : [String] = []
+-    
+-    @objc class func registerMultitaskContainer(container: String) {
+-        usingMultitaskContainers.append(container)
+-    }
+-    
+-    @objc class func unregisterMultitaskContainer(container: String) {
+-        usingMultitaskContainers.removeAll(where: { c in
+-            return c == container
+-        })
+-    }
+-    
+-    @objc class func isUsing(container: String) -> Bool {
+-        return usingMultitaskContainers.contains { c in
+-            return c == container
+-        }
+-    }
+-    
+-    @objc class func isMultitasking() -> Bool {
+-        return usingMultitaskContainers.count > 0
++    private static let admission = WarmAdmission()
++
++    @objc(canReserveContainer:)
++    class func canReserve(container: String) -> Bool { admission.canReserve(container) }
++
++    @objc(reserveContainer:)
++    class func reserve(container: String) -> String? { admission.reserve(container) }
++
++    @objc(markRunningForContainer:token:)
++    class func markRunning(container: String, token: String) -> Bool {
++        admission.markRunning(container, token: token)
++    }
++
++    @objc(markUnknownForContainer:token:)
++    class func markUnknown(container: String, token: String) {
++        admission.markUnknown(container, token: token)
+     }
++
++    @objc(releaseContainer:token:)
++    class func release(container: String, token: String) {
++        admission.release(container, token: token)
++    }
++
++    @objc class func isUsing(container: String) -> Bool { admission.isUsing(container) }
++    @objc class func isMultitasking() -> Bool { admission.count() > 0 }
+ }
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtils.m b/LiveContainerSwiftUI/Utilities/LCUtils.m
+index aa41fb5..2608882 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtils.m
++++ b/LiveContainerSwiftUI/Utilities/LCUtils.m
+@@ -71,6 +71,15 @@
+     [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+     
+     dispatch_async(dispatch_get_main_queue(), ^{
++        // Preflight for a clear user error; the actual reservation happens in
++        // the scene controller, so this is not the authoritative admission.
++        if(!bundleId.length || !dataUUID.length || ![MultitaskManager canReserveContainer:dataUUID]) {
++            NSError* error = [NSError errorWithDomain:@"ContinuumWarmApps" code:1 userInfo:@{
++                NSLocalizedDescriptionKey: @"Warm app capacity is full or this container is already in use. Close one app and wait for termination."
++            }];
++            if(completionHandler) completionHandler(nil, error);
++            return;
++        }
+         if (@available(iOS 16.1, *)) {
+             if(UIApplication.sharedApplication.supportsMultipleScenes && [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode"] == 1) {
+                 [MultitaskWindowManager openAppWindowWithDisplayName:displayName dataUUID:dataUUID bundleId:bundleId pidCallback:completionHandler];

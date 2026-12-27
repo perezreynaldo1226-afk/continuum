@@ -1,0 +1,184 @@
+{
+  "schema": 1,
+  "repositories": [
+    {
+      "repo": "LiveContainer/LiveContainer",
+      "commit": "9f1b58f4fdba7618a0878f3bd956b2c5c3b92d7c",
+      "files": {
+        "LICENSE": "0ad25db4bd1d86c452db3f9602ccdbe172438f52",
+        ".gitmodules": "410c16c519d70ce944c71dc419fe4564edfaf1ef",
+        ".github/build_github.sh": "dfa913d8b8343cfaba6e6940c1e2667f2d1ffb49",
+        ".github/workflows/build.yml": "c452c42eea588f3e06c939b2c5d53c73f9755a34",
+        "SideStoreSupport/SideStore.swift": "38282b605f5cd45ddfd257c8f92ad098daf55668",
+        "SideStoreSupport/SideStoreClient.swift": "cd6c49a35e29b51e84d129d4d5f97b2692e5a620",
+        "SideStoreSupport/XPCServer.h": "a599bdf2928a8baf53d0e1bf69753cff28a92951",
+        "SideStoreSupport/XPCServer.m": "51520b6eba780e1b52bd97fd4ba1d0abf74eb7ef",
+        "entitlements.xml": "bf0beb94f3b7f3e69c770d4d2167f37151c7dddc",
+        "LiveProcess/LiveProcess.entitlements": "cb4f20cae45ff7711a98ba5d5de294ce43277131",
+        "LiveContainer.xcodeproj/project.pbxproj": "475272416d316b055d887f5fdf539c4c8a6f58ae",
+        "LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift": "e02cd57e59852e45f61bd1f02fea048f095135d6",
+        "LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m": "35ba2c95e7674a7e67d00167adca020a980336ee",
+        "LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m": "720281ac2e8391ee0fab4b6644d07eec5faf24fc",
+        "LiveContainerSwiftUI/Utilities/LCUtils.m": "aa41fb5e28ed186e67ae75bc1e69ca2ba48d888b",
+        "LiveContainerSwiftUI/Views/LCTabView.swift": "893d589182455d9077784f6b9ffa023f00a7a99e",
+        "LiveContainerSwiftUI/Models/LCTab.swift": "f9efd1f8d7c079a050f711454aa63551e57b2215",
+        "LiveContainerSwiftUI/Utilities/Shared.swift": "6e0ce4f306a6bda2a60e76151cea7d17088b7938",
+        "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "82dc67b08986d527de6cd732185b528a4d89cd56"
+      },
+      "gitlinks": {
+        "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
+      }
+    },
+    {
+      "repo": "LiveContainer/SideStore",
+      "commit": "6c257acf15ef95a47759aaf4ff73819d5305d03a",
+      "files": {
+        "LICENSE": "0ad25db4bd1d86c452db3f9602ccdbe172438f52",
+        ".gitmodules": "2c2152527bcac68730b650bad7764e292b845925",
+        "AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": "b9cf39520642819a7a90d0c49330783d3c5875df",
+        "AltStore.xcodeproj/project.pbxproj": "a511c447bd71311bffb6d116a3cb0025a75561d4",
+        "AltStore/Managing Apps/AppManager.swift": "9397828fddd9c47cfa8d17e6cec1d4f0a7385bbb",
+        "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift": "11b9bfb6ae823fd6acee0fe31c21be283b45eb52",
+        "AltStore/Core/Model/InstalledApp.swift": "ccb7133c466246534997dd00e1d4df40bcd90619",
+        "SideStore/Core/Operations/RefreshGroup.swift": "b6fb581a9eebf6485058a0b528c17613fafbde84",
+        "SideStore/Core/Operations/PipelineRunner.swift": "a76344edcf8ed2518f52cff5b19de68fe1d0a991",
+        "SideStore/Core/Operations/PipelineExecutor.swift": "44c710ef00390ab5429cc18140bc7e2c70d0c671",
+        "SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift": "bf23bf8b2d98364f7f3e94aaae27ae626439c2f1",
+        "SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift": "cf721ec87c065669a9c89f82eef30c9bc70a3115",
+        "SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift": "e0e239960f9873ecd45df7d32f98b61a5995a0f9",
+        "SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift": "470bddbad7f125db05042b2f11bb8ac88a600330",
+        "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "0d6bb0c39f5fca58b7fa257f3df1670e7b23f73e",
+        "AltStore/AppDelegate.swift": "eb41f3e35f9e27feeb1d7137b7aca74b6263e254",
+        "AltStore/SceneDelegate.swift": "b3b01cfdfef6d178c902c9ee3f91466b006b40c7",
+        "AltStore/My Apps/MyAppsViewController.swift": "0721a46491c1872de337a71e3642d2decb39cba0"
+      },
+      "gitlinks": {
+        "Dependencies/SideSign": "752d1ef602aa792a432ffa1e71646dc1ecf7363c",
+        "Dependencies/minimuxer": "f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb"
+      }
+    }
+  ],
+  "packagePins": [
+    {
+      "identity": "anisettekit",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/mahee96/AnisetteKit.git",
+      "state": {
+        "branch": "main",
+        "revision": "db8b41022697b6c19be8a5f01a1ce834145a2a26"
+      }
+    },
+    {
+      "identity": "codesignkit",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/mahee96/CodeSignKit",
+      "state": {
+        "branch": "main",
+        "revision": "d0c67710fda9a2646b9e829cb2cf443892728371"
+      }
+    },
+    {
+      "identity": "gsacryptokit",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/mahee96/GSACryptoKit.git",
+      "state": {
+        "branch": "main",
+        "revision": "eae2590eaf17fe98ce9c76b3ec2bd42b780eb123"
+      }
+    },
+    {
+      "identity": "keychainaccess",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/kishikawakatsumi/KeychainAccess",
+      "state": {
+        "branch": "master",
+        "revision": "e0c7eebc5a4465a3c4680764f26b7a61f567cdaf"
+      }
+    },
+    {
+      "identity": "libdeflate",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/SideStore/libdeflate",
+      "state": {
+        "branch": "master",
+        "revision": "da6c7dae03b78dc71af973664575e4209786fbfe"
+      }
+    },
+    {
+      "identity": "markdownkit",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/bmoliveira/MarkdownKit.git",
+      "state": {
+        "revision": "39ea7a3fc7e65bcafe55152592b834859be574a5",
+        "version": "1.7.3"
+      }
+    },
+    {
+      "identity": "nuke",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/kean/Nuke",
+      "state": {
+        "revision": "30f7a7e72e0607d304fbf69c799474bd5fb6d1ce",
+        "version": "13.2.0"
+      }
+    },
+    {
+      "identity": "remotepairingkit",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/mahee96/RemotePairingKit.git",
+      "state": {
+        "branch": "main",
+        "revision": "e3f70d16c0c551540a533a39d540e78e5b0a60a8"
+      }
+    },
+    {
+      "identity": "semanticversion",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/SwiftPackageIndex/SemanticVersion",
+      "state": {
+        "revision": "ea8eea9d89842a29af1b8e6c7677f1c86e72fa42",
+        "version": "0.4.0"
+      }
+    },
+    {
+      "identity": "starscream",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/daltoniam/Starscream",
+      "state": {
+        "revision": "c6bfd1af48efcc9a9ad203665db12375ba6b145a",
+        "version": "4.0.8"
+      }
+    },
+    {
+      "identity": "swift-asn1",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/apple/swift-asn1.git",
+      "state": {
+        "revision": "9f542610331815e29cc3821d3b6f488db8715517",
+        "version": "1.6.0"
+      }
+    },
+    {
+      "identity": "swift-crypto",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/apple/swift-crypto.git",
+      "state": {
+        "revision": "bb4ba815dab96d4edc1e0b86d7b9acf9ff973a84",
+        "version": "4.3.1"
+      }
+    },
+    {
+      "identity": "zipfoundation",
+      "kind": "remoteSourceControl",
+      "location": "https://github.com/weichsel/ZIPFoundation.git",
+      "state": {
+        "revision": "22787ffb59de99e5dc1fbfe80b19c97a904ad48d",
+        "version": "0.9.20"
+      }
+    }
+  ],
+  "integrationArtifact": {
+    "status": "unverified",
+    "reason": "LiveContainer packaging downloads mutable SideStore nightly; no reviewed source-to-binary receipt."
+  }
+}

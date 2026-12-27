@@ -1,0 +1,256 @@
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index f9977ad..fc7bcad 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -566,8 +566,14 @@ final class AppManager: ObservableObject, @unchecked Sendable
+         
+         // Register callbacks before the detached pipeline can complete.
+         configureGroup?(actualGroup)
++        let renewalIdentities = installedApps.map { ContinuumRenewalPolicy.identity(for: $0) }
+         actualGroup.activeTask = Task.detached {
+             do {
++                // Re-read policy immediately before pipeline admission, even if
++                // a caller already filtered its selection. Do not start a mixed
++                // batch if the user paused a selected app in the meantime.
++                let policy = try ContinuumRenewalPolicy.sharedLocation()
++                try policy.requireEligible(renewalIdentities)
+                 try await self.pipelineRunner.perform(installedApps.map { .refresh($0) }, handler: pipelineHandler, group: actualGroup)
+             } catch {
+                 actualGroup.error = error
+diff --git a/AltStore/My Apps/MyAppsViewController.swift b/AltStore/My Apps/MyAppsViewController.swift
+index 0721a46..053e025 100644
+--- a/AltStore/My Apps/MyAppsViewController.swift	
++++ b/AltStore/My Apps/MyAppsViewController.swift	
+@@ -712,9 +712,14 @@ private extension MyAppsViewController
+     
+     func refresh(_ installedApps: [InstalledApp], completionHandler: @escaping ([String : Result<InstalledApp, Error>]) -> Void)
+     {
+-        let group = AppManager.shared.refresh(installedApps, presentingViewController: self, group: self.isRefreshingAllApps ? self.refreshGroup : nil)
+-        group.completionHandler = { (results) in
++        let group = AppManager.shared.refresh(installedApps, presentingViewController: self,
++            group: self.isRefreshingAllApps ? self.refreshGroup : nil, configureGroup: { group in
++            group.completionHandler = { results in
+             DispatchQueue.main.async {
++                defer {
++                    self.refreshGroup = nil
++                    completionHandler(results)
++                }
+                 let failures = results.compactMapValues { (result) -> Error? in
+                     switch result
+                     {
+@@ -751,10 +756,8 @@ private extension MyAppsViewController
+                     toastView.show(in: self)
+                 }
+             }
+-            
+-            self.refreshGroup = nil
+-            completionHandler(results)
+-        }
++            }
++        })
+         
+         self.refreshGroup = group
+         
+@@ -849,7 +852,16 @@ private extension MyAppsViewController
+     @IBAction func refreshAllApps(_ sender: UIBarButtonItem)
+     {
+         Task { @MainActor in
+-            let installedApps = InstalledApp.fetchAppsForRefreshingAll(in: DatabaseManager.shared.viewContext)
++            let installedApps: [InstalledApp]
++            do {
++                let policy = try ContinuumRenewalPolicy.sharedLocation()
++                installedApps = try InstalledApp.fetchAppsForRefreshingAll(in: DatabaseManager.shared.viewContext).filter {
++                    try !policy.isPaused(ContinuumRenewalPolicy.identity(for: $0))
++                }
++            } catch {
++                ToastView(error: error).show(in: self)
++                return
++            }
+             guard !installedApps.isEmpty else {
+                 let error: Error
+                 
+@@ -2075,6 +2087,37 @@ extension MyAppsViewController
+         let refreshAction = UIAction(title: NSLocalizedString("Refresh", comment: ""), image: UIImage(systemName: "arrow.clockwise")) { (action) in
+             self.refresh(installedApp)
+         }
++
++        let renewalIdentity = ContinuumRenewalPolicy.identity(for: installedApp)
++        let paused = try? ContinuumRenewalPolicy.sharedLocation().isPaused(renewalIdentity)
++        let renewalAction = UIAction(
++            title: paused == nil ? "Renewal Preference Unavailable" : (paused == true ? "Resume Renewals" : "Pause Renewals"),
++            image: UIImage(systemName: paused == true ? "play.circle" : "pause.circle"),
++            attributes: paused == nil ? .disabled : []
++        ) { [weak self] _ in
++            guard let self, let paused else { return }
++            let apply = {
++                do {
++                    try ContinuumRenewalPolicy.sharedLocation().setPaused(!paused, for: renewalIdentity)
++                    self.reconfigureVisibleCells()
++                } catch {
++                    ToastView(error: error).show(in: self)
++                }
++            }
++            if paused {
++                apply()
++            } else {
++                let alert = UIAlertController(title: "Pause Renewals?",
++                    message: "This app will stay installed and its current validity will not be extended by Refresh. A renewal already underway may finish. Pausing does not immediately free an app or App ID slot.",
++                    preferredStyle: .alert)
++                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
++                alert.addAction(UIAlertAction(title: "Pause Renewals", style: .default) { _ in apply() })
++                self.present(alert, animated: true)
++            }
++        }
++        if paused == true {
++            refreshAction.attributes = .disabled
++        }
+         
+         let resignAction = UIAction(title: NSLocalizedString("Resign", comment: ""), image: UIImage(systemName: "signature")) { (action) in
+             self.resign(installedApp)
+@@ -2308,12 +2351,16 @@ extension MyAppsViewController
+             #endif
+         }
+         
++        if !renewalIdentity.protected {
++            actions.append(renewalAction)
++        }
+         actions.append(infoAction)
+         
+         // Change the order of entries to make changes to how the context menu is displayed
+         let orderedActions = [
+             openMenu,
+             refreshAction,
++            renewalAction,
+             resignAction,
+             reinstallMenu,
+             profileMenu,
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index ae19a60..7dc9912 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -8,6 +8,7 @@
+ 
+ @preconcurrency import UIKit
+ import CoreData
++import CryptoKit
+ 
+ 
+ private extension CFNotificationName {
+@@ -154,6 +155,88 @@ extension ContinuumRefreshJournal {
+     }
+ }
+ 
++// BEGIN CONTINUUM RENEWAL POLICY
++struct ContinuumRenewalPolicy: Sendable {
++    enum PolicyError: LocalizedError {
++        case unavailable, invalidIdentity, invalidRecord, protectedApp, paused
++        var errorDescription: String? {
++            switch self {
++            case .unavailable: return "Renewal preferences are unavailable."
++            case .invalidIdentity: return "The app identity is invalid."
++            case .invalidRecord: return "A renewal preference is unreadable."
++            case .protectedApp: return "The managing app must remain eligible for renewal."
++            case .paused: return "Renewal is paused. Resume renewals before refreshing this app."
++            }
++        }
++    }
++
++    struct Identity: Sendable {
++        let originalID: String
++        let protected: Bool
++    }
++
++    let directory: URL
++
++    private func recordURL(_ id: String) throws -> URL {
++        guard !id.isEmpty else { throw PolicyError.invalidIdentity }
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        let key = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
++        return directory.appendingPathComponent(key + ".json")
++    }
++
++    private struct Record: Codable {
++        let schema: Int
++        let originalID: String
++        let paused: Bool
++    }
++
++    func isPaused(_ identity: Identity) throws -> Bool {
++        if identity.protected { return false }
++        let url = try recordURL(identity.originalID)
++        let data: Data
++        do {
++            data = try Data(contentsOf: url)
++        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++            // No preference yet: preserve upstream default for existing apps.
++            return false
++        }
++        let record = try JSONDecoder().decode(Record.self, from: data)
++        guard record.schema == 1, record.originalID == identity.originalID else {
++            throw PolicyError.invalidRecord
++        }
++        return record.paused
++    }
++
++    func setPaused(_ paused: Bool, for identity: Identity) throws {
++        guard !identity.protected else { throw PolicyError.protectedApp }
++        let url = try recordURL(identity.originalID)
++        let data = try JSONEncoder().encode(Record(schema: 1, originalID: identity.originalID, paused: paused))
++        try data.write(to: url, options: .atomic)
++    }
++
++    func requireEligible(_ identities: [Identity]) throws {
++        for identity in identities {
++            if try isPaused(identity) { throw PolicyError.paused }
++        }
++    }
++}
++// END CONTINUUM RENEWAL POLICY
++
++extension ContinuumRenewalPolicy {
++    static func sharedLocation() throws -> Self {
++        guard let group = Bundle.main.altstoreAppGroup,
++              let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
++            throw PolicyError.unavailable
++        }
++        return Self(directory: root.appendingPathComponent("ContinuumRenewalPolicy-v1", isDirectory: true))
++    }
++
++    static func identity(for app: InstalledApp) -> Identity {
++        Identity(originalID: app.bundleIdentifier,
++                 protected: app.bundleIdentifier == StoreApp.altstoreAppID || app.resignedBundleIdentifier.isAltStoreAppID)
++    }
++}
++
+ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationContext, [String: Result<InstalledApp, Error>]>, @unchecked Sendable {
+     let installedApps: [InstalledApp]
+     
+@@ -210,9 +293,15 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+             // b) give other processes a chance to respond to requestAppState notification
+             try? await Task.sleep(nanoseconds: 1_000_000_000)
+ 
+-            let (filteredApps, requestedIDs, targets) = await dbContext.perform {
+-                let requested = Set(self.installedApps.map { $0.bundleIdentifier })
+-                let filtered = self.installedApps.filter { !self.runningApplications.contains($0.bundleIdentifier) }
++            let (filteredApps, requestedIDs, targets) = try await dbContext.perform {
++                let policy = try ContinuumRenewalPolicy.sharedLocation()
++                // Intentional opt-outs are not failed refreshes. Keep them out of
++                // the requested set and the durable dispatch journal.
++                let eligible = try self.installedApps.filter {
++                    try !policy.isPaused(ContinuumRenewalPolicy.identity(for: $0))
++                }
++                let requested = Set(eligible.map { $0.bundleIdentifier })
++                let filtered = eligible.filter { !self.runningApplications.contains($0.bundleIdentifier) }
+                 let targets = filtered.map {
+                     ContinuumRefreshJournal.Target(originalID: $0.bundleIdentifier,
+                                                    installedID: $0.resignedBundleIdentifier,
+@@ -225,6 +314,9 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+                 self.verboseLog("[BackgroundRefreshAppsOperation] Skipping refreshing running apps: \(self.runningApplications)")
+             }
+ 
++            guard !requestedIDs.isEmpty else {
++                throw OperationError.noInstalledApps
++            }
+             var results: [String: Result<InstalledApp, Error>] = [:]
+             if !filteredApps.isEmpty {
+                 // Persist before handing work to AppManager. If persistence

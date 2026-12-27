@@ -1,0 +1,82 @@
+diff --git a/.github/build_github.sh b/.github/build_github.sh
+index dfa913d..a0f720a 100644
+--- a/.github/build_github.sh
++++ b/.github/build_github.sh
+@@ -1,10 +1,32 @@
+-# copy lc
+-wget https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
+-chmod +x dylibify
+-brew install ldid
++# Continuum review packaging: never substitute a moving binary or fetch tools.
++set -eu
++: "${archive_path:?Specify a locally reviewed LiveContainer archive}"
++: "${scheme:?Specify the reviewed scheme}"
++: "${CONTINUUM_SIDESTORE_IPA:?Specify the patched local SideStore IPA}"
++: "${CONTINUUM_SIDESTORE_SHA256:?Specify its reviewed SHA-256}"
++: "${CONTINUUM_DYLIBIFY:?Specify a locally reviewed dylibify executable}"
++: "${CONTINUUM_DYLIBIFY_SHA256:?Specify its reviewed SHA-256}"
++: "${CONTINUUM_LDID:?Specify a locally reviewed ldid executable}"
++: "${CONTINUUM_LDID_SHA256:?Specify its reviewed SHA-256}"
+ 
+-# move lc to working folder
+-mv "$archive_path.xcarchive/Products/Applications" Payload
++verify_review_input() {
++    case "$1" in /*) ;; *) echo "Review input must have an absolute path" >&2; exit 1;; esac
++    [ -f "$1" ] || { echo "Missing review input" >&2; exit 1; }
++    [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$2" ] || {
++        echo "Review input digest mismatch" >&2; exit 1;
++    }
++}
++
++verify_review_input "$CONTINUUM_SIDESTORE_IPA" "$CONTINUUM_SIDESTORE_SHA256"
++verify_review_input "$CONTINUUM_DYLIBIFY" "$CONTINUUM_DYLIBIFY_SHA256"
++verify_review_input "$CONTINUUM_LDID" "$CONTINUUM_LDID_SHA256"
++[ -x "$CONTINUUM_DYLIBIFY" ] && [ -x "$CONTINUUM_LDID" ] || exit 1
++[ ! -e Payload ] && [ ! -e tmp ] && [ ! -e "$scheme.ipa" ] && [ ! -e "$scheme+SideStore.ipa" ] || {
++    echo "Use an empty disposable packaging workspace" >&2; exit 1;
++}
++
++# Copy the archive, rather than destroying the original.
++cp -R "$archive_path.xcarchive/Products/Applications" Payload
+ 
+ # temporarily move sidestore support framrwork to tmp before zip
+ mkdir tmp
+@@ -39,18 +61,19 @@ mv ./tmp/SideStoreSupport.framework Payload/LiveContainer.app/Frameworks
+ /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:Key string LCOpenSideStore" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
+ /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:3:DefaultValue bool false" ./Payload/LiveContainer.app/Settings.bundle/Root.plist
+ 
+-# download SideStore
++# Use only the explicitly supplied locally patched artifact.
++cp "$CONTINUUM_SIDESTORE_IPA" tmp/SideStore.ipa
++verify_review_input "$(pwd)/tmp/SideStore.ipa" "$CONTINUUM_SIDESTORE_SHA256"
+ cd tmp
+-wget https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa
+ unzip SideStore.ipa
+ cd ..
+ 
+ # SideStore
+ mv ./tmp/Payload/SideStore.app ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework
+-./dylibify ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore.dylib
++"$CONTINUUM_DYLIBIFY" ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore.dylib
+ rm ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore
+ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore.dylib ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore
+-ldid -S"" ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore
++"$CONTINUUM_LDID" -S"" ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore
+ cp ./.github/sidelc/LCAppInfo.plist ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/
+ 
+ # copy intents
+@@ -67,10 +90,10 @@ mv ./Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/PlugIns/AltWidg
+ mv ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/AltWidgetExtension ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
+ 
+ # Sign
+-rm -r .zsign_cache
+-find payloadlc/Payload -type d -name "_CodeSignature" -exec rm -r {} +
++if [ -d .zsign_cache ]; then rm -r .zsign_cache; fi
++find Payload -type d -name "_CodeSignature" -prune -exec rm -r {} +
+ 
+-ldid -S.github/sidelc/LiveWidgetExtension_adhoc.xml ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
++"$CONTINUUM_LDID" -S.github/sidelc/LiveWidgetExtension_adhoc.xml ./Payload/LiveContainer.app/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension
+ 
+ # package
+ zip -r "$scheme+SideStore.ipa" "Payload" -x "._*" -x ".DS_Store" -x "__MACOSX"
+\ No newline at end of file

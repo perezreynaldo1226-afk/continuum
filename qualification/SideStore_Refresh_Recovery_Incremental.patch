@@ -1,0 +1,210 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index 0215e1d..e3d147e 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -182,6 +182,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+                 debugLog("Reconciling any staged drafts started...")
+                 await Self.reconcileSelfReinstallationIfNeeded()
+                 debugLog("Reconcile any staged drafts completed.")
++                ContinuumRefreshJournal.reportRecoverySummary()
+                 
+                 await WidgetDataManager.publishCurrentInstalledAppsIfNeeded(in: DatabaseManager.shared.viewContext)
+                 
+diff --git a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift
+index 78c9b92..e480388 100644
+--- a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
++++ b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
+@@ -174,7 +174,7 @@ struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Predictab
+                 }
+             }
+             
+-            return .result(dialog: "All apps have been refreshed.")
++            return .result(dialog: "Refresh reported completion. Installed expiry has not been independently verified.")
+         }
+         catch
+         {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 5492dee..ae19a60 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -32,6 +32,128 @@ private let ReceivedApplicationState: @convention(c) (CFNotificationCenter?, Uns
+     operation.receivedApplicationState(notification: name)
+ }
+ 
++// BEGIN CONTINUUM REFRESH JOURNAL (Foundation-only core)
++struct ContinuumRefreshJournal: Sendable {
++    struct Target: Codable, Sendable {
++        let originalID: String
++        let installedID: String
++        // Database baseline, not independent device evidence.
++        let previousExpiry: Date
++    }
++
++    enum Outcome: String, Codable, Sendable {
++        case reportedSuccess, reportedFailure, missingResult
++    }
++
++    struct Attempt: Codable, Sendable {
++        let schema: Int
++        let id: UUID
++        let startedAt: Date
++        let targets: [Target]
++        // nil means a dispatch may have happened but no report was persisted.
++        var reports: [String: Outcome]?
++    }
++
++    struct Scan: Sendable {
++        var unfinished = 0
++        var reportedUnverified = 0
++        var unreadable = 0
++    }
++
++    enum JournalError: LocalizedError {
++        case invalidAttempt, unavailable
++        var errorDescription: String? {
++            switch self {
++            case .invalidAttempt: return "Refresh recovery record is invalid."
++            case .unavailable: return "Refresh recovery storage is unavailable."
++            }
++        }
++    }
++
++    let directory: URL
++
++    private func file(_ id: UUID) -> URL {
++        directory.appendingPathComponent(id.uuidString + ".json")
++    }
++
++    private func persist(_ attempt: Attempt) throws {
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        try JSONEncoder().encode(attempt).write(to: file(attempt.id), options: .atomic)
++    }
++
++    func begin(targets: [Target]) throws -> Attempt {
++        guard !targets.isEmpty,
++              Set(targets.map { $0.originalID }).count == targets.count,
++              targets.allSatisfy({ !$0.originalID.isEmpty && !$0.installedID.isEmpty }) else {
++            throw JournalError.invalidAttempt
++        }
++        let attempt = Attempt(schema: 1, id: UUID(), startedAt: Date(), targets: targets, reports: nil)
++        try persist(attempt)
++        return attempt
++    }
++
++    func record(_ attempt: Attempt, reports: [String: Outcome]) throws {
++        // The owning operation records at most one result map. Missing results
++        // must stay distinguishable from a reported failure or success.
++        let keys = Set(attempt.targets.map { $0.originalID })
++        guard attempt.schema == 1, attempt.reports == nil, Set(reports.keys) == keys else {
++            throw JournalError.invalidAttempt
++        }
++        let current = try JSONDecoder().decode(Attempt.self, from: Data(contentsOf: file(attempt.id)))
++        guard current.schema == 1, current.id == attempt.id, current.reports == nil else {
++            throw JournalError.invalidAttempt
++        }
++        var updated = current
++        updated.reports = reports
++        try persist(updated)
++    }
++
++    func scan() throws -> Scan {
++        var summary = Scan()
++        // Do not mistake an inaccessible directory for an empty journal.
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
++            where url.pathExtension == "json" {
++            do {
++                let record = try JSONDecoder().decode(Attempt.self, from: Data(contentsOf: url))
++                let keys = Set(record.targets.map { $0.originalID })
++                guard record.schema == 1,
++                      record.id.uuidString + ".json" == url.lastPathComponent,
++                      !keys.isEmpty, keys.count == record.targets.count,
++                      record.targets.allSatisfy({ !$0.originalID.isEmpty && !$0.installedID.isEmpty }),
++                      record.reports.map({ Set($0.keys) == keys }) ?? true else {
++                    throw JournalError.invalidAttempt
++                }
++                if record.reports == nil { summary.unfinished += 1 }
++                else { summary.reportedUnverified += 1 }
++            } catch {
++                summary.unreadable += 1
++            }
++        }
++        return summary
++    }
++}
++// END CONTINUUM REFRESH JOURNAL
++
++extension ContinuumRefreshJournal {
++    static func sharedLocation() throws -> ContinuumRefreshJournal {
++        guard let group = Bundle.main.altstoreAppGroup,
++              let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
++            throw JournalError.unavailable
++        }
++        return ContinuumRefreshJournal(directory: root.appendingPathComponent("ContinuumRefreshJournal-v1", isDirectory: true))
++    }
++
++    static func reportRecoverySummary() {
++        do {
++            let summary = try sharedLocation().scan()
++            debugLog("[Continuum] Refresh recovery: \(summary.unfinished) without persisted report, \(summary.reportedUnverified) reported but unverified, \(summary.unreadable) unreadable. No automatic replay.")
++        } catch {
++            debugLog("[Continuum] Refresh journal unavailable. Renewal recovery status unknown.")
++        }
++    }
++}
++
+ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationContext, [String: Result<InstalledApp, Error>]>, @unchecked Sendable {
+     let installedApps: [InstalledApp]
+     
+@@ -88,10 +210,15 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+             // b) give other processes a chance to respond to requestAppState notification
+             try? await Task.sleep(nanoseconds: 1_000_000_000)
+ 
+-            let (filteredApps, requestedIDs) = await dbContext.perform {
++            let (filteredApps, requestedIDs, targets) = await dbContext.perform {
+                 let requested = Set(self.installedApps.map { $0.bundleIdentifier })
+                 let filtered = self.installedApps.filter { !self.runningApplications.contains($0.bundleIdentifier) }
+-                return (filtered, requested)
++                let targets = filtered.map {
++                    ContinuumRefreshJournal.Target(originalID: $0.bundleIdentifier,
++                                                   installedID: $0.resignedBundleIdentifier,
++                                                   previousExpiry: $0.expirationDate)
++                }
++                return (filtered, requested, targets)
+             }
+ 
+             if !self.runningApplications.isEmpty {
+@@ -100,7 +227,22 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+ 
+             var results: [String: Result<InstalledApp, Error>] = [:]
+             if !filteredApps.isEmpty {
++                // Persist before handing work to AppManager. If persistence
++                // fails, do not start this background refresh.
++                let journal = try ContinuumRefreshJournal.sharedLocation()
++                let attempt = try journal.begin(targets: targets)
+                 results = try await self.refresh(filteredApps)
++                var reports: [String: ContinuumRefreshJournal.Outcome] = [:]
++                for target in targets {
++                    switch results[target.originalID] {
++                    case .some(.success): reports[target.originalID] = .reportedSuccess
++                    case .some(.failure): reports[target.originalID] = .reportedFailure
++                    case .none: reports[target.originalID] = .missingResult
++                    }
++                }
++                // On an error or process exit, the original pending record
++                // survives. Never convert a transport result to verified expiry.
++                try journal.record(attempt, reports: reports)
+             }
+             // A skipped app or absent result is not a successful refresh.
+             for id in requestedIDs where results[id] == nil {
+@@ -176,8 +318,8 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+                     throw error
+                 }
+                 
+-                content.title = NSLocalizedString("Refreshed Apps", comment: "")
+-                content.body = NSLocalizedString("All apps have been refreshed.", comment: "")
++                content.title = NSLocalizedString("Refresh Report Received", comment: "")
++                content.body = NSLocalizedString("The refresh reported completion. Installed expiry has not been independently verified.", comment: "")
+             } catch let opError as OperationError {
+                 switch opError {
+                 case .noConnection, .noVPN, .noInstalledApps:

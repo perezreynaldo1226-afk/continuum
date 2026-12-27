@@ -1,0 +1,247 @@
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index cf721ec..c9cd56c 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -96,6 +96,10 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                             storeBuildVersion: String?,
+                             authTeam: ALTTeam) async throws -> InstalledApp
+     {
++        // Conservatively reserve before staging or mutating any installed app.
++        // This integrated fork requires the host's durable fence.
++        let fence = try ContinuumFence.integratedLocation()
++        let maintenanceToken = try fence.beginMaintenance()
+         let (installedApp, isDifferentSideStore, bundleID, isSelfReinstall, isSideBackup) = try await backgroundContext.perform {
+             let utis = resignedAppBundle.infoPlist[Bundle.Info.exportedUTIs] as? [[String: Any]]
+             let isSideBackup = utis?.first?["UTTypeDescription"] as? String == "SideStore Backup App"
+@@ -200,6 +204,11 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             }
+         }
+         
++        // A self-install may replace the hosting process. Keep its marker
++        // pending until a future independently trusted reconciliation path.
++        if !isSelfReinstall && self.context.bundleIdentifier != StoreApp.altstoreAppID {
++            try fence.finishMaintenance(maintenanceToken)
++        }
+         self.setProgress(100)
+         return installedApp
+     }
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index 9a0e2c7..b8bb9a4 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -51,6 +51,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+             return app
+         }
+         
++        let fence = try ContinuumFence.integratedLocation()
++        let maintenanceToken = try fence.beginMaintenance()
+         do {
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             for p in profiles {
+@@ -69,6 +71,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+             try self.updateInstalledApp(for: appBundle, mainProfile: mainProfile, profiles: profiles, in: dbContext)
+         }
+         
++        // Completion releases the mutation exclusion, not verification of expiry.
++        try fence.finishMaintenance(maintenanceToken)
+         self.setProgress(100)
+         return installedApp
+     }
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 7dc9912..c9a19c4 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -9,6 +9,7 @@
+ @preconcurrency import UIKit
+ import CoreData
+ import CryptoKit
++import Darwin
+ 
+ 
+ private extension CFNotificationName {
+@@ -155,6 +156,126 @@ extension ContinuumRefreshJournal {
+     }
+ }
+ 
++// BEGIN CONTINUUM COORDINATION FENCE
++// Cooperative crash-marker protocol. Not an authentication or sandbox boundary.
++struct ContinuumFence: Sendable {
++    enum FenceError: LocalizedError {
++        case storage, busy, conflict, stale, corrupt
++        var errorDescription: String? {
++            switch self {
++            case .storage: return "Continuum coordination storage is unavailable. Open the host for setup."
++            case .busy: return "Another coordination action is in progress. Try again."
++            case .conflict: return "Close guest sessions or resolve pending maintenance before continuing."
++            case .stale: return "Coordination token no longer matches."
++            case .corrupt: return "Continuum coordination state is unreadable."
++            }
++        }
++    }
++    struct State: Codable, Equatable, Sendable {
++        var schema = 1
++        var guests: [String: String] = [:]
++        var maintenance: String? = nil
++    }
++    let root: URL
++    private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
++    private var stateURL: URL { root.appendingPathComponent("ContinuumFence-v1.json") }
++
++    private func mutate<T>(bootstrap: Bool = false, _ body: (inout State) throws -> T) throws -> T {
++        var created = false
++        var fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        if fd < 0 && bootstrap && errno == ENOENT {
++            // Do not replace a lost lock when a state file still exists.
++            // Otherwise a surviving writer could be locking a different inode.
++            do {
++                _ = try Data(contentsOf: stateURL)
++                throw FenceError.corrupt
++            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++                // First initialization only.
++            }
++            fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600)) }
++            if fd >= 0 { created = true }
++            else if errno == EEXIST {
++                fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++            }
++        }
++        guard fd >= 0 else { throw FenceError.storage }
++        defer { Darwin.close(fd) }
++        // The creator must initialize before ordinary callers can proceed.
++        guard flock(fd, created ? LOCK_EX : (LOCK_EX | LOCK_NB)) == 0 else { throw FenceError.busy }
++        defer { flock(fd, LOCK_UN) }
++        var state: State
++        if created {
++            // A missing lock with a surviving state is not a fresh bootstrap.
++            // Retain existing evidence and fail closed.
++            do {
++                _ = try Data(contentsOf: stateURL)
++                throw FenceError.corrupt
++            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++                state = State()
++                try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
++            }
++        } else {
++            // Never recreate missing state after an interrupted initialization.
++            state = try JSONDecoder().decode(State.self, from: Data(contentsOf: stateURL))
++        }
++        guard state.schema == 1, state.guests.count <= 3,
++              state.guests.allSatisfy({ !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }),
++              Set(state.guests.values).count == state.guests.count,
++              state.maintenance.map({ UUID(uuidString: $0) != nil }) ?? true,
++              state.maintenance == nil || state.guests.isEmpty else { throw FenceError.corrupt }
++        let before = state
++        let result = try body(&state)
++        if before != state { try JSONEncoder().encode(state).write(to: stateURL, options: .atomic) }
++        return result
++    }
++
++    func initializeHost() throws { try mutate(bootstrap: true) { _ in () } }
++    func snapshot() throws -> State { try mutate { $0 } }
++
++    func reserveGuest(_ container: String, token: String) throws {
++        try mutate { state in
++            guard !container.isEmpty, UUID(uuidString: token) != nil,
++                  state.maintenance == nil, state.guests[container] == nil,
++                  state.guests.count < 3, !state.guests.values.contains(token) else { throw FenceError.conflict }
++            state.guests[container] = token
++        }
++    }
++    func releaseGuest(_ container: String, token: String) throws {
++        try mutate { state in
++            guard state.guests[container] == token else { throw FenceError.stale }
++            state.guests.removeValue(forKey: container)
++        }
++    }
++    func beginMaintenance() throws -> String {
++        try mutate { state in
++            guard state.guests.isEmpty, state.maintenance == nil else { throw FenceError.conflict }
++            let token = UUID().uuidString
++            state.maintenance = token
++            return token
++        }
++    }
++    // Only the owning operation may release after a known completed write.
++    // No restart/timeout/clock based deletion or auto-replay.
++    func finishMaintenance(_ token: String) throws {
++        try mutate { state in
++            guard state.maintenance == token else { throw FenceError.stale }
++            state.maintenance = nil
++        }
++    }
++}
++// END CONTINUUM COORDINATION FENCE
++
++extension ContinuumFence {
++    static func integratedLocation() throws -> Self {
++        guard let group = Bundle.main.altstoreAppGroup,
++              let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
++            throw FenceError.storage
++        }
++        // Never bootstrap from the store. A missing host marker is unknown.
++        return Self(root: root)
++    }
++}
++
+ // BEGIN CONTINUUM RENEWAL POLICY
+ struct ContinuumRenewalPolicy: Sendable {
+     enum PolicyError: LocalizedError {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index 0d6bb0c..46684e4 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -40,29 +40,38 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+ 
+         debugLog("[InjectBatchProfilesOperation] Running batch injection for \(self.batches.count) app(s)")
+ 
++        let fence = try ContinuumFence.integratedLocation()
++        let maintenanceToken = try fence.beginMaintenance()
+         await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-        for batch in self.batches {
+-            debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
+-            for profileData in batch.profiles {
+-                try await installProvisioningProfiles(profileData)
+-            }
++        do {
++            for batch in self.batches {
++                debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
++                for profileData in batch.profiles {
++                    try await installProvisioningProfiles(profileData)
++                }
+ 
+-            if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
+-                debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+-                try await dbContext.perform {
+-                    if let certStatus = batch.certStatus {
+-                        installedApp.certificateStatus = certStatus
+-                    }
+-                    if dbContext.hasChanges {
+-                        try dbContext.save()
++                if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
++                    debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
++                    try await dbContext.perform {
++                        if let certStatus = batch.certStatus {
++                            installedApp.certificateStatus = certStatus
++                        }
++                        if dbContext.hasChanges {
++                            try dbContext.save()
++                        }
+                     }
+                 }
+-            }
+ 
+-            self.onAppCompleted?(batch.bundleID)
+-            debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++                self.onAppCompleted?(batch.bundleID)
++                debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++            }
++        } catch {
++            await CellularRefreshManager.shared.turnOnDataIfNeeded()
++            // Unknown mutation state: keep the persistent reservation.
++            throw error
+         }
+         await CellularRefreshManager.shared.turnOnDataIfNeeded()
++        try fence.finishMaintenance(maintenanceToken)
+         debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")
+         self.setProgress(100)
+     }

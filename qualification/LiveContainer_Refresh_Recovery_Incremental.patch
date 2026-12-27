@@ -1,0 +1,13 @@
+diff --git a/SideStoreSupport/SideStore.swift b/SideStoreSupport/SideStore.swift
+index a66b993..50cb1dc 100644
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -61,7 +61,7 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
+     public func perform() async throws -> some IntentResult & ProvidesDialog
+     {
+         try await performIntentRefresh(identifier: "RefreshAllIntent", mangledTypeName: "9SideStore20RefreshAllAppsIntentV", intentProgress: progress)
+-        return .result(dialog: "All apps have been refreshed.")
++        return .result(dialog: "Refresh reported completion. Installed expiry has not been independently verified.")
+     }
+     
+ }

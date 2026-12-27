@@ -1,0 +1,183 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 704b989..36c6e13 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -11,6 +11,7 @@ enum MultitaskMode : Int {
+ }
+ 
+ import Foundation
++import Darwin
+ 
+ // BEGIN CONTINUUM WARM ADMISSION
+ // Host-local lifecycle bookkeeping, not an OS residency or security guarantee.
+@@ -72,14 +73,143 @@ final class WarmAdmission: @unchecked Sendable {
+ }
+ // END CONTINUUM WARM ADMISSION
+ 
++// BEGIN CONTINUUM COORDINATION FENCE
++// Cooperative crash-marker protocol. Not an authentication or sandbox boundary.
++struct ContinuumFence: Sendable {
++    enum FenceError: LocalizedError {
++        case storage, busy, conflict, stale, corrupt
++        var errorDescription: String? {
++            switch self {
++            case .storage: return "Continuum coordination storage is unavailable. Open the host for setup."
++            case .busy: return "Another coordination action is in progress. Try again."
++            case .conflict: return "Close guest sessions or resolve pending maintenance before continuing."
++            case .stale: return "Coordination token no longer matches."
++            case .corrupt: return "Continuum coordination state is unreadable."
++            }
++        }
++    }
++    struct State: Codable, Equatable, Sendable {
++        var schema = 1
++        var guests: [String: String] = [:]
++        var maintenance: String? = nil
++    }
++    let root: URL
++    private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
++    private var stateURL: URL { root.appendingPathComponent("ContinuumFence-v1.json") }
++
++    private func mutate<T>(bootstrap: Bool = false, _ body: (inout State) throws -> T) throws -> T {
++        var created = false
++        var fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        if fd < 0 && bootstrap && errno == ENOENT {
++            // Do not replace a lost lock when a state file still exists.
++            // Otherwise a surviving writer could be locking a different inode.
++            do {
++                _ = try Data(contentsOf: stateURL)
++                throw FenceError.corrupt
++            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++                // First initialization only.
++            }
++            fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600)) }
++            if fd >= 0 { created = true }
++            else if errno == EEXIST {
++                fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++            }
++        }
++        guard fd >= 0 else { throw FenceError.storage }
++        defer { Darwin.close(fd) }
++        // The creator must initialize before ordinary callers can proceed.
++        guard flock(fd, created ? LOCK_EX : (LOCK_EX | LOCK_NB)) == 0 else { throw FenceError.busy }
++        defer { flock(fd, LOCK_UN) }
++        var state: State
++        if created {
++            // A missing lock with a surviving state is not a fresh bootstrap.
++            // Retain existing evidence and fail closed.
++            do {
++                _ = try Data(contentsOf: stateURL)
++                throw FenceError.corrupt
++            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
++                state = State()
++                try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
++            }
++        } else {
++            // Never recreate missing state after an interrupted initialization.
++            state = try JSONDecoder().decode(State.self, from: Data(contentsOf: stateURL))
++        }
++        guard state.schema == 1, state.guests.count <= 3,
++              state.guests.allSatisfy({ !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }),
++              Set(state.guests.values).count == state.guests.count,
++              state.maintenance.map({ UUID(uuidString: $0) != nil }) ?? true,
++              state.maintenance == nil || state.guests.isEmpty else { throw FenceError.corrupt }
++        let before = state
++        let result = try body(&state)
++        if before != state { try JSONEncoder().encode(state).write(to: stateURL, options: .atomic) }
++        return result
++    }
++
++    func initializeHost() throws { try mutate(bootstrap: true) { _ in () } }
++    func snapshot() throws -> State { try mutate { $0 } }
++
++    func reserveGuest(_ container: String, token: String) throws {
++        try mutate { state in
++            guard !container.isEmpty, UUID(uuidString: token) != nil,
++                  state.maintenance == nil, state.guests[container] == nil,
++                  state.guests.count < 3, !state.guests.values.contains(token) else { throw FenceError.conflict }
++            state.guests[container] = token
++        }
++    }
++    func releaseGuest(_ container: String, token: String) throws {
++        try mutate { state in
++            guard state.guests[container] == token else { throw FenceError.stale }
++            state.guests.removeValue(forKey: container)
++        }
++    }
++    func beginMaintenance() throws -> String {
++        try mutate { state in
++            guard state.guests.isEmpty, state.maintenance == nil else { throw FenceError.conflict }
++            let token = UUID().uuidString
++            state.maintenance = token
++            return token
++        }
++    }
++    // Only the owning operation may release after a known completed write.
++    // No restart/timeout/clock based deletion or auto-replay.
++    func finishMaintenance(_ token: String) throws {
++        try mutate { state in
++            guard state.maintenance == token else { throw FenceError.stale }
++            state.maintenance = nil
++        }
++    }
++}
++// END CONTINUUM COORDINATION FENCE
++
+ @objc class MultitaskManager : NSObject {
+     private static let admission = WarmAdmission()
+ 
++    private class func sharedFence() throws -> ContinuumFence {
++        guard let root = LCSharedUtils.appGroupPath() else { throw ContinuumFence.FenceError.storage }
++        let fence = ContinuumFence(root: root)
++        try fence.initializeHost()
++        return fence
++    }
++
+     @objc(canReserveContainer:)
+-    class func canReserve(container: String) -> Bool { admission.canReserve(container) }
++    class func canReserve(container: String) -> Bool {
++        guard admission.canReserve(container),
++              let state = try? sharedFence().snapshot() else { return false }
++        return state.maintenance == nil && state.guests[container] == nil && state.guests.count < 3
++    }
+ 
+     @objc(reserveContainer:)
+-    class func reserve(container: String) -> String? { admission.reserve(container) }
++    class func reserve(container: String) -> String? {
++        guard let token = admission.reserve(container) else { return nil }
++        do {
++            try sharedFence().reserveGuest(container, token: token)
++            return token
++        } catch {
++            admission.release(container, token: token)
++            return nil
++        }
++    }
+ 
+     @objc(markRunningForContainer:token:)
+     class func markRunning(container: String, token: String) -> Bool {
+@@ -93,9 +223,21 @@ final class WarmAdmission: @unchecked Sendable {
+ 
+     @objc(releaseContainer:token:)
+     class func release(container: String, token: String) {
+-        admission.release(container, token: token)
++        do {
++            try sharedFence().releaseGuest(container, token: token)
++            admission.release(container, token: token)
++        } catch {
++            // Preserve local reservation if shared state is uncertain.
++            NSLog("[Continuum] Guest reservation could not be reconciled.")
++        }
+     }
+ 
+-    @objc class func isUsing(container: String) -> Bool { admission.isUsing(container) }
+-    @objc class func isMultitasking() -> Bool { admission.count() > 0 }
++    @objc class func isUsing(container: String) -> Bool {
++        admission.isUsing(container) || ((try? sharedFence().snapshot().guests[container]) != nil)
++    }
++    @objc class func isMultitasking() -> Bool {
++        // Also initializes the host protocol on existing launch preflight paths.
++        if let state = try? sharedFence().snapshot() { return admission.count() > 0 || !state.guests.isEmpty }
++        return admission.count() > 0
++    }
+ }
