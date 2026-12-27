@@ -6,11 +6,17 @@
     "LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m": "4f09939c9b29e34cfe21e1cc0b8768623a35b5b6a7249939f7e7abf9331d3783",
     "LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift": "cb435abb5cd56d8dd7df2cacc3984e97d37385f9d4de80c1de93a5f5ad66ce30",
     "LiveContainerSwiftUI/Utilities/LCUtils.m": "c01378538a5203ecdcec08b663228026aa0975f80f117dc69366fae35d412e3b",
+    "LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift": "27b715597f012f06887f13d482b3ff65484af59ddb0c39f5fae5185b3f4d044b",
     "LiveContainerSwiftUI/Utilities/Shared.swift": "2b9b1ed1e0be00fc87df14d9a4e57f9ec12e3e70ca9324ca5948a38efe820e7c",
-    "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "5f18fdc132500d20fbf88c40438dd68336aca5969bdd9645a7ead48cc46d29ef",
+    "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "15db8c9b7f08c483fda66606c5eea346ff3201fb79c83d7ce2a237566792e875",
+    "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift": "b5465428ba4bdab58bd773d616a0b1fba11757452b1640a78a4c8018bd515cd2",
     "LiveContainerSwiftUI/Views/LCTabView.swift": "4e626b39d2c6ccb515034b6bb15b6a69a98b011458dec9d578ea6e623f308f15",
-    "SideStoreSupport/SideStore.swift": "ff7b8c013954ff106cc5ffa5d74a4628102f66bd80cf9c4369b4390e98753b14",
-    "SideStoreSupport/SideStoreClient.swift": "506108a778b285c18cd34816a1fe59c39ee267662551f1b02e46508400a5cf19"
+    "LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift": "69d477d9bebbac2cc99fab2f6402c695b9638aa0ab86e41b1c5d66b53353f089",
+    "SideStoreSupport/SideStore.swift": "14764f7226231a7401e1783ea583b5118a1bc7cd38eccffd9e46e8023d4177a8",
+    "SideStoreSupport/SideStoreClient.swift": "c3e6c06691473f8d982b5f221166eb235e9d7cdefb09286881aff96804b128ca",
+    "SideStoreSupport/SideStoreHooks.m": "60a988f533189a0f4e67cca017be05abdf6028de3d64cccee94149926ac67100",
+    "SideStoreSupport/XPCServer.h": "fbec5ae1c4f6b78fdd8024326d4d7a1f6be8e2c3374618740e8ac96e33c81bac",
+    "SideStoreSupport/XPCServer.m": "7dd163779febfde5947aa25ac44f9bd9d2ddf7be0dfcf6749191f9e38b569315"
   },
   "sidestore": {
     "AltStore/AppDelegate.swift": "c71511c1ea848994e24f494d9dafa169cf70bdd24b9636458caed50b8693aef1",
