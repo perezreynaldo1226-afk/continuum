@@ -2,14 +2,16 @@ name: Native qualification
 on:
   workflow_dispatch:
   push:
-    branches: [main, work/a, integration/phase2]
+    branches: [main, work/a, integration/phase2, 'fix/phase2-*']
     paths:
       - 'qualification/**'
       - '.github/workflows/qualification.yml'
 permissions:
   contents: read
 concurrency:
-  group: native-qualification
+  # Per branch: GitHub keeps one pending run per group, so a shared group lets
+  # one branch replace another's.
+  group: native-qualification-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   qualify:
