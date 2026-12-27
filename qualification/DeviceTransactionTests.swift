@@ -33,9 +33,9 @@ struct DeviceTransactionTests {
             try require(error is Local, "local error unchanged"); try require(try clear(), "unsent work released")
             // Unsent success, as for an upload.
             try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { _ in
-                try require(try fence.snapshot().maintenanceStage == .reserved, "upload is reserved only")
+                try require(try fence.snapshot().maintenanceStage == .reserved, "local preparation is reserved only")
             }
-            try require(try clear(), "upload released")
+            try require(try clear(), "local preparation released")
             // Success.
             try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
                 try t.dispatch()
@@ -43,11 +43,20 @@ struct DeviceTransactionTests {
                 t.confirm()
             }
             try require(try clear(), "confirmed success released")
-            // Database failure after the device confirmed.
+            // An unrelated error after device and metadata commit.
             error = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
                 try t.dispatch(); t.confirm(); throw Local()
             } }
-            try require(error is Local, "save error unchanged"); try require(try clear(), "confirmed work released")
+            try require(error is Local, "post-commit error unchanged"); try require(try clear(), "confirmed work released")
+            // Upload and install hold the same dispatched reservation.
+            try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
+                try t.dispatch()
+                let before = try fence.snapshot()
+                try t.continueDispatch()
+                try require(try fence.snapshot().maintenance == before.maintenance, "upload/install token unchanged")
+                t.confirm()
+            }
+            try require(try clear(), "compound operation released")
             // Cancelled before dispatch.
             let task = Task { () -> Error? in
                 await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
@@ -67,10 +76,11 @@ struct DeviceTransactionTests {
             try require(try fence.snapshot().maintenanceStage == .dispatched, "still blocked")
             let next = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { _ in } }
             try require(next is ContinuumFence.FenceError, "no later write starts")
-        case "explicit", "cancelledAfter":
+        case "explicit", "cancelledAfter", "uploadFailure", "metadataFailure":
             let error = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
                 try t.dispatch()
-                if mode == "explicit" { throw Device() }
+                if mode == "explicit" || mode == "uploadFailure" { throw Device() }
+                if mode == "metadataFailure" { try t.continueDispatch(); throw Local() }
                 throw CancellationError()
             } }
             try require(error is ContinuumUnresolvedWrite, "an error after sending proves nothing")
@@ -94,7 +104,9 @@ struct DeviceTransactionTests {
         case "completeRefused":
             guard let token = try fence.snapshot().maintenance else { throw Failure.assertion("no marker") }
             for candidate in [token, UUID().uuidString, "../x"] {
-                do { try fence.completeAfterVerifiedOutcome(candidate) } catch { continue }
+                do { try fence.completeAfterVerifiedOutcome(candidate) {
+                    fatalError("must not run commit on live/wrong token")
+                } } catch { continue }
                 throw Failure.assertion("live owner or wrong token accepted")
             }
             try require(try fence.snapshot().maintenance == token, "marker kept")
@@ -102,7 +114,14 @@ struct DeviceTransactionTests {
             guard let token = try fence.snapshot().maintenance else { throw Failure.assertion("no marker") }
             do { try fence.completeAfterVerifiedOutcome(UUID().uuidString); throw Failure.assertion("wrong token") }
             catch is ContinuumFence.FenceError {}
-            try fence.completeAfterVerifiedOutcome(token)
+            do {
+                try fence.completeAfterVerifiedOutcome(token) { throw Local() }
+                throw Failure.assertion("failed recovery commit accepted")
+            } catch is Local {}
+            try require(try fence.snapshot().maintenance == token, "failed recovery keeps token")
+            var committed = false
+            try fence.completeAfterVerifiedOutcome(token) { committed = true }
+            try require(committed, "recovery commit ran")
             try require(try clear(), "exact token completed")
         case "completeUnsent":
             // Evidence about a request cannot settle one that was never sent.

@@ -2,6 +2,7 @@
 import argparse, pathlib, re, shutil, subprocess, tempfile
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--sidestore", type=pathlib.Path, required=True)
+p.add_argument("--extract-only", action="store_true")
 args = p.parse_args()
 OPS = args.sidestore / "SideStore/Core/Operations"
 source = (OPS / "StandaloneOperations/BackgroundRefreshAppsOperation.swift").read_text()
@@ -23,9 +24,19 @@ for folder in ("AltStore", "SideStore"):
         text = path.read_text(errors="replace")
         for name in calls.findall(text):
             found.add(name)
-            assert "ContinuumDeviceTransaction.perform" in text, f"{path.name}: {name} outside a device transaction"
+            if path.name in ("SendAppOperation.swift", "InstallAppOperation.swift", "UninstallAppOperation.swift"):
+                assert "transaction: ContinuumDeviceTransaction" in text, f"{path.name}: missing transaction parameter"
+                executor = (OPS / "PipelineExecutor.swift").read_text()
+                assert "ContinuumDeviceTransaction.perform" in executor
+                assert "transaction: transaction" in executor
+                assert "transaction.dispatch()" in text or "transaction.continueDispatch()" in text
+            else:
+                assert "ContinuumDeviceTransaction.perform" in text, f"{path.name}: {name} outside a device transaction"
 assert len(found) == 7, f"expected seven mutating calls, found {sorted(found)}"
 print("PASS: mutating requests are fenced and never replayed")
+if args.extract_only:
+    print("PASS: exact source extraction only; no Swift tests run")
+    raise SystemExit(0)
 if not shutil.which("swiftc"): p.error("Swift compiler unavailable; no native tests run")
 with tempfile.TemporaryDirectory(prefix="continuum-device-test-") as tmp:
     tmp = pathlib.Path(tmp)
@@ -40,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="continuum-device-test-") as tmp:
         root = tmp / name; root.mkdir(); run("settle", root); return root
     main = storage("main")
     for mode in ("contention", "gate", "evidence", "journal", "completeUnsent"): run(mode, main)
-    for mode in ("batch", "explicit", "cancelledAfter", "unconfirmed"): run(mode, storage(mode))
+    for mode in ("batch", "explicit", "cancelledAfter", "unconfirmed", "uploadFailure", "metadataFailure"): run(mode, storage(mode))
     replaced = storage("replaced"); run("replace", replaced); run("completeAfterExit", replaced); run("settle", replaced)
     live = storage("live")
     child = subprocess.Popen([str(binary), "holdReplacement", str(live)], stdout=subprocess.PIPE, text=True)
