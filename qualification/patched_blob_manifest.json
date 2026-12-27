@@ -9,7 +9,8 @@
     "LiveContainerSwiftUI/Utilities/Shared.swift": "2b9b1ed1e0be00fc87df14d9a4e57f9ec12e3e70ca9324ca5948a38efe820e7c",
     "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "aac04ad709a2c6296850719a03baaa310b767d00dab6e8066465bb69da57f5f2",
     "LiveContainerSwiftUI/Views/LCTabView.swift": "3e88fdfe6bec6b143898ff3c6ee7bfd87804bbd41cc17bfe98bb15a2a60936b5",
-    "SideStoreSupport/SideStore.swift": "a19123c0ede6e6ed4c5b3872b25cb123e7705bfe79d356bc20fdba83e91fd5cb"
+    "SideStoreSupport/SideStore.swift": "ff7b8c013954ff106cc5ffa5d74a4628102f66bd80cf9c4369b4390e98753b14",
+    "SideStoreSupport/SideStoreClient.swift": "506108a778b285c18cd34816a1fe59c39ee267662551f1b02e46508400a5cf19"
   },
   "sidestore": {
     "AltStore/AppDelegate.swift": "af80ddc4d27e0c89404c978750167354b613d7aff0d25351a445e2ab3a370455",

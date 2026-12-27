@@ -2,7 +2,7 @@ name: Native qualification
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, work/a, integration/phase2]
     paths:
       - 'qualification/**'
       - '.github/workflows/qualification.yml'

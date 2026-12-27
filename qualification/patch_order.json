@@ -6,7 +6,8 @@
     "LiveContainer_Cooperative_Maintenance_Gate.patch",
     "LiveContainer_Safe_Reservation_Recovery.patch",
     "LiveContainer_Unified_Dashboard.patch",
-    "LiveContainer_Local_Artifact_Packaging.patch"
+    "LiveContainer_Local_Artifact_Packaging.patch",
+    "WorkA_Bridge_Completion.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
