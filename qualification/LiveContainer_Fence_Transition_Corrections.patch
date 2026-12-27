@@ -1,0 +1,106 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index d9b19b4..ed4c6d9 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -109,8 +109,13 @@ struct ContinuumFence: Sendable {
+             self.ownerFD = ownerFD
+         }
+         deinit { Darwin.close(ownerFD) }
++        // Stored beside a self-replacement draft so only that exact
++        // reservation can be completed after the owning process is gone.
++        var identifier: String { token }
+         func markDispatched() throws { try fence.markDispatched(token) }
+         func finish() throws { try fence.finishMaintenance(token) }
++        // Only a reservation that never reached dispatch can be cancelled.
++        func cancel() throws { try fence.cancelMaintenance(token) }
+     }
+     let root: URL
+     private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
+@@ -119,7 +124,22 @@ struct ContinuumFence: Sendable {
+         root.appendingPathComponent("ContinuumFence-v1-owner-" + token + ".lock")
+     }
+ 
+-    private func mutate<T>(bootstrap: Bool = false, _ body: (inout State) throws -> T) throws -> T {
++    // A reader in the other process holds the lock for milliseconds. Losing
++    // that race must not strand a write that already happened, so an owner's
++    // own transitions wait briefly. New reservations still fail at once.
++    private static let ownerPatience: TimeInterval = 1
++
++    private static func lock(_ fd: Int32, patience: TimeInterval) -> Bool {
++        let deadline = ProcessInfo.processInfo.systemUptime + patience
++        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
++            guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR,
++                  ProcessInfo.processInfo.systemUptime < deadline else { return false }
++            usleep(5_000)
++        }
++        return true
++    }
++
++    private func mutate<T>(bootstrap: Bool = false, patience: TimeInterval = 0, _ body: (inout State) throws -> T) throws -> T {
+         var created = false
+         var fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
+         if fd < 0 && bootstrap && errno == ENOENT {
+@@ -140,7 +160,7 @@ struct ContinuumFence: Sendable {
+         guard fd >= 0 else { throw FenceError.storage }
+         defer { Darwin.close(fd) }
+         // The creator must initialize before ordinary callers can proceed.
+-        guard flock(fd, created ? LOCK_EX : (LOCK_EX | LOCK_NB)) == 0 else { throw FenceError.busy }
++        guard created ? flock(fd, LOCK_EX) == 0 : Self.lock(fd, patience: patience) else { throw FenceError.busy }
+         defer { flock(fd, LOCK_UN) }
+         var state: State
+         if created {
+@@ -181,7 +201,7 @@ struct ContinuumFence: Sendable {
+         }
+     }
+     func releaseGuest(_ container: String, token: String) throws {
+-        try mutate { state in
++        try mutate(patience: Self.ownerPatience) { state in
+             guard state.guests[container] == token else { throw FenceError.stale }
+             state.guests.removeValue(forKey: container)
+         }
+@@ -208,14 +228,22 @@ struct ContinuumFence: Sendable {
+         }
+     }
+     private func markDispatched(_ token: String) throws {
+-        try mutate { state in
++        try mutate(patience: Self.ownerPatience) { state in
+             guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
+-            // MUST succeed before any mutating request or self-install staging.
++            // MUST succeed before any request that changes installed apps or profiles.
+             state.maintenanceStage = .dispatched
+         }
+     }
++    private func cancelMaintenance(_ token: String) throws {
++        try mutate(patience: Self.ownerPatience) { state in
++            guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
++            state.maintenance = nil
++            state.maintenanceStage = nil
++        }
++        try? FileManager.default.removeItem(at: ownerURL(token))
++    }
+     private func finishMaintenance(_ token: String) throws {
+-        try mutate { state in
++        try mutate(patience: Self.ownerPatience) { state in
+             guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
+             state.maintenance = nil
+             state.maintenanceStage = nil
+@@ -223,6 +251,19 @@ struct ContinuumFence: Sendable {
+         try? FileManager.default.removeItem(at: ownerURL(token))
+     }
+ 
++    // Completes one exact dispatched reservation whose process has exited. The
++    // caller must already hold independent evidence of the device outcome;
++    // this only checks that the reservation is the one the evidence is about.
++    func completeAfterVerifiedOutcome(_ token: String) throws {
++        guard UUID(uuidString: token) != nil else { throw FenceError.stale }
++        let url = ownerURL(token)
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        guard fd >= 0 else { throw FenceError.stale }
++        defer { Darwin.close(fd) }
++        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
++        try finishMaintenance(token)
++    }
++
+     // A dead writer does not prove a dispatched device request has ended.
+     // Only an unsent reservation whose original owner lock can be acquired
+     // is automatically recoverable. Revalidate token and stage under the fence.

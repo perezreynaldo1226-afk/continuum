@@ -1,0 +1,53 @@
+"""Compile the exact patched fence, journal and device transaction; test them in temporary storage."""
+import argparse, pathlib, re, shutil, subprocess, tempfile
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument("--sidestore", type=pathlib.Path, required=True)
+args = p.parse_args()
+OPS = args.sidestore / "SideStore/Core/Operations"
+source = (OPS / "StandaloneOperations/BackgroundRefreshAppsOperation.swift").read_text()
+def block(name):
+    start, end = "// BEGIN CONTINUUM " + name, "// END CONTINUUM " + name.split(" (")[0]
+    assert source.count(start) == source.count(end) == 1, name
+    return "//" + source.split(start, 1)[1].split(end, 1)[0]
+core = "\n".join(["import Foundation\nimport Darwin"] + [block(n) for n in
+    ("REFRESH JOURNAL (Foundation-only core)", "COORDINATION FENCE", "DEVICE TRANSACTION")])
+
+# Every request that changes the device is sent once, from inside a transaction.
+wrapper = (args.sidestore / "SideStore/Core/DeviceApi/MinimuxerWrapper.swift").read_text()
+for body in re.findall(r"withRemotePairingRetry \{(.*?)\n    \}", wrapper, re.S):
+    assert not re.search(r"core\.(install|remove|send|wipe)", body), "a mutating request is replayed: " + body.strip()
+calls = re.compile(r"await (installProvisioningProfiles|removeProvisioningProfile|removeApp|sendIpaAfc|sendAppBundleAfc|installIPA|installAppBundle)\(")
+found = set()
+for folder in ("AltStore", "SideStore"):
+    for path in sorted((args.sidestore / folder).rglob("*.swift")):
+        text = path.read_text(errors="replace")
+        for name in calls.findall(text):
+            found.add(name)
+            assert "ContinuumDeviceTransaction.perform" in text, f"{path.name}: {name} outside a device transaction"
+assert len(found) == 7, f"expected seven mutating calls, found {sorted(found)}"
+print("PASS: mutating requests are fenced and never replayed")
+if not shutil.which("swiftc"): p.error("Swift compiler unavailable; no native tests run")
+with tempfile.TemporaryDirectory(prefix="continuum-device-test-") as tmp:
+    tmp = pathlib.Path(tmp)
+    (tmp / "Core.swift").write_text(core)
+    binary = tmp / "device-tests"
+    subprocess.run(["swiftc", "-parse-as-library", str(tmp / "Core.swift"),
+                    str(pathlib.Path(__file__).with_name("DeviceTransactionTests.swift")), "-o", str(binary)], check=True)
+    def run(mode, root):
+        subprocess.run([str(binary), mode, str(root)], check=True, timeout=60)
+        print("PASS:", mode)
+    def storage(name):
+        root = tmp / name; root.mkdir(); run("settle", root); return root
+    main = storage("main")
+    for mode in ("contention", "gate", "evidence", "journal", "completeUnsent"): run(mode, main)
+    for mode in ("batch", "explicit", "cancelledAfter", "unconfirmed"): run(mode, storage(mode))
+    replaced = storage("replaced"); run("replace", replaced); run("completeAfterExit", replaced); run("settle", replaced)
+    live = storage("live")
+    child = subprocess.Popen([str(binary), "holdReplacement", str(live)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "READY"
+        run("completeRefused", live)
+    finally:
+        child.kill(); child.wait(timeout=10)
+    run("completeAfterExit", live)
+print("All device transaction tests passed.")

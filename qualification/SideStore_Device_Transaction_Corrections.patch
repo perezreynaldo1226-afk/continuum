@@ -1,0 +1,1259 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index a360cd2..ada73fa 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -690,46 +690,65 @@ private extension AppDelegate {
+             return
+         }
+ 
+-        let lastBundlePath = stagedData["lastBundlePath"] as? String
+-        let currBundlePath = Bundle.main.bundlePath
+-        debugLog("[AppDelegate] reconcileSelfReinstallation: Current BundlePath: '\(currBundlePath)', Last BundlePath: '\(lastBundlePath ?? "nil")'")
+-
+-        if let lastBundlePath, currBundlePath != lastBundlePath {
+-            debugLog("[AppDelegate] reconcileSelfReinstallation: App reinstallation confirmed (BundlePath changed)! Applying staged updates to SideStore app in database.")
+-            let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+-            context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+-
+-            var didRestore = false
+-            var didSave = false
+-            context.performAndWait {
+-                do {
+-                    if let _ = InstalledApp.deserialize(from: jsonData, format: .json, context: context) {
+-                        if context.hasChanges {
+-                            try context.save()
+-                            didSave = true
+-                            debugLog("[AppDelegate] reconcileSelfReinstallation: Database successfully updated and saved.")
+-                        }
+-                        didRestore = true
+-                    } else {
+-                        debugLog("[AppDelegate] reconcileSelfReinstallation: Failed to restore InstalledApp from staged JSON data; preserving draft.")
++        guard let record = ContinuumSelfReplacement(draft: stagedData) else {
++            debugLog("[AppDelegate] reconcileSelfReinstallation: Draft has no usable replacement record; preserving it for inspection.")
++            return
++        }
++
++        let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
++        let running = ALTApplication(fileURL: Bundle.Info.activeBundleURL)
++        let verdict = record.verdict(
++            runningPath: Bundle.main.bundlePath,
++            runningBundleID: running?.bundleIdentifier,
++            runningProfileID: running?.provisioningProfile?.uuid.uuidString,
++            recordedRefresh: context.performAndWait { InstalledApp.fetchAltStore(in: context)?.refreshedDate }
++        )
++        debugLog("[AppDelegate] reconcileSelfReinstallation: \(verdict)")
++
++        switch verdict {
++        case .unverified:
++            // The path changed but this is not the copy that was staged.
++            debugLog("[AppDelegate] reconcileSelfReinstallation: Running copy does not match the staged profile; preserving draft and reservation.")
++        case .notReplaced:
++            // The install may still be in progress while its reservation exists.
++            guard let state = try? ContinuumFence.integratedLocation().snapshot(),
++                  state.maintenance != record.token else {
++                debugLog("[AppDelegate] reconcileSelfReinstallation: Outcome still unknown; preserving draft.")
++                return
++            }
++            try? FileManager.default.removeItem(at: jsonURL)
++        case .confirmed(let applyDraft):
++            if applyDraft {
++                let didRestore = context.performAndWait { () -> Bool in
++                    do {
++                        guard InstalledApp.deserialize(from: jsonData, format: .json, context: context) != nil else { return false }
++                        if context.hasChanges { try context.save() }
++                        return true
++                    } catch {
++                        context.rollback()
++                        debugLog("[AppDelegate] reconcileSelfReinstallation: CoreData error during save: \(error)")
++                        return false
+                     }
+-                } catch {
+-                    context.rollback()
+-                    debugLog("[AppDelegate] reconcileSelfReinstallation: CoreData error during save: \(error); preserving draft.")
+                 }
++                guard didRestore else {
++                    debugLog("[AppDelegate] reconcileSelfReinstallation: Failed to restore staged data; preserving draft and reservation.")
++                    return
++                }
++                Task { await WidgetDataManager.publishCurrentInstalledApps(in: context) }
++            } else {
++                debugLog("[AppDelegate] reconcileSelfReinstallation: Database is newer than the draft; keeping the database.")
+             }
+-
+-            if didRestore {
+-                try? FileManager.default.removeItem(at: jsonURL)
+-            }
+-
+-            if didSave {
+-                Task {
+-                    await WidgetDataManager.publishCurrentInstalledApps(in: context)
++            do {
++                let fence = try ContinuumFence.integratedLocation()
++                // Another reservation, or none, means this one is already settled.
++                if try fence.snapshot().maintenance == record.token {
++                    try fence.completeAfterVerifiedOutcome(record.token)
+                 }
++            } catch {
++                debugLog("[Continuum] Verified self-replacement could not be closed yet; preserving draft for the next launch.")
++                return
+             }
+-        } else {
+-            debugLog("[AppDelegate] reconcileSelfReinstallation: BundlePath matched pre-installation path. Reinstallation was not completed or failed.")
+             try? FileManager.default.removeItem(at: jsonURL)
+         }
+     }
+diff --git a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift
+index e480388..ccceff0 100644
+--- a/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
++++ b/AltStore/Intents/App Intents/RefreshAllAppsIntent.swift	
+@@ -171,6 +171,10 @@ struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Predictab
+                     operation?.presentsFinishedNotification = true
+                     
+                     try await self.requestToContinueInForeground()
++
++                    // The refresh is still running. Without this its error
++                    // would be discarded and reported as completion.
++                    try await taskGroup.next()
+                 }
+             }
+             
+diff --git a/AltStore/Managing Apps/AppManager.swift b/AltStore/Managing Apps/AppManager.swift
+index 6831a0e..b9e5483 100644
+--- a/AltStore/Managing Apps/AppManager.swift	
++++ b/AltStore/Managing Apps/AppManager.swift	
+@@ -553,15 +553,17 @@ final class AppManager: ObservableObject, @unchecked Sendable
+                  group: RefreshGroup? = nil,
+                  configureGroup: ((RefreshGroup) -> Void)? = nil) -> RefreshGroup
+     {
+-        let snapshots: [(bundleID: String, identity: ContinuumRenewalPolicy.Identity)] = installedApps.map { app in
+-            if let context = app.managedObjectContext {
+-                return context.performAndWait {
+-                    (app.bundleIdentifier, ContinuumRenewalPolicy.identity(for: app))
+-                }
+-            }
+-            return (app.bundleIdentifier, ContinuumRenewalPolicy.identity(for: app))
++        func snapshot(_ app: InstalledApp) -> (identity: ContinuumRenewalPolicy.Identity, target: ContinuumRefreshJournal.Target) {
++            (ContinuumRenewalPolicy.identity(for: app),
++             ContinuumRefreshJournal.Target(originalID: app.bundleIdentifier,
++                                            installedID: app.resignedBundleIdentifier,
++                                            previousExpiry: app.expirationDate))
+         }
+-        debugLog("[AppManager] refresh() called for apps: \(snapshots.map(\.bundleID))")
++        let snapshots = installedApps.map { app in
++            app.managedObjectContext?.performAndWait { snapshot(app) } ?? snapshot(app)
++        }
++        let targets = snapshots.map(\.target)
++        debugLog("[AppManager] refresh() called for apps: \(targets.map(\.originalID))")
+         let pipelineHandler = self.makePipelineHandler(presentingViewController: presentingViewController)
+ 
+         let actualGroup: RefreshGroup
+@@ -574,8 +576,24 @@ final class AppManager: ObservableObject, @unchecked Sendable
+ 
+         // Register callbacks before the detached pipeline can complete.
+         configureGroup?(actualGroup)
++        // Journal the reported results before any caller sees them.
++        let reporter = ContinuumRefreshJournal.Reporter()
++        let deliver = actualGroup.completionHandler
++        actualGroup.completionHandler = { results in
++            let recorded = reporter.complete { id in
++                switch results[id] {
++                case .some(.success): return .reportedSuccess
++                case .some(.failure): return .reportedFailure
++                case .none: return .missingResult
++                }
++            }
++            if !recorded {
++                debugLog("[Continuum] Refresh report could not be saved; its record stays unfinished.")
++            }
++            deliver?(results)
++        }
+         let renewalIdentities = snapshots.map(\.identity)
+-        let requestedBundleIDs = snapshots.map(\.bundleID)
++        let requestedBundleIDs = targets.map(\.originalID)
+         actualGroup.activeTask = Task.detached {
+             do {
+                 // Re-read policy immediately before pipeline admission, even if
+@@ -583,6 +601,10 @@ final class AppManager: ObservableObject, @unchecked Sendable
+                 // batch if the user paused a selected app in the meantime.
+                 let policy = try ContinuumRenewalPolicy.sharedLocation()
+                 try policy.requireEligible(renewalIdentities)
++                // If the record cannot be saved, do not start the refresh.
++                if !targets.isEmpty {
++                    try reporter.begin(targets, in: ContinuumRefreshJournal.sharedLocation())
++                }
+                 try await self.pipelineRunner.perform(installedApps.map { .refresh($0) }, handler: pipelineHandler, group: actualGroup)
+             } catch {
+                 actualGroup.error = error
+diff --git a/AltStore/My Apps/MyAppsViewController.swift b/AltStore/My Apps/MyAppsViewController.swift
+index 8429ba6..59c9efb 100644
+--- a/AltStore/My Apps/MyAppsViewController.swift	
++++ b/AltStore/My Apps/MyAppsViewController.swift	
+@@ -753,7 +753,7 @@ private extension MyAppsViewController
+     func refresh(_ installedApps: [InstalledApp], completionHandler: @escaping ([String : Result<InstalledApp, Error>]) -> Void)
+     {
+         let group = AppManager.shared.refresh(installedApps, presentingViewController: self,
+-            group: self.isRefreshingAllApps ? self.refreshGroup : nil, configureGroup: { group in
++            configureGroup: { group in
+             group.completionHandler = { results in
+             DispatchQueue.main.async {
+                 defer {
+@@ -802,7 +802,11 @@ private extension MyAppsViewController
+             }
+         })
+         
+-        self.refreshGroup = group
++        // Each refresh owns its group and completion. Keep the first one when a
++        // single app is refreshed while all apps are being refreshed.
++        if self.refreshGroup == nil {
++            self.refreshGroup = group
++        }
+         
+         if self.isRefreshingAllApps
+         {
+diff --git a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+index 9dfb2c5..7fd96aa 100644
+--- a/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
++++ b/SideStore/Core/DeviceApi/MinimuxerWrapper.swift
+@@ -128,6 +128,9 @@ private func isRetriableRemotePairingError(_ error: Error) -> Bool {
+     return true
+ }
+ 
++// Only for reads and connection setup. An error does not prove that a change
++// failed, so requests that change the device are sent once and never replayed;
++// callers check readiness, which may use this retry, before sending.
+ private func withRemotePairingRetry<T>(_ operation: () async throws -> T) async throws -> T {
+     do {
+         return try await operation()
+@@ -279,9 +282,7 @@ func installProvisioningProfiles(_ profileData: Data) async throws {
+     debugLog("[SideStore] installProvisioningProfiles(profileData) is no-op on simulator")
+     #else
+     debugLog("[SideStore] installProvisioningProfiles(profileData) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.installProvisioningProfile(profile: profileData)
+-    }
++    try await minimuxer.core.installProvisioningProfile(profile: profileData)
+     #endif
+ }
+ 
+@@ -291,9 +292,7 @@ func removeProvisioningProfile(_ id: String) async throws {
+     debugLog("[SideStore] removeProvisioningProfile(id) is no-op on simulator")
+     #else
+     debugLog("[SideStore] removeProvisioningProfile(id) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.removeProvisioningProfile(id: id)
+-    }
++    try await minimuxer.core.removeProvisioningProfile(id: id)
+     #endif
+ }
+ 
+@@ -303,9 +302,7 @@ func removeApp(_ bundleId: String) async throws {
+     debugLog("[SideStore] removeApp(bundleId) is no-op on simulator")
+     #else
+     debugLog("[SideStore] removeApp(bundleId) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.removeApp(bundleId: bundleId)
+-    }
++    try await minimuxer.core.removeApp(bundleId: bundleId)
+     #endif
+ }
+ 
+@@ -315,9 +312,7 @@ func sendIpaAfc(_ bundleId: String, _ rawBytes: Data) async throws {
+     debugLog("[SideStore] sendIpaAfc(bundleId, rawBytes) is no-op on simulator")
+     #else
+     debugLog("[SideStore] sendIpaAfc(bundleId, rawBytes) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.sendIpaAfc(bundleId: bundleId, ipaBytes: rawBytes)
+-    }
++    try await minimuxer.core.sendIpaAfc(bundleId: bundleId, ipaBytes: rawBytes)
+     #endif
+ }
+ 
+@@ -327,9 +322,7 @@ func sendAppBundleAfc(_ bundleId: String, at appURL: URL) async throws {
+     debugLog("[SideStore] sendAppBundleAfc(bundleId, appURL) is no-op on simulator")
+     #else
+     debugLog("[SideStore] sendAppBundleAfc(bundleId, appURL) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.sendAppBundleAfc(bundleId: bundleId, appURL: appURL)
+-    }
++    try await minimuxer.core.sendAppBundleAfc(bundleId: bundleId, appURL: appURL)
+     #endif
+ }
+ 
+@@ -339,9 +332,7 @@ func installIPA(_ bundleId: String) async throws {
+     debugLog("[SideStore] installIPA(bundleId) is no-op on simulator")
+     #else
+     debugLog("[SideStore] installIPA(bundleId) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.installIpa(bundleId: bundleId)
+-    }
++    try await minimuxer.core.installIpa(bundleId: bundleId)
+     #endif
+ }
+ 
+@@ -351,9 +342,7 @@ func installAppBundle(_ bundleId: String, appName: String) async throws {
+     debugLog("[SideStore] installAppBundle(bundleId, appName) is no-op on simulator")
+     #else
+     debugLog("[SideStore] installAppBundle(bundleId, appName) invoked")
+-    try await withRemotePairingRetry {
+-        try await minimuxer.core.installAppBundle(bundleId: bundleId, appName: appName)
+-    }
++    try await minimuxer.core.installAppBundle(bundleId: bundleId, appName: appName)
+     #endif
+ }
+ 
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index 50b589a..986dbc5 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -96,13 +96,35 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                             storeBuildVersion: String?,
+                             authTeam: ALTTeam) async throws -> InstalledApp
+     {
+-        // Conservatively reserve before staging or mutating any installed app.
+-        // This integrated fork requires the host's durable fence.
+-        let fence = try ContinuumFence.integratedLocation()
+-        let maintenance = try fence.beginMaintenance()
+-        defer { withExtendedLifetime(maintenance) {} }
+-        // Defer markDispatched until local CoreData validation succeeds so
+-        // pre-dispatch failures remain recoverable via ContinuumFence.
++        // Reserve before preparing records. This integrated fork requires the
++        // host's durable fence.
++        try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++            do {
++                return try await self.installApp(
++                    in: backgroundContext,
++                    transaction: transaction,
++                    certificate: certificate,
++                    resignedAppBundle: resignedAppBundle,
++                    provisioningProfiles: provisioningProfiles,
++                    storeBuildVersion: storeBuildVersion,
++                    authTeam: authTeam
++                )
++            } catch {
++                // Do not let a later save persist an install that was not confirmed.
++                await backgroundContext.perform { backgroundContext.rollback() }
++                throw error
++            }
++        }
++    }
++
++    private func installApp(in backgroundContext: NSManagedObjectContext,
++                            transaction: ContinuumDeviceTransaction,
++                            certificate: ALTCertificate,
++                            resignedAppBundle: ALTApplication,
++                            provisioningProfiles: [String: ALTProvisioningProfile],
++                            storeBuildVersion: String?,
++                            authTeam: ALTTeam) async throws -> InstalledApp
++    {
+         let (installedApp, isDifferentSideStore, bundleID, isSelfReinstall, isSideBackup, stagedSelfReinstallData) = try await backgroundContext.perform {
+             let utis = resignedAppBundle.infoPlist[Bundle.Info.exportedUTIs] as? [[String: Any]]
+             let isSideBackup = utis?.first?["UTTypeDescription"] as? String == "SideStore Backup App"
+@@ -164,21 +186,34 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                     throw OperationError.invalidParameters("InstallAppOperation: missing primary provisioning profile for self-reinstall.")
+                 }
+                 // Update refreshedDate inside the transient model context
+-                installedApp.refreshedDate = Date()
++                let stagedAt = Date()
++                installedApp.refreshedDate = stagedAt
+                 // Serialize the entire InstalledApp entity with all its composition relations
+                 guard let stagedData = installedApp.serialize(format: .json),
+                       var dict = (try JSONSerialization.jsonObject(with: stagedData, options: [])) as? [String: Any] else {
+                     throw OperationError.invalidParameters("InstallAppOperation: failed to serialize staged self-reinstall metadata.")
+                 }
++                guard let profile = resignedAppBundle.provisioningProfile else {
++                    throw OperationError.missingProvisioningProfile(reason: "Self-reinstall cannot be verified without its embedded profile.")
++                }
+                 dict["lastBundlePath"] = Bundle.main.bundlePath
++                // The next launch settles this reservation only if the running
++                // copy matches this record.
++                dict[ContinuumSelfReplacement.key] = ContinuumSelfReplacement(
++                    token: transaction.identifier,
++                    bundleID: resignedAppBundle.bundleIdentifier,
++                    profileID: profile.uuid.uuidString,
++                    previousPath: Bundle.main.bundlePath,
++                    stagedAt: stagedAt
++                ).json
+                 stagedDataToWrite = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+             }
+             
+             return (installedApp, isDifferentSideStore, self.context.targetBundleIdentifier, isSelfReinstall, false, stagedDataToWrite)
+         }
+ 
+-        // Must succeed before staging self-reinstall metadata or dispatching any device install.
+-        try maintenance.markDispatched()
++        // A crash from here until dispatch leaves a draft whose reservation was
++        // never sent; the next launch discards it.
+         if isSelfReinstall {
+             guard let appGroup = Bundle.main.altstoreAppGroup,
+                   let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup),
+@@ -190,6 +225,8 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             self.debugLog("[InstallAppOperation] Wrote recursively serialized staged self-reinstall metadata to JSON: \(jsonURL.path)")
+         }
+         
++        try await ensureMinimuxerReady()
++        try transaction.dispatch()
+         self.setProgress(30)
+         
+         // Self-reinstall background suspension
+@@ -204,6 +241,13 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
+         }
+         
++        // A self-install may replace the hosting process. Its reservation stays
++        // until the next launch matches the running copy to the staged record.
++        if isSelfReinstall || self.context.bundleIdentifier == StoreApp.altstoreAppID || resignedAppBundle.isAltStoreApp {
++            transaction.awaitReplacement()
++        } else {
++            transaction.confirm()
++        }
+         self.setProgress(90)
+         
+         // Phase 3: Post-install CoreData write — update refreshedDate and commit before releasing the fence.
+@@ -221,11 +265,6 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+             }
+         }
+         
+-        // A self-install may replace the hosting process. Keep its marker
+-        // pending until a future independently trusted reconciliation path.
+-        if !isSelfReinstall && self.context.bundleIdentifier != StoreApp.altstoreAppID && !resignedAppBundle.isAltStoreApp {
+-            try maintenance.finish()
+-        }
+         self.setProgress(100)
+         return installedApp
+     }
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index 5afdcca..fa90fc8 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -51,50 +51,58 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+             return app
+         }
+         
+-        let fence = try ContinuumFence.integratedLocation()
+-        let maintenance = try fence.beginMaintenance()
+-        defer { withExtendedLifetime(maintenance) {} }
+-        try maintenance.markDispatched()
+-        do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-            for (_, profile) in profiles.sorted(by: { $0.key < $1.key }) {
+-                try await installProvisioningProfiles(profile.data)
+-            }
+-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-        } catch {
+-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-            throw error
+-        }
+-        
+-        self.setProgress(80)
+         let dbContext = self.context.dbBackgroundContext
+-        
+-        let installedApp = try await dbContext.perform {
++        let installedApp = try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++            // Everything that can fail locally comes before dispatch.
++            try await dbContext.perform {
++                let app = try self.scopedInstalledApp(for: appBundle, in: dbContext)
++                try ContinuumRenewalPolicy.sharedLocation().requireEligible([ContinuumRenewalPolicy.identity(for: app)])
++            }
+             do {
+-                let updated = try self.updateInstalledApp(for: appBundle, mainProfile: mainProfile, profiles: profiles, in: dbContext)
+-                if dbContext.hasChanges {
+-                    try dbContext.save()
++                await CellularRefreshManager.shared.turnOffDataIfNeeded()
++                try await ensureMinimuxerReady()
++                try transaction.dispatch()
++                for (_, profile) in profiles.sorted(by: { $0.key < $1.key }) {
++                    try await installProvisioningProfiles(profile.data)
+                 }
+-                return updated
++                transaction.confirm()
++                await CellularRefreshManager.shared.turnOnDataIfNeeded()
+             } catch {
+-                dbContext.rollback()
++                await CellularRefreshManager.shared.turnOnDataIfNeeded()
+                 throw error
+             }
++
++            self.setProgress(80)
++            // Completion releases the mutation exclusion, not verification of expiry.
++            return try await dbContext.perform {
++                do {
++                    let updated = try self.updateInstalledApp(for: appBundle, mainProfile: mainProfile, profiles: profiles, in: dbContext)
++                    if dbContext.hasChanges {
++                        try dbContext.save()
++                    }
++                    return updated
++                } catch {
++                    dbContext.rollback()
++                    throw error
++                }
++            }
+         }
+-        
+-        // Completion releases the mutation exclusion, not verification of expiry.
+-        try maintenance.finish()
+         self.setProgress(100)
+         return installedApp
+     }
+     
+-    private func updateInstalledApp(for appBundle: ALTApplication, mainProfile: ALTProvisioningProfile, profiles: [String: ALTProvisioningProfile], in dbContext: NSManagedObjectContext) throws -> InstalledApp {
+-        self.setProgress(self.progress.completedUnitCount + 1)
+-        
++    private func scopedInstalledApp(for appBundle: ALTApplication, in dbContext: NSManagedObjectContext) throws -> InstalledApp {
+         guard let mainApp = self.context.installedApp,
+               let installedApp = try dbContext.existingObject(with: mainApp.objectID) as? InstalledApp else {
+             throw OperationError.invalidParameters("Could not find installed database record for '\(appBundle.name)'")
+         }
++        return installedApp
++    }
++
++    private func updateInstalledApp(for appBundle: ALTApplication, mainProfile: ALTProvisioningProfile, profiles: [String: ALTProvisioningProfile], in dbContext: NSManagedObjectContext) throws -> InstalledApp {
++        self.setProgress(self.progress.completedUnitCount + 1)
++
++        let installedApp = try self.scopedInstalledApp(for: appBundle, in: dbContext)
+         installedApp.update(provisioningProfile: mainProfile)
+         
+         if let certStatus = self.context.targetCertStatus {
+diff --git a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+index 9504071..5402373 100644
+--- a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+@@ -31,16 +31,21 @@ final class SendAppOperation: BasePipelineOperation<InstallAppOperationContext,
+         let appURL = resignedAppBundle.fileURL
+         verboseLog("[SendAppOperation] AFC App Bundle `fileURL`: \(appURL.absoluteString)")
+ 
++        // The upload only stages files; nothing installed changes until
++        // InstallAppOperation sends its request. It holds an unsent reservation,
++        // so other writers and guests wait, and a failed upload releases it.
+         do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { _ in
++                await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             
+-            if UserDefaults.standard.preferResignedIPA, let ipaURL = self.context.ipaURL {
+-                debugLog("[SendAppOperation] Sending IPA at \(ipaURL.path) via AFC...")
+-                let rawBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
+-                try await sendIpaAfc(bundleIdentifier, rawBytes)
+-            } else {
+-                debugLog("[SendAppOperation] Sending App Bundle at \(appURL.path) via AFC...")
+-                try await sendAppBundleAfc(bundleIdentifier, at: appURL)
++                if UserDefaults.standard.preferResignedIPA, let ipaURL = self.context.ipaURL {
++                    debugLog("[SendAppOperation] Sending IPA at \(ipaURL.path) via AFC...")
++                    let rawBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
++                    try await sendIpaAfc(bundleIdentifier, rawBytes)
++                } else {
++                    debugLog("[SendAppOperation] Sending App Bundle at \(appURL.path) via AFC...")
++                    try await sendAppBundleAfc(bundleIdentifier, at: appURL)
++                }
+             }
+             self.setProgress(100)
+         } catch {
+diff --git a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+index fc0b4af..52e51ee 100644
+--- a/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift
+@@ -37,13 +37,18 @@ final class UninstallAppOperation: BasePipelineOperation<InstallAppOperationCont
+         }
+         
+         // send uninstall payload to device
+-        do {
+-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-            try await removeApp(resignedBundleIdentifier)
+-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-        } catch {
+-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-            throw error
++        try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++            do {
++                await CellularRefreshManager.shared.turnOffDataIfNeeded()
++                try await ensureMinimuxerReady()
++                try transaction.dispatch()
++                try await removeApp(resignedBundleIdentifier)
++                transaction.confirm()
++                await CellularRefreshManager.shared.turnOnDataIfNeeded()
++            } catch {
++                await CellularRefreshManager.shared.turnOnDataIfNeeded()
++                throw error
++            }
+         }
+         
+         self.setProgress(100)
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index ab4b0a2..d36cd0a 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -209,8 +209,14 @@ final class PipelineRunner: Sendable
+         if !isCellularRefreshGroup && operationsCount >= 2 && containsRefresh {
+             // Serialize non-cellular refreshes so each app owns ContinuumFence
+             // exclusively and an ambiguous failure halts subsequent writes.
+-            for operation in operations {
++            for (index, operation) in operations.enumerated() {
+                 try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++                guard group.hasUnresolvedWrite else { continue }
++                for remaining in operations.dropFirst(index + 1) {
++                    group.set(.failure(ContinuumNotAttempted()), forAppWithBundleIdentifier: remaining.bundleIdentifier)
++                    remaining.logSummary(status: "NOT ATTEMPTED", elapsed: 0, error: ContinuumNotAttempted())
++                }
++                break
+             }
+         } else {
+             try await withThrowingTaskGroup(of: Void.self) { taskGroup in
+@@ -243,6 +249,9 @@ final class PipelineRunner: Sendable
+                             group.set(.success(resolved), forAppWithBundleIdentifier: bundleID)
+                         }
+                     }
++                },
++                onAppSkipped: { bundleID, error in
++                    group.set(.failure(error), forAppWithBundleIdentifier: bundleID)
+                 }
+             )
+             do {
+@@ -333,12 +342,17 @@ final class PipelineRunner: Sendable
+             debugLog("[AppManager] performOperation: Reloading COMPLETE for widget timelines.")
+             
+             if bundleID == StoreApp.altstoreAppID {
+-                let context = StandaloneOperationContext(steps: .scheduleExpirationWarningNotification, dbBackgroundContext: group.dbContext)
+-                let scheduleNotifOp = try ScheduleExpirationWarningNotificationOperation(
+-                    installedApp: result,
+-                    context: context
+-                )
+-                try await scheduleNotifOp.execute()
++                // The result is already committed; a reminder cannot undo it.
++                do {
++                    let context = StandaloneOperationContext(steps: .scheduleExpirationWarningNotification, dbBackgroundContext: group.dbContext)
++                    let scheduleNotifOp = try ScheduleExpirationWarningNotificationOperation(
++                        installedApp: result,
++                        context: context
++                    )
++                    try await scheduleNotifOp.execute()
++                } catch {
++                    debugLog("[PipelineRunner] Failed to schedule expiration notification: \(error.localizedDescription)")
++                }
+             }
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+@@ -346,7 +360,10 @@ final class PipelineRunner: Sendable
+             progress.set(nil, for: operation)
+             
+             let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
+-            let isCancelled = Task.isCancelled || error is CancellationError
++            // Cancelling cannot recall a request the device already received.
++            let isUnresolved = error is ContinuumUnresolvedWrite
++            if isUnresolved { group.hasUnresolvedWrite = true }
++            let isCancelled = !isUnresolved && (Task.isCancelled || error is CancellationError)
+             let status = isCancelled ? "CANCELLED" : "FAILED"
+             if isCancelled {
+                 debugLog("[AppManager] performOperation: Execution CANCELLED for app: \(operation.bundleIdentifier)")
+diff --git a/SideStore/Core/Operations/RefreshGroup.swift b/SideStore/Core/Operations/RefreshGroup.swift
+index 9d73b34..1c644d9 100644
+--- a/SideStore/Core/Operations/RefreshGroup.swift
++++ b/SideStore/Core/Operations/RefreshGroup.swift
+@@ -29,6 +29,12 @@ final class RefreshGroup: NSObject
+         get { self.lock.withLock { self.rawError } }
+         set { self.lock.withLock { self.rawError = newValue } }
+     }
++    private var rawHasUnresolvedWrite = false
++    // Set when a device change ended without a known result.
++    var hasUnresolvedWrite: Bool {
++        get { self.lock.withLock { self.rawHasUnresolvedWrite } }
++        set { self.lock.withLock { self.rawHasUnresolvedWrite = newValue } }
++    }
+     var isCellularRefreshGroup: Bool = false
+     let operationStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+     
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index e2e90b1..87ec56f 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -134,6 +134,29 @@ struct ContinuumRefreshJournal: Sendable {
+         try persist(updated)
+     }
+ 
++    // Ties one refresh to one record. A refresh must not start without its
++    // record, but losing the final report must not turn a success into a failure:
++    // the record then stays unfinished, which is accurate.
++    final class Reporter: @unchecked Sendable {
++        private let lock = NSLock()
++        private var pending: (journal: ContinuumRefreshJournal, attempt: Attempt)?
++
++        func begin(_ targets: [Target], in journal: ContinuumRefreshJournal) throws {
++            let attempt = try journal.begin(targets: targets)
++            lock.withLock { pending = (journal, attempt) }
++        }
++
++        @discardableResult
++        func complete(_ outcome: (String) -> Outcome) -> Bool {
++            guard let (journal, attempt) = lock.withLock({ () -> (ContinuumRefreshJournal, Attempt)? in
++                defer { pending = nil }
++                return pending
++            }) else { return true }
++            let reports = Dictionary(uniqueKeysWithValues: attempt.targets.map { ($0.originalID, outcome($0.originalID)) })
++            do { try journal.record(attempt, reports: reports); return true } catch { return false }
++        }
++    }
++
+     func scan() throws -> Scan {
+         var summary = Scan()
+         // Do not mistake an inaccessible directory for an empty journal.
+@@ -217,8 +240,13 @@ struct ContinuumFence: Sendable {
+             self.ownerFD = ownerFD
+         }
+         deinit { Darwin.close(ownerFD) }
++        // Stored beside a self-replacement draft so only that exact
++        // reservation can be completed after the owning process is gone.
++        var identifier: String { token }
+         func markDispatched() throws { try fence.markDispatched(token) }
+         func finish() throws { try fence.finishMaintenance(token) }
++        // Only a reservation that never reached dispatch can be cancelled.
++        func cancel() throws { try fence.cancelMaintenance(token) }
+     }
+     let root: URL
+     private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
+@@ -227,7 +255,22 @@ struct ContinuumFence: Sendable {
+         root.appendingPathComponent("ContinuumFence-v1-owner-" + token + ".lock")
+     }
+ 
+-    private func mutate<T>(bootstrap: Bool = false, _ body: (inout State) throws -> T) throws -> T {
++    // A reader in the other process holds the lock for milliseconds. Losing
++    // that race must not strand a write that already happened, so an owner's
++    // own transitions wait briefly. New reservations still fail at once.
++    private static let ownerPatience: TimeInterval = 1
++
++    private static func lock(_ fd: Int32, patience: TimeInterval) -> Bool {
++        let deadline = ProcessInfo.processInfo.systemUptime + patience
++        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
++            guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR,
++                  ProcessInfo.processInfo.systemUptime < deadline else { return false }
++            usleep(5_000)
++        }
++        return true
++    }
++
++    private func mutate<T>(bootstrap: Bool = false, patience: TimeInterval = 0, _ body: (inout State) throws -> T) throws -> T {
+         var created = false
+         var fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
+         if fd < 0 && bootstrap && errno == ENOENT {
+@@ -248,7 +291,7 @@ struct ContinuumFence: Sendable {
+         guard fd >= 0 else { throw FenceError.storage }
+         defer { Darwin.close(fd) }
+         // The creator must initialize before ordinary callers can proceed.
+-        guard flock(fd, created ? LOCK_EX : (LOCK_EX | LOCK_NB)) == 0 else { throw FenceError.busy }
++        guard created ? flock(fd, LOCK_EX) == 0 : Self.lock(fd, patience: patience) else { throw FenceError.busy }
+         defer { flock(fd, LOCK_UN) }
+         var state: State
+         if created {
+@@ -289,7 +332,7 @@ struct ContinuumFence: Sendable {
+         }
+     }
+     func releaseGuest(_ container: String, token: String) throws {
+-        try mutate { state in
++        try mutate(patience: Self.ownerPatience) { state in
+             guard state.guests[container] == token else { throw FenceError.stale }
+             state.guests.removeValue(forKey: container)
+         }
+@@ -316,14 +359,22 @@ struct ContinuumFence: Sendable {
+         }
+     }
+     private func markDispatched(_ token: String) throws {
+-        try mutate { state in
++        try mutate(patience: Self.ownerPatience) { state in
+             guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
+-            // MUST succeed before any mutating request or self-install staging.
++            // MUST succeed before any request that changes installed apps or profiles.
+             state.maintenanceStage = .dispatched
+         }
+     }
++    private func cancelMaintenance(_ token: String) throws {
++        try mutate(patience: Self.ownerPatience) { state in
++            guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
++            state.maintenance = nil
++            state.maintenanceStage = nil
++        }
++        try? FileManager.default.removeItem(at: ownerURL(token))
++    }
+     private func finishMaintenance(_ token: String) throws {
+-        try mutate { state in
++        try mutate(patience: Self.ownerPatience) { state in
+             guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
+             state.maintenance = nil
+             state.maintenanceStage = nil
+@@ -331,6 +382,19 @@ struct ContinuumFence: Sendable {
+         try? FileManager.default.removeItem(at: ownerURL(token))
+     }
+ 
++    // Completes one exact dispatched reservation whose process has exited. The
++    // caller must already hold independent evidence of the device outcome;
++    // this only checks that the reservation is the one the evidence is about.
++    func completeAfterVerifiedOutcome(_ token: String) throws {
++        guard UUID(uuidString: token) != nil else { throw FenceError.stale }
++        let url = ownerURL(token)
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        guard fd >= 0 else { throw FenceError.stale }
++        defer { Darwin.close(fd) }
++        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
++        try finishMaintenance(token)
++    }
++
+     // A dead writer does not prove a dispatched device request has ended.
+     // Only an unsent reservation whose original owner lock can be acquired
+     // is automatically recoverable. Revalidate token and stage under the fence.
+@@ -361,6 +425,184 @@ struct ContinuumFence: Sendable {
+ }
+ // END CONTINUUM COORDINATION FENCE
+ 
++// BEGIN CONTINUUM DEVICE TRANSACTION
++// The result of a device change is unknown. Its reservation stays in place and
++// nothing is retried. An explicit error is not proof that the device stopped.
++struct ContinuumUnresolvedWrite: LocalizedError {
++    let underlying: Error
++    var errorDescription: String? {
++        "The device may or may not have applied this change, so new changes are paused. " + underlying.localizedDescription
++    }
++}
++
++struct ContinuumNotAttempted: LocalizedError {
++    var errorDescription: String? {
++        "Not attempted. An earlier app did not finish."
++    }
++}
++
++// First-in, first-out. Lets separate pipelines in this process take turns
++// instead of failing each other on the shared fence.
++final class ContinuumDeviceGate: @unchecked Sendable {
++    static let shared = ContinuumDeviceGate()
++    private let lock = NSLock()
++    private var held = false
++    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
++
++    func enter() async throws {
++        let id = UUID()
++        try await withTaskCancellationHandler {
++            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
++                let result: Result<Void, Error>? = lock.withLock {
++                    if Task.isCancelled { return .failure(CancellationError()) }
++                    if !held { held = true; return .success(()) }
++                    waiters.append((id, continuation))
++                    return nil
++                }
++                if let result { continuation.resume(with: result) }
++            }
++        } onCancel: {
++            let waiter = lock.withLock { () -> CheckedContinuation<Void, Error>? in
++                guard let index = waiters.firstIndex(where: { $0.id == id }) else { return nil }
++                return waiters.remove(at: index).continuation
++            }
++            waiter?.resume(throwing: CancellationError())
++        }
++    }
++
++    func leave() {
++        let next = lock.withLock { () -> CheckedContinuation<Void, Error>? in
++            guard !waiters.isEmpty else { held = false; return nil }
++            return waiters.removeFirst().continuation
++        }
++        next?.resume()
++    }
++}
++
++// One reservation around one app's device work. Do not nest: the gate is not
++// reentrant and the fence admits a single writer.
++final class ContinuumDeviceTransaction: @unchecked Sendable {
++    private enum Stage { case unsent, sent, confirmed, awaitingReplacement }
++    private let lease: ContinuumFence.Lease
++    private let lock = NSLock()
++    private var stage = Stage.unsent
++
++    private init(lease: ContinuumFence.Lease) { self.lease = lease }
++
++    var identifier: String { lease.identifier }
++
++    // Call after every local check, immediately before the first request that
++    // changes installed apps or profiles. May be called again after confirm().
++    func dispatch() throws {
++        try lock.withLock {
++            switch stage {
++            case .unsent:
++                try Task.checkCancellation()
++                try lease.markDispatched()
++            case .confirmed: break
++            case .sent, .awaitingReplacement: throw ContinuumFence.FenceError.stale
++            }
++            stage = .sent
++        }
++    }
++
++    // Every request sent so far returned success. A later local failure, such
++    // as saving the database, no longer leaves the device outcome in doubt.
++    func confirm() {
++        lock.withLock { if stage == .sent { stage = .confirmed } }
++    }
++
++    // The install replaces this process. Only the next launch can settle it.
++    func awaitReplacement() {
++        lock.withLock { if stage == .sent { stage = .awaitingReplacement } }
++    }
++
++    static func perform<T>(in fence: ContinuumFence,
++                           gate: ContinuumDeviceGate = .shared,
++                           _ body: (ContinuumDeviceTransaction) async throws -> T) async throws -> T {
++        try await gate.enter()
++        defer { gate.leave() }
++        let transaction = ContinuumDeviceTransaction(lease: try fence.beginMaintenance())
++        do {
++            let value = try await body(transaction)
++            try transaction.settle()
++            return value
++        } catch let error as ContinuumUnresolvedWrite {
++            throw error
++        } catch {
++            switch transaction.lock.withLock({ transaction.stage }) {
++            case .unsent:
++                // If this fails the marker still reads as unsent, and the next
++                // launch recovers it without outside evidence.
++                try? transaction.lease.cancel()
++                throw error
++            case .confirmed:
++                try transaction.settle()
++                throw error
++            case .sent, .awaitingReplacement:
++                throw ContinuumUnresolvedWrite(underlying: error)
++            }
++        }
++    }
++
++    private func settle() throws {
++        switch lock.withLock({ stage }) {
++        case .unsent: try lease.cancel()
++        case .confirmed:
++            do { try lease.finish() } catch { throw ContinuumUnresolvedWrite(underlying: error) }
++        case .sent: throw ContinuumFence.FenceError.stale
++        case .awaitingReplacement: break
++        }
++    }
++}
++
++// Evidence stored with StagedSelfReinstall.json. A changed bundle path alone
++// is not proof of a renewal: the running copy must carry the staged profile.
++struct ContinuumSelfReplacement: Equatable {
++    enum Verdict: Equatable { case notReplaced, unverified, confirmed(applyDraft: Bool) }
++
++    static let key = "continuumReplacement"
++    let token: String
++    let bundleID: String
++    let profileID: String
++    let previousPath: String
++    let stagedAt: Date
++
++    var json: [String: Any] {
++        ["token": token, "bundleID": bundleID, "profileID": profileID,
++         "previousPath": previousPath, "stagedAt": stagedAt.timeIntervalSince1970]
++    }
++
++    init(token: String, bundleID: String, profileID: String, previousPath: String, stagedAt: Date) {
++        self.token = token
++        self.bundleID = bundleID
++        self.profileID = profileID
++        self.previousPath = previousPath
++        self.stagedAt = stagedAt
++    }
++
++    init?(draft: [String: Any]) {
++        guard let record = draft[Self.key] as? [String: Any],
++              let token = record["token"] as? String, UUID(uuidString: token) != nil,
++              let bundleID = record["bundleID"] as? String, !bundleID.isEmpty,
++              let profileID = record["profileID"] as? String, UUID(uuidString: profileID) != nil,
++              let previousPath = record["previousPath"] as? String, !previousPath.isEmpty,
++              let stagedAt = record["stagedAt"] as? Double else { return nil }
++        self.init(token: token, bundleID: bundleID, profileID: profileID,
++                  previousPath: previousPath, stagedAt: Date(timeIntervalSince1970: stagedAt))
++    }
++
++    func verdict(runningPath: String, runningBundleID: String?, runningProfileID: String?, recordedRefresh: Date?) -> Verdict {
++        guard runningPath != previousPath else { return .notReplaced }
++        guard runningBundleID == bundleID,
++              let running = runningProfileID.flatMap(UUID.init(uuidString:)),
++              running == UUID(uuidString: profileID) else { return .unverified }
++        // A refresh recorded after staging is newer than the draft.
++        return .confirmed(applyDraft: recordedRefresh.map { $0 <= stagedAt } ?? true)
++    }
++}
++// END CONTINUUM DEVICE TRANSACTION
++
+ extension ContinuumFence {
+     static func integratedLocation() throws -> Self {
+         guard let group = Bundle.main.altstoreAppGroup,
+@@ -542,7 +784,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+             try? await Task.sleep(nanoseconds: 1_000_000_000)
+ 
+             let runningSnapshot = self.runningApplicationsLock.withLock { self.runningApplications }
+-            let (filteredApps, requestedIDs, targets) = try await dbContext.perform {
++            let (filteredApps, requestedIDs) = try await dbContext.perform {
+                 let policy = try ContinuumRenewalPolicy.sharedLocation()
+                 let scopedApps = self.installedApps.compactMap { app in
+                     try? dbContext.existingObject(with: app.objectID) as? InstalledApp
+@@ -554,12 +796,10 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+                 }
+                 let requested = Set(eligible.map { $0.bundleIdentifier })
+                 let filtered = eligible.filter { !runningSnapshot.contains($0.bundleIdentifier) }
+-                let targets = filtered.map {
+-                    ContinuumRefreshJournal.Target(originalID: $0.bundleIdentifier,
+-                                                   installedID: $0.resignedBundleIdentifier,
+-                                                   previousExpiry: $0.expirationDate)
++                guard Set(filtered.map { $0.bundleIdentifier }).count == filtered.count else {
++                    throw OperationError.invalidParameters("Duplicate bundle identifiers cannot be journaled safely in a single background refresh.")
+                 }
+-                return (filtered, requested, targets)
++                return (filtered, requested)
+             }
+ 
+             if !runningSnapshot.isEmpty {
+@@ -571,25 +811,8 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+             }
+             var results: [String: Result<InstalledApp, Error>] = [:]
+             if !filteredApps.isEmpty {
+-                guard Set(targets.map(\.originalID)).count == targets.count else {
+-                    throw OperationError.invalidParameters("Duplicate bundle identifiers cannot be journaled safely in a single background refresh.")
+-                }
+-                // Persist before handing work to AppManager. If persistence
+-                // fails, do not start this background refresh.
+-                let journal = try ContinuumRefreshJournal.sharedLocation()
+-                let attempt = try journal.begin(targets: targets)
++                // AppManager.refresh journals every refresh, whatever started it.
+                 results = try await self.refresh(filteredApps, dbContext: dbContext)
+-                var reports: [String: ContinuumRefreshJournal.Outcome] = [:]
+-                for target in targets {
+-                    switch results[target.originalID] {
+-                    case .some(.success): reports[target.originalID] = .reportedSuccess
+-                    case .some(.failure): reports[target.originalID] = .reportedFailure
+-                    case .none: reports[target.originalID] = .missingResult
+-                    }
+-                }
+-                // On an error or process exit, the original pending record
+-                // survives. Never convert a transport result to verified expiry.
+-                try journal.record(attempt, reports: reports)
+             }
+             // A skipped app or absent result is not a successful refresh.
+             for id in requestedIDs where results[id] == nil {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift b/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
+index c490308..59ef137 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift
+@@ -36,25 +36,25 @@ final class DeactivateAppOperation: BasePipelineOperation<PipelineOperationConte
+         }
+         
+         let appObjectID = app.objectID
+-        let installedApp = await backgroundContext.perform {
+-            backgroundContext.object(with: appObjectID) as! InstalledApp
++        let (installedApp, identifiers) = try await backgroundContext.perform {
++            guard let installedApp = try backgroundContext.existingObject(with: appObjectID) as? InstalledApp else {
++                throw OperationError.invalidParameters("DeactivateAppOperation: installed database record not found")
++            }
++            let appExIdentifiers = installedApp.appExtensions.map { $0.resignedBundleIdentifier }
++            return (installedApp, [installedApp.resignedBundleIdentifier] + appExIdentifiers)
+         }
+ 
+-        try await self.performDeactivate(for: installedApp)
+-        
+-        let result = await backgroundContext.perform {
+-            backgroundContext.object(with:appObjectID) as! InstalledApp
++        try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++            try await self.removeProfiles(identifiers, transaction: transaction)
+         }
++
++        // PipelineRunner saves this change before it reports success.
++        await backgroundContext.perform { installedApp.isActive = false }
+         self.setProgress(100)
+-        return result
++        return installedApp
+     }
+     
+-    @discardableResult
+-    private func performDeactivate(for installedApp: InstalledApp) async throws -> InstalledApp {
+-        let appExIdentifiers = installedApp.appExtensions.map { $0.resignedBundleIdentifier }
+-        let allIdentifiers = [installedApp.resignedBundleIdentifier] + appExIdentifiers
+-
+-        var removedAny = false
++    private func removeProfiles(_ allIdentifiers: [String], transaction: ContinuumDeviceTransaction) async throws {
+         let count = allIdentifiers.count
+         let startProgress = self.progress.completedUnitCount
+         let endProgress: Int64 = 90
+@@ -62,24 +62,21 @@ final class DeactivateAppOperation: BasePipelineOperation<PipelineOperationConte
+         
+         do {
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            try await ensureMinimuxerReady()
++            try transaction.dispatch()
+             for (index, identifier) in allIdentifiers.enumerated() {
+                 try await removeProvisioningProfile(identifier)
+                 if range > 0 {
+                     let percent = startProgress + Int64(Double(index + 1) / Double(count) * Double(range))
+                     self.setProgress(percent)
+                 }
+-                removedAny = true
+             }
++            transaction.confirm()
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+             throw error
+         }
+-        guard removedAny else {
+-            throw OperationError.invalidParameters("DeactivateAppOperation: no profiles found to remove")
+-        }
+-        installedApp.isActive = false
+-        return installedApp
+     }
+ }
+ 
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index fee5df6..f93bfe6 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -14,16 +14,19 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+     let batches: [PendingProfileBatch]
+     let refreshUpdates: [String: ContinuumPendingRefresh]
+     var onAppCompleted: (@Sendable (String) -> Void)?
++    var onAppSkipped: (@Sendable (String, Error) -> Void)?
+ 
+     init(
+         batches: [PendingProfileBatch],
+         refreshUpdates: [String: ContinuumPendingRefresh] = [:],
+         context: StandaloneOperationContext,
+-        onAppCompleted: (@Sendable (String) -> Void)? = nil
++        onAppCompleted: (@Sendable (String) -> Void)? = nil,
++        onAppSkipped: (@Sendable (String, Error) -> Void)? = nil
+     ) throws {
+         self.batches = batches
+         self.refreshUpdates = refreshUpdates
+         self.onAppCompleted = onAppCompleted
++        self.onAppSkipped = onAppSkipped
+         try super.init(context: context)
+     }
+ 
+@@ -43,60 +46,86 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+ 
+         debugLog("[InjectBatchProfilesOperation] Running batch injection for \(self.batches.count) app(s)")
+ 
+-        let fence = try ContinuumFence.integratedLocation()
+-        let maintenance = try fence.beginMaintenance()
+-        defer { withExtendedLifetime(maintenance) {} }
+-        try maintenance.markDispatched()
+         let dbContext = self.context.dbBackgroundContext
+-        await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-        do {
++        try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
++            // Check every record and preference before the first request.
++            let policy = try ContinuumRenewalPolicy.sharedLocation()
++            var work: [(batch: PendingProfileBatch, update: ContinuumPendingRefresh, appObjectID: NSManagedObjectID)] = []
+             for batch in self.batches.sorted(by: { $0.bundleID < $1.bundleID }) {
+                 guard let update = self.refreshUpdates[batch.bundleID] else {
+                     throw OperationError.invalidParameters("InjectBatchProfilesOperation: missing refresh metadata for '\(batch.bundleID)'")
+                 }
+-                debugLog("[InjectBatchProfilesOperation] Installing \(update.profiles.count) profile(s) for \(batch.bundleID)...")
+-                for (_, profile) in update.profiles.sorted(by: { $0.key < $1.key }) {
+-                    try await installProvisioningProfiles(profile.data)
+-                }
+-
+                 guard let appObjectID = update.appObjectID ?? batch.app?.objectID else {
+                     throw OperationError.invalidParameters("InjectBatchProfilesOperation: missing installed database record for '\(batch.bundleID)'")
+                 }
+-                debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+-                try await dbContext.perform {
+-                    do {
+-                        guard let installedApp = try dbContext.existingObject(with: appObjectID) as? InstalledApp else {
+-                            throw OperationError.invalidParameters("Could not find installed database record for '\(batch.bundleID)'")
+-                        }
+-                        installedApp.update(provisioningProfile: update.mainProfile)
+-                        if let certStatus = update.certStatus ?? batch.certStatus {
+-                            installedApp.certificateStatus = certStatus
+-                        }
+-                        for installedExtension in installedApp.appExtensions {
+-                            let extensionKey = installedExtension.customBundleIdentifier ?? installedExtension.bundleIdentifier
+-                            guard let provisioningProfile = update.profiles[extensionKey] else { continue }
+-                            installedExtension.update(provisioningProfile: provisioningProfile)
+-                        }
+-                        if dbContext.hasChanges {
+-                            try dbContext.save()
++                let identity = try await dbContext.perform {
++                    ContinuumRenewalPolicy.identity(for: try self.installedApp(appObjectID, bundleID: batch.bundleID, in: dbContext))
++                }
++                do {
++                    try policy.requireEligible([identity])
++                } catch {
++                    // Paused since the batch was prepared; the others continue.
++                    self.onAppSkipped?(batch.bundleID, error)
++                    continue
++                }
++                work.append((batch, update, appObjectID))
++            }
++            guard !work.isEmpty else { return }
++
++            await CellularRefreshManager.shared.turnOffDataIfNeeded()
++            var notStarted = work.map(\.batch.bundleID)
++            do {
++                for (batch, update, appObjectID) in work {
++                    debugLog("[InjectBatchProfilesOperation] Installing \(update.profiles.count) profile(s) for \(batch.bundleID)...")
++                    try transaction.dispatch()
++                    notStarted.removeFirst()
++                    for (_, profile) in update.profiles.sorted(by: { $0.key < $1.key }) {
++                        try await installProvisioningProfiles(profile.data)
++                    }
++                    transaction.confirm()
++
++                    debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
++                    try await dbContext.perform {
++                        do {
++                            let installedApp = try self.installedApp(appObjectID, bundleID: batch.bundleID, in: dbContext)
++                            installedApp.update(provisioningProfile: update.mainProfile)
++                            if let certStatus = update.certStatus ?? batch.certStatus {
++                                installedApp.certificateStatus = certStatus
++                            }
++                            for installedExtension in installedApp.appExtensions {
++                                let extensionKey = installedExtension.customBundleIdentifier ?? installedExtension.bundleIdentifier
++                                guard let provisioningProfile = update.profiles[extensionKey] else { continue }
++                                installedExtension.update(provisioningProfile: provisioningProfile)
++                            }
++                            if dbContext.hasChanges {
++                                try dbContext.save()
++                            }
++                        } catch {
++                            dbContext.rollback()
++                            throw error
+                         }
+-                    } catch {
+-                        dbContext.rollback()
+-                        throw error
+                     }
+-                }
+ 
+-                self.onAppCompleted?(batch.bundleID)
+-                debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++                    self.onAppCompleted?(batch.bundleID)
++                    debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
++                }
++                await CellularRefreshManager.shared.turnOnDataIfNeeded()
++            } catch {
++                await CellularRefreshManager.shared.turnOnDataIfNeeded()
++                if notStarted.count < work.count {
++                    for id in notStarted { self.onAppSkipped?(id, ContinuumNotAttempted()) }
++                }
++                throw error
+             }
+-        } catch {
+-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-            // Unknown mutation state: keep the persistent reservation.
+-            throw error
+         }
+-        await CellularRefreshManager.shared.turnOnDataIfNeeded()
+-        try maintenance.finish()
+         debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")
+         self.setProgress(100)
+     }
++
++    private func installedApp(_ id: NSManagedObjectID, bundleID: String, in dbContext: NSManagedObjectContext) throws -> InstalledApp {
++        guard let installedApp = try dbContext.existingObject(with: id) as? InstalledApp else {
++            throw OperationError.invalidParameters("Could not find installed database record for '\(bundleID)'")
++        }
++        return installedApp
++    }
+ }
