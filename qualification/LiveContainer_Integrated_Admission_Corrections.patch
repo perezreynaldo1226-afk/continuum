@@ -1,0 +1,181 @@
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index e2e6626..4ba1dc4 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -5,6 +5,7 @@
+ #import <errno.h>
+ #import <fcntl.h>
+ #import <sys/stat.h>
++#import <sys/file.h>
+ #import <unistd.h>
+ @import MachO;
+ 
+@@ -15,6 +16,10 @@ extern NSBundle *lcMainBundle;
+ NSString* FBSOpenApplicationOptionKeyActivateAsClassic = @"__ActivateAsClassic";
+ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+ 
++@interface LCSharedUtils ()
+++ (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager;
++@end
++
+ @implementation LCSharedUtils
+ 
+ + (NSString*) teamIdentifier {
+@@ -134,20 +139,35 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+     }
+     NSURL *stateURL = [root URLByAppendingPathComponent:@"ContinuumFence-v1.json"];
+     NSURL *lockURL = [root URLByAppendingPathComponent:@"ContinuumFence-v1.lock"];
+-    errno = 0;
+-    int fd = open(stateURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+-    if (fd < 0) {
++    // Use the canonical state lock, never create or repair it from a reader.
++    int lockFD = open(lockURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++    if (lockFD < 0) {
+         if (errno == ENOENT) {
+-            struct stat lockStat;
+-            errno = 0;
+-            if (lstat(lockURL.path.fileSystemRepresentation, &lockStat) == 0 || errno != ENOENT) {
+-                return @"Shared app storage could not be read. Try again.";
++            struct stat stateStat;
++            if (lstat(stateURL.path.fileSystemRepresentation, &stateStat) != 0 && errno == ENOENT) {
++                // No coordination state has ever been initialized.
++                return nil;
+             }
+-            // Fence has never been initialized on this host.
+-            return nil;
+         }
+         return @"Shared app storage could not be read. Try again.";
+     }
++    @try {
++        struct stat lockStat;
++        if (fstat(lockFD, &lockStat) != 0 || !S_ISREG(lockStat.st_mode) ||
++            flock(lockFD, LOCK_SH | LOCK_NB) != 0) {
++            return @"Shared app storage could not be read. Try again.";
++        }
++        return [self continuumReadFenceState:stateURL requireNoGuests:requireNoGuests forSigningManager:forSigningManager];
++    } @finally {
++        close(lockFD);
++    }
++}
++
+++ (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager {
++    int fd = open(stateURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++    if (fd < 0) {
++        return @"Shared app storage could not be read. Try again.";
++    }
+     struct stat st;
+     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 16384) {
+         close(fd);
+@@ -180,12 +200,28 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+     id schema = state[@"schema"];
+     id guests = state[@"guests"];
+     id maintenance = state[@"maintenance"];
+-    if (![schema isKindOfClass:NSNumber.class] || [(NSNumber *)schema integerValue] != 1 ||
+-        ![guests isKindOfClass:NSDictionary.class]) {
++    id stage = state[@"maintenanceStage"];
++    BOOL hasMaintenance = maintenance && maintenance != NSNull.null;
++    BOOL hasStage = stage && stage != NSNull.null;
++    if (![schema isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)schema) == CFBooleanGetTypeID() ||
++        ![schema isEqualToNumber:@1] || ![guests isKindOfClass:NSDictionary.class] ||
++        [(NSDictionary *)guests count] > 3 || (hasStage && !hasMaintenance) ||
++        (hasStage && ![stage isEqual:@"reserved"] && ![stage isEqual:@"dispatched"])) {
+         return @"Shared app storage could not be read. Try again.";
+     }
+-    if (maintenance && maintenance != NSNull.null) {
+-        if (![maintenance isKindOfClass:NSString.class]) {
++    NSMutableSet *tokens = [NSMutableSet set];
++    for (NSString *key in (NSDictionary *)guests) {
++        id token = guests[key];
++        if (![key isKindOfClass:NSString.class] || key.length == 0 ||
++            ![token isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:token] ||
++            [tokens containsObject:token]) {
++            return @"Shared app storage could not be read. Try again.";
++        }
++        [tokens addObject:token];
++    }
++    if (hasMaintenance) {
++        if (![maintenance isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:maintenance] ||
++            [(NSDictionary *)guests count] != 0) {
+             return @"Shared app storage could not be read. Try again.";
+         }
+         return @"Renewal or installation is pending. Check the Renewal tab before opening an app.";
+diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
+index 3882f89..1107b7f 100644
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -248,7 +248,7 @@ public class LCAppModel: NSObject, ObservableObject {
+         let multitask = isSigningManager ? false : (classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false)
+ 
+         if isSigningManager {
+-            if let reason = MultitaskManager.admissionFailureForSigningManager() {
++            if let reason = LCUtils.signingManagerAdmissionFailure() {
+                 throw reason
+             }
+         }
+@@ -326,14 +326,14 @@ public class LCAppModel: NSObject, ObservableObject {
+             }
+             
+             if let reason = isSigningManager
+-                ? MultitaskManager.admissionFailureForSigningManager()
++                ? LCUtils.signingManagerAdmissionFailure()
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 throw reason
+             }
+         }
+         if !multitask {
+             if let reason = isSigningManager
+-                ? MultitaskManager.admissionFailureForSigningManager()
++                ? LCUtils.signingManagerAdmissionFailure()
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 throw reason
+             }
+@@ -351,7 +351,7 @@ public class LCAppModel: NSObject, ObservableObject {
+ 
+         if !multitask {
+             if let reason = isSigningManager
+-                ? MultitaskManager.admissionFailureForSigningManager()
++                ? LCUtils.signingManagerAdmissionFailure()
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 throw reason
+             }
+@@ -408,7 +408,7 @@ public class LCAppModel: NSObject, ObservableObject {
+             try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
+         } else {
+             if let reason = isSigningManager
+-                ? MultitaskManager.admissionFailureForSigningManager()
++                ? LCUtils.signingManagerAdmissionFailure()
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 UserDefaults.standard.removeObject(forKey: "selected")
+                 UserDefaults.standard.removeObject(forKey: "selectedContainer")
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+index 1f4f54b..28aaf0e 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
++++ b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+@@ -524,13 +524,17 @@ extension LCUtils {
+     // Opening SideStore replaces this process and would cut off a background
+     // refresh. Reads the bridge's records (SideStoreSupport/SideStore.swift):
+     // a held lock means its process is alive; an ended request is not running.
++    // BEGIN CONTINUUM BRIDGE REFRESH GATE
+     static func sideStoreRefreshIsRunning(home: URL = LCPath.docPath.appendingPathComponent("SideStore")) -> Bool {
+         struct Receipt: Decodable { let phase: String }
+         let directory = home.appendingPathComponent("ContinuumBridge-v1", isDirectory: true)
+         let fd = open(directory.appendingPathComponent("peer.lock").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+-        guard fd >= 0 else { return false }
++        guard fd >= 0 else { return errno != ENOENT }
+         defer { close(fd) }
++        var info = stat()
++        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return true }
+         if flock(fd, LOCK_EX | LOCK_NB) == 0 { return false }
++        guard errno == EWOULDBLOCK || errno == EAGAIN else { return true }
+         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return true }
+         return files.filter { $0.pathExtension == "json" }.contains { file in
+             guard let data = try? Data(contentsOf: file),
+@@ -539,6 +543,8 @@ extension LCUtils {
+         }
+     }
+ 
++    // END CONTINUUM BRIDGE REFRESH GATE
++
+     static func signingManagerAdmissionFailure() -> String? {
+         if let reason = MultitaskManager.admissionFailureForSigningManager() { return reason }
+         if sideStoreRefreshIsRunning() {

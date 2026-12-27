@@ -11,7 +11,10 @@
     "LiveContainer_Warm_Session_Recovery.patch",
     "LiveContainer_Dashboard_Session_Controls.patch",
     "LiveContainer_Fence_Transition_Corrections.patch",
-    "LiveContainer_Owner_Recovery_Corrections.patch"
+    "LiveContainer_Owner_Recovery_Corrections.patch",
+    "LiveContainer_Bridge_Lifecycle_Corrections.patch",
+    "LiveContainer_Warm_Session_UI_Corrections.patch",
+    "LiveContainer_Integrated_Admission_Corrections.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
