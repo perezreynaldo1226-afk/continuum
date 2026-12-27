@@ -15,6 +15,8 @@
     "SideStore_Selective_Renewal.patch",
     "SideStore_Cooperative_Maintenance_Gate.patch",
     "SideStore_Safe_Reservation_Recovery.patch",
-    "SideStore_Dashboard_Summary.patch"
+    "SideStore_Dashboard_Summary.patch",
+    "SideStore_Renewal_Transaction_Hardening.patch",
+    "SideStore_Recovery_Policy_Concurrency.patch"
   ]
 }

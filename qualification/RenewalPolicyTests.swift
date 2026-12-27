@@ -40,6 +40,21 @@ struct RenewalPolicyTests {
             let files = try FileManager.default.contentsOfDirectory(at: location, includingPropertiesForKeys: nil)
             for file in files { try Data("invalid".utf8).write(to: file) }
             try rejects("corrupted preference does not dispatch") { try policy.requireEligible([app]) }
+            for file in files where file.pathExtension == "json" {
+                try Data("{\"schema\":1,\"originalID\":\"com.example.other\",\"paused\":false}".utf8).write(to: file)
+            }
+            try rejects("mismatched identity preference rejected") { try policy.requireEligible([app]) }
+            for file in files where file.pathExtension == "json" {
+                try Data(repeating: 0x20, count: 65_537).write(to: file)
+            }
+            try rejects("oversized preference rejected") { try policy.requireEligible([app]) }
+            let targetFile = location.appendingPathComponent("symlink-target.json")
+            try Data("{\"schema\":1,\"originalID\":\"com.example.app\",\"paused\":false}".utf8).write(to: targetFile)
+            for file in files where file.pathExtension == "json" {
+                try FileManager.default.removeItem(at: file)
+                try FileManager.default.createSymbolicLink(at: file, withDestinationURL: targetFile)
+            }
+            try rejects("symlink preference rejected") { try policy.requireEligible([app]) }
             let file = location.appendingPathComponent("not-directory")
             try Data().write(to: file)
             let unavailable = ContinuumRenewalPolicy(directory: file)

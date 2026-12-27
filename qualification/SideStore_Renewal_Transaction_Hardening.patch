@@ -1,0 +1,559 @@
+diff --git a/SideStore/Core/Operations/PipelineExecutor.swift b/SideStore/Core/Operations/PipelineExecutor.swift
+index 44c710ef..cad39bb5 100644
+--- a/SideStore/Core/Operations/PipelineExecutor.swift
++++ b/SideStore/Core/Operations/PipelineExecutor.swift
+@@ -191,6 +191,18 @@ final class PipelineExecutor: @unchecked Sendable {
+                 loggerType = RefreshAppOperation.self
+                 let step = try RefreshAppOperation(context: context)
+                 let installedApp = try await step.execute(parentProgress: progress)
++                if context.isCellularRefreshGroup,
++                   let profiles = context.provisioningProfiles,
++                   let mainProfile = profiles[context.targetBundleIdentifier] {
++                    group.recordPendingRefresh(ContinuumPendingRefresh(
++                        bundleID: context.bundleIdentifier,
++                        targetBundleID: context.targetBundleIdentifier,
++                        mainProfile: mainProfile,
++                        profiles: profiles,
++                        appObjectID: context.installedApp?.objectID,
++                        certStatus: context.targetCertStatus
++                    ))
++                }
+                 context.installedApp = installedApp
+                 result = installedApp
+                 return installedApp
+diff --git a/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift b/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift
+index e0e23996..a1472c44 100644
+--- a/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift
+@@ -39,7 +39,7 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+             var profiles = [effectiveBundleId: overrideProfile]
+             if !self.context.useMainProfile, !appExtensions.isEmpty {
+                 for appExtension in appExtensions {
+-                    let updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
++                    let updatedExtensionBundleId = try self.updatedExtensionBundleID(for: appExtension, parentBundleID: targetAppBundle.bundleIdentifier, effectiveBundleID: effectiveBundleId)
+                     profiles[updatedExtensionBundleId] = overrideProfile
+                 }
+             }
+@@ -73,7 +73,7 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+                     self.verboseLog("[FetchProvisioningProfiles] Preparing extension profile for \(appExtension.bundleIdentifier)...")
+                     let extProfile = try await self.provisionAndFetchProfile(for: appExtension, parentAppBundle: targetAppBundle, team: team)
+                     // Use customized bundle ID if applicable
+-                    let updatedExtensionBundleId = appExtension.bundleIdentifier.replacingOccurrences(of: targetAppBundle.bundleIdentifier, with: effectiveBundleId)
++                    let updatedExtensionBundleId = try self.updatedExtensionBundleID(for: appExtension, parentBundleID: targetAppBundle.bundleIdentifier, effectiveBundleID: effectiveBundleId)
+                     self.verboseLog("[FetchProvisioningProfiles] Extension profile prepared for \(updatedExtensionBundleId)")
+                     return (updatedExtensionBundleId, extProfile)
+                 }
+@@ -100,6 +100,16 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
+         return profiles
+     }
+ 
++    private func updatedExtensionBundleID(for appExtension: ALTApplication,
++                                          parentBundleID: String,
++                                          effectiveBundleID: String) throws -> String {
++        guard appExtension.bundleIdentifier.hasPrefix(parentBundleID + ".") else {
++            throw OperationError.invalidApp(reason: "Extension bundle ID '\(appExtension.bundleIdentifier)' does not start with parent bundle ID '\(parentBundleID)'.")
++        }
++        let suffix = String(appExtension.bundleIdentifier.dropFirst(parentBundleID.count))
++        return effectiveBundleID + suffix
++    }
++
+ 
+     private func getPreferredBundleID(for targetAppBundle: ALTApplication, team: ALTTeam) async -> String? {
+         await DatabaseManager.shared.persistentContainer.performBackgroundTask { [weak self] (context) -> String? in
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index 449efcb8..50b589a6 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -101,14 +101,15 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         let fence = try ContinuumFence.integratedLocation()
+         let maintenance = try fence.beginMaintenance()
+         defer { withExtendedLifetime(maintenance) {} }
+-        try maintenance.markDispatched()
+-        let (installedApp, isDifferentSideStore, bundleID, isSelfReinstall, isSideBackup) = try await backgroundContext.perform {
++        // Defer markDispatched until local CoreData validation succeeds so
++        // pre-dispatch failures remain recoverable via ContinuumFence.
++        let (installedApp, isDifferentSideStore, bundleID, isSelfReinstall, isSideBackup, stagedSelfReinstallData) = try await backgroundContext.perform {
+             let utis = resignedAppBundle.infoPlist[Bundle.Info.exportedUTIs] as? [[String: Any]]
+             let isSideBackup = utis?.first?["UTTypeDescription"] as? String == "SideStore Backup App"
+             
+             if isSideBackup {
+                 let installedApp = try self.context.installedApp.flatMap { app in
+-                    backgroundContext.object(with: app.objectID) as? InstalledApp
++                    try backgroundContext.existingObject(with: app.objectID) as? InstalledApp
+                 } ?? self.fetchOrCreateApp(
+                     in: backgroundContext,
+                     certificate: certificate,
+@@ -116,7 +117,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                     storeBuildVersion: storeBuildVersion,
+                     authTeam: authTeam
+                 )
+-                return (installedApp, false, self.context.targetBundleIdentifier, false, true)
++                return (installedApp, false, self.context.targetBundleIdentifier, false, true, nil as Data?)
+             }
+ 
+             /* App */
+@@ -154,33 +155,39 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                 )
+             }
+             
+-            // This preserves our data in a serilized format that will be restored at boot onyl if installtion actually completed indicated by embedded provision uuid being different.
++            // This preserves our data in a serialized format that will be restored at boot only if installation actually completed indicated by bundle path change.
+             let isSelfReinstall = !isDifferentSideStore &&
+                                    installedApp.storeApp?.bundleIdentifier.range(of: Bundle.Info.appbundleIdentifier) != nil
++            var stagedDataToWrite: Data? = nil
+             if isSelfReinstall {
+-                if let _ = provisioningProfiles[self.context.targetBundleIdentifier],
+-                   let appGroup = Bundle.main.altstoreAppGroup,
+-                   let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) 
+-                {
+-                    let jsonURL = containerURL.appendingPathComponent("StagedSelfReinstall.json")
+-                    
+-                    // Update refreshedDate inside the transient model context
+-                    installedApp.refreshedDate = Date()
+-                    
+-                    // Serialize the entire InstalledApp entity with all its composition relations
+-                    if let stagedData = installedApp.serialize(format: .json),
+-                       var dict = (try? JSONSerialization.jsonObject(with: stagedData, options: [])) as? [String: Any] {
+-                        dict["lastBundlePath"] = Bundle.main.bundlePath
+-                        
+-                        if let finalData = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+-                            try? finalData.write(to: jsonURL)
+-                            self.debugLog("[InstallAppOperation] Wrote recursively serialized staged self-reinstall metadata to JSON: \(jsonURL.path)")
+-                        }
+-                    }
++                guard provisioningProfiles[self.context.targetBundleIdentifier] != nil else {
++                    throw OperationError.invalidParameters("InstallAppOperation: missing primary provisioning profile for self-reinstall.")
++                }
++                // Update refreshedDate inside the transient model context
++                installedApp.refreshedDate = Date()
++                // Serialize the entire InstalledApp entity with all its composition relations
++                guard let stagedData = installedApp.serialize(format: .json),
++                      var dict = (try JSONSerialization.jsonObject(with: stagedData, options: [])) as? [String: Any] else {
++                    throw OperationError.invalidParameters("InstallAppOperation: failed to serialize staged self-reinstall metadata.")
+                 }
++                dict["lastBundlePath"] = Bundle.main.bundlePath
++                stagedDataToWrite = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+             }
+             
+-            return (installedApp, isDifferentSideStore, self.context.targetBundleIdentifier, isSelfReinstall, false)
++            return (installedApp, isDifferentSideStore, self.context.targetBundleIdentifier, isSelfReinstall, false, stagedDataToWrite)
++        }
++
++        // Must succeed before staging self-reinstall metadata or dispatching any device install.
++        try maintenance.markDispatched()
++        if isSelfReinstall {
++            guard let appGroup = Bundle.main.altstoreAppGroup,
++                  let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup),
++                  let finalData = stagedSelfReinstallData else {
++                throw OperationError.invalidParameters("InstallAppOperation: self-reinstall recovery storage unavailable.")
++            }
++            let jsonURL = containerURL.appendingPathComponent("StagedSelfReinstall.json")
++            try finalData.write(to: jsonURL, options: .atomic)
++            self.debugLog("[InstallAppOperation] Wrote recursively serialized staged self-reinstall metadata to JSON: \(jsonURL.path)")
+         }
+         
+         self.setProgress(30)
+@@ -199,16 +206,24 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         
+         self.setProgress(90)
+         
+-        // Phase 3: Post-install CoreData write — update refreshedDate
++        // Phase 3: Post-install CoreData write — update refreshedDate and commit before releasing the fence.
+         if !isDifferentSideStore && !isSelfReinstall && !isSideBackup {
+-            await backgroundContext.perform {
+-                installedApp.refreshedDate = Date()
++            try await backgroundContext.perform {
++                do {
++                    installedApp.refreshedDate = Date()
++                    if backgroundContext.hasChanges {
++                        try backgroundContext.save()
++                    }
++                } catch {
++                    backgroundContext.rollback()
++                    throw error
++                }
+             }
+         }
+         
+         // A self-install may replace the hosting process. Keep its marker
+         // pending until a future independently trusted reconciliation path.
+-        if !isSelfReinstall && self.context.bundleIdentifier != StoreApp.altstoreAppID {
++        if !isSelfReinstall && self.context.bundleIdentifier != StoreApp.altstoreAppID && !resignedAppBundle.isAltStoreApp {
+             try maintenance.finish()
+         }
+         self.setProgress(100)
+diff --git a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+index ad826a48..5afdcca1 100644
+--- a/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/RefreshAppOperation.swift
+@@ -57,8 +57,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         try maintenance.markDispatched()
+         do {
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
+-            for p in profiles {
+-                try await installProvisioningProfiles(p.value.data)
++            for (_, profile) in profiles.sorted(by: { $0.key < $1.key }) {
++                try await installProvisioningProfiles(profile.data)
+             }
+             await CellularRefreshManager.shared.turnOnDataIfNeeded()
+         } catch {
+@@ -70,7 +70,16 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         let dbContext = self.context.dbBackgroundContext
+         
+         let installedApp = try await dbContext.perform {
+-            try self.updateInstalledApp(for: appBundle, mainProfile: mainProfile, profiles: profiles, in: dbContext)
++            do {
++                let updated = try self.updateInstalledApp(for: appBundle, mainProfile: mainProfile, profiles: profiles, in: dbContext)
++                if dbContext.hasChanges {
++                    try dbContext.save()
++                }
++                return updated
++            } catch {
++                dbContext.rollback()
++                throw error
++            }
+         }
+         
+         // Completion releases the mutation exclusion, not verification of expiry.
+@@ -83,7 +92,7 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         self.setProgress(self.progress.completedUnitCount + 1)
+         
+         guard let mainApp = self.context.installedApp,
+-              let installedApp = dbContext.object(with: mainApp.objectID) as? InstalledApp else {
++              let installedApp = try dbContext.existingObject(with: mainApp.objectID) as? InstalledApp else {
+             throw OperationError.invalidParameters("Could not find installed database record for '\(appBundle.name)'")
+         }
+         installedApp.update(provisioningProfile: mainProfile)
+@@ -93,7 +102,8 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+ 
+         for installedExtension in installedApp.appExtensions {
+-            guard let provisioningProfile = profiles[installedExtension.bundleIdentifier] else { continue }
++            let extensionKey = installedExtension.customBundleIdentifier ?? installedExtension.bundleIdentifier
++            guard let provisioningProfile = profiles[extensionKey] else { continue }
+             installedExtension.update(provisioningProfile: provisioningProfile)
+         }
+         return installedApp
+diff --git a/SideStore/Core/Operations/PipelineRunner.swift b/SideStore/Core/Operations/PipelineRunner.swift
+index a76344ed..ab4b0a20 100644
+--- a/SideStore/Core/Operations/PipelineRunner.swift
++++ b/SideStore/Core/Operations/PipelineRunner.swift
+@@ -125,8 +125,9 @@ final class PipelineRunner: Sendable
+             for operation in operations {                   // Clean up progress for all operations
+                 progress.set(nil, for: operation)
+             }
+-            if let error = group.error {            // Mark error as-is
+-                for operation in operations {
++            if let error = group.error {            // Mark uncommitted operations with group error
++                let existing = group.resultsSnapshot
++                for operation in operations where existing[operation.bundleIdentifier] == nil {
+                     group.set(.failure(error), forAppWithBundleIdentifier: operation.bundleIdentifier)
+                 }
+             }
+@@ -201,13 +202,25 @@ final class PipelineRunner: Sendable
+         debugLog("[PipelineRunner] Configured pipeline for \(operationsCount) operation(s): isCellularRefreshGroup = \(isCellularRefreshGroup) (isCellularMode = \(CellularRefreshManager.shared.isCellularMode))")
+ 
+         // run the operation pipeline
+-        try await withThrowingTaskGroup(of: Void.self) { taskGroup in
++        let containsRefresh = operations.contains {
++            if case .refresh = $0 { return true }
++            return false
++        }
++        if !isCellularRefreshGroup && operationsCount >= 2 && containsRefresh {
++            // Serialize non-cellular refreshes so each app owns ContinuumFence
++            // exclusively and an ambiguous failure halts subsequent writes.
+             for operation in operations {
+-                taskGroup.addTask {
+-                    try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++                try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++            }
++        } else {
++            try await withThrowingTaskGroup(of: Void.self) { taskGroup in
++                for operation in operations {
++                    taskGroup.addTask {
++                        try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++                    }
+                 }
++                while let _ = try await taskGroup.next() {}
+             }
+-            while let _ = try await taskGroup.next() {}
+         }
+ 
+         // Run standalone batch profile injection if cellular refresh group with at least 2 operations
+@@ -216,18 +229,58 @@ final class PipelineRunner: Sendable
+             let injectContext = StandaloneOperationContext(steps: .injectBatchProfiles, dbBackgroundContext: group.dbContext)
+             let injectOp = try InjectBatchProfilesOperation(
+                 batches: Array(group.sharedContext.pendingProfiles.values),
++                refreshUpdates: group.pendingRefreshesSnapshot,
+                 context: injectContext,
+                 onAppCompleted: { [weak self] bundleID in
+                     if let op = operations.first(where: { $0.bundleIdentifier == bundleID }) {
+                         self?.progress.progress(for: op)?.completedUnitCount = 100
+                     }
++                    if let objectID = group.pendingRefresh(for: bundleID)?.appObjectID {
++                        let resolved: InstalledApp? = group.dbContext.performAndWait {
++                            try? group.dbContext.existingObject(with: objectID) as? InstalledApp
++                        }
++                        if let resolved {
++                            group.set(.success(resolved), forAppWithBundleIdentifier: bundleID)
++                        }
++                    }
+                 }
+             )
+-            try await injectOp.execute()
++            do {
++                try await injectOp.execute()
++            } catch {
++                group.error = error
++                let existing = group.resultsSnapshot
++                for op in operations where existing[op.bundleIdentifier] == nil {
++                    group.set(.failure(error), forAppWithBundleIdentifier: op.bundleIdentifier)
++                }
++                throw error
++            }
++
++            let committedResults = group.resultsSnapshot
++            for op in operations where group.isRefreshDeferred(op.bundleIdentifier) {
++                guard case .some(.success) = committedResults[op.bundleIdentifier] else { continue }
++                let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
++                op.logSummary(status: "SUCCESS", elapsed: elapsed)
++            }
++            await WidgetDataManager.publishCurrentInstalledApps(in: group.dbContext)
++            if let altStoreUpdate = group.pendingRefresh(for: StoreApp.altstoreAppID),
++               let objectID = altStoreUpdate.appObjectID,
++               let altStoreApp = await group.dbContext.perform({ try? group.dbContext.existingObject(with: objectID) as? InstalledApp }) {
++                do {
++                    let context = StandaloneOperationContext(steps: .scheduleExpirationWarningNotification, dbBackgroundContext: group.dbContext)
++                    let scheduleNotifOp = try ScheduleExpirationWarningNotificationOperation(
++                        installedApp: altStoreApp,
++                        context: context
++                    )
++                    try await scheduleNotifOp.execute()
++                } catch {
++                    debugLog("[PipelineRunner] Failed to schedule expiration notification after batch refresh: \(error.localizedDescription)")
++                }
++            }
+         }
+ 
+         await MainActor.run {
+-            group.completionHandler?(group.results)
++            group.completionHandler?(group.resultsSnapshot)
+         }
+         
+         return group
+@@ -243,24 +296,30 @@ final class PipelineRunner: Sendable
+         }
+         do {
+             let result = try await self.performPipeline(for: operation, handler: handler, group: group, operationsCount: operationsCount)
++            if group.isRefreshDeferred(operation.bundleIdentifier) {
++                debugLog("[AppManager] performOperation: deferred completion pending batch profile injection for: \(operation.bundleIdentifier)")
++                return
++            }
+             if operationsCount <= 1 {
+                 progress.set(nil, for: operation)
+                 debugLog("[AppManager] performOperation: completed successfully. progress was reset for installedApp: \(result.bundleIdentifier)")
+             }
+             
+-            // persist the result
+-            let bundleID = result.bundleIdentifier
++            // persist the result; never report success if persistence fails
+             let dbContext = group.dbContext
+-            do {
+-                try await dbContext.perform {
+-                    let hasChanges = dbContext.hasChanges
+-                    if hasChanges {
++            let bundleID: String = try await dbContext.perform {
++                let id = result.bundleIdentifier
++                do {
++                    if dbContext.hasChanges {
+                         try dbContext.save()
+                     }
+-                    debugLog("[AppManager] performOperation: Context changes were saved for installedApp: \(bundleID)")
++                    debugLog("[AppManager] performOperation: Context changes were saved for installedApp: \(id)")
++                    return id
++                } catch {
++                    dbContext.rollback()
++                    debugLog("[AppManager] perform(): Failed to save InstalledApp to database. \(error.localizedDescription)")
++                    throw error
+                 }
+-            } catch {
+-                debugLog("[AppManager] perform(): Failed to save InstalledApp to database. \(error.localizedDescription)")
+             }
+             
+             group.set(.success(result), forAppWithBundleIdentifier: bundleID)
+@@ -273,7 +332,7 @@ final class PipelineRunner: Sendable
+             await WidgetDataManager.publishCurrentInstalledApps(in: dbContext)
+             debugLog("[AppManager] performOperation: Reloading COMPLETE for widget timelines.")
+             
+-            if result.bundleIdentifier == StoreApp.altstoreAppID {
++            if bundleID == StoreApp.altstoreAppID {
+                 let context = StandaloneOperationContext(steps: .scheduleExpirationWarningNotification, dbBackgroundContext: group.dbContext)
+                 let scheduleNotifOp = try ScheduleExpirationWarningNotificationOperation(
+                     installedApp: result,
+@@ -338,11 +397,18 @@ final class PipelineRunner: Sendable
+         }
+         
+         if let app = operation.app as? InstalledApp {
+-            context.installedApp = app
+-            context.appBundleFingerprint = app.appBundleFingerprint
+-            context.useMainProfile = app.useMainProfile
+-            context.customBundleIdentifier = app.customBundleIdentifier
+-            context.targetAppBundle = ALTApplication(fileURL: app.fileURL)
++            let appObjectID = app.objectID
++            let resolved: (InstalledApp, String?, Bool, String?, URL) = try await group.dbContext.perform {
++                guard let scoped = try group.dbContext.existingObject(with: appObjectID) as? InstalledApp else {
++                    throw OperationError.invalidParameters("Could not resolve installed app record in operation context.")
++                }
++                return (scoped, scoped.appBundleFingerprint, scoped.useMainProfile, scoped.customBundleIdentifier, scoped.fileURL)
++            }
++            context.installedApp = resolved.0
++            context.appBundleFingerprint = resolved.1
++            context.useMainProfile = resolved.2
++            context.customBundleIdentifier = resolved.3
++            context.targetAppBundle = ALTApplication(fileURL: resolved.4)
+         }
+         
+         context.beginInstallationHandler = { (installedApp) in
+diff --git a/SideStore/Core/Operations/RefreshGroup.swift b/SideStore/Core/Operations/RefreshGroup.swift
+index b6fb581a..9d73b34c 100644
+--- a/SideStore/Core/Operations/RefreshGroup.swift
++++ b/SideStore/Core/Operations/RefreshGroup.swift
+@@ -10,12 +10,25 @@ import Foundation
+ import CoreData
+ import SideSign
+ 
++struct ContinuumPendingRefresh: @unchecked Sendable {
++    let bundleID: String
++    let targetBundleID: String
++    let mainProfile: ALTProvisioningProfile
++    let profiles: [String: ALTProvisioningProfile]
++    let appObjectID: NSManagedObjectID?
++    let certStatus: CertificateStatus?
++}
++
+ final class RefreshGroup: NSObject
+ {
+     let dbContext: NSManagedObjectContext
+     let sharedContext: SharedPipelineContext
+     let progress = Progress.discreteProgress(totalUnitCount: 100)
+-    var error: Error?
++    private var rawError: Error?
++    var error: Error? {
++        get { self.lock.withLock { self.rawError } }
++        set { self.lock.withLock { self.rawError = newValue } }
++    }
+     var isCellularRefreshGroup: Bool = false
+     let operationStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+     
+@@ -23,6 +36,8 @@ final class RefreshGroup: NSObject
+     var beginInstallationHandler: ((InstalledApp) -> Void)?
+         
+     private(set) var results = [String: Result<InstalledApp, Error>]()
++    private var pendingRefreshes = [String: ContinuumPendingRefresh]()
++    private var deferredRefreshBundleIDs = Set<String>()
+     
+     // Keep strong references to managed object contexts
+     // so they don't die out from under us.
+@@ -38,6 +53,29 @@ final class RefreshGroup: NSObject
+         super.init()
+     }
+     
++    var resultsSnapshot: [String: Result<InstalledApp, Error>] {
++        self.lock.withLock { self.results }
++    }
++
++    var pendingRefreshesSnapshot: [String: ContinuumPendingRefresh] {
++        self.lock.withLock { self.pendingRefreshes }
++    }
++
++    func recordPendingRefresh(_ update: ContinuumPendingRefresh) {
++        self.lock.withLock {
++            self.pendingRefreshes[update.bundleID] = update
++            self.deferredRefreshBundleIDs.insert(update.bundleID)
++        }
++    }
++
++    func pendingRefresh(for bundleIdentifier: String) -> ContinuumPendingRefresh? {
++        self.lock.withLock { self.pendingRefreshes[bundleIdentifier] }
++    }
++
++    func isRefreshDeferred(_ bundleIdentifier: String) -> Bool {
++        self.lock.withLock { self.deferredRefreshBundleIDs.contains(bundleIdentifier) }
++    }
++
+     func set(_ result: Result<InstalledApp, Error>, forAppWithBundleIdentifier bundleIdentifier: String)
+     {
+         self.lock.withLock {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+index cb1e9793..fee5df65 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift
+@@ -12,14 +12,17 @@ import SideSign
+ 
+ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOperationContext, Void>, @unchecked Sendable {
+     let batches: [PendingProfileBatch]
++    let refreshUpdates: [String: ContinuumPendingRefresh]
+     var onAppCompleted: (@Sendable (String) -> Void)?
+ 
+     init(
+         batches: [PendingProfileBatch],
++        refreshUpdates: [String: ContinuumPendingRefresh] = [:],
+         context: StandaloneOperationContext,
+         onAppCompleted: (@Sendable (String) -> Void)? = nil
+     ) throws {
+         self.batches = batches
++        self.refreshUpdates = refreshUpdates
+         self.onAppCompleted = onAppCompleted
+         try super.init(context: context)
+     }
+@@ -44,23 +47,42 @@ final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOper
+         let maintenance = try fence.beginMaintenance()
+         defer { withExtendedLifetime(maintenance) {} }
+         try maintenance.markDispatched()
++        let dbContext = self.context.dbBackgroundContext
+         await CellularRefreshManager.shared.turnOffDataIfNeeded()
+         do {
+-            for batch in self.batches {
+-                debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
+-                for profileData in batch.profiles {
+-                    try await installProvisioningProfiles(profileData)
++            for batch in self.batches.sorted(by: { $0.bundleID < $1.bundleID }) {
++                guard let update = self.refreshUpdates[batch.bundleID] else {
++                    throw OperationError.invalidParameters("InjectBatchProfilesOperation: missing refresh metadata for '\(batch.bundleID)'")
++                }
++                debugLog("[InjectBatchProfilesOperation] Installing \(update.profiles.count) profile(s) for \(batch.bundleID)...")
++                for (_, profile) in update.profiles.sorted(by: { $0.key < $1.key }) {
++                    try await installProvisioningProfiles(profile.data)
+                 }
+ 
+-                if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
+-                    debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
+-                    try await dbContext.perform {
+-                        if let certStatus = batch.certStatus {
++                guard let appObjectID = update.appObjectID ?? batch.app?.objectID else {
++                    throw OperationError.invalidParameters("InjectBatchProfilesOperation: missing installed database record for '\(batch.bundleID)'")
++                }
++                debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
++                try await dbContext.perform {
++                    do {
++                        guard let installedApp = try dbContext.existingObject(with: appObjectID) as? InstalledApp else {
++                            throw OperationError.invalidParameters("Could not find installed database record for '\(batch.bundleID)'")
++                        }
++                        installedApp.update(provisioningProfile: update.mainProfile)
++                        if let certStatus = update.certStatus ?? batch.certStatus {
+                             installedApp.certificateStatus = certStatus
+                         }
++                        for installedExtension in installedApp.appExtensions {
++                            let extensionKey = installedExtension.customBundleIdentifier ?? installedExtension.bundleIdentifier
++                            guard let provisioningProfile = update.profiles[extensionKey] else { continue }
++                            installedExtension.update(provisioningProfile: provisioningProfile)
++                        }
+                         if dbContext.hasChanges {
+                             try dbContext.save()
+                         }
++                    } catch {
++                        dbContext.rollback()
++                        throw error
+                     }
+                 }
+ 
