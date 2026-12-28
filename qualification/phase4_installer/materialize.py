@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import urllib.request
@@ -38,7 +39,11 @@ def materialize(target, source=None, tests=False):
     lock = json.loads((HERE / "baristore.json").read_text())
     target.mkdir(parents=True)          # Never into a folder that is there.
     baristore(source, target, lock, tests)
-    shutil.copytree(HERE / "continuum_setup", target / "continuum_setup", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(HERE / "continuum_setup", target / "continuum_setup", ignore=shutil.ignore_patterns("__pycache__", "REVISION"))
+    # GitHub names the folder of a download after its commit.
+    commit = re.fullmatch("continuum-([0-9a-f]{40})", HERE.parents[1].name)
+    if commit:
+        (target / "continuum_setup/REVISION").write_text(commit.group(1) + "\n")
 
 
 if __name__ == "__main__":

@@ -120,6 +120,14 @@ class Reading:
 ATTRIBUTES = ("CFBundleIdentifier", "Path", "Container", "GroupContainers", "SignerIdentity", "Entitlements", MARKER)
 
 
+class Refused(Stop):
+    """iOS answered with an error. `answer` is what it said."""
+
+    def __init__(self, answer):
+        super().__init__("The iPhone didn't list its apps. Nothing was changed.")
+        self.answer = answer
+
+
 def listed(session, kind, attributes=ATTRIBUTES):
     """The apps or extensions, as iOS describes them. Extensions are asked for by the name MobileInstallation has for them.
     Not proven on an iPhone: if it gives nothing, no copy counts as certain. Without `attributes` iOS gives all it has."""
@@ -130,7 +138,7 @@ def listed(session, kind, attributes=ATTRIBUTES):
         while True:
             reply = s.recv()
             if "Error" in reply:
-                raise Stop("The iPhone didn't list its apps. Nothing was changed.")
+                raise Refused(reply["Error"])
             out += [a for a in reply.get("CurrentList") or [] if isinstance(a, dict) and isinstance(a.get("CFBundleIdentifier"), str)]
             if reply.get("Status") == "Complete":
                 return out
