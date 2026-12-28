@@ -29,6 +29,7 @@
     "SideStore_Device_Transaction_Corrections.patch",
     "SideStore_Owner_Transaction_Corrections.patch",
     "SideStore_Integrated_Replacement_Corrections.patch",
-    "SideStore_Integrated_Intent_Recovery.patch"
+    "SideStore_Integrated_Intent_Recovery.patch",
+    "SideStore_Isolated_Upload_Corrections.patch"
   ]
 }

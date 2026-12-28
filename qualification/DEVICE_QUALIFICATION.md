@@ -11,6 +11,8 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | Initial setup and cold launch | Host and signing manager open; reported app state is explicitly advisory. |
 | Selective renewal | Paused apps are skipped; explicit renewal and expiration changes agree with independent installed-profile evidence. |
 | Refresh and install interruption | Disconnect before dispatch, during upload, after dispatch and before reply; no ambiguous mutation is automatically repeated. |
+| Upload failure and retry | Disconnect during an upload: nothing is installed, no restart is needed, and a retry installs only its own files. Repeat for IPA and app-bundle uploads on both gateways. |
+| Upload leftovers | Record free space before and after a successful install and after failed uploads. Each attempt has its own staging folder and the pinned gateways cannot delete it, so note what iOS removes and when. |
 | Self-renewal / replacement | Exact replacement profile and draft token reconcile on startup or through the existing refresh intent before any new device mutation; mismatch preserves pending state and does not report success. |
 | Recovery after process death | A reserved but undispatched transaction can recover; dispatched ambiguous work remains blocked pending valid evidence. |
 | Restart recovery | Pending maintenance is not silently cleared; documented confirmation and evidence govern recovery. |

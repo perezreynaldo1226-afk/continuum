@@ -31,7 +31,7 @@ struct DeviceTransactionTests {
             // Local failure before anything is sent: released, original error kept.
             var error = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { _ in throw Local() } }
             try require(error is Local, "local error unchanged"); try require(try clear(), "unsent work released")
-            // Unsent success, as for an upload.
+            // Unsent success.
             try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { _ in
                 try require(try fence.snapshot().maintenanceStage == .reserved, "local preparation is reserved only")
             }
@@ -48,12 +48,14 @@ struct DeviceTransactionTests {
                 try t.dispatch(); t.confirm(); throw Local()
             } }
             try require(error is Local, "post-commit error unchanged"); try require(try clear(), "confirmed work released")
-            // Upload and install hold the same dispatched reservation.
+            // Upload and install hold one reservation; only the install is sent.
             try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
+                let uploading = try fence.snapshot(), folder = t.stagingName
+                try require(uploading.maintenance == t.identifier && uploading.maintenanceStage == .reserved, "reserved while uploading")
+                do { try fence.reserveGuest("g", token: UUID().uuidString); throw Failure.assertion("guest during upload") }
+                catch is ContinuumFence.FenceError {}
                 try t.dispatch()
-                let before = try fence.snapshot()
-                try t.continueDispatch()
-                try require(try fence.snapshot().maintenance == before.maintenance, "upload/install token unchanged")
+                try require(try fence.snapshot().maintenance == uploading.maintenance && t.stagingName == folder, "same token and folder")
                 t.confirm()
             }
             try require(try clear(), "compound operation released")
@@ -76,11 +78,49 @@ struct DeviceTransactionTests {
             try require(try fence.snapshot().maintenanceStage == .dispatched, "still blocked")
             let next = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { _ in } }
             try require(next is ContinuumFence.FenceError, "no later write starts")
-        case "explicit", "cancelledAfter", "uploadFailure", "metadataFailure":
+        case "uploadRetry":
+            // The device's staging area. A write may land after its upload failed.
+            var device: [String: [String]] = [:]
+            var folders: [String] = [], installed: [String] = []
+            func attempt(_ content: String, failing: Error?) async -> Error? {
+                await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
+                    folders.append(t.stagingName)
+                    device[t.stagingName, default: []].append(content)
+                    if let failing { throw failing }
+                    if let stale = folders.dropLast().last { device[stale, default: []].append("late") }
+                    try t.dispatch()
+                    installed = device[t.stagingName] ?? []
+                    t.confirm()
+                } }
+            }
+            for failure in [Device(), CancellationError()] as [Error] {
+                let error = await attempt("old", failing: failure)
+                try require(!(error is ContinuumUnresolvedWrite) && error != nil, "a failed upload is an ordinary failure")
+                try require(try clear(), "a failed upload releases its reservation")
+            }
+            try require(await attempt("new", failing: nil) == nil, "retry succeeds at once")
+            try require(installed == ["new"], "retry installs only its own upload")
+            try require(Set(folders).count == 3 && folders.allSatisfy { !$0.contains("/") && !$0.contains("..") }, "one plain folder per attempt")
+            // The install was sent: from here a failure is unknown again.
+            let error = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
+                try t.dispatch(); throw Device()
+            } }
+            try require(error is ContinuumUnresolvedWrite, "failed install stays unresolved")
+            try require(try fence.snapshot().maintenanceStage == .dispatched, "failed install still blocks")
+        case "holdUpload":
+            try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
+                _ = t.stagingName
+                print("READY"); fflush(stdout)
+                try await Task.sleep(nanoseconds: 120_000_000_000)
+            }
+        case "recoverUpload":
+            try require(try fence.recoverAbandonedReservation() == .recoveredBeforeDispatch, "a crash while uploading needs no outside evidence")
+            try require(try clear(), "released")
+        case "explicit", "cancelledAfter", "metadataFailure":
             let error = await outcome { try await ContinuumDeviceTransaction.perform(in: fence, gate: gate) { t in
                 try t.dispatch()
-                if mode == "explicit" || mode == "uploadFailure" { throw Device() }
-                if mode == "metadataFailure" { try t.continueDispatch(); throw Local() }
+                if mode == "explicit" { throw Device() }
+                if mode == "metadataFailure" { throw Local() }
                 throw CancellationError()
             } }
             try require(error is ContinuumUnresolvedWrite, "an error after sending proves nothing")

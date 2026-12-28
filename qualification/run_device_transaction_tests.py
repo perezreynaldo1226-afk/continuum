@@ -29,16 +29,41 @@ for folder in ("AltStore", "SideStore"):
                 executor = (OPS / "PipelineExecutor.swift").read_text()
                 assert "ContinuumDeviceTransaction.perform" in executor
                 assert "transaction: transaction" in executor
-                assert "transaction.dispatch()" in text or "transaction.continueDispatch()" in text
             else:
                 assert "ContinuumDeviceTransaction.perform" in text, f"{path.name}: {name} outside a device transaction"
 assert len(found) == 7, f"expected seven mutating calls, found {sorted(found)}"
 print("PASS: mutating requests are fenced and never replayed")
+# An upload is staged under its own reservation's name and stays unsent; the
+# install dispatches first and reads only that folder.
+steps = OPS / "PipelineOperations"
+send = (steps / "SendAppOperation.swift").read_text()
+assert ".dispatch()" not in send and send.count("transaction.stagingName") == 1
+assert re.findall(r"await send(?:Ipa|AppBundle)Afc\((\w+),", send) == ["stagingName"] * 2
+install = (steps / "InstallAppOperation.swift").read_text()
+assert install.count("transaction.dispatch()") == 1
+assert install.index("transaction.dispatch()") < install.index("await installIPA(transaction.stagingName)") < install.index("await installAppBundle(transaction.stagingName,")
+# That relies on the pinned gateways using the name for nothing but the path.
+gateways = args.sidestore / "Dependencies/minimuxer/DeviceGateway"
+bodies = 0
+for path in gateways.glob("*/*Gateway.swift"):
+    for body in re.findall(r"func sync(?:sendIpaAfc|sendAppBundleAfc|InstallIpa|InstallAppBundle)\(bundleId: String.*?\n    \}\n", path.read_text(), re.S):
+        bodies += 1
+        rest = "\n".join(l for l in body.split("\n")[1:] if "debugLog(" not in l)
+        assert re.search(r"/\\\(bundleId\)[/.\"]", rest), f"{path.name}: staging path not found"
+        assert "bundleId" not in re.sub(r"/\\\(bundleId\)", "", rest), f"{path.name}: staging name used as an app identity"
+assert bodies == 8, f"expected eight staging functions in two gateways, found {bodies}"
+print("PASS: isolated upload staging")
+# Backup cleanup cannot leave a completed uninstall unresolved.
+executor = (OPS / "PipelineExecutor.swift").read_text()
+assert "catch { backupError = error }" in executor
+assert re.search(r"transaction\.confirm\(\)\s+if let backupError \{ throw ContinuumBackupNotRemoved", executor)
+delegate = (args.sidestore / "AltStore/AppDelegate.swift").read_text()
+owner = [l for l in delegate.split("static func reconcileSelfReinstallationIfNeeded()")[0].split("\n") if re.match(r"(private )?extension AppDelegate", l)][-1]
+assert not owner.startswith("private"), "the refresh intent cannot call the reconciler"
 # Verify that the actual intent and installer use the recovered/pending result
 # before entering the refresh pipeline or returning an InstalledApp.
 intent = (args.sidestore / "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift").read_text().split("func refreshAllApps() async throws", 1)[1]
 assert intent.index("reconcileSelfReinstallationIfNeeded()") < intent.index("guard try fence.snapshot().maintenance == nil") < intent.index("AppManager.shared.backgroundRefresh(")
-install = (OPS / "PipelineOperations/InstallAppOperation.swift").read_text()
 assert re.search(r"transaction\.awaitReplacement\(\).*?throw ContinuumReplacementPending\(\)", install, re.S)
 manager = (args.sidestore / "AltStore/Managing Apps/AppManager.swift").read_text()
 assert "where error is ContinuumUnresolvedWrite: return .missingResult" in manager
@@ -60,8 +85,13 @@ with tempfile.TemporaryDirectory(prefix="continuum-device-test-") as tmp:
         root = tmp / name; root.mkdir(); run("settle", root); return root
     main = storage("main")
     for mode in ("contention", "gate", "evidence", "journal", "completeUnsent"): run(mode, main)
-    for mode in ("batch", "explicit", "cancelledAfter", "unconfirmed", "uploadFailure", "metadataFailure"): run(mode, storage(mode))
+    for mode in ("batch", "explicit", "cancelledAfter", "unconfirmed", "uploadRetry", "metadataFailure"): run(mode, storage(mode))
     replaced = storage("replaced"); run("replace", replaced); run("completeAfterExit", replaced); run("settle", replaced)
+    upload = storage("upload")
+    child = subprocess.Popen([str(binary), "holdUpload", str(upload)], stdout=subprocess.PIPE, text=True)
+    try: assert child.stdout.readline().strip() == "READY"
+    finally: child.kill(); child.wait(timeout=10)
+    run("recoverUpload", upload); run("settle", upload)
     live = storage("live")
     child = subprocess.Popen([str(binary), "holdReplacement", str(live)], stdout=subprocess.PIPE, text=True)
     try:
