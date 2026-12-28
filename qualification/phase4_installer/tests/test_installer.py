@@ -6,6 +6,10 @@ import json
 import os
 import plistlib
 import socket
+import subprocess
+import sys
+import threading
+import time
 import types
 import unittest
 import warnings
@@ -1212,6 +1216,45 @@ class Borders(Case):
             continuum_setup.LIVE = True
 
 
+class Gates(unittest.TestCase):
+    """In a process of its own, with nothing replaced: whatever PROBE says, the ways to an account, to signing and to a change stay closed."""
+
+    CODE = """
+import continuum_setup, json, socket, tempfile
+def offline(*_):
+    raise SystemExit("open: the network")
+socket.socket.connect = socket.socket.connect_ex = socket.socket.sendto = socket.create_connection = socket.getaddrinfo = offline
+from baristore.device import services, session
+from continuum_setup import Stop, __main__ as program, apple, phone, probe, setup, trust
+assert (continuum_setup.LIVE, setup.REPAIR_IS_DESIGNED, setup.SIGNER_CAN_BE_PROVEN, setup.QUALIFIED, trust.ROOT_KEYS) == (False, False, False, frozenset(), {})
+assert phone.code_identities(None) == {}
+home = tempfile.mkdtemp()
+program.folder = lambda: home
+def closed(f, *a):
+    try:
+        f(*a)
+    except Stop as e:
+        assert "test build" in str(e), e
+        return
+    raise SystemExit("open: %r %r" % (f, a))
+for words in (["install"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"]):
+    closed(program.main, words)
+closed(phone.Phone, None, None, False)
+closed(apple.sign_in, "a", "b", None, None)
+assert set(probe.QUESTIONS) == {services.INSTALL, services.MISAGENT} and len(probe.BROWSE) == 4
+assert {q.get("Command") or q["MessageType"] for v in probe.QUESTIONS.values() for q in v} == {"Browse", "CopyAll"}
+assert probe.Look.__mro__[1] is session.Session and session.Session.connect is not probe.Look.connect
+if not continuum_setup.PROBE:
+    closed(probe.main, ["here"])
+    closed(probe.main, ["pair"])
+print("closed")
+"""
+
+    def test_closed(self):
+        r = subprocess.run([sys.executable, "-B", "-c", self.CODE], capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
+
+
 class Probe(Case):
     """A look that changes nothing, on the phone of `installed`."""
 
@@ -1222,7 +1265,8 @@ class Probe(Case):
         self.said, self.answers, d = [], [], self.w.device
         for where, name, value in ((continuum_setup, "PROBE", True), (program, "folder", lambda: self.w.home), (program, "say", self.said.append),
                                    (link, "on_wifi", lambda status, connect: connect(self.w.record, d, True)),
-                                   (link, "here", lambda status, connect: connect(self.w.record, d, False)),
+                                   (link, "here", lambda status, connect: connect(self.w.record, d, False)), (link, "record", lambda: self.w.record),
+                                   (services.ServiceConn, "open", w.REAL_OPEN), (services, "installed_profiles", w.REAL_PROFILES),
                                    (builtins, "input", lambda text: self.answers.pop(0)), (builtins, "print", lambda *a, **k: None)):
             self.addCleanup(setattr, where, name, getattr(where, name))
             setattr(where, name, value)
@@ -1232,65 +1276,204 @@ class Probe(Case):
 
     def report(self, *words):
         probe.main(list(words))
-        return json.loads(self.said[-2])
+        shown = json.loads(self.said[-2])
+        self.assertEqual(shown, json.loads(files.read(os.path.join(self.w.home, probe.REPORT))))
+        self.assertEqual([c["check"] for c in shown["checks"]], [c[0] for c in probe.CHECKS])
+        return shown
+
+    def states(self, r):
+        return {c["check"]: (c["status"], c["evidence"], c["error"], c["code"]) for c in r["checks"]}
 
     def test_what_it_tells(self):
         d = self.w.device
+        d.apps["b.c"] = {"CFBundleIdentifier": "b.c", "SignerIdentity": "Someone", "SecretTeamCode": "x"}
         before = json.dumps([sorted(d.apps), len(d.profiles), sorted(d.files), d.installs, d.sent])
-        d.apps["b.c"] = {"CFBundleIdentifier": "b.c"}
         r = self.report("wifi")
-        self.assertEqual((r["os"], r["build"], r["tellsDevice"], r["tellsStart"], r["sameStartAsBefore"], r["way"]), ("27.2", w.BUILD, True, True, None, "wifi"))
-        self.assertEqual((r["apps"]["count"], r["apps"]["signer"], r["extensions"]["count"]), (2, 1, 3))
-        self.assertEqual({r["extensions"][k] for k in ("path", "signer", "entitlements", "name", "team", "groups", "groupContainers")}, {3})
-        self.assertEqual(r["profiles"], {"count": 5, "readable": 4, "expired": 0, "sameBytesTwice": True})
-        self.assertEqual(set(r["ownApps"].values()), {1})
-        # The names of what every one has, if they could be evidence. Never what only one of them has.
-        self.assertEqual(r["allAboutApps"], {"everyOneHas": 1, "couldProve": []})
-        self.assertEqual(r["allAboutExtensions"]["couldProve"], ["SignerIdentity"])
-        for secret in (TEAM, BASE, w.UDID, "Test", "boot-1", "boot-2"):
-            self.assertNotIn(secret, "".join(self.said) + files.read(os.path.join(self.w.home, probe.REPORT)).decode())
-        self.assertFalse({"salt", "start"} & set(r))
-        self.assertTrue(self.report("here")["sameStartAsBefore"])
+        self.assertEqual((r["os"], r["build"], r["same_start_as_before"], r["way"], r["overall"]), ("27.2", w.BUILD, None, "wifi", "UNAVAILABLE"))
+        c = r["counts"]
+        self.assertEqual((c["apps"]["count"], c["apps"]["entitlements"], c["extensions"]["count"]), (2, 1, 3))
+        self.assertEqual({c["extensions"][k] for k in ("path", "signer", "entitlements", "name", "team", "groups", "group_containers")}, {3})
+        self.assertEqual(c["profiles"], {"count": 5, "readable": 4, "expired": 0, "same_twice": 5})
+        self.assertEqual(set(c["own_apps"].values()), {1})
+        self.assertEqual(c["app_fields"], {"on_every_one": 2, "known": ["SignerIdentity"], "unknown_that_could_matter": 0})
+        states = self.states(r)
+        self.assertEqual({k for k, v in states.items() if v[0] != "PASS"}, {"signing_certificate", "code_identity"})
+        self.assertEqual(states["code_identity"], ("UNAVAILABLE", "missing", None, None))
+        self.assertEqual({k for k, v in r["capabilities"].items() if not v}, {"may_prove_certificate", "may_prove_code"})
+        self.assertTrue(self.report("here")["same_start_as_before"])
         d.restart()
-        self.assertFalse(self.report()["sameStartAsBefore"])
-        del d.apps["b.c"]
+        r = self.report()
+        self.assertFalse(r["same_start_as_before"])
+        # Known names are shown if every one has them. Others are only counted, as an app could have made them up.
+        for a in list(d.apps.values()) + d.extensions:
+            a.update(CDHash=b"1", MyTeamName="x")
+        r = self.report()
+        self.assertEqual(r["counts"]["app_fields"], {"on_every_one": 4, "known": ["SignerIdentity", "CDHash"], "unknown_that_could_matter": 1})
+        self.assertTrue(r["capabilities"]["may_prove_code"])
         self.assertEqual(json.dumps([sorted(d.apps), len(d.profiles), sorted(d.files), d.installs, d.sent]), before)
+        for secret in (TEAM, BASE, "b.c", w.UDID, "Test", "Someone", "MyTeamName", "SecretTeamCode", "boot-", json.loads(files.read(os.path.join(self.w.home, probe.KEPT)))["salt"]):
+            self.assertNotIn(secret, "".join(self.said) + files.read(os.path.join(self.w.home, probe.REPORT)).decode())
+        # Two services, and only what is on the list.
+        asked = [(n, q) for n, q in d.wire if q and q != probe.HELLO]
+        self.assertEqual({n for n, _ in d.wire}, {services.INSTALL[0], services.MISAGENT[0]})
+        self.assertEqual(len(asked), 4 * 6)
+        self.assertTrue(all(q in probe.QUESTIONS[(n,)] for n, q in asked))
 
-    def test_an_iphone_that_tells_little(self):
-        d = self.w.device
-        d.extensions, d.properties = [], lambda: {"OSVersion": "27.2"}
-        kept, services.installed_profiles = services.installed_profiles, lambda s: (_ for _ in ()).throw(services.ServiceError("private text"))
-        try:
-            r = self.report()
-        finally:
-            services.installed_profiles = kept
-        self.assertEqual((r["build"], r["tellsDevice"], r["tellsStart"], r["extensions"]["count"]), (None, False, False, 0))
-        self.assertEqual(r["profiles"], {"failed": "ServiceError"})
-        self.assertEqual((r["ownApps"]["withProfile"], r["ownApps"]["extensionsHaveSameSigner"]), (0, 0))
-
-    def test_only_questions_get_through(self):
-        class Wire:
-            sent = []
-
-            def write_all(self, data):
-                self.sent.append(data)
-        conn = services.ServiceConn(Wire())
-        if True:
-            with probe.Guard():
-                for value in ({"Command": "Install", "PackagePath": "x"}, {"Command": "Uninstall"}, {"MessageType": "Install", "Profile": b""},
-                              {"MessageType": "Remove"}, {"Command": "VendDocuments"}, {"Request": "SetValue"}, {}):
-                    self.stops("not a question", conn.send, value)
-                self.assertEqual(Wire.sent, [])
-                for value in probe.READS:
+    def test_nothing_else_can_be_sent(self):
+        d, look = self.w.device, probe.Look(self.w.record, self.w.device, True)
+        for names in (services.AFC, services.HOUSE_ARREST, services.LOCKDOWN, services.COMPANION, services.INSTALL + services.AFC, services.INSTALL[0], ()):
+            with self.assertRaises(probe.Blocked):
+                look.connect(names)
+        browse, copy = probe.BROWSE[0], probe.QUESTIONS[services.MISAGENT][0]
+        options = browse["ClientOptions"]
+        bad = [{"Command": "Install", "PackagePath": "x"}, {"Command": "Uninstall"}, dict(browse, Command="Install"), dict(browse, PackagePath="x"),
+               dict(browse, ClientOptions=dict(options, More=1)), dict(browse, ClientOptions=dict(options, ApplicationType="System")),
+               dict(browse, ClientOptions=dict(options, ReturnAttributes=options["ReturnAttributes"] + ["x"])),
+               dict(browse, ClientOptions=dict(options, ReturnAttributes=[{"Command": "Install"}])), {"Command": "Browse"}, copy, dict(copy, Command="Browse"),
+               probe.HELLO, dict(probe.HELLO, Command="Browse"), {}]
+        for service, values in ((services.INSTALL, bad), (services.MISAGENT, [browse, dict(copy, ProfileType="x"), dict(copy, Profile=b"x"), {"MessageType": "Install"},
+                                                                             {"MessageType": "Remove", "ProfileID": "x"}, dict(copy, MessageType="RemoveAll")])):
+            for value in values:
+                conn = services.ServiceConn.open(look, service)
+                count = len(d.wire)
+                with self.assertRaises(probe.Blocked):
                     conn.send(value)
-            self.assertEqual(len(Wire.sent), 3)
-            conn.send({"Command": "Install"})       # Only while it looks.
+                with self.assertRaises(probe.Blocked):          # And then not even a good one.
+                    conn.send(probe.QUESTIONS[service][0])
+                self.assertEqual(len(d.wire), count)
+        # Not without the greeting, not two at once, not a second one.
+        good = probe.frame(browse)
+        for before, data in (([], good), ([probe.frame(probe.HELLO)], good + good), ([probe.frame(probe.HELLO)], good[:-1]), ([probe.frame(probe.HELLO), good], good)):
+            conn = look.connect(services.INSTALL)
+            for x in before:
+                conn.write_all(x)
+            with self.assertRaises(probe.Blocked):
+                conn.write_all(data)
 
-        kept, seen = services.ServiceConn.send, []
-        link.on_wifi = lambda status, connect: seen.append(services.ServiceConn.send) or connect(self.w.record, self.w.device, True)
-        self.report("wifi")
-        self.assertIsNot(seen[0], kept)
-        self.assertIs(services.ServiceConn.send, kept)
+    def test_errors_are_only_categories(self):
+        d, install, permissions = self.w.device, services.INSTALL[0], services.MISAGENT[0]
+        d.answers = {install: [{"Error": "private text", "ErrorDescription": "private text"}], permissions: [{"Status": -402653103}]}
+        r = self.report()
+        states = self.states(r)
+        self.assertEqual(states["apps"], ("FAIL", "not_checked", "refused", None))
+        self.assertEqual(states["profiles"], ("FAIL", "not_checked", "refused", -402653103))
+        self.assertEqual(states["signer_name"], ("UNAVAILABLE", "not_checked", "not_reached", None))
+        self.assertEqual((states["ios_version"][0], r["overall"], r["counts"]["own_apps"]), ("PASS", "FAIL", None))
+        self.assertIn(probe.HELP["refused"], self.said)
+        d.answers = {install: [{"Error": "APIInternalError"}]}
+        states = self.states(self.report())
+        self.assertEqual((states["extensions"][3], states["profiles"][0]), ("APIInternalError", "PASS"))       # The others go on.
+        d.answers = {install: []}               # It says nothing.
+        self.assertEqual(self.states(self.report())["apps"][2], "timeout")
+        d.answers = {}
+        d.extensions, d.properties = [], lambda: {"OSVersion": "27.2 of Ann", "BuildVersion": "24C101"}
+        r = self.report()
+        states = self.states(r)
+        self.assertEqual((r["os"], r["build"]), (None, None))
+        self.assertEqual({states[k][:2] for k in ("ios_version", "device_identity", "start_identity", "extensions", "parts_and_permissions")}, {("UNAVAILABLE", "missing")})
+        self.assertNotIn("private", "".join(self.said))
+        for e, kind in ((OSError(54, "private"), ("connection_lost", 54)), (probe.session.NoRoute("x"), ("no_loopback_vpn", None)), (ValueError("x"), ("unexpected", None)),
+                        (probe.session.NotPaired(), ("not_paired", None)), (probe.session.OpenError("x"), ("no_answer", None)), (probe.Blocked(), ("blocked", None)), (Stop("private"), ("no_answer", None))):
+            self.assertEqual(probe.category(e), kind)
+
+    def test_a_service_that_is_not_there(self):
+        kept = w.Session.__init__
+
+        def fewer(s, *more):
+            kept(s, *more)
+            del s.services[services.MISAGENT[0]]
+        w.Session.__init__ = fewer
+        self.addCleanup(setattr, w.Session, "__init__", kept)
+        r = self.report()
+        self.assertEqual(self.states(r)["profiles"], ("UNAVAILABLE", "unsupported", "not_offered", None))
+        self.assertEqual(self.states(r)["apps"][0], "PASS")
+
+    def test_a_phone_that_can_not_be_reached(self):
+        def failing(error):
+            def find(status, connect):
+                raise error
+            return find
+        link.here = failing(probe.session.NoRoute("private"))
+        r = self.report("here")
+        self.assertEqual((self.states(r)["find_iphone"][2], r["overall"], r["counts"]), ("no_loopback_vpn", "FAIL", None))
+        self.assertEqual({v[2] for k, v in self.states(r).items() if k not in ("pairing_file", "find_iphone")}, {"not_reached"})
+        link.here = lambda status, connect: connect(self.w.record, self.w.device, False)
+        kept = w.Session.__init__
+        self.addCleanup(setattr, w.Session, "__init__", kept)
+        w.Session.__init__ = lambda *a: (_ for _ in ()).throw(probe.session.NotPaired())
+        r = self.report("here")
+        self.assertEqual((self.states(r)["find_iphone"][0], self.states(r)["connect"][2]), ("PASS", "not_paired"))
+        link.record = lambda: (_ for _ in ()).throw(Stop("none"))
+        r = self.report("here")
+        self.assertEqual((self.states(r)["pairing_file"][2], self.states(r)["find_iphone"][2]), ("not_paired", "not_reached"))
+        self.assertEqual(self.w.device.wire, [])
+
+    def test_it_ends(self):
+        go, late = threading.Event(), []
+
+        def slow(status, connect):
+            go.wait(5)
+            try:
+                connect(self.w.record, self.w.device, False)
+            except TimeoutError as e:
+                late.append(e)
+        for name in ("FIND", "ALL"):
+            self.addCleanup(setattr, probe, name, getattr(probe, name))
+        link.here, probe.FIND = slow, 0.05
+        r = self.report("here")
+        self.assertEqual(self.states(r)["find_iphone"][:3], ("FAIL", "not_checked", "timeout"))
+        go.set()                                # What comes too late opens nothing.
+        for _ in range(100):
+            if late:
+                break
+            time.sleep(0.01)
+        self.assertEqual((len(late), self.w.device.wire), (1, []))
+        probe.ALL = -1
+        self.assertEqual({v[2] for v in self.states(self.report()).values()} - {"not_reached"}, {"timeout"})
+        wire = probe.Wire(w.Bytes(self.w.device, "x"), [])
+        wire._until = 0
+        with self.assertRaises(TimeoutError):
+            wire.read_exact(0)
+
+    def test_only_our_words_leave(self):
+        good = self.report()
+        probe.only_words(good)
+        for key, value in (("os", "27.2 x"), ("build", "Ann"), ("way", "Ann's iPhone"), ("revision", "x"), ("counts", {"a": ["b.c"]}), ("overall", b"PASS"), ("x", 1.5)):
+            self.stops("doesn't belong", probe.only_words, dict(good, **{key: value}))
+
+        kept = probe.capabilities
+        self.addCleanup(setattr, probe, "capabilities", kept)
+        probe.capabilities = lambda r: {"x": "Ann"}
+        path, said = os.path.join(self.w.home, probe.REPORT), len(self.said)
+        before = files.read(path)
+        self.stops("doesn't belong", probe.main, ["here"])
+        self.assertEqual(files.read(path), before)
+        self.assertNotIn("Ann", "".join(self.said[said:]))
+
+    def test_evidence_has_to_be_there_for_all(self):
+        """For apps and extensions both, and the same permissions each time."""
+        d = self.w.device
+        for some in (list(d.apps.values()), d.extensions):
+            for a in some:
+                a["CDHash"] = b"1"
+            self.assertFalse(self.report()["capabilities"]["may_prove_code"])
+            for a in some:
+                del a["CDHash"]
+        answers = [d.profiles, d.profiles[1:]]
+        services.installed_profiles = lambda s: answers.pop(0)
+        r = self.report()
+        self.assertEqual(self.states(r)["profiles_again"][:2], ("UNAVAILABLE", "missing"))
+        self.assertFalse(r["capabilities"]["lists_the_same_profiles_twice"])
+
+    def test_which_program_it_was(self):
+        r, folder = self.report(), os.path.dirname(probe.__file__)
+        self.assertEqual(r["revision"], None)
+        self.assertRegex(r["program"], "^[0-9a-f]{64}$")
+        path = os.path.join(folder, "REVISION")
+        self.addCleanup(os.remove, path)
+        for said, known in (("a" * 40, "a" * 40), ("Ann", None)):
+            files.write(path, said.encode())
+            self.assertEqual((self.report()["revision"], self.report()["program"]), (known, r["program"]))
 
     def test_pairing_is_asked_for_by_itself(self):
         made = []
@@ -1355,7 +1538,7 @@ class Probe(Case):
             Clock.shift += 6
             self.assertTrue(limit.is_set())
             raise flow.Failed(flow.CANCELLED)
-        self.assertIn("time for pairing is over", str(self.pairing(during)[1]))
+        self.assertIn("took it is unknown", str(self.pairing(during)[1]))
         limit = link.Limit(300)
         Clock.shift -= 3600                 # The clock was set back.
         self.assertTrue(limit.is_set())
@@ -1380,7 +1563,7 @@ class Probe(Case):
         self.addCleanup(setattr, flow.announcer, "Announcer", flow.announcer.Announcer)
         flow.announcer.Announcer = Announcer
         said = []
-        self.stops("time for pairing is over", link.pair, said.append, "27.2")
+        self.stops("took it is unknown", link.pair, said.append, "27.2")
         self.assertEqual(stopped, [True])
         self.assertIn("123456", said[-1])
         self.assertIsNone(flow.load_record())

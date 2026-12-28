@@ -1,47 +1,73 @@
-# First look at the iPhone (not started)
+# iPhone diagnostic (not started)
 
-This only reads. It needs no Apple ID, installs nothing, and changes nothing on the iPhone. It shows whether the iPhone tells enough to prove later
-that an installation or repair worked. No computer is needed.
+A program in a-Shell asks the iPhone questions and shows a report. It installs nothing, changes nothing on the iPhone, and needs no Apple ID and no new
+App ID. The report stays on the iPhone until the owner sends it.
+
+**Leave the expired LiveContainer and SideStore as they are.** Don't delete, renew, or install over them. Their data is in them, and they show how
+iOS describes an app that was signed with a personal Apple ID.
 
 ## Before
 
-- [ ] The coordinator approved this exact commit: `________________`, and its Mac run passed: `________________`
-- [ ] The owner allowed this look. That permission covers nothing else.
-- [ ] The commit has `PROBE` on and `LIVE` still off.
-- [ ] iPhone model, iOS version and build (Settings, General, About; tap the iOS version): `________________`
-- [ ] Developer Mode is on, and the loopback VPN is on.
-- [ ] a-Shell is installed, and has the program folder made by `materialize.py` from that commit.
-- [ ] A pairing that a-Shell can use is there already. **If not, pairing is a separate step that is not only a look:** the iPhone remembers
-      a-Shell until it is removed in Settings. The owner has to allow it by itself. Prefer a remote pairing file that SideStore or StikDebug
-      already uses: `python3 -m continuum_setup.probe pair FILE`. It is checked and stays in the program's folder. Never send it to anyone.
-      A new pairing (`pair` without a file) was not tried yet: it needs Wi-Fi, takes at most 5 minutes, and a-Shell plays silence until it ends.
-      If it fails, stop and report. Don't repeat it.
+- [ ] The coordinator accepted this exact commit: `________________`, and its Mac run passed: `________________`
+- [ ] The owner allowed the diagnostic. That covers nothing else.
+- [ ] a-Shell is installed. A loopback VPN (LocalDevVPN, for example) is installed and on. Developer Mode is on. Wi-Fi is on.
+- [ ] Decide on pairing, below. It has a permission of its own.
+- [ ] Decide whether the iPhone may be restarted for a second look. The first look works without that.
 
-## Steps
+## 1. Get the program
 
-| # | Do this | You should see | Result |
-| --- | --- | --- | --- |
-| 1 | In a-Shell, in the program folder: `python3 -m continuum_setup.probe` | A report with yes, no, numbers and the names of some kinds of values. | |
-| 2 | Run it again without a restart. | `sameStartAsBefore` is `true`. | |
-| 3 | Restart the iPhone, turn the VPN on, and run it again. | `sameStartAsBefore` is `false`. | |
-| 4 | Look at the Home Screen and open one app. | Everything is as before. | |
+In a-Shell, with the accepted commit in place of `COMMIT` (40 characters):
 
-Send all three reports. They have no names, identifiers or keys. Don't send anything else from the folder.
+```
+cd ~/Documents
+curl -L -o continuum.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
+tar -xzf continuum.tgz
+python3 continuum-COMMIT/qualification/phase4_installer/materialize.py look
+cd look
+```
 
-**Stop and report** if it asks for an Apple ID, if the iPhone asks for anything, or if an app is missing.
+`materialize.py` gets the pinned BariStore files and checks each one. If it says anything, stop and send it. For a newer version, use a new folder
+name in place of `look`.
 
-## What the report decides
+## 2. Pairing (a permission of its own)
 
-| In the report | Needed for | If not |
+- **With a file that is there already:** a *remote* pairing file from SideStore or StikDebug, copied into `Documents/look` with the Files app:
+  `python3 -m continuum_setup.probe pair NAME-OF-THE-FILE`. It is copied into the program's folder. **Never send it to anyone.** An older kind of
+  file ("lockdown") is refused.
+- **Without one:** `python3 -m continuum_setup.probe pair`. The iPhone remembers this until it is removed in Settings. It ends by itself after 5 minutes,
+  and a-Shell plays silence until then. **Not tried on an iPhone yet.** If it fails, stop and send what it said. Don't repeat it.
+
+## 3. Look
+
+`python3 -m continuum_setup.probe`
+
+Keep a-Shell open and in front, for up to five minutes. Each check shows as it ends. At the end is the report: copy all of it and send it. It is also kept in
+`Documents/.continuum-setup/continuum-report.json`. Send nothing else from that folder.
+
+If the restart is allowed: restart, turn the VPN on, and run the same line again. Send that report, too.
+
+**Stop** if it asks for an Apple ID or a password, if the iPhone asks for anything that is not in this list, or if an app is missing.
+
+## The report
+
+| Word | Meaning |
+| --- | --- |
+| `PASS` | The iPhone told it. |
+| `UNAVAILABLE`, `missing` | It was asked and answered, but this wasn't in the answer. |
+| `UNAVAILABLE`, `unsupported` | This iOS doesn't offer the service. |
+| `UNAVAILABLE`, `not_reached` | Not asked, because something before it failed. |
+| `FAIL` | An error. `error` is the kind, `code` a number from iOS if there was one. |
+
+`revision` is the commit and `program` the SHA-256 of the program that ran. An overall `UNAVAILABLE` is expected: no field is known in which iOS names the
+certificate of an app.
+
+| In `capabilities` | Needed for | If false |
 | --- | --- | --- |
-| `build`, `tellsDevice`, `tellsStart`, and steps 2 and 3 as above | any installation | no installation can be settled; stays closed |
-| `apps`: `signer`, `entitlements`, `team` and `groups` for each app in `ownApps` | a first installation | stays closed |
-| `extensions`: `count` above 0, with `path`, `signer` and `entitlements` for each | proving every part, after an installation and before a repair | another proof is needed first; stays closed |
-| `profiles`: `sameBytesTwice` | recognizing the very permission that was sent | stays closed |
-| `allAboutApps`, `allAboutExtensions`: `couldProve` names a value that is the certificate or the code itself | any installation or repair | another proof is needed first; stays closed |
-| `ownApps`: `signerIsInProfile`, `signerIsOneCertificate` | only a hint: a name is not a certificate | nothing changes |
-
-`ownApps` counts apps signed with a personal or paid Apple ID. If it is 0, the look says nothing about them: say so, don't guess. The best phone for
-this has one app with extensions that was installed with SideStore, AltStore or Xcode.
+| `can_be_reached`, `tells_version_and_build`, `tells_device_and_start` | any installation | stays closed |
+| `same_start_as_before`: true without a restart, false after one | any installation | no installation can be settled; stays closed |
+| `tells_parts_and_permissions` | proving every part. Needs an app with extensions; false if there is none | another proof is needed first |
+| `lists_the_same_profiles_twice` | recognizing the very permission that was sent | stays closed |
+| `may_prove_certificate`, `may_prove_code` | any installation or repair. Only the name of a field: what is in it has to be reviewed | another proof is needed first |
+| `tells_signer_name` | only a hint: a name is not a certificate | nothing changes |
 
 A good report proves only that the iPhone tells these things. It does not qualify an iOS build for installing.
