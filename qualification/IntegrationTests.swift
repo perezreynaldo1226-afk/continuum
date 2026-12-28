@@ -126,5 +126,46 @@ struct IntegrationTests {
         }
         let token = try open(mine, "app", folder: "Used", root)
         try require(mine.release("app", token: token), "opens again after the signer has gone")
+
+        // The folder for all apps can be a link. PrepReaderTests.m has the same cases.
+        func link(_ name: String, to target: String, _ root: URL) throws {
+            try FileManager.default.createSymbolicLink(atPath: tweaks(root).appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        func keys(_ root: URL, _ folder: String? = nil) -> [String] {
+            ContinuumTweakKeys.guestKeys(tweakRoot: tweaks(root).path, tweakFolder: folder, dontInjectTweakLoader: false)
+        }
+        root = try world()
+        let real = ContinuumTweakKeys.normalizePath(tweaks(root).path)
+        try require(keys(root) == ["tweak:" + real, "tweak:" + real + "/global"], "a missing folder for all apps keeps its own name")
+        try link("global", to: "Other", root)
+        try require(keys(root) == ["tweak:" + real, "tweak:" + real + "/Other"], "a linked one has the name of what it leads to")
+        connect(host(root))
+        try await during("app", root) {
+            try require(denial { try LCTweakAdmission.change(keys: inside("global", root), nothing) } == .inUse, "tweaks for all apps cannot change through the link")
+            try require(denial { try LCTweakAdmission.change(keys: item("Other", root), nothing) } == .inUse, "nor through the folder it leads to")
+        }
+        for (target, name) in [("../Outside", "outside the tweaks"), ("Missing", "to nothing"), ("global", "to itself")] {
+            root = try world()
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("Outside"), withIntermediateDirectories: true)
+            try link("global", to: target, root)
+            try require(keys(root) == ["tweak:*"], "a link \(name) counts as every tweak")
+        }
+        root = try world()
+        try link("Lost", to: "Missing", root)
+        try require(keys(root, "Lost") == ["tweak:*"], "so does an app folder that leads to nothing")
+
+        // A tweak that is still being installed. Moving it would take it away
+        // from the lock of its owner, and the keys alone do not refuse that.
+        root = try world()
+        connect(host(root))
+        let name = LCTweakCompatibility.makeStagingDirectoryName(), stage = tweaks(root).appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+        var fd = try LCTweakCompatibility.acquireStagingLock(in: stage)
+        defer { LCTweakCompatibility.releaseStagingLock(&fd) }
+        try await during("sign all", root) {
+            let moves = ContinuumTweakKeys.moveKeys(from: stage.path, to: root.appendingPathComponent("Private/" + name).path)
+            try require(denial { try LCTweakAdmission.change(keys: moves, nothing) } == nil, "the keys do not protect an unfinished tweak")
+        }
+        try require(LCTweakCompatibility.isStagingDirectoryName(name) && !LCTweakCompatibility.isStagingDirectoryName("Used"), "so it is known by its name")
     }
 }

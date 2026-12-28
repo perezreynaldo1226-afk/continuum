@@ -10,11 +10,13 @@ def block(rel,name):
     if text.count(start)!=1 or text.count(end)!=1:raise RuntimeError(name+" markers missing")
     return text.split(start,1)[1].split(end,1)[0]
 tabs=(app/"Views/LCTabView.swift").read_text()
-# Tweak changes are refused until this runs, so it comes first.
-task=tabs.split(".task {",1)[1].split("showWelcomeIfNew()",1)[0]
-joined=re.sub(r"\s+"," ",task)
+# Tweak changes are refused until this runs. The model that does it is made by
+# the first line of the app, before any screen or link.
+shared_model=(app/"Utilities/Shared.swift").read_text()
+joined=re.sub(r"\s+"," ",shared_model.split("class SharedModel: ObservableObject {",1)[1].split(" init() {",1)[1].split("updateMultiLCStatus()",1)[0])
 assert "LCTweakAdmission.configure( prepare: { try await MultitaskManager.preparing(apps: $0, onlyIfClosed: true, $1) }, change: { try MultitaskManager.changeApp(containers: $0, $1) } )" in joined
-assert joined.index("LCTweakAdmission.configure(")<joined.index("closeDuplicatedWindow()")
+start=(app/"App/LiveContainerSwiftUIApp.swift").read_text()
+assert re.search(r"\n    init\(\) \{\s*DataManager\.shared\.model\.",start)
 assert sum(f.read_text().count("LCTweakAdmission.configure(") for f in a.livecontainer.glob("**/*.swift"))==1
 # One screen, one link handler and one way to install from a repository.
 assert tabs.count("LCReposView()")==1 and tabs.count('case "repos":')==1
@@ -26,6 +28,10 @@ assert sum(f.read_text().count("sharedModel.repositoryImport = LCRepositoryPacka
 assert "LCSourceManagerAddOn" not in (a.livecontainer/"LiveContainer/LCBootstrap.m").read_text()
 # No switch is left for an AddOn that is never loaded.
 assert "builtIns" not in (app/"Views/Settings/LCAddOnsView.swift").read_text()
+# The only move that takes whatever is in the shared tweak folder.
+data=(app/"Views/Settings/DataManagement/LCDataManagementView.swift").read_text()
+move=re.sub(r"\s+"," ",data.split("for tweakFolderInUse in sharedTweakFolders {",1)[1].split("fm.moveItem",1)[0])
+assert "if LCTweakCompatibility.isStagingDirectoryName(tweakFolderInUse) || ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(tweakFolderInUse, inUse: tweakFoldersInUse) { continue }" in move
 print("PASS: Repos replaces Sources everywhere, and tweak changes ask the app admission")
 if a.extract_only:
     print("Extraction only; no Swift tests run.")

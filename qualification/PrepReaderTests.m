@@ -185,7 +185,24 @@ int main(int argc, const char *argv[]) {
         NSString *afterViaReal = [LCSharedUtils continuumNormalizeTweakPath:createdViaReal.path];
         check([beforeViaLink isEqualToString:afterViaLink] && [afterViaLink isEqualToString:afterViaReal], "normalized key matches before and after folder creation");
 
-        printf("PrepReaderTests passed (12 suites).\n");
+        // 13. The folder for all apps can be a link. IntegrationTests.swift has the same cases.
+        NSArray<NSArray *> *links = @[
+            @[@"global", @"Other", @"/Other"], @[@"global", @"../Outside", @""], @[@"global", @"Missing", @""],
+            @[@"global", @"global", @""], @[@"Lost", @"Missing", @""], @[@"", @"", @"/global"]];
+        for (NSArray<NSString *> *item in links) {
+            NSURL *parent = [base URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+            NSString *tweakRoot = [parent.path stringByAppendingPathComponent:@"Tweaks"];
+            check([fm createDirectoryAtPath:[tweakRoot stringByAppendingPathComponent:@"Other"] withIntermediateDirectories:YES attributes:nil error:nil]
+                  && [fm createDirectoryAtPath:[parent.path stringByAppendingPathComponent:@"Outside"] withIntermediateDirectories:YES attributes:nil error:nil], "tweak folders");
+            if (item[0].length > 0) check(symlink(item[1].fileSystemRepresentation, [tweakRoot stringByAppendingPathComponent:item[0]].fileSystemRepresentation) == 0, "tweak link");
+            NSString *real = [LCSharedUtils continuumNormalizeTweakPath:tweakRoot];
+            NSArray *expected = item[2].length == 0 ? @[@"tweak:*"]
+                : @[[@"tweak:" stringByAppendingString:real], [NSString stringWithFormat:@"tweak:%@%@", real, item[2]]];
+            NSArray *keys = [LCSharedUtils continuumGuestTweakKeysForRoot:tweakRoot tweakFolder:[item[0] isEqualToString:@"Lost"] ? @"Lost" : nil dontInjectTweakLoader:NO];
+            check([keys isEqualToArray:expected], "linked tweak folder keys");
+        }
+
+        printf("PrepReaderTests passed (13 suites).\n");
     }
     return 0;
 }
