@@ -266,6 +266,16 @@ struct UpdateBackup: Codable, Equatable {
         return result
     }
 
+    // True if every file in these folders is in the backup as well, in the same
+    // place. A link, or anything else that a backup leaves out, never is.
+    fileprivate func covers(_ places: [String: URL]) throws -> Bool {
+        let known = Dictionary(uniqueKeysWithValues: items.map { ($0.path, $0) })
+        return try Self.inventory(places).entries.allSatisfy {
+            guard let item = known[$0.path] else { return false }
+            return $0.kind == .folder ? item.kind == .folder : $0.kind == .file && item.kind == .file && $0.size == item.size && $0.sha256 == item.sha256
+        }
+    }
+
     // MARK: Files
 
     private static func makeFolder(_ url: URL, mode: mode_t) throws {
@@ -329,18 +339,23 @@ final class UpdateRestore {
 
     // What is still known once a restore is over.
     private struct Kept: Codable {
+        // Every entry keeps the facts of its own restore. What a later restore
+        // finds out says nothing about it.
         struct Entry: Codable {
             let folder: String
-            let from: String
+            // The source it is. nil for a work folder, which holds several.
+            let source: String?
+            // Of the restore it comes from.
+            let sources: Set<String>
+            // The backup that took its place. nil while that is not over, or if
+            // that backup does not have all of the sources.
+            var backup: BackupReceipt?
+            var isSettled = false
         }
-        var schema = 1
+        var schema = 2
         var entries: [Entry] = []
-        // The data the apps have, when the last restore ended.
-        var live = Condition.verified
-        // The backup of that restore.
-        var backup: BackupReceipt?
-        var backupCreatedAt: Date?
-        var sources: Set<String> = []
+        // The data the apps have in these is known to miss something.
+        var incomplete: Set<String> = []
     }
 
     // Where one source is during a restore. Folders are recognized by their
@@ -440,13 +455,13 @@ final class UpdateRestore {
     private static func loadKept(_ url: URL) throws -> Kept {
         guard try number(url, anyKind: true) != nil else { return Kept() }
         guard let bytes = try? UpdateFile.read(url, maxBytes: UpdateBackup.maxListBytes), let saved = try? JSONDecoder().decode(Kept.self, from: bytes),
-              saved.schema == 1 else { throw UpdateBackupError.damaged("kept record") }
+              saved.schema == 2 else { throw UpdateBackupError.damaged("kept record") }
         return saved
     }
 
     private func save(_ next: Kept) throws {
         let url = place("kept.json")
-        if next.entries.isEmpty, next.live != .incomplete {
+        if next.entries.isEmpty, next.incomplete.isEmpty {
             guard try Self.number(url, anyKind: true) == nil || unlink(url.path) == 0 else { throw UpdateBackupError.unreadable("kept record") }
             kept = next
             try UpdateFile.flushFolder(folder)
@@ -554,7 +569,8 @@ final class UpdateRestore {
     func start(_ backupFolder: URL, current: CopyIdentity, available: Int, isClosed: () throws -> Bool) throws {
         guard record == nil else { throw UpdateBackupError.wrongStep }
         // Finished with less than there was before: that data does not become whole.
-        try begin(backupFolder, usable(backupFolder, current, available), incomplete: kept.live == .incomplete, isClosed)
+        let usable = try usable(backupFolder, current, available)
+        try begin(backupFolder, usable, incomplete: !kept.incomplete.isDisjoint(with: usable.0.sources), isClosed)
     }
 
     private func usable(_ backupFolder: URL, _ current: CopyIdentity, _ available: Int) throws -> (UpdateBackup, BackupReceipt) {
@@ -621,8 +637,7 @@ final class UpdateRestore {
         case .recovered: try requireKept()
         case .finished: try clear()
         case .abandoning:
-            try putWorkAside()
-            try change(.abandoned)
+            try abandon()
             throw UpdateBackupError.needsBackup
         case .abandoned:
             // From a new start that was stopped before it replaced anything.
@@ -696,7 +711,13 @@ final class UpdateRestore {
         }
     }
 
-    private func hasOther() throws -> Bool { try ["old", "new", "discarded"].contains { try Self.number(place($0)) != nil } }
+    // Counts as long as there is anything left of it.
+    private func hasOther() throws -> Bool {
+        try ["old", "new", "discarded"].contains {
+            guard try Self.number(place($0)) != nil else { return false }
+            return (try? FileManager.default.contentsOfDirectory(atPath: place($0).path))?.isEmpty != true
+        }
+    }
 
     // MARK: Recover
 
@@ -776,28 +797,36 @@ final class UpdateRestore {
             next.acceptsChanges = false
             next.deletesOther = false
             try save(next)
-            try putWorkAside()
-            try change(.abandoned)
+            try abandon()
         }
         // The record stays until the new one takes its place.
         try begin(backupFolder, usable, incomplete: true, isClosed)
     }
 
+    private func abandon() throws {
+        try putWorkAside()
+        // Until a restore puts a whole copy in place, source by source.
+        var next = kept
+        next.incomplete.formUnion(record?.sources.map(\.name) ?? [])
+        try save(next)
+        try change(.abandoned)
+    }
+
     private func putWorkAside() throws {
         for kind in ["old", "new", "discarded"] where try Self.number(place(kind)) != nil {
             // Refuses to delete a folder with anything in it.
-            if rmdir(place(kind).path) != 0 { try putAside(place(kind), kind) }
+            if rmdir(place(kind).path) != 0 { try putAside(place(kind), kind, source: nil) }
         }
     }
 
     // Written down first, so that nothing in there is ever of unknown origin.
-    private func putAside(_ url: URL, _ from: String) throws {
+    private func putAside(_ url: URL, _ name: String, source: String?) throws {
         if try Self.number(place("aside")) == nil {
             guard mkdir(place("aside").path, 0o700) == 0 else { throw UpdateBackupError.unreadable("aside") }
             try UpdateFile.flushFolder(folder)
         }
         var next = kept
-        let entry = Kept.Entry(folder: from + "." + UUID().uuidString, from: from)
+        let entry = Kept.Entry(folder: name + "." + UUID().uuidString, source: source, sources: Set(record?.sources.map(\.name) ?? []))
         next.entries.append(entry)
         try save(next)
         try move(url, place("aside", entry.folder))
@@ -806,33 +835,44 @@ final class UpdateRestore {
     var setAside: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: place("aside").path)) ?? []).sorted() }
 
     // The data the apps have is known to miss something. To be shown to the user.
-    var isIncomplete: Bool { record == nil && kept.live == .incomplete }
+    var isIncomplete: Bool { record == nil && !kept.incomplete.isEmpty }
 
     // The backup of the last restore may be the only whole copy.
-    var needsItsBackup: Bool { record != nil || !setAside.isEmpty || kept.live == .incomplete }
+    var needsItsBackup: Bool { record != nil || !setAside.isEmpty || !kept.incomplete.isEmpty }
 
     // Only when the user asks for it, and only once nothing is open anymore.
-    // That is no proof that the data is safe, so a whole backup must be there as
-    // well: the one of the last restore, or a newer one. A newer one does not
-    // count if it was made from data that is incomplete.
-    func deleteSetAside(backup backupFolder: URL, current: CopyIdentity) throws {
+    // That is no proof that the data is safe, so each copy needs a whole backup
+    // as well: the very one that took its place, or one that has all of its
+    // files. A newer backup alone proves nothing, because it may have been made
+    // from damaged data. Returns what this backup does not allow to delete.
+    @discardableResult func deleteSetAside(backup backupFolder: URL, current: CopyIdentity) throws -> [String] {
         guard record == nil else { throw UpdateBackupError.wrongStep }
-        let found = setAside
-        guard try Self.number(place("aside")) != nil else { return }
-        guard Set(found).isSubset(of: kept.entries.map(\.folder)), let last = kept.backup, let lastDate = kept.backupCreatedAt else {
-            throw UpdateBackupError.damaged("kept record")
+        let aside = place("aside")
+        if try Self.number(aside) != nil {
+            guard let found = try? FileManager.default.contentsOfDirectory(atPath: aside.path) else { throw UpdateBackupError.unreadable("aside") }
+            guard Set(found).isSubset(of: kept.entries.map(\.folder)) else { throw UpdateBackupError.damaged("kept record") }
+            let own = folder.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+            guard !(backupFolder.standardizedFileURL.resolvingSymlinksInPath().path + "/").hasPrefix(own) else { throw UpdateBackupError.unexpected("backup") }
+            let (backup, receipt) = try UpdateBackup.verify(backupFolder)
+            guard backup.owner.team == current.team, let host = current.hostIdentifier, backup.owner.hostIdentifier == host else { throw UpdateBackupError.differentIdentity }
+            let safe = try kept.entries.filter { try found.contains($0.folder) && ($0.backup == receipt || isCovered($0, by: backup)) }
+            guard found.isEmpty || !safe.isEmpty else { throw UpdateBackupError.changed("backup") }
+            for entry in safe { try delete(aside.appendingPathComponent(entry.folder)) }
+            if rmdir(aside.path) == 0 { try UpdateFile.flushFolder(folder) }
         }
-        let own = folder.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-        guard !(backupFolder.standardizedFileURL.resolvingSymlinksInPath().path + "/").hasPrefix(own) else { throw UpdateBackupError.unexpected("backup") }
-        let (backup, receipt) = try UpdateBackup.verify(backupFolder)
-        guard backup.owner.team == current.team, let host = current.hostIdentifier, backup.owner.hostIdentifier == host else { throw UpdateBackupError.differentIdentity }
-        guard receipt == last || (kept.live != .incomplete && backup.createdAt > lastDate), kept.sources.isSubset(of: backup.sources) else {
-            throw UpdateBackupError.changed("backup")
-        }
-        try delete("aside")
+        // Last, so that nothing is ever there without its entry.
+        let left = setAside
         var next = kept
-        next.entries = []
+        next.entries.removeAll { !left.contains($0.folder) }
         try save(next)
+        return left
+    }
+
+    private func isCovered(_ entry: Kept.Entry, by backup: UpdateBackup) throws -> Bool {
+        let url = place("aside", entry.folder)
+        if let source = entry.source { return try backup.covers([source: url]) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return false }
+        return try backup.covers(Dictionary(uniqueKeysWithValues: names.map { ($0, url.appendingPathComponent($0)) }))
     }
 
     // True when `resume` would go on by itself.
@@ -873,10 +913,10 @@ final class UpdateRestore {
         try UpdateFile.flushFolder(folder)
 
         for url in [current, place("old", name), place("new", name), place("discarded", name)] {
-            if let found = try Self.number(url), found != wanted, found != other { try putAside(url, name) }
+            if let found = try Self.number(url), found != wanted, found != other { try putAside(url, name, source: name) }
         }
         if try Self.number(current) == other {
-            if try Self.number(spare) == nil { try move(current, spare) } else { try putAside(current, name) }
+            if try Self.number(spare) == nil { try move(current, spare) } else { try putAside(current, name, source: name) }
         }
         if let from = try place(of: wanted, source, now(source)), from.path != current.path { try move(from, current) }
         if let from = try place(of: other, source, now(source)), from.path != spare.path { try move(from, spare) }
@@ -924,17 +964,17 @@ final class UpdateRestore {
         guard let record, let copy = keptCopy else { throw UpdateBackupError.wrongStep }
         if try record.deletesOther && hasOther() {
             guard try condition(copy) == .verified else { throw UpdateBackupError.changed(copy.rawValue) }
-            for kind in ["new", "old", "discarded"] { try delete(kind) }
-        } else {
-            try emptyTrash()
-            try putWorkAside()
+            for kind in ["old", "discarded"] { try delete(place(kind)) }
         }
+        try putWorkAside()
         try UpdateFile.flushFolder(folder)
         var next = kept
-        next.live = record.live
-        next.backup = record.backup
-        next.backupCreatedAt = try UpdateBackup.decode(record.list).createdAt
-        next.sources = Set(record.sources.map(\.name))
+        let sources = Set(record.sources.map(\.name))
+        if record.live == .incomplete { next.incomplete.formUnion(sources) } else { next.incomplete.subtract(sources) }
+        for index in next.entries.indices where !next.entries[index].isSettled {
+            next.entries[index].isSettled = true
+            if next.entries[index].sources.isSubset(of: sources) { next.entries[index].backup = record.backup }
+        }
         try save(next)
         guard unlink(place("restore.json").path) == 0 else { throw UpdateBackupError.unreadable("restore record") }
         self.record = nil
@@ -948,15 +988,26 @@ final class UpdateRestore {
         for kind in ["old", "discarded"] where try Self.number(place(kind)) != nil {
             guard rmdir(place(kind).path) == 0 else { throw UpdateBackupError.unexpected(kind) }
         }
-        try delete("new")
+        try delete(place("new"))
     }
 
-    // Renamed first, so that a folder under its own name is always whole.
-    private func delete(_ kind: String) throws {
-        try emptyTrash()
-        guard try Self.number(place(kind)) != nil else { return }
-        try move(place(kind), place("trash"))
-        try emptyTrash()
+    // In place, one by one. If it is stopped, what is left still has its name,
+    // so everything is checked again before it goes on.
+    private func delete(_ url: URL) throws {
+        guard try Self.number(url) != nil else { return }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { throw UpdateBackupError.unreadable(url.lastPathComponent) }
+        for name in names.sorted() {
+            step("deleting \(name)")
+            let inner = url.appendingPathComponent(name)
+            if try Self.number(inner, anyKind: true) != nil {
+                var info = stat()
+                if lstat(inner.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { Self.unlock(inner) }
+                do { try FileManager.default.removeItem(at: inner) } catch { throw UpdateBackupError.unreadable(url.lastPathComponent) }
+            }
+        }
+        guard rmdir(url.path) == 0 else { throw UpdateBackupError.unreadable(url.lastPathComponent) }
+        try UpdateFile.flushFolder(url.deletingLastPathComponent())
+        step("deleted \(url.lastPathComponent)")
     }
 
     // The content of a locked folder can only be deleted once it is open. Every
@@ -968,12 +1019,5 @@ final class UpdateRestore {
             var info = stat()
             if lstat(inner.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { unlock(inner) }
         }
-    }
-
-    private func emptyTrash() throws {
-        let trash = place("trash")
-        guard try Self.number(trash) != nil else { return }
-        Self.unlock(trash)
-        do { try FileManager.default.removeItem(at: trash) } catch { throw UpdateBackupError.unreadable("trash") }
     }
 }
