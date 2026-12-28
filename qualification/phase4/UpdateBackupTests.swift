@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -20,7 +21,7 @@ extension UpdateContractTests {
     static func fill(_ root: URL, _ text: String) throws {
         let data = root.appendingPathComponent("live/Data")
         try write(text, data.appendingPathComponent("A/Documents/save.db"), mode: 0o600)
-        try write(String(repeating: text, count: 200_000), data.appendingPathComponent("A/big"))
+        try write(String(repeating: text, count: 90_000), data.appendingPathComponent("A/big"))
         try write("", data.appendingPathComponent("A/empty"))
         try write(text, data.appendingPathComponent("B/\u{E9} name.txt"))
         try write(text, root.appendingPathComponent("live/Groups/g/file"))
@@ -44,7 +45,7 @@ extension UpdateContractTests {
             try require(lstat(url.path, &info) == 0, path)
             let kind = info.st_mode & S_IFMT, mode = String(info.st_mode & 0o777, radix: 8)
             if kind == S_IFLNK { result[path] = "-> " + (try FileManager.default.destinationOfSymbolicLink(atPath: url.path)) }
-            else if kind == S_IFREG { result[path] = mode + " " + updateHex(try Data(contentsOf: url)).prefix(40) + "\(info.st_size)" }
+            else if kind == S_IFREG { result[path] = mode + " " + updateHex(SHA256.hash(data: try Data(contentsOf: url))) }
             else { result[path] = mode }
         }
         return result
