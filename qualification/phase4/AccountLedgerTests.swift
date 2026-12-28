@@ -61,9 +61,13 @@ extension UpdateContractTests {
             for remaining in [0, 1] {
                 try rejects(UpdateJournalError.notEnoughAppIDs, "last place is planned") { try update.register(at: now, portal([], remaining: remaining)) { _ in try never("planned") } }
             }
+            func names(_ flow: AccountLedger.Flow) -> [String] { ledger.reservations(besides: flow).map { "\($0.identifier) \($0.state)" } }
+            try require(names(.update) == [share + " notSent"] && names(.bootstrap) == [widget + " notSent"], "places kept for the other flow")
             try require(!ask(ledger, share, nil, portal([], remaining: 1)), "the first one gets it")
+            try require(names(.update) == [share + " unknown"] && names(.bootstrap) == [share + " unknown", widget + " notSent"], "and for an open request")
             try rejects(UpdateJournalError.notEnoughAppIDs, "last place may be taken") { try update.register(at: now.addingTimeInterval(4), portal([], remaining: 1, age: -4)) { _ in try never("open") } }
             try require(ledger.checkRequests(portal([share], age: -5), at: now.addingTimeInterval(5)) == [share], "settled")
+            try require(names(.update).isEmpty, "nothing to keep once it is there")
             // This list was read before the other App ID was there.
             for age in [-4, -5] as [TimeInterval] { try rejects(UpdateJournalError.portalUnusable, "old number of places") { try update.register(at: now.addingTimeInterval(5), portal([], remaining: 9, age: age)) { _ in try never("old") } } }
             var sent: [String] = []
