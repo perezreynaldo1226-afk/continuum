@@ -1,0 +1,69 @@
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 83c6f75..5401096 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -220,12 +220,31 @@ struct ContinuumFence: Sendable {
+         }
+     }
+     enum Stage: String, Codable, Equatable, Sendable { case reserved, dispatched }
++    // Which boot a request was sent in. A nil id means it could not be read.
++    struct Boot: Codable, Equatable, Sendable {
++        let id: String?
++        let uptime: Double
++
++        static func current() -> Boot {
++            var id: String?
++            var size = 0
++            if sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 {
++                var value = [CChar](repeating: 0, count: size)
++                if sysctlbyname("kern.bootsessionuuid", &value, &size, nil, 0) == 0 {
++                    id = UUID(uuidString: String(cString: value))?.uuidString
++                }
++            }
++            return Boot(id: id, uptime: Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000)
++        }
++    }
+     struct State: Codable, Equatable, Sendable {
+         var schema = 1
+         var guests: [String: String] = [:]
+         var maintenance: String? = nil
+         // Legacy markers have no stage; never infer they were unsent.
+         var maintenanceStage: Stage? = nil
++        // Written with every dispatch; meaningful only while dispatched.
++        var maintenanceBoot: Boot? = nil
+     }
+     enum Recovery: Equatable, Sendable {
+         case idle, activeOrBusy, recoveredBeforeDispatch, needsTerminalEvidence
+@@ -249,6 +268,7 @@ struct ContinuumFence: Sendable {
+         func cancel() throws { try fence.cancelMaintenance(token) }
+     }
+     let root: URL
++    var boot: @Sendable () -> Boot = { Boot.current() }
+     private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
+     private var stateURL: URL { root.appendingPathComponent("ContinuumFence-v1.json") }
+     private func ownerURL(_ token: String) -> URL {
+@@ -363,6 +383,7 @@ struct ContinuumFence: Sendable {
+             guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
+             // MUST succeed before any request that changes installed apps or profiles.
+             state.maintenanceStage = .dispatched
++            state.maintenanceBoot = boot()
+         }
+     }
+     private func cancelMaintenance(_ token: String) throws {
+@@ -382,6 +403,16 @@ struct ContinuumFence: Sendable {
+         try? FileManager.default.removeItem(at: ownerURL(token))
+     }
+ 
++    // Says only that no process is still working on the pending request, so
++    // the store may open to check it. Not evidence of what the device did.
++    func pendingOwnerHasExited() throws -> Bool {
++        guard let token = try snapshot().maintenance else { return false }
++        let fd = ownerURL(token).path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
++        guard fd >= 0 else { return false }
++        defer { Darwin.close(fd) }
++        return flock(fd, LOCK_SH | LOCK_NB) == 0
++    }
++
+     // Completes one exact dispatched reservation whose process has exited. The
+     // caller must already hold independent evidence of the device outcome;
+     // this only checks that the reservation is the one the evidence is about.

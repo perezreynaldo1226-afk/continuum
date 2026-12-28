@@ -26,7 +26,12 @@ private final class World: @unchecked Sendable {
             uptime: { [unowned self] in lock.lock(); defer { lock.unlock() }; uptime += 0.001; return uptime },
             isGone: { [unowned self] in lock.lock(); defer { lock.unlock() }; return gone.contains($0) }))
     }
-    var fence: ContinuumFence { ContinuumFence(root: root) }
+    var fence: ContinuumFence {
+        ContinuumFence(root: root, boot: { [unowned self] in
+            lock.lock(); defer { lock.unlock() }
+            return .init(id: bootID, uptime: uptime)
+        })
+    }
     func guests() throws -> [String: String] { try fence.snapshot().guests }
     func recordCount() -> Int {
         ((try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("ContinuumGuests-v1").path)) ?? []).count
@@ -64,7 +69,9 @@ struct GuestRecoveryTests {
         try pidCallbackIsolation()
         try closePollUnavailableStatus()
         try centralizedLaunchAdmission()
-        print("PASS: guest recovery, launch stages, restart evidence, contention, maintenance, registries, close poll, launch admission")
+        try dispatchStamp()
+        try pendingRecoveryAdmission()
+        print("PASS: guest recovery, launch stages, restart evidence, contention, maintenance, registries, close poll, launch admission, dispatch stamp, pending recovery admission")
     }
 
     static func hostDeath() throws {
@@ -550,5 +557,63 @@ struct GuestRecoveryTests {
         let broken = WarmLaunchAdmission(sideStoreAvailable: { true }, coordinatorDenial: { _ in .storage })
         check(broken.failureMessage(for: .signingManager)?.contains("could not be read") == true, "storage failure denies signing manager")
         check(broken.failureMessage(for: .directLaunch)?.contains("could not be read") == true, "storage failure denies direct launch")
+    }
+
+    // The first restart counts even if no host looked before it.
+    static func dispatchStamp() throws {
+        func pending(_ before: String?, _ after: String?, uptime: Double) throws -> (World, WarmSessionCoordinator) {
+            let w = World(); w.bootID = before
+            _ = w.host(10).denial("a")
+            do { let lease = try w.fence.beginMaintenance(); try lease.markDispatched() }
+            w.bootID = after; w.uptime = uptime
+            return (w, w.host(20))
+        }
+        for (before, after, uptime) in [("A", "B", 90_000), (nil, nil, 5)] as [(String?, String?, Double)] {
+            let (w, host) = try pending(before, after, uptime: uptime)
+            check(try host.status().maintenance == .unresolved(restartObserved: true), "restart before the first look")
+            w.uptime = 90_000_000
+            check(try host.status().maintenance == .unresolved(restartObserved: true), "finding is kept")
+            try host.clearMaintenanceAfterRestart()
+            check(try host.status().maintenance == .idle, "cleared after one restart")
+        }
+        for (before, after, uptime) in [("A", "A", 5), (nil, nil, 90_000), ("A", nil, 5), (nil, "B", 5)] as [(String?, String?, Double)] {
+            let (w, host) = try pending(before, after, uptime: uptime)
+            check(try host.status().maintenance == .unresolved(restartObserved: false), "same boot or inconclusive")
+            do { try host.clearMaintenanceAfterRestart(); check(false, "no evidence") } catch {}
+            withExtendedLifetime(w) {}
+        }
+        // Proof from the stamp does not overwrite a file it cannot read.
+        let (w, host) = try pending("A", "B", uptime: 5)
+        let seen = w.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
+        try Data("{bad".utf8).write(to: seen)
+        check(try host.status().maintenance == .unresolved(restartObserved: true), "stamp is independent evidence")
+        check(try Data(contentsOf: seen) == Data("{bad".utf8), "unreadable evidence preserved")
+    }
+
+    static func pendingRecoveryAdmission() throws {
+        let w = World(), host = w.host(10)
+        check(host.signingManagerDenial() == nil, "idle")
+        do {
+            let lease = try w.fence.beginMaintenance()
+            check(host.signingManagerDenial() == .maintenance, "live reservation")
+            check(host.denial("a") == .maintenance, "live reservation is not cleared")
+            try lease.markDispatched()
+            check(host.signingManagerDenial() == .maintenance, "live sender")
+            withExtendedLifetime(lease) {}
+        }
+        check(host.signingManagerDenial() == nil, "store may open to check a pending write")
+        check(host.directLaunchDenial() == .maintenance && host.denial("a") == .maintenance, "apps still wait")
+        let marker = try w.fence.snapshot()
+        check(marker.maintenance != nil && marker.maintenanceStage == .dispatched, "opening settles nothing")
+        do { _ = try w.fence.beginMaintenance(); check(false, "store cannot write while pending") } catch {}
+        try FileManager.default.removeItem(at: w.root.appendingPathComponent("ContinuumFence-v1-owner-" + marker.maintenance! + ".lock"))
+        check(host.signingManagerDenial() == .maintenance, "missing owner evidence fails closed")
+        // A crash during an upload leaves an unsent reservation behind.
+        for admit in [{ $0.denial("a") }, { $0.directLaunchDenial() }, { $0.signingManagerDenial() }] as [(WarmSessionCoordinator) -> WarmSessionCoordinator.Denial?] {
+            let u = World(), later = u.host(10)
+            _ = later.denial("a")
+            do { let lease = try u.fence.beginMaintenance(); withExtendedLifetime(lease) {} }
+            check(admit(later) == nil, "abandoned unsent work does not block")
+        }
     }
 }

@@ -114,6 +114,7 @@ struct DeviceTransactionTests {
                 try await Task.sleep(nanoseconds: 120_000_000_000)
             }
         case "recoverUpload":
+            try require(try fence.pendingOwnerHasExited(), "uploader exited")
             try require(try fence.recoverAbandonedReservation() == .recoveredBeforeDispatch, "a crash while uploading needs no outside evidence")
             try require(try clear(), "released")
         case "explicit", "cancelledAfter", "metadataFailure":
@@ -144,6 +145,7 @@ struct DeviceTransactionTests {
             }
         case "completeRefused":
             guard let token = try fence.snapshot().maintenance else { throw Failure.assertion("no marker") }
+            try require(try !fence.pendingOwnerHasExited(), "sender still running")
             for candidate in [token, UUID().uuidString, "../x"] {
                 do { try fence.completeAfterVerifiedOutcome(candidate) {
                     fatalError("must not run commit on live/wrong token")
@@ -153,6 +155,8 @@ struct DeviceTransactionTests {
             try require(try fence.snapshot().maintenance == token, "marker kept")
         case "completeAfterExit":
             guard let token = try fence.snapshot().maintenance else { throw Failure.assertion("no marker") }
+            try require(try fence.pendingOwnerHasExited(), "sender exited")
+            try require(try fence.snapshot().maintenanceStage == .dispatched, "knowing that settles nothing")
             do { try fence.completeAfterVerifiedOutcome(UUID().uuidString); throw Failure.assertion("wrong token") }
             catch is ContinuumFence.FenceError {}
             do {
