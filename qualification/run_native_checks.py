@@ -17,12 +17,14 @@ roots={"livecontainer":a.livecontainer.resolve(),"sidestore":a.sidestore.resolve
 expected=json.loads((HERE/"patched_blob_manifest.json").read_text())
 baseline=json.loads((HERE/"baseline.json").read_text())
 specs=baseline["repositories"]
+def check_sources(key,spec):
+    try:check_applied(roots[key],spec,expected[key])
+    except (RuntimeError,ValueError) as e:p.error(f"{key}: {e}; use clean dedicated review checkout")
 for key,spec in zip(roots,specs):
     root=roots[key]
     head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"]).decode().strip()
     if head!=spec["commit"]:p.error(f"{key} HEAD differs from reviewed base; use uncommitted review branch")
-    try:check_applied(root,spec,expected[key])
-    except (RuntimeError,ValueError) as e:p.error(f"{key}: {e}; use clean dedicated review checkout")
+    check_sources(key,spec)
     submods=subprocess.check_output(["git","-C",str(root),"submodule","status","--recursive"]).decode().splitlines()
     if any(not line.startswith(" ") for line in submods):p.error(f"{key} submodules not at pinned revisions")
 def run(*args):subprocess.run(args,check=True)
@@ -42,6 +44,7 @@ for script,opts in [
     run(sys.executable,str(HERE/script),*opts)
 run("sh",str(HERE/"run_profile_tests.sh"))
 print("Native core tests passed; not full app compilation.")
+for key,spec in zip(roots,specs):check_sources(key,spec)
 projects=[("sidestore",roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),
           ("livecontainer",roots["livecontainer"]/"LiveContainer.xcodeproj",a.host_scheme)]
 # Use fresh, per-project package directories and the exact recorded lockfiles.

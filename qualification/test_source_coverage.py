@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from prepare_review import check_applied, replay, reviewed, touched
-from verify_baseline import absent_paths, blob_hash, check_repo
+from verify_baseline import absent_paths, blob_hash, check_absent, check_repo
 
 NEW = "Views/New.swift"
 
@@ -93,11 +93,67 @@ class SourceCoverageTests(unittest.TestCase):
             self.rejects("exists in the checkout", spec)
             (self.repo / path).unlink()
 
+    def test_other_spellings_on_disk(self):
+        # Hidden from git status by a local exclude, as an ignored file would be.
+        with (self.repo / ".git/info/exclude").open("a") as handle:
+            handle.write("NEW.swift\nExtra\ncafe*\n")
+        for made, declared in [("Views/NEW.swift", NEW), ("Views/cafe\u0301.swift", "Views/caf\u00e9.swift"),
+                               ("Extra/keep", "extra/New.swift"), ("cafe\u0301/keep", "caf\u00e9/New.swift")]:
+            path = self.repo / made
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("x")
+            with self.subTest(made=made):
+                self.assertTrue(check_absent(self.repo, {**self.spec, "absent_files": [declared]}))
+            path.unlink()
+            if path.parent.name != "Views":
+                path.parent.rmdir()
+        self.assertEqual(check_absent(self.repo, self.spec), [])
+
+    def test_conflicting_new_parents(self):
+        for paths in [["Extra/a", "extra/b"], ["Extra/a", "Extra/Sub/b", "Extra/sub/c"], ["caf\u00e9/a", "cafe\u0301/b"]]:
+            with self.subTest(paths=paths), self.assertRaisesRegex(ValueError, "spelled differently"):
+                absent_paths({**self.spec, "absent_files": paths})
+        absent_paths({**self.spec, "absent_files": ["Extra/a", "Extra/b", "Views/Sub/c"]})
+
+    def test_ignored_files(self):
+        expected = self.replay(self.create())
+        for where in ["Views/Stray.tmp", "Views/NEW.swift", "Build/Stray.swift"]:
+            with self.subTest(where=where):
+                with (self.repo / ".git/info/exclude").open("a") as handle:
+                    handle.write(where + "\n")
+                path = self.repo / where
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("unreviewed")
+                self.rejects("unexpected files")
+                path.unlink()
+                self.git(self.repo, "apply", str(self.temp / "0.patch"))
+                check_applied(self.repo, self.spec, expected)
+                (self.repo / "Views/Stray.tmp").write_text("unreviewed")
+                with self.assertRaisesRegex(RuntimeError, "new files differ"):
+                    check_applied(self.repo, self.spec, expected)
+                (self.repo / "Views/Stray.tmp").unlink()
+                (self.repo / NEW).unlink()
+
+    def test_submodule_files(self):
+        child, _ = self.source("child")
+        self.git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(child), "Module")
+        self.git(self.repo, "commit", "-qm", "module")
+        spec = {**self.spec, "commit": self.git(self.repo, "rev-parse", "HEAD"),
+                "gitlinks": {"Module": self.git(child, "rev-parse", "HEAD")}}
+        self.assertEqual(check_repo(self.repo, spec), [])
+        expected = {}
+        check_applied(self.repo, spec, expected)
+        (self.repo / "Module/Views/Stray.tmp").write_text("unreviewed")
+        self.rejects("unexpected files", spec)
+        with self.assertRaisesRegex(RuntimeError, "new files differ"):
+            check_applied(self.repo, spec, expected)
+
     def test_parents(self):
         for path, message in [("Link/New.swift", "not a directory in the pinned tree"),
                               (".gitignore/New.swift", "not a directory in the pinned tree"),
                               ("views/New.swift", "only by spelling")]:
-            self.rejects(message, {**self.spec, "absent_files": [path]})
+            # No listed files, so only the pinned tree can object.
+            self.rejects(message, {**self.spec, "files": {}, "absent_files": [path]})
         (self.repo / "Extra.tmp").symlink_to("Views")
         self.rejects("not a directory in the checkout", {**self.spec, "absent_files": ["Extra.tmp/New.swift"]})
 

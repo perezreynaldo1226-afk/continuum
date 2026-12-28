@@ -3,7 +3,7 @@
 No fetch, signing, build, device communication, remote changes, or rollback.
 """
 import argparse,hashlib,json,pathlib,stat,subprocess,tempfile
-from verify_baseline import absent_paths,check_absent,check_repo,unsafe_path
+from verify_baseline import absent_paths,check_absent,check_repo,extra_files,unsafe_path
 HERE=pathlib.Path(__file__).resolve().parent
 def git(root,*args):return subprocess.check_output(["git","--no-optional-locks","-C",str(root),*args])
 def run(root,*args):subprocess.run(["git","-C",str(root),*args],check=True)
@@ -36,7 +36,8 @@ def check_applied(root,spec,expected):
     names=lambda *args:{n.decode() for n in git(root,*args).split(b"\0") if n}
     if names("diff","--name-only","-z","HEAD")!=set(expected)-created:
         raise RuntimeError("modified tracked files differ from reviewed patch set")
-    if names("ls-files","--others","--exclude-standard","-z")!=created:
+    # Xcode builds whatever is in a synchronized folder, ignored by Git or not.
+    if extra_files(root)!=created:
         raise RuntimeError("new files differ from reviewed patch set")
     for name,sha in expected.items():
         if digest(root,name,new=name in created)!=sha:raise RuntimeError("unexpected bytes: "+name)
