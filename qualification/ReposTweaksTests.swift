@@ -458,6 +458,8 @@ struct ReposTweaksTests {
         _ = try ReposPackageCheck.validateDownloadedPackage(at: staged, declaredHash: .valid(digest), actualBytes: Int64(bytes.count), actualSHA256: digest)
 
         let claimRoot = root.appendingPathComponent("claim-root", isDirectory: true)
+        // The caller makes the folder, as the installer does.
+        try FileManager.default.createDirectory(at: claimRoot, withIntermediateDirectories: false)
         let pkg = LCRepositoryPackage(file: staged, sha256: digest)
         let claimed = try pkg.claim(in: claimRoot)
         defer { try? FileManager.default.removeItem(at: claimed) }
