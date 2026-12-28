@@ -170,10 +170,10 @@ index 97ac67f..0a8af18 100644
          return try await ALTAppleAPI.shared.deleteProvisioningProfile(profileID: profileID, team: team, session: session)
 diff --git a/SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift b/SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift
 new file mode 100644
-index 0000000..a39283d
+index 0000000..946c918
 --- /dev/null
 +++ b/SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,846 @@
 +//
 +//  ContinuumScheduledRenewal.swift
 +//  SideStore
@@ -619,14 +619,12 @@ index 0000000..a39283d
 +        return (attempt.startedAt, target.previousExpiry)
 +    }
 +
-+    // A date read from the device counts until a later renewal is reported. After
-+    // that, and until the device is read again, only the date before it is certain.
++    // What the device showed last. A later renewal may have moved it, but that is
++    // not certain until the device is read again. Without a reading, it is the
++    // date before the last reported renewal, or else what the store recorded.
 +    private func expiry(_ app: ContinuumRenewalFacts.App, _ facts: ContinuumRenewalFacts) -> Date? {
-+        let last = lastSuccess(app.id, facts)
-+        if let read = known[app.id], let readAt = read.readAt, let expiry = read.expiry, last.map({ readAt >= $0.at }) ?? true {
-+            return expiry
-+        }
-+        return last?.previous ?? app.recordedExpiry
++        if let read = known[app.id], read.readAt != nil, let expiry = read.expiry { return expiry }
++        return lastSuccess(app.id, facts)?.previous ?? app.recordedExpiry
 +    }
 +
 +    private func schedule(_ facts: ContinuumRenewalFacts, _ apps: [ContinuumRenewalFacts.App]) -> RenewalSchedule {

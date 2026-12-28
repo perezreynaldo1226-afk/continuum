@@ -19,7 +19,7 @@ private struct Lost: Error {}
 // What is on the device is separate from what the store recorded about it.
 private final class Store: ContinuumRenewalStore {
     struct Copy { var recorded: Date; var device: Date; var paused = false; var unreadable = false }
-    enum Behavior { case works, fails(Error), reportsOnly, changesButFails, unresolved }
+    enum Behavior { case works, fails(Error), reportsOnly, changesButFails, unresolved, neverStarts }
 
     var time = start
     var copies: [String: Copy] = [:]
@@ -49,12 +49,15 @@ private final class Store: ContinuumRenewalStore {
     }
     func renew(_ id: String) async throws {
         renewed.append(id)
+        check(renewed.count < 100, "it never ends")
+        if case .neverStarts? = behavior[id] { throw Refused() }
         time.addTimeInterval(60)
         let target = ContinuumRefreshJournal.Target(originalID: id, installedID: id + ".TEAM", previousExpiry: copies[id]!.recorded)
         var report: ContinuumRefreshJournal.Outcome? = .reportedSuccess
         let new = time.addingTimeInterval(168 * hour)
         var problem: Error?
         switch behavior[id] ?? .works {
+        case .neverStarts: break
         case .works: copies[id]!.recorded = new; copies[id]!.device = new
         case .reportsOnly: copies[id]!.recorded = new
         case .changesButFails: copies[id]!.device = new; report = .reportedFailure; problem = Refused()
@@ -248,8 +251,14 @@ private func storeTests() async {
     report = await store.run()
     check(store.renewed.count == 2 && report.items == [.init(notice: .failed, app: "manager")], "not again at once, and still shown")
     store.time = first
-    await store.run()
+    report = await store.run()
     check(store.renewed == ["manager", "a", "manager"], "again after a while")
+    check(report.nextLook!.timeIntervalSince(store.time) > 1.5 * first.timeIntervalSince(start), "and then after a longer while")
+    // Refused before there is a record of it.
+    store = Store(["manager": 20, "a": 20])
+    store.behavior["manager"] = .neverStarts
+    report = await store.run()
+    check(store.renewed == ["manager", "a"] && report.nextLook == store.time.addingTimeInterval(hour), "once in a run")
 
     // What needs the user is not tried again until the user has tried.
     for (change, notice) in [(ContinuumPortalGuard.Change.appID, ContinuumRenewalReport.Notice.needsAppIDs), (.certificate, .newCertificate)] {
