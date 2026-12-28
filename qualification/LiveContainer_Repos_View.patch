@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
 new file mode 100644
-index 0000000..74413f7
+index 0000000..206ce55
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
-@@ -0,0 +1,2417 @@
+@@ -0,0 +1,2419 @@
 +//
 +//  LCReposView.swift
 +//  LiveContainerSwiftUI
@@ -117,7 +117,9 @@ index 0000000..74413f7
 +            candidateString = trimmed
 +        } else if let colonIdx = trimmed.firstIndex(of: ":"),
 +                  let slashIdx = trimmed.firstIndex(of: "/"),
-+                  colonIdx < slashIdx {
++                  colonIdx < slashIdx,
++                  trimmed.index(after: colonIdx) == slashIdx
++                      || !trimmed[trimmed.index(after: colonIdx)..<slashIdx].allSatisfy(\.isNumber) {
 +            let prefix = String(trimmed[..<colonIdx]).lowercased()
 +            if prefix == "http" { throw ReposValidationError.insecureScheme("http") }
 +            throw ReposValidationError.unsupportedScheme(prefix)

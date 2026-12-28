@@ -501,7 +501,7 @@ struct ReposTweaksTests {
             try await LCTweakCompatibility.stageAndInstallTweak(
                 from: goodDylib,
                 into: dest,
-                patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+                patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
                 signBinary: { stagingDir, _ in
                     liveExistedDuringSign = FileManager.default.fileExists(atPath: dest.appendingPathComponent("Good.dylib").path)
                     signParentWasDisabled = LCTweakCompatibility.isStagingDirectoryName(stagingDir.lastPathComponent)
@@ -517,7 +517,7 @@ struct ReposTweaksTests {
         let dylibRes = try await LCTweakCompatibility.stageAndInstallTweak(
             from: goodDylib,
             into: dest,
-            patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+            patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
             signBinary: { _, _ in .signed }
         )
         try require(!dylibRes.isFolder && !dylibRes.isFramework && dylibRes.isTweak && dylibRes.signOutcome == .signed, "dylib install metadata")
@@ -543,7 +543,7 @@ struct ReposTweaksTests {
         let disabledRes = try await LCTweakCompatibility.stageAndInstallTweak(
             from: disabledSrc,
             into: dest,
-            patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+            patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
             signBinary: { _, _ in .signed }
         )
         try require(disabledRes.installedURL.lastPathComponent == "Quiet.dylib.disabled", "disabled intent preserved")
@@ -620,7 +620,7 @@ struct ReposTweaksTests {
         let fwRes = try await LCTweakCompatibility.stageAndInstallTweak(
             from: goodFW,
             into: dest,
-            patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+            patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
             signBinary: { stagingDir, _ in
                 fwSignParentDisabled = LCTweakCompatibility.isStagingDirectoryName(stagingDir.lastPathComponent)
                 return .signed
