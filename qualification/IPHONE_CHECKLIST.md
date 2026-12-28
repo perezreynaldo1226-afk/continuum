@@ -8,7 +8,10 @@ The update and recovery system (Phase 4) is not in this build and not part of th
 
 - [ ] The exact combined commit is approved by the coordinator: `________________`
 - [ ] The full Mac run passed for that same commit: run `________________`
-- [ ] The owner has separately allowed one signed test installation.
+- [ ] The owner has allowed each signed installation by itself. One permission does not cover the others:
+  - [ ] this version, for parts 1 to 5, 7 and 8
+  - [ ] the older version, and this version over it, for part 6
+  - [ ] a second LiveContainer, for part 9
 - [ ] The iPhone is a spare one, or has a fresh backup and nothing on it that would be missed.
 - [ ] The Apple ID is a test account.
 - [ ] Three or four small test apps you may use, and one test tweak, are ready as files. No app has data you need.
@@ -32,18 +35,19 @@ iPhone model `__________`  iOS `__________`  Installed with `__________`  Date `
 
 | # | Do this | You should see | Result |
 | --- | --- | --- | --- |
-| 1.1 | Open the app for the first time. | A **Welcome** sheet with steps. | |
-| 1.2 | Look at the tabs. | **Apps, Repos, Renewal, Tweaks, Settings**, in this order. | |
-| 1.3 | Close the sheet, close the app fully and open it again. | No second welcome sheet once an app is installed. | |
-| 1.4 | In Settings, use one of the Import Certificate options at the top. Then open **Getting started**. | The certificate step is ticked. | |
-| 1.5 | In Renewal, tap **Manage signed apps**. | The signing manager opens. | |
-| 1.6 | Come back and look at Renewal. | Each signed app has a date. The page says that the dates are what was recorded, not a check of the installed app. | |
+| 1.1 | Do not open the app yet. In Safari, open a repository link, so that the link starts the app for the first time. | Repos asks about the repository. No sheet covers the question. | |
+| 1.2 | Close the app fully and open it normally. | A **Welcome** sheet with steps. | |
+| 1.3 | Look at the tabs. | **Apps, Repos, Renewal, Tweaks, Settings**, in this order. | |
+| 1.4 | Close the sheet, close the app fully and open it again. | No second welcome sheet. | |
+| 1.5 | In Settings, use one of the Import Certificate options at the top. Then open **Getting started**. | The certificate step is ticked. That means it was imported, not that signing works. | |
+| 1.6 | In Renewal, tap **Manage signed apps**. | The signing manager opens. | |
+| 1.7 | Come back and look at Renewal. | Each signed app has a date. The page says that the dates are what was recorded, not a check of the installed app. | |
 
 ## 2. Apps
 
 | # | Do this | You should see | Result |
 | --- | --- | --- | --- |
-| 2.1 | In Apps, tap **+** and install test app A from a file. Open it. | It opens. The remaining steps in **Getting started** are ticked. | |
+| 2.1 | In Apps, tap **+** and install test app A from a file. Open it. | It opens. The remaining steps in **Getting started** are ticked. **Try opening it** is ticked even if an app fails to open. | |
 | 2.2 | Change something in app A that it remembers. Close it and open it again. | The change is still there. | |
 | 2.3 | Go back while app A is open. | App A has a badge in Apps. | |
 | 2.4 | Try to uninstall app A while it is open. | Refused. The app and its data stay. | |
@@ -56,8 +60,8 @@ iPhone model `__________`  iOS `__________`  Installed with `__________`  Date `
 
 | # | Do this | You should see | Result |
 | --- | --- | --- | --- |
-| 3.1 | Open apps A, B and C as windows. | All three stay open. Renewal lists them under **Open apps**. | |
-| 3.2 | Open app D. | Refused: three apps are already open. | |
+| 3.1 | Open apps A, B and C as windows. Write down how many stay open: `____` | Up to three. An iPhone with little memory may end one earlier. That is not a FAIL if the app shows it as closed. Renewal lists them under **Open apps**. | |
+| 3.2 | If three are open, open app D. | Refused: three apps are already open. | |
 | 3.3 | Open app A again. | It switches to app A. There is no second copy. | |
 | 3.4 | Tap **Manage signed apps** in Renewal. | Refused until all apps are closed. | |
 | 3.5 | Close app B in Renewal. Then open app D. | App B first shows as closing. App D opens only after that. | |
@@ -86,7 +90,8 @@ iPhone model `__________`  iOS `__________`  Installed with `__________`  Date `
 | 5.4 | Leave app A open. Import something at the top of Tweaks, for all apps. | Refused. | |
 | 5.5 | Leave app A open. Import into `Two`. | It works. | |
 | 5.6 | Sign `Two`, and at once open an app without tweaks. | The app opens. | |
-| 5.7 | Close app A and delete `One`. | It works. | |
+| 5.7 | Leave app A open. **H:** if you can make a link in the app's folders, put one in `Two` to the tweak in `One`, and open an app that uses `Two`. | The app says that the tweak was not loaded, because links are not followed. | |
+| 5.8 | Close app A and delete `One`. | It works. | |
 
 ## 6. Settings, and updating from an older version
 
@@ -123,9 +128,10 @@ Install the older test version first. In it, add a repository, change the tab or
 | 8.5 | Start an install and cut the connection **after the upload, while it installs**. | It does not say that it worked and does not repeat it. Apps stay blocked, and Renewal says that something is pending. | |
 | 8.6 | While it is pending, try the share sheet, a `sidestore` link, a shortcut and the SideStore button. | All refused. | |
 | 8.7 | While it is pending, open **Manage signed apps** in Renewal. | The signing manager opens, but refuses other changes to the device. | |
-| 8.8 | If it is still pending, restart the iPhone once. Then use **Clear pending status…** in Renewal. | It can be cleared after that one restart, and only after it asks. | |
-| 8.9 | **H:** compare the installed app and its date with what the app says. | They match, or the app says that it does not know. | |
-| 8.10 | Force-close the app in the middle of a renewal. Then look at the history. | The renewal shows no result. It never shows success. | |
+| 8.8 | If it is still pending, look at Renewal **before** any restart. | There is no **Clear pending status…** yet. | |
+| 8.9 | Restart the iPhone once, open this app, and use **Clear pending status…**. | The app has noticed the restart. It can be cleared now, and only after it asks. | |
+| 8.10 | **H:** compare the installed app and its date with what the app says. | They match, or the app says that it does not know. | |
+| 8.11 | Force-close the app in the middle of a renewal. Then look at the history. | The renewal shows no result. It never shows success. | |
 
 ## 9. A second LiveContainer
 
