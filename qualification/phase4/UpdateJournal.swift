@@ -11,12 +11,6 @@ struct LaunchEvidence {
     let dataReady: Bool
 }
 
-struct BackupReceipt: Codable, Equatable {
-    let id: UUID
-    // Read back and compared after it was written.
-    let verified: Bool
-}
-
 enum UpdateJournalError: Error, Equatable {
     case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable, notEnoughAppIDs
 }
@@ -159,19 +153,20 @@ final class UpdateJournal {
     // The copy made before an update is kept until the new version has proved itself.
     var mayDeleteBackup: Bool { record.attempt?.phase == .updated }
 
-    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
+    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: URL) throws {
         if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
         guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
         guard plan.release == release.accepted else { throw UpdateJournalError.staleRelease }
         try checkPermission(plan, release.file, at: now)
-        guard backup.verified else { throw UpdateJournalError.backupMissing }
         if let accepted = record.accepted {
             guard plan.release.sequence > accepted.sequence
                     || (plan.release.sequence == accepted.sequence && plan.release.digest == accepted.digest) else { throw UpdateJournalError.staleRelease }
         }
+        // Reads the whole backup, and only takes one of the copy being updated.
+        guard let receipt = try? UpdateBackup.verify(backup).receipt, receipt.owner == plan.previous else { throw UpdateJournalError.backupMissing }
         try save {
             $0.accepted = plan.release
-            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: backup)
+            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: receipt)
         }
     }
 
@@ -218,9 +213,8 @@ final class UpdateJournal {
     func register(at now: Date, _ portal: PortalSnapshot, _ ask: (String) throws -> Void) throws {
         guard case .register(let identifier) = next, let attempt = record.attempt else { throw UpdateJournalError.wrongStep }
         try checkPermission(at: now)
-        let team = attempt.plan.target.team, age = now.timeIntervalSince(portal.takenAt)
-        guard portal.isComplete, portal.team == team, age >= 0, age <= PortalSnapshot.maxAge,
-              record.requests.allSatisfy({ !$0.isFor(identifier, team) || portal.takenAt > $0.askedAt }) else { throw UpdateJournalError.portalUnusable }
+        let team = attempt.plan.target.team
+        guard portal.isCurrent(team, at: now), record.requests.allSatisfy({ !$0.isFor(identifier, team) || portal.takenAt > $0.askedAt }) else { throw UpdateJournalError.portalUnusable }
         if portal.contains(identifier) {
             return try save { Self.settle(identifier, team, &$0) }
         }
@@ -244,11 +238,13 @@ final class UpdateJournal {
     // Looks for every open request of this team, with or without an update.
     // Finding the App ID settles the request. Not finding it proves nothing: the
     // request may still arrive, so it stays open and is not sent again.
+    // Only a list read just now counts, and only if it is newer than the last
+    // look: an App ID that existed once may have expired since.
     // Returns what was found.
-    func checkRegistrations(_ portal: PortalSnapshot) throws -> [String] {
-        let open = openRequests.filter { $0.team == portal.team && portal.takenAt > $0.askedAt }
+    func checkRegistrations(_ portal: PortalSnapshot, at now: Date) throws -> [String] {
+        let open = openRequests.filter { $0.team == portal.team && portal.takenAt > ($0.checkedAt ?? $0.askedAt) }
         guard !openRequests.isEmpty else { throw UpdateJournalError.wrongStep }
-        guard portal.isComplete, !open.isEmpty else { throw UpdateJournalError.portalUnusable }
+        guard portal.isCurrent(portal.team, at: now), !open.isEmpty else { throw UpdateJournalError.portalUnusable }
         let found = open.map(\.identifier).filter(portal.contains)
         try save { record in
             for identifier in found { Self.settle(identifier, portal.team, &record) }
@@ -280,10 +276,12 @@ final class UpdateJournal {
 
     // Asked for once per attempt. Whatever the answer, only the next launch
     // can tell what happened. `ask` gets the name of the finished upload.
-    func install(boot: String, at now: Date, _ ask: (UUID) throws -> Bool) throws {
+    // The backup is read again, because this is the last moment it can be replaced.
+    func install(boot: String, at now: Date, backup: URL, _ ask: (UUID) throws -> Bool) throws {
         guard case .staged(let upload) = record.attempt?.phase else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
         try checkPermission(at: now)
+        guard try UpdateBackup.verify(backup).receipt == record.attempt?.backup else { throw UpdateJournalError.backupMissing }
         try save {
             $0.attempt?.installBoot = boot
             $0.attempt?.phase = .installing(boot: boot, answer: nil)

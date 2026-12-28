@@ -27,6 +27,8 @@ struct CopyIdentity: Codable, Equatable {
         self.team = team
         self.bundles = bundles.sorted { $0.role < $1.role }
     }
+
+    var hostIdentifier: String? { bundles.first { $0.role == .host }?.identifier }
 }
 
 struct InstalledCopy {
@@ -53,6 +55,12 @@ struct PortalSnapshot {
     let identifiers: [String]
     // How many App IDs can still be registered. nil when not reported.
     let remaining: Int?
+
+    // A whole list of the right account, read just now.
+    func isCurrent(_ team: String, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(takenAt)
+        return isComplete && self.team == team && age >= 0 && age <= Self.maxAge && Set(identifiers.map { $0.lowercased() }).count == identifiers.count
+    }
 
     func contains(_ identifier: String) -> Bool { identifiers.contains { $0.lowercased() == identifier.lowercased() } }
 }

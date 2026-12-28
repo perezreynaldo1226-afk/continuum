@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -20,7 +21,7 @@ extension UpdateContractTests {
     static func fill(_ root: URL, _ text: String) throws {
         let data = root.appendingPathComponent("live/Data")
         try write(text, data.appendingPathComponent("A/Documents/save.db"), mode: 0o600)
-        try write(String(repeating: text, count: 200_000), data.appendingPathComponent("A/big"))
+        try write(String(repeating: text, count: 90_000), data.appendingPathComponent("A/big"))
         try write("", data.appendingPathComponent("A/empty"))
         try write(text, data.appendingPathComponent("B/\u{E9} name.txt"))
         try write(text, root.appendingPathComponent("live/Groups/g/file"))
@@ -32,8 +33,7 @@ extension UpdateContractTests {
         return root
     }
     static func back(_ root: URL, _ name: String = "backup", available: Int = plenty, isClosed: () throws -> Bool = { true }) throws -> UpdateBackup {
-        try UpdateBackup.create(sources(root), in: root.appendingPathComponent(name), team: "TEAM", hostIdentifier: mine, sequence: 11,
-                                now: now, available: available, isClosed: isClosed)
+        try UpdateBackup.create(sources(root), in: root.appendingPathComponent(name), owner: identity(11), now: now, available: available, isClosed: isClosed)
     }
     // Everything below `live`: names, modes and content.
     static func picture(_ root: URL) throws -> [String: String] {
@@ -45,7 +45,7 @@ extension UpdateContractTests {
             try require(lstat(url.path, &info) == 0, path)
             let kind = info.st_mode & S_IFMT, mode = String(info.st_mode & 0o777, radix: 8)
             if kind == S_IFLNK { result[path] = "-> " + (try FileManager.default.destinationOfSymbolicLink(atPath: url.path)) }
-            else if kind == S_IFREG { result[path] = mode + " " + updateHex(try Data(contentsOf: url)).prefix(40) + "\(info.st_size)" }
+            else if kind == S_IFREG { result[path] = mode + " " + updateHex(SHA256.hash(data: try Data(contentsOf: url))) }
             else { result[path] = mode }
         }
         return result
@@ -62,7 +62,7 @@ extension UpdateContractTests {
         let made = try back(root)
         try require(Set(made.skipped) == Set((secrets + ["outside", "absolute", "pipe"]).map { "Data/A/" + $0 }), "left out and listed")
         let checked = try UpdateBackup.verify(root.appendingPathComponent("backup"))
-        try require(checked.backup == made && checked.receipt == BackupReceipt(id: made.id, verified: true), "read back")
+        try require(checked.backup == made && checked.receipt.id == made.id && checked.receipt.owner == identity(11), "read back")
         try require(made.items.contains { $0.path == "Data/A/inside" && $0.kind == .link } && made.sources == ["Data", "Groups", "Tweaks"], "content")
 
         func refuses(_ error: UpdateBackupError, _ name: String, _ body: () throws -> Void) throws { try rejects(error, name, body) }
@@ -79,18 +79,36 @@ extension UpdateContractTests {
         let twice = [UpdateBackup.Source(name: "a", url: data), .init(name: "A", url: data)]
         for wrong in [twice, [.init(name: "../a", url: data)]] {
             try refuses(.unreadable("sources"), "unusable names") {
-                _ = try UpdateBackup.create(wrong, in: root.appendingPathComponent("b1"), team: "", hostIdentifier: "", sequence: 1, now: now, available: plenty) { true }
+                _ = try UpdateBackup.create(wrong, in: root.appendingPathComponent("b1"), owner: identity(11), now: now, available: plenty) { true }
             }
         }
         try refuses(.unreadable("link"), "source is a link") {
             _ = try UpdateBackup.create([.init(name: "link", url: data.appendingPathComponent("A/inside"))], in: root.appendingPathComponent("b1"),
-                                        team: "", hostIdentifier: "", sequence: 1, now: now, available: plenty) { true }
+                                        owner: identity(11), now: now, available: plenty) { true }
         }
-        for (target, inside) in [("x", true), ("../x", true), ("../../x", false), ("../../../x", false), ("a/../../../x", false), ("./x", true), ("", false), ("/x", false)] {
-            try require(UpdateBackup.staysInside(target, from: "Data/A/link") == inside, "link to \(target)")
+        // Links: only within the source, and never by way of another link.
+        do {
+            let place = try folder(), a = place.appendingPathComponent("s/a/b")
+            try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+            let safe = ["up": "../b", "far": "../../a/b/x", "dot": "./x", "last": "up", "loop1": "loop2", "loop2": "loop1", "missing": "none/../x"]
+            let unsafe = ["out": "../../../x", "etc": "/etc", "self": "../../../s", "chain": "last/../../x", "hop": "up/x", "end": "up/.", "round": "loop1/.."]
+            for (name, target) in safe.merging(unsafe, uniquingKeysWith: { $1 }) {
+                try FileManager.default.createSymbolicLink(atPath: a.appendingPathComponent(name).path, withDestinationPath: target)
+            }
+            let made = try UpdateBackup.create([.init(name: "s", url: place.appendingPathComponent("s"))], in: place.appendingPathComponent("b"),
+                                               owner: identity(11), now: now, available: plenty) { true }
+            try require(Set(made.skipped) == Set(unsafe.keys.map { "s/a/b/" + $0 }), "links left out: \(made.skipped.sorted())")
+            try require(Set(made.items.filter { $0.kind == .link }.map(\.path)) == Set(safe.keys.map { "s/a/b/" + $0 }), "links kept")
         }
 
         // Damage of every kind is found.
+        func edited(_ from: String, _ to: String) -> (URL) throws -> Void {
+            { folder in
+                let url = folder.appendingPathComponent("backup.json"), text = try String(contentsOf: url, encoding: .utf8)
+                try require(text.contains(from), from)
+                try Data(text.replacingOccurrences(of: from, with: to).utf8).write(to: url)
+            }
+        }
         func damaged(_ what: String, _ change: (URL) throws -> Void) throws {
             let copy = root.appendingPathComponent("copy")
             try? FileManager.default.removeItem(at: copy)
@@ -110,14 +128,21 @@ extension UpdateContractTests {
             try FileManager.default.removeItem(at: $0.appendingPathComponent("data/Data/A/inside"))
             try FileManager.default.createSymbolicLink(atPath: $0.appendingPathComponent("data/Data/A/inside").path, withDestinationPath: "../B/y")
         }
-        try damaged("list") { try FileManager.default.removeItem(at: $0.appendingPathComponent("backup.json")) }
-        func edited(_ from: String, _ to: String) -> (URL) throws -> Void {
-            { folder in
-                let url = folder.appendingPathComponent("backup.json"), text = try String(contentsOf: url, encoding: .utf8)
-                try require(text.contains(from), from)
-                try Data(text.replacingOccurrences(of: from, with: to).utf8).write(to: url)
-            }
+        try damaged("list", edited("..\\/B\\/x", "..\\/..\\/x"))
+        try damaged("list", edited("..\\/B\\/x", "inside\\/x"))
+        let empty = root.appendingPathComponent("empty")
+        _ = try UpdateBackup.create([.init(name: "Data", url: root.appendingPathComponent("none"))], in: empty, owner: identity(11), now: now, available: plenty) { true }
+        try require(UpdateBackup.verify(empty).backup.items.isEmpty, "nothing to save")
+        for (name, change) in [("missing", { _ in }), ("a file", { try Data().write(to: $0) }), ("a link", { try FileManager.default.createSymbolicLink(at: $0, withDestinationURL: data) }),
+                               ("unreadable", { mkdir($0.path, 0) })] as [(String, (URL) throws -> Void)] {
+            let content = empty.appendingPathComponent("data")
+            try require(rmdir(content.path) == 0 || unlink(content.path) == 0 || !FileManager.default.fileExists(atPath: content.path), "removed")
+            try change(content)
+            // An administrator can read it anyway.
+            if name == "unreadable", geteuid() == 0 { continue }
+            try refuses(.damaged("backup folder"), "content is " + name) { _ = try UpdateBackup.verify(empty) }
         }
+        try damaged("list") { try FileManager.default.removeItem(at: $0.appendingPathComponent("backup.json")) }
         try damaged("list", edited("Data\\/A\\/Documents\\/save.db", "Data\\/..\\/..\\/save.db"))
         try damaged("list", edited("Data\\/A\\/Documents\\/save.db", "Data\\/A\\/inside\\/save.db"))
         try damaged("list", edited("Data\\/A\\/Documents\\/save.db", "Other\\/save.db"))
@@ -155,15 +180,13 @@ extension UpdateContractTests {
         let sealed = root.appendingPathComponent("sealed")
         try FileManager.default.createDirectory(at: sealed, withIntermediateDirectories: false)
         try require(chmod(sealed.path, 0o500) == 0, "mode")
-        let kept = try UpdateBackup.create([.init(name: "sealed", url: sealed)], in: root.appendingPathComponent("b2"), team: "", hostIdentifier: "",
-                                           sequence: 1, now: now, available: plenty) { true }
+        let kept = try UpdateBackup.create([.init(name: "sealed", url: sealed)], in: root.appendingPathComponent("b2"), owner: identity(11), now: now, available: plenty) { true }
         try require(kept.items.first?.mode == 0o700, "source folder stays writable")
         print("PASS: backup")
     }
 
-    static func begin(_ restore: UpdateRestore, _ root: URL, team: String = "TEAM", host: String = mine, sequence: Int = 12,
-                      available: Int = plenty, isClosed: () throws -> Bool = { true }) throws {
-        try restore.start(root.appendingPathComponent("backup"), team: team, hostIdentifier: host, sequence: sequence, available: available, isClosed: isClosed)
+    static func begin(_ restore: UpdateRestore, _ root: URL, current: CopyIdentity = identity(12), available: Int = plenty, isClosed: () throws -> Bool = { true }) throws {
+        try restore.start(root.appendingPathComponent("backup"), current: current, available: available, isClosed: isClosed)
     }
 
     // Data as backed up, then changed: other content, a new file, one source
@@ -215,9 +238,9 @@ extension UpdateContractTests {
             let restore = try open(root)
             try rejects(UpdateBackupError.busy, "second restore") { _ = try open(root) }
             for (name, error, body) in [
-                ("other team", .differentIdentity, { try begin(restore, root, team: "OTHER") }),
-                ("other app", .differentIdentity, { try begin(restore, root, host: "com.other.app") }),
-                ("data from a newer app", .newerData, { try begin(restore, root, sequence: 10) }),
+                ("other team", .differentIdentity, { try begin(restore, root, current: identity(12, team: "OTHER")) }),
+                ("other app", .differentIdentity, { try begin(restore, root, current: identity(12, bundles("com.other.app"))) }),
+                ("data from a newer app", .newerData, { try begin(restore, root, current: identity(10)) }),
                 ("no space", .notEnoughSpace, { try begin(restore, root, available: UpdateBackup.spareBytes) }),
                 ("open app", .inUse, { try begin(restore, root, isClosed: { false }) }),
                 ("nothing to undo", .wrongStep, { try restore.undo { true } }), ("nothing to finish", .wrongStep, { try restore.finish() })
@@ -247,6 +270,103 @@ extension UpdateContractTests {
             let (root, _, _) = try changed()
             try Data("{}".utf8).write(to: root.appendingPathComponent("restore/restore.json"))
             try rejects(UpdateBackupError.damaged("restore record"), "damaged record") { _ = try open(root) }
+        }
+
+        // Killed in the middle, and then something is not where it was left.
+        // Nothing may be moved or deleted.
+        func tree(_ root: URL) throws -> [String] {
+            var result: [String] = []
+            for name in ["live", "restore"] {
+                let top = root.appendingPathComponent(name)
+                result += FileManager.default.enumerator(atPath: top.path)!.compactMap { $0 as? String }.map { name + "/" + $0 }.sorted()
+            }
+            return result
+        }
+        let manager = FileManager.default
+        for (name, action, killAt, what, change) in [
+            ("missing copy", "start", 1, "Data", { try manager.moveItem(at: $0.appendingPathComponent("restore/new/Data"), to: $0.appendingPathComponent("away")) }),
+            ("missing copy, one moved", "start", 2, "Data", { try manager.moveItem(at: $0.appendingPathComponent("restore/new/Data"), to: $0.appendingPathComponent("away")) }),
+            ("other copy", "start", 1, "Data", {
+                try manager.moveItem(at: $0.appendingPathComponent("restore/new/Data"), to: $0.appendingPathComponent("away"))
+                try manager.createDirectory(at: $0.appendingPathComponent("restore/new/Data"), withIntermediateDirectories: false)
+            }),
+            ("second source is wrong", "start", 1, "Groups", { try manager.moveItem(at: $0.appendingPathComponent("restore/new/Groups"), to: $0.appendingPathComponent("away")) }),
+            ("missing original", "start", 2, "Data", { try manager.moveItem(at: $0.appendingPathComponent("restore/old/Data"), to: $0.appendingPathComponent("away")) }),
+            ("new data in the gap", "start", 2, "Data", { try manager.createDirectory(at: $0.appendingPathComponent("live/Data"), withIntermediateDirectories: false) }),
+            ("live is a file", "start", 2, "Data", { try Data().write(to: $0.appendingPathComponent("live/Data")) }),
+            ("other place", "start", 1, "Data", {
+                try manager.moveItem(at: $0.appendingPathComponent("live"), to: $0.appendingPathComponent("away"))
+                try manager.createDirectory(at: $0.appendingPathComponent("live"), withIntermediateDirectories: false)
+                try manager.moveItem(at: $0.appendingPathComponent("away/Data"), to: $0.appendingPathComponent("live/Data"))
+            }),
+            ("undo without the original", "undo", 1, "Data", { try manager.moveItem(at: $0.appendingPathComponent("restore/old/Data"), to: $0.appendingPathComponent("away")) }),
+            ("undo without the taken out copy", "undo", 1, "Data", { try manager.moveItem(at: $0.appendingPathComponent("restore/discarded/Data"), to: $0.appendingPathComponent("away")) })
+        ] as [(String, String, Int, String, (URL) throws -> Void)] {
+            let (root, _, _) = try changed()
+            if action == "undo" { try require(!run(root, "start", killAt: -1), "prepared") }
+            try require(run(root, action, killAt: killAt), name + ": killed")
+            try change(root)
+            let before = try tree(root), restore = try open(root), phase = restore.phase
+            for _ in 0..<2 {
+                try rejects(UpdateBackupError.unexpected(what), name) { try restore.resume() }
+                try require(try tree(root) == before && restore.phase == phase, name + ": nothing touched")
+            }
+            if action == "start" {
+                do { try restore.undo { true } } catch UpdateBackupError.unexpected { } // Whichever source comes first.
+                try require(restore.phase == phase, name + ": undo refused")
+            }
+            try require(try tree(root) == before, name + ": undo touched nothing")
+        }
+        do {
+            // Finished, but a copy is no longer what it was.
+            let (root, _, _) = try changed(), restore = try open(root)
+            try begin(restore, root)
+            try manager.moveItem(at: root.appendingPathComponent("live/Data"), to: root.appendingPathComponent("away"))
+            let before = try tree(root)
+            try rejects(UpdateBackupError.unexpected("Data"), "deleting the original without a replacement") { try restore.finish() }
+            try rejects(UpdateBackupError.unexpected("Data"), "undo without the restored data") { try restore.undo { true } }
+            try require(try tree(root) == before && restore.phase == .replaced, "original kept")
+            try manager.moveItem(at: root.appendingPathComponent("away"), to: root.appendingPathComponent("live/Data"))
+            try restore.finish()
+        }
+        do {
+            // The restored data was damaged on the way. It never counts as restored, but can be undone.
+            let (root, _, current) = try changed()
+            try require(run(root, "start", killAt: 1), "killed")
+            try write("bad", root.appendingPathComponent("restore/new/Data/A/empty"))
+            let restore = try open(root)
+            try rejects(UpdateBackupError.damaged("Data/A/empty"), "damaged copy") { try restore.resume() }
+            try rejects(UpdateBackupError.wrongStep, "finishing damaged data") { try restore.finish() }
+            try restore.undo { true }
+            try require(try picture(root) == current, "damaged copy undone")
+            try restore.finish()
+            try require(try picture(root) == current && left(root).isEmpty, "original kept")
+        }
+        do {
+            // The record is lost while the original is still aside.
+            let (root, _, _) = try changed()
+            try require(run(root, "start", killAt: 2), "killed")
+            try manager.removeItem(at: root.appendingPathComponent("restore/restore.json"))
+            let before = try tree(root), restore = try open(root)
+            try rejects(UpdateBackupError.unexpected("old"), "lost record") { try restore.resume() }
+            try rejects(UpdateBackupError.unexpected("old"), "lost record, new restore") { try begin(restore, root) }
+            try require(try tree(root) == before, "original kept")
+        }
+        do {
+            // Folders reached through a link that is not the system's.
+            let (root, _, current) = try changed(), link = try folder().appendingPathComponent("link")
+            try manager.createSymbolicLink(at: link, withDestinationURL: root)
+            if geteuid() != 0 {
+                try rejects(UpdateBackupError.unreadable("restore folder"), "restore through a link") { _ = try open(link) }
+                try rejects(UpdateBackupError.damaged("backup folder"), "backup through a link") { _ = try UpdateBackup.verify(link.appendingPathComponent("backup")) }
+                try rejects(UpdateBackupError.unreadable("backup folder"), "backup into a link") { _ = try back(link, "b1") }
+                try rejects(UpdateBackupError.unreadable("Data"), "data through a link") {
+                    _ = try UpdateBackup.create(sources(link), in: root.appendingPathComponent("b1"), owner: identity(11), now: now, available: plenty) { true }
+                }
+                let restore = try UpdateRestore(folder: root.appendingPathComponent("restore"), live: live(link))
+                try rejects(UpdateBackupError.unreadable("Data"), "restore into a link") { try begin(restore, root) }
+                try require(try picture(root) == current, "nothing restored")
+            }
         }
 
         // Saved, but the folder cannot be flushed. Memory must not fall behind
