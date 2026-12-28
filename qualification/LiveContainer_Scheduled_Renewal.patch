@@ -1,0 +1,796 @@
+diff --git a/LiveContainer/Info.plist b/LiveContainer/Info.plist
+index 0ea3bf1..3b3de3d 100644
+--- a/LiveContainer/Info.plist
++++ b/LiveContainer/Info.plist
+@@ -229,7 +229,11 @@
+ 	<key>BGTaskSchedulerPermittedIdentifiers</key>
+ 	<array>
+ 		<string>com.kdt.livecontainer.bgtask.*</string>
++		<string>com.kdt.livecontainer.continuum.renewal.refresh</string>
++		<string>com.kdt.livecontainer.continuum.renewal.processing</string>
+ 	</array>
++	<key>ContinuumScheduledRenewalAvailable</key>
++	<false/>
+ 	<key>UIDeviceFamily</key>
+ 	<array>
+ 		<integer>1</integer>
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index fc1d485..3a72b6a 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -329,6 +329,41 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
+     return nil;
+ }
+ 
++@protocol ContinuumBackgroundTasks
+++ (id)sharedScheduler;
++- (BOOL)registerForTaskWithIdentifier:(NSString *)identifier usingQueue:(dispatch_queue_t)queue launchHandler:(void (^)(id task))handler;
++- (BOOL)submitTaskRequest:(id)request error:(NSError **)error;
++- (void)cancelTaskRequestWithIdentifier:(NSString *)identifier;
++- (instancetype)initWithIdentifier:(NSString *)identifier;
++- (void)setEarliestBeginDate:(NSDate *)date;
++- (void)setRequiresNetworkConnectivity:(BOOL)required;
++- (void)setTaskCompletedWithSuccess:(BOOL)success;
++@end
++
++// The app that is about to take over this process can't renew anything, but iOS
++// may still give it the time that the host asked for. Ask again for later.
++static void continuumPassOnRenewalTime(void) {
++    NSDictionary *info = lcMainBundle.infoDictionary;
++    if (![info[@"ContinuumScheduledRenewalAvailable"] isEqual:@YES]) return;
++    dlopen("/System/Library/Frameworks/BackgroundTasks.framework/BackgroundTasks", RTLD_LAZY);
++    id<ContinuumBackgroundTasks> scheduler = [(id)NSClassFromString(@"BGTaskScheduler") sharedScheduler];
++    if (!scheduler) return;
++    for (NSString *identifier in info[@"BGTaskSchedulerPermittedIdentifiers"]) {
++        BOOL processing = [identifier hasSuffix:@".continuum.renewal.processing"];
++        if (!processing && ![identifier hasSuffix:@".continuum.renewal.refresh"]) continue;
++        BOOL registered = [scheduler registerForTaskWithIdentifier:identifier usingQueue:nil launchHandler:^(id<ContinuumBackgroundTasks> task) {
++            Class type = NSClassFromString(processing ? @"BGProcessingTaskRequest" : @"BGAppRefreshTaskRequest");
++            id<ContinuumBackgroundTasks> request = [(id<ContinuumBackgroundTasks>)[type alloc] initWithIdentifier:identifier];
++            [request setEarliestBeginDate:[NSDate dateWithTimeIntervalSinceNow:3600]];
++            if (processing) [request setRequiresNetworkConnectivity:YES];
++            [scheduler submitTaskRequest:request error:nil];
++            [task setTaskCompletedWithSuccess:NO];
++        }];
++        // Time that nobody accepts would end the app.
++        if (!registered) [scheduler cancelTaskRequestWithIdentifier:identifier];
++    }
++}
++
+ static int continuumAppChangeLock = -1;
+ static NSArray<NSString *> *continuumLaunchTweakKeys = nil;
+ static void continuumReleaseAppChangeLock(void) {
+@@ -979,6 +1014,7 @@ int LiveContainerMain(int argc, char *argv[]) {
+             lcLaunchURL = launchUrl;
+             [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
+         }
++        if (!isLiveProcess) continuumPassOnRenewalTime();
+         NSString *appError = invokeAppMain(selectedApp, selectedContainer, argc, argv);
+         if (appError) {
+             if(isLiveProcess) {
+diff --git a/LiveContainerSwiftUI/App/AppDelegate.swift b/LiveContainerSwiftUI/App/AppDelegate.swift
+index 6cced77..cf77c3b 100644
+--- a/LiveContainerSwiftUI/App/AppDelegate.swift
++++ b/LiveContainerSwiftUI/App/AppDelegate.swift
+@@ -31,6 +31,8 @@ import Intents
+             LCUtils.appGroupUserDefault.setValue(UIDevice.current.buildVersion, forKey: "LCLastIOSBuildVersion")
+         }
+         
++        ContinuumRenewalCenter.shared.start()
++
+         return true
+     }
+     
+diff --git a/LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift b/LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift
+new file mode 100644
+index 0000000..552d996
+--- /dev/null
++++ b/LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift
+@@ -0,0 +1,570 @@
++import BackgroundTasks
++import SwiftUI
++import UserNotifications
++
++// BEGIN CONTINUUM RENEWAL CONTRACT
++// The host asks, and the store answers. Both files live in the app group.
++// They hold app names, identifiers and dates: no accounts, keys or commands.
++struct ContinuumRenewalRequest: Codable, Equatable, Sendable {
++    enum Trigger: String, Codable, Sendable { case opened, background, shortcut, user }
++
++    static let filename = "ContinuumRenewalRequest-v1.json"
++    // The store takes at most this long to start.
++    static let lifetime: TimeInterval = 600
++
++    var schema = 1
++    let id: UUID
++    let trigger: Trigger
++    let requestedAt: Date
++    // Only for `user`: what the user asked to renew.
++    var apps: [String] = []
++    // The longest recent time without a chance to renew.
++    var longestGap: TimeInterval = 0
++
++    func write(root: URL) throws {
++        try ContinuumRenewalFile.write(self, to: root.appendingPathComponent(Self.filename))
++    }
++
++    static func read(root: URL) -> Self? {
++        guard let value = try? ContinuumRenewalFile.read(Self.self, from: root.appendingPathComponent(filename)),
++              value.schema == 1, value.longestGap.isFinite, value.longestGap >= 0,
++              value.apps.count <= ContinuumRenewalReport.maxApps,
++              (value.trigger == .user) == !value.apps.isEmpty else { return nil }
++        return value
++    }
++
++    // Nothing more is started for it. What was sent already is not undone.
++    static func withdraw(_ id: UUID, root: URL) {
++        guard read(root: root)?.id == id else { return }
++        try? FileManager.default.removeItem(at: root.appendingPathComponent(filename))
++    }
++}
++
++struct ContinuumRenewalReport: Codable, Equatable, Sendable {
++    enum Notice: String, Codable, Sendable, CaseIterable {
++        // The user has to do something.
++        case checkLastRenewal, pairAgain, signInAgain, closeApps, checkClock, newCertificate
++        case needsAppIDs, unverified, unknownExpiry, unreadableChoice
++        // It is tried again without the user.
++        case offline, networkSignIn, deviceConnection, cellular, busy, failed
++    }
++    struct Item: Codable, Equatable, Sendable {
++        let notice: Notice
++        var app: String? = nil
++    }
++    struct App: Codable, Equatable, Sendable {
++        let id: String
++        let name: String
++        var isManager = false
++        // Kept up to date by itself: not paused, and the choice could be read.
++        var isAutomatic = true
++        // The earliest end date known to be true. See `readAt`.
++        var expiry: Date? = nil
++        // When the profiles on the device showed this date. Without it, the date
++        // is what the store recorded. Neither proves that the app will open.
++        var readAt: Date? = nil
++        // Set if a renewal needs something that only the user may allow. It ends
++        // with the next attempt, which the user has to start.
++        var held: Notice? = nil
++        var heldAt: Date? = nil
++    }
++
++    struct Alert: Codable, Equatable, Sendable {
++        enum Kind: String, Codable, Sendable { case notRenewedYet, lastDay, lastHours, expired }
++        let app: String
++        let kind: Kind
++        let at: Date
++    }
++
++    static let filename = "ContinuumRenewal-v1.json"
++    static let maxApps = 64
++    static let maxAlerts = 24
++
++    var schema = 1
++    // The request it answers.
++    let id: UUID
++    let finishedAt: Date
++    // The end date on the device moved. Nothing else is called renewed.
++    var renewed: [String] = []
++    var items: [Item] = []
++    var nextLook: Date? = nil
++    var apps: [App] = []
++    // Valid until the next report. iOS can show them even if nothing runs again.
++    var alerts: [Alert] = []
++
++    func write(root: URL) throws {
++        try ContinuumRenewalFile.write(self, to: root.appendingPathComponent(Self.filename))
++    }
++
++    static func read(root: URL, now: Date = Date()) -> Self? {
++        guard let value = try? ContinuumRenewalFile.read(Self.self, from: root.appendingPathComponent(filename)),
++              value.schema == 1, value.finishedAt <= now.addingTimeInterval(60),
++              value.apps.count <= maxApps, value.renewed.count <= maxApps, value.items.count <= 4 * maxApps, value.alerts.count <= maxAlerts,
++              Set(value.apps.map(\.id)).count == value.apps.count,
++              value.apps.allSatisfy({ !$0.id.isEmpty && !$0.name.isEmpty }) else { return nil }
++        return value
++    }
++}
++
++// Agreed to by the user, once, in the Renewal tab. A file that is missing or
++// cannot be read means no.
++struct ContinuumRenewalConsent: Codable, Equatable, Sendable {
++    static let filename = "ContinuumRenewalConsent-v1.json"
++    var schema = 1
++    let allowed: Bool
++    let changedAt: Date
++
++    func write(root: URL) throws {
++        try ContinuumRenewalFile.write(self, to: root.appendingPathComponent(Self.filename))
++    }
++
++    static func isGiven(root: URL) -> Bool {
++        guard let value = try? ContinuumRenewalFile.read(Self.self, from: root.appendingPathComponent(filename)) else { return false }
++        return value.schema == 1 && value.allowed
++    }
++}
++
++enum ContinuumRenewalFile {
++    static let maxBytes = 131_072
++
++    static func write<T: Encodable>(_ value: T, to url: URL) throws {
++        let data = try JSONEncoder().encode(value)
++        guard data.count <= maxBytes else { throw CocoaError(.fileWriteUnknown) }
++        try data.write(to: url, options: .atomic)
++    }
++
++    static func read<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
++        let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
++        guard values.isSymbolicLink != true, values.isRegularFile == true,
++              let size = values.fileSize, size <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++        return try JSONDecoder().decode(type, from: Data(contentsOf: url))
++    }
++}
++// END CONTINUUM RENEWAL CONTRACT
++
++// BEGIN CONTINUUM RENEWAL WAKE
++// Asks the store to look at renewals, and iOS for time to do so. It decides
++// nothing about an app: that is the store's part. Off unless this build includes
++// it and the user agreed.
++@MainActor
++protocol ContinuumRenewalHost: AnyObject {
++    var isAvailable: Bool { get }
++    var isAllowed: Bool { get }
++    // The last times there was a chance to renew.
++    var chances: [Date] { get set }
++    // Replaces every earlier request to iOS. There is no promise that it is kept.
++    func requestTime(at date: Date)
++    func cancelTime()
++    // Returns once the store has finished, or cannot be reached any more.
++    func ask(_ request: ContinuumRenewalRequest) async throws
++    func withdraw(_ id: UUID)
++    func report() -> ContinuumRenewalReport?
++    // Replaces the alerts of the report before it.
++    func schedule(_ alerts: [ContinuumRenewalReport.Alert], from report: ContinuumRenewalReport)
++    func notify(_ items: [ContinuumRenewalReport.Item], from report: ContinuumRenewalReport)
++    func cancelAlerts()
++}
++
++// The part of a background task that is used.
++@MainActor
++protocol ContinuumRenewalTask: AnyObject {
++    var onExpiration: (() -> Void)? { get set }
++    func complete(success: Bool)
++}
++
++@MainActor
++final class ContinuumRenewalWake {
++    typealias Report = ContinuumRenewalReport
++    enum Outcome: Equatable { case off, notDue, answered, unanswered(String) }
++
++    static let hour: TimeInterval = 3_600
++    static let maxChances = 32
++
++    private let host: any ContinuumRenewalHost
++    private let now: () -> Date
++    private var running: (request: ContinuumRenewalRequest, task: Task<Outcome, Never>)?
++
++    init(host: any ContinuumRenewalHost, now: @escaping () -> Date = Date.init) {
++        self.host = host
++        self.now = now
++    }
++
++    var isRunning: Bool { running != nil }
++
++    // Several triggers at once share one run. What the user asks for comes after it.
++    func wake(_ trigger: ContinuumRenewalRequest.Trigger, apps: [String] = []) async -> Outcome {
++        guard host.isAvailable, trigger != .user || !apps.isEmpty else { return .off }
++        guard host.isAllowed || trigger == .user else {
++            host.cancelTime()
++            return .off
++        }
++        if trigger != .user { noteChance() }
++        while let running {
++            let outcome = await running.task.value
++            if self.running?.request.id == running.request.id { self.running = nil }
++            if trigger != .user { return outcome }
++        }
++        if trigger != .user, let report = host.report(), !isDue(report) {
++            requestTime(after: report)
++            return .notDue
++        }
++
++        let request = ContinuumRenewalRequest(id: UUID(), trigger: trigger, requestedAt: now(), apps: apps, longestGap: longestGap)
++        // First of all: iOS may end this process at any moment.
++        requestTime(at: now().addingTimeInterval(Self.hour))
++        let task = Task { await self.run(request) }
++        running = (request, task)
++        let outcome = await task.value
++        if running?.request.id == request.id { running = nil }
++        return outcome
++    }
++
++    private func run(_ request: ContinuumRenewalRequest) async -> Outcome {
++        let before = host.report()
++        var problem = "The signing manager did not answer."
++        do { try await host.ask(request) } catch { problem = error.localizedDescription }
++        // Only the store's own answer to this request counts.
++        guard let report = host.report(), report.id == request.id else {
++            host.withdraw(request.id)
++            requestTime(at: now().addingTimeInterval(Self.hour))
++            return .unanswered(problem)
++        }
++        requestTime(after: report)
++        if host.isAllowed { host.schedule(report.alerts, from: report) }
++        if request.trigger == .background {
++            let known = before?.items ?? []
++            let new = report.items.filter { $0.notice.needsUser && !known.contains($0) }
++            if !new.isEmpty { host.notify(new, from: report) }
++        }
++        return .answered
++    }
++
++    // iOS gives some seconds, and may take them back. The store then starts
++    // nothing more, but is not stopped: what it sent has to come to an end.
++    func handle(_ task: any ContinuumRenewalTask) async {
++        var isComplete = false
++        func complete(_ success: Bool) {
++            guard !isComplete else { return }
++            isComplete = true
++            task.complete(success: success)
++        }
++        task.onExpiration = {
++            if let request = self.running?.request, request.trigger == .background { self.host.withdraw(request.id) }
++            complete(false)
++        }
++        let outcome = await wake(.background)
++        if case .unanswered = outcome { complete(false) } else { complete(true) }
++    }
++
++    func consentChanged() {
++        if host.isAvailable, host.isAllowed {
++            requestTime(at: now().addingTimeInterval(Self.hour))
++        } else {
++            host.cancelTime()
++            host.cancelAlerts()
++            if let request = running?.request, request.trigger != .user { host.withdraw(request.id) }
++        }
++    }
++
++    private func isDue(_ report: Report) -> Bool {
++        let time = now()
++        // Without a date there was nothing to wait for. Look once a day.
++        return report.finishedAt > time || (report.nextLook ?? report.finishedAt.addingTimeInterval(24 * Self.hour)) <= time
++    }
++
++    // At least once a day, so that a rare chance is not the only one.
++    private func requestTime(after report: Report) {
++        let time = now()
++        let latest = time.addingTimeInterval(24 * Self.hour)
++        requestTime(at: max(min(report.nextLook ?? latest, latest), time.addingTimeInterval(Self.hour / 4)))
++    }
++
++    private func requestTime(at date: Date) {
++        if host.isAllowed { host.requestTime(at: date) } else { host.cancelTime() }
++    }
++
++    private func noteChance() {
++        let time = now()
++        host.chances = (host.chances.filter { $0 <= time && time.timeIntervalSince($0) < 14 * 24 * Self.hour } + [time]).suffix(Self.maxChances)
++    }
++
++    private var longestGap: TimeInterval {
++        let times = host.chances.sorted()
++        return zip(times, times.dropFirst()).map { $1.timeIntervalSince($0) }.max() ?? 0
++    }
++}
++
++extension ContinuumRenewalReport.Notice {
++    // False: it is tried again without the user.
++    var needsUser: Bool {
++        switch self {
++        case .checkLastRenewal, .pairAgain, .signInAgain, .closeApps, .checkClock, .newCertificate,
++             .needsAppIDs, .unverified, .unknownExpiry, .unreadableChoice, .networkSignIn, .deviceConnection: return true
++        case .offline, .cellular, .busy, .failed: return false
++        }
++    }
++
++    enum Step: Equatable { case openManager, closeApps, checkStatus, openWiFi, none }
++
++    var step: Step {
++        switch self {
++        case .checkLastRenewal: return .checkStatus
++        case .closeApps: return .closeApps
++        case .pairAgain, .signInAgain, .newCertificate, .needsAppIDs, .unverified, .unknownExpiry, .unreadableChoice: return .openManager
++        case .networkSignIn, .offline, .cellular: return .openWiFi
++        case .checkClock, .deviceConnection, .busy, .failed: return .none
++        }
++    }
++
++    // What happened, and what to do. `app` is a name, if it concerns one app.
++    func text(app: String?) -> (title: String, detail: String) {
++        let name = app ?? "An app"
++        switch self {
++        case .checkLastRenewal:
++            return ("Check the last renewal", "A renewal was sent to this device, but its result is unknown. Nothing else is renewed until that is settled.")
++        case .pairAgain:
++            return ("Pair this device again", "The pairing file is missing or no longer works. Open the signing manager and add a new one.")
++        case .signInAgain:
++            return ("Sign in again", "Apple asked for a new sign-in. Open the signing manager and sign in with the same Apple Account.")
++        case .closeApps:
++            return ("Close open apps", "Renewal can't start while an app is open. Close it to renew now.")
++        case .checkClock:
++            return ("Check the date and time", "This device's clock is earlier than the last renewal. Turn on Set Automatically in Settings.")
++        case .newCertificate:
++            return ("Signing certificate needed", "The certificate has expired or was revoked. Open the signing manager to replace it. This is never done without you.")
++        case .needsAppIDs:
++            return ("\(name) needs your approval", "Renewing it would change what is registered in your Apple account. Open the signing manager and renew it yourself.")
++        case .unverified:
++            return ("\(name) may not be renewed", "The renewal was reported as done, but the end date on this device did not change. Renew it again in the signing manager.")
++        case .unknownExpiry:
++            return ("No end date for \(name)", "Open the signing manager and renew it once.")
++        case .unreadableChoice:
++            return ("Renewal setting unreadable", "It isn't clear whether \(name) should be renewed. Choose again in the signing manager.")
++        case .networkSignIn:
++            return ("Apple can't be reached", "You are connected, but this network doesn't let Apple's servers through. It may ask you to sign in first.")
++        case .deviceConnection:
++            return ("Turn on the local VPN", "Continuum reaches this device through LocalDevVPN. Open that app and connect. Continuum never changes your VPN.")
++        case .offline:
++            return ("Waiting for Wi-Fi", "Renewal is tried again once you are connected.")
++        case .cellular:
++            return ("Waiting for Wi-Fi", "Automatic renewal doesn't use mobile data.")
++        case .busy:
++            return ("Waiting", "Another change is being made. Renewal is tried again after it.")
++        case .failed:
++            return ("\(name) wasn't renewed", "Nothing was changed on this device. It is tried again later, or you can renew it in the signing manager.")
++        }
++    }
++}
++
++extension ContinuumRenewalReport.Alert {
++    func text(app: ContinuumRenewalReport.App) -> (title: String, detail: String) {
++        let name = app.isManager ? "Continuum" : app.name
++        switch kind {
++        case .notRenewedYet: return ("\(name) isn't renewed yet", "Open Continuum on Wi-Fi to renew it.")
++        case .lastDay: return ("\(name) stops working tomorrow", "Open Continuum on Wi-Fi to renew it.")
++        case .lastHours: return ("\(name) stops working in 6 hours", "Open Continuum on Wi-Fi now to renew it.")
++        case .expired:
++            return app.isManager
++                ? ("Continuum has expired", "Don't delete it: that also deletes the apps and data inside. It can be repaired by installing it again over itself.")
++                : ("\(name) has expired", "Don't delete it if you want to keep its data. Renew it in Continuum.")
++        }
++    }
++}
++// END CONTINUUM RENEWAL WAKE
++
++// MARK: The live host
++
++@MainActor
++final class ContinuumRenewalCenter: ObservableObject {
++    static let shared = ContinuumRenewalCenter()
++
++    // Set in Info.plist. False until this has passed on real devices.
++    static let availabilityKey = "ContinuumScheduledRenewalAvailable"
++    private static let chancesKey = "ContinuumRenewalChances"
++    private static let alertPrefix = "continuum.renewal."
++    // The signing manager plans its own for the same dates.
++    private static let managerAlerts = ["24h", "6h", "0h"].map { "sidestore-expiration-warning.\($0)" }
++
++    let isAvailable: Bool
++    @Published private(set) var lastReport: ContinuumRenewalReport?
++    @Published private(set) var isWorking = false
++    @Published private(set) var problem: String?
++
++    private let root: URL?
++    private let runner: AnyClass?
++    private let refreshID: String?
++    private let processingID: String?
++    private var isStarted = false
++    private lazy var wake = ContinuumRenewalWake(host: self)
++
++    private init() {
++        let info = UserDefaults.lcMainBundle().infoDictionary ?? [:]
++        // The signing manager gives the app, and these, another identifier.
++        let bundleID = UserDefaults.lcMainBundle().bundleIdentifier ?? ""
++        let permitted = (info["BGTaskSchedulerPermittedIdentifiers"] as? [String] ?? []).filter { $0.hasPrefix(bundleID + ".") }
++        refreshID = permitted.first { $0.hasSuffix(".continuum.renewal.refresh") }
++        processingID = permitted.first { $0.hasSuffix(".continuum.renewal.processing") }
++        root = LCSharedUtils.appGroupPath()
++        // Only there if the signing manager is part of this app.
++        runner = NSClassFromString("ContinuumRenewalRunner")
++        if #available(iOS 17.0, *) {
++            isAvailable = info[Self.availabilityKey] as? Bool == true && !bundleID.isEmpty
++                && refreshID != nil && processingID != nil && root != nil && runner != nil
++        } else {
++            isAvailable = false
++        }
++        lastReport = report()
++    }
++
++    // Before launching ends. iOS refuses it later.
++    func start() {
++        guard isAvailable, !isStarted, let refreshID, let processingID else { return }
++        isStarted = true
++        for identifier in [refreshID, processingID] {
++            BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
++                Task { @MainActor in
++                    let task = LiveTask(task)
++                    await self.work { await self.wake.handle(task) }
++                }
++            }
++        }
++        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
++            Task { @MainActor in
++                // Opening another app comes first.
++                try? await Task.sleep(nanoseconds: 3_000_000_000)
++                guard UIApplication.shared.applicationState == .active else { return }
++                await self.look(.opened)
++            }
++        }
++    }
++
++    func look(_ trigger: ContinuumRenewalRequest.Trigger, apps: [String] = []) async {
++        await work {
++            if case .unanswered(let reason) = await self.wake.wake(trigger, apps: apps) {
++                self.problem = reason
++            } else {
++                self.problem = nil
++            }
++        }
++    }
++
++    private func work(_ body: () async -> Void) async {
++        isWorking = true
++        await body()
++        isWorking = wake.isRunning
++        lastReport = report()
++    }
++
++    func setAllowed(_ allowed: Bool) async throws {
++        guard isAvailable, let root else { return }
++        try ContinuumRenewalConsent(allowed: allowed, changedAt: Date()).write(root: root)
++        objectWillChange.send()
++        wake.consentChanged()
++        if allowed {
++            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
++            await look(.opened)
++        }
++    }
++}
++
++extension ContinuumRenewalCenter: ContinuumRenewalHost {
++    var isAllowed: Bool { root.map { ContinuumRenewalConsent.isGiven(root: $0) } ?? false }
++
++    var chances: [Date] {
++        get { UserDefaults.standard.array(forKey: Self.chancesKey) as? [Date] ?? [] }
++        set { UserDefaults.standard.set(newValue, forKey: Self.chancesKey) }
++    }
++
++    func requestTime(at date: Date) {
++        guard isStarted, let refreshID, let processingID else { return }
++        let refresh = BGAppRefreshTaskRequest(identifier: refreshID)
++        let processing = BGProcessingTaskRequest(identifier: processingID)
++        processing.requiresNetworkConnectivity = true
++        for request in [refresh, processing] as [BGTaskRequest] {
++            request.earliestBeginDate = date
++            // Replaces the earlier one with this identifier.
++            do { try BGTaskScheduler.shared.submit(request) } catch {
++                NSLog("[Continuum] iOS did not accept a request for time: \(error.localizedDescription)")
++            }
++        }
++    }
++
++    func cancelTime() {
++        for identifier in [refreshID, processingID].compactMap({ $0 }) {
++            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
++        }
++    }
++
++    func ask(_ request: ContinuumRenewalRequest) async throws {
++        guard let root, let runner = runner as? NSObject.Type else { throw CocoaError(.featureUnsupported) }
++        try request.write(root: root)
++        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
++            let done: @convention(block) (NSError?) -> Void = { error in
++                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
++            }
++            _ = runner.perform(NSSelectorFromString("runWithCompletion:"), with: unsafeBitCast(done, to: AnyObject.self))
++        }
++    }
++
++    func withdraw(_ id: UUID) {
++        if let root { ContinuumRenewalRequest.withdraw(id, root: root) }
++    }
++
++    func report() -> ContinuumRenewalReport? { root.flatMap { ContinuumRenewalReport.read(root: $0) } }
++
++    func schedule(_ alerts: [ContinuumRenewalReport.Alert], from report: ContinuumRenewalReport) {
++        let requests = alerts.compactMap { alert -> UNNotificationRequest? in
++            guard let app = report.apps.first(where: { $0.id == alert.app }) else { return nil }
++            let interval = alert.at.timeIntervalSinceNow
++            guard interval > 0 else { return nil }
++            return Self.notification("\(alert.kind.rawValue).\(alert.app)", alert.text(app: app),
++                                     UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false))
++        }
++        Task {
++            await removeAlerts()
++            let center = UNUserNotificationCenter.current()
++            for request in requests { try? await center.add(request) }
++            if alerts.contains(where: { alert in report.apps.contains { $0.id == alert.app && $0.isManager } }) {
++                center.removePendingNotificationRequests(withIdentifiers: Self.managerAlerts)
++            }
++        }
++    }
++
++    func notify(_ items: [ContinuumRenewalReport.Item], from report: ContinuumRenewalReport) {
++        // One is enough: the Renewal tab shows them all.
++        guard let item = items.first else { return }
++        let name = item.app.flatMap { id in report.apps.first { $0.id == id }?.name }
++        UNUserNotificationCenter.current().add(Self.notification("notice", item.notice.text(app: name), nil))
++    }
++
++    func cancelAlerts() { Task { await removeAlerts() } }
++
++    private func removeAlerts() async {
++        let center = UNUserNotificationCenter.current()
++        let ids = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix(Self.alertPrefix) }
++        center.removePendingNotificationRequests(withIdentifiers: ids)
++    }
++
++    private static func notification(_ id: String, _ text: (title: String, detail: String), _ trigger: UNNotificationTrigger?) -> UNNotificationRequest {
++        let content = UNMutableNotificationContent()
++        content.title = text.title
++        content.body = text.detail
++        content.sound = .default
++        return UNNotificationRequest(identifier: alertPrefix + id, content: content, trigger: trigger)
++    }
++}
++
++@MainActor
++private final class LiveTask: ContinuumRenewalTask {
++    private let task: BGTask
++    var onExpiration: (() -> Void)?
++
++    init(_ task: BGTask) {
++        self.task = task
++        task.expirationHandler = { [weak self] in
++            Task { @MainActor in self?.onExpiration?() }
++        }
++    }
++
++    func complete(success: Bool) { task.setTaskCompleted(success: success) }
++}
+diff --git a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+index 8c97c4f..f65f271 100644
+--- a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
++++ b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+@@ -9,10 +9,12 @@ private struct ContinuumDashboardReadout: Sendable {
+ struct LCRenewalView: View {
+     let openManager: () -> Void
+     @EnvironmentObject private var sharedModel: SharedModel
++    @ObservedObject private var renewals = ContinuumRenewalCenter.shared
+     @State private var readout: ContinuumDashboardReadout?
+     @State private var updating = false
+     @State private var closing = false
+     @State private var confirmClear = false
++    @State private var confirmAutomatic = false
+     @State private var actionError: String?
+     @Environment(\.scenePhase) private var scenePhase
+ 
+@@ -33,6 +35,7 @@ struct LCRenewalView: View {
+                         Label(updating ? "Checking…" : "Check status", systemImage: "arrow.clockwise")
+                     }.disabled(updating)
+                 }
++                if renewals.isAvailable { automaticSection }
+                 Section(header: Text("Open apps")) {
+                     if readout?.status == nil {
+                         Text("Open apps unavailable").foregroundColor(.secondary)
+@@ -69,6 +72,12 @@ struct LCRenewalView: View {
+         } message: {
+             Text("The interrupted renewal or installation stopped when this device restarted. It may not have finished. Check each app's expiry in the signing manager afterwards.")
+         }
++        .alert("Renew automatically?", isPresented: $confirmAutomatic) {
++            Button("Turn On") { setAutomatic(true) }
++            Button("Cancel", role: .cancel) { }
++        } message: {
++            Text("Continuum renews itself and your signed apps on Wi-Fi before they expire. It never replaces your certificate, registers anything new or changes your VPN without asking. iOS decides when it may run, so open Continuum now and then.")
++        }
+         .alert("Action failed", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+             Button("OK", role: .cancel) { }
+         } message: {
+@@ -76,6 +85,68 @@ struct LCRenewalView: View {
+         }
+     }
+ 
++    @ViewBuilder
++    private var automaticSection: some View {
++        let report = renewals.lastReport
++        Section(header: Text("Automatic renewal")) {
++            Toggle("Renew automatically", isOn: Binding(get: { renewals.isAllowed }, set: { isOn in
++                if isOn { confirmAutomatic = true } else { setAutomatic(false) }
++            }))
++            if let manager = report?.apps.first(where: \.isManager), let expiry = manager.expiry {
++                VStack(alignment: .leading, spacing: 2) {
++                    valueRow("Continuum works until", expiry.formatted(date: .abbreviated, time: .shortened))
++                    Text(manager.readAt == nil ? "Not checked on this device" : "Checked on this device")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++            }
++            if let problem = renewals.problem {
++                noticeRow("The last check didn't finish", problem + " It is tried again later.", needsUser: false)
++            }
++            ForEach(Array((report?.items ?? []).enumerated()), id: \.offset) { _, item in
++                let text = item.notice.text(app: item.app.flatMap { id in report?.apps.first { $0.id == id }?.name })
++                noticeRow(text.title, text.detail, needsUser: item.notice.needsUser)
++                switch item.notice.step {
++                case .openManager:
++                    Button("Open signing manager", action: openManager).disabled(!sessions.isEmpty || renewals.isWorking)
++                case .closeApps:
++                    Button("Close open apps") { close(sessions.filter(canClose)) }.disabled(closing || !sessions.contains(where: canClose))
++                case .checkStatus:
++                    Button("Check status") { Task { await reload() } }.disabled(updating)
++                case .openWiFi, .none:
++                    EmptyView()
++                }
++            }
++            if let report {
++                valueRow("Last checked", report.finishedAt.formatted(date: .abbreviated, time: .shortened))
++                if renewals.isAllowed, let next = report.nextLook {
++                    valueRow("Next check, at the earliest", next.formatted(date: .abbreviated, time: .shortened))
++                }
++                let due = report.apps.filter { $0.isManager || $0.isAutomatic }.map(\.id)
++                Button(renewals.isWorking ? "Renewing…" : "Renew now") {
++                    Task {
++                        await renewals.look(.user, apps: due)
++                        await reload()
++                    }
++                }.disabled(renewals.isWorking || due.isEmpty)
++            }
++        }
++    }
++
++    private func noticeRow(_ title: String, _ detail: String, needsUser: Bool) -> some View {
++        VStack(alignment: .leading, spacing: 2) {
++            Label(title, systemImage: needsUser ? "exclamationmark.triangle.fill" : "clock")
++                .foregroundColor(needsUser ? .orange : .primary)
++            Text(detail).font(.caption).foregroundColor(.secondary)
++        }
++    }
++
++    private func setAutomatic(_ isOn: Bool) {
++        Task {
++            do { try await renewals.setAllowed(isOn) } catch { actionError = error.localizedDescription }
++            await reload()
++        }
++    }
++
+     @ViewBuilder
+     private var signedAppsSection: some View {
+         let now = Date()
+diff --git a/SideStoreSupport/SideStore.swift b/SideStoreSupport/SideStore.swift
+index b0eeb7c..94ae883 100644
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -72,6 +72,25 @@ public struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Pr
+     
+ }
+ 
++// Called by the host's renewal schedule, which finds it by name because this
++// framework is not part of every build.
++@available(iOS 17.0, *)
++@objc(ContinuumRenewalRunner)
++public final class ContinuumRenewalRunner: NSObject {
++    @objc(runWithCompletion:)
++    public static func run(completion: @escaping @Sendable (NSError?) -> Void) {
++        Task {
++            do {
++                try await RefreshHandler.refresh(identifier: "ContinuumScheduledRefreshIntent",
++                                                 mangledName: "9SideStore31ContinuumScheduledRefreshIntentV",
++                                                 progress: Progress(totalUnitCount: 100))
++                completion(nil)
++            } catch {
++                completion(error as NSError)
++            }
++        }
++    }
++}
+ 
+ // BEGIN continuum bridge primitives
+ // One operation, one result, one waiter. Completion may race registration.

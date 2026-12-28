@@ -29,7 +29,8 @@
     "LiveContainer_Repos_View.patch",
     "LiveContainer_Tweaks_Safety_And_Compatibility.patch",
     "LiveContainer_Phase3_Integration.patch",
-    "LiveContainer_Phase3_Followups.patch"
+    "LiveContainer_Phase3_Followups.patch",
+    "LiveContainer_Scheduled_Renewal.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
@@ -49,6 +50,7 @@
     "SideStore_Dispatch_Boot_Stamp_Recovery.patch",
     "SideStore_Pending_Recovery_Corrections.patch",
     "SideStore_Renewal_Summary_History.patch",
-    "SideStore_Dashboard_Safe_Read.patch"
+    "SideStore_Dashboard_Safe_Read.patch",
+    "SideStore_Scheduled_Renewal.patch"
   ]
 }

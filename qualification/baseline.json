@@ -46,7 +46,9 @@
         "LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift": "2a06026e83f12d459d1dcf84b7bca2be6287c1cc",
         "LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift": "50e8528468fd5454c9e507d9d47e25bec345e791",
         "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift": "8af714c276a6f5eae4816b1da654ea621de5e391",
-        "TweakLoader/TweakLoader.m": "31e151075f36c336872b12ef59b8c685622dc5a1"
+        "TweakLoader/TweakLoader.m": "31e151075f36c336872b12ef59b8c685622dc5a1",
+        "LiveContainer/Info.plist": "0ea3bf1effc4f832e54e2ac4cad1df9e2115775a",
+        "LiveContainerSwiftUI/App/AppDelegate.swift": "6cced7781120624b6330ca6acb51368f39c9bbdc"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
@@ -56,7 +58,8 @@
         "LiveContainerSwiftUI/Models/LCSetup.swift",
         "LiveContainerSwiftUI/Views/Settings/LCSetupView.swift",
         "LiveContainerSwiftUI/Models/LCTweakCompatibility.swift",
-        "LiveContainerSwiftUI/Views/Repos/LCReposView.swift"
+        "LiveContainerSwiftUI/Views/Repos/LCReposView.swift",
+        "LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
@@ -90,12 +93,16 @@
         "SideStore/Core/Operations/OperationContexts.swift": "b08563796b940f6183f7199baf7ed37f167aca84",
         "SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift": "9504071fed766863e1add5253c7cc3e03a048ad4",
         "SideStore/Core/Operations/PipelineOperations/CleanStagedAppOperation.swift": "6c4f67a907382c67115e883005ee4185eb6fa5e5",
-        "SideStore/Core/Operations/PipelineOperations/RemoveAppOperation.swift": "502b28925cd332ab2487a9ba0b68abd38455d0d9"
+        "SideStore/Core/Operations/PipelineOperations/RemoveAppOperation.swift": "502b28925cd332ab2487a9ba0b68abd38455d0d9",
+        "SideStore/Core/Auth/DeveloperPortalProxy.swift": "97ac67f578dddb5a8fb1eb720511e553bda279fa"
       },
       "gitlinks": {
         "Dependencies/SideSign": "752d1ef602aa792a432ffa1e71646dc1ecf7363c",
         "Dependencies/minimuxer": "f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb"
-      }
+      },
+      "absent_files": [
+        "SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift"
+      ]
     }
   ],
   "packagePins": [
