@@ -1,0 +1,40 @@
+diff --git a/LiveContainerSwiftUI/Models/LCRenewalSummary.swift b/LiveContainerSwiftUI/Models/LCRenewalSummary.swift
+index 6159829..d36c6e1 100644
+--- a/LiveContainerSwiftUI/Models/LCRenewalSummary.swift
++++ b/LiveContainerSwiftUI/Models/LCRenewalSummary.swift
+@@ -113,13 +113,29 @@ struct ContinuumDashboardSnapshot: Codable, Sendable {
+         try data.write(to: root.appendingPathComponent(Self.filename), options: .atomic)
+     }
+ 
++    // Checks and reads the same open file, so it cannot be swapped in between,
++    // and never reads past the limit even if the file grows.
++    private static func readFile(_ url: URL) throws -> Data {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++        guard fd >= 0 else { throw CocoaError(errno == ENOENT ? .fileReadNoSuchFile : .fileReadUnknown) }
++        defer { close(fd) }
++        var info = stat()
++        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
++              info.st_size <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++        var data = Data()
++        var buffer = [UInt8](repeating: 0, count: 16_384)
++        while true {
++            let count = pread(fd, &buffer, buffer.count, off_t(data.count))
++            if count < 0, errno == EINTR { continue }
++            guard count >= 0 else { throw CocoaError(.fileReadUnknown) }
++            if count == 0 { return data }
++            guard data.count + count <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++            data.append(contentsOf: buffer[..<count])
++        }
++    }
++
+     static func read(root: URL, now: Date = Date()) throws -> Self {
+-        let url = root.appendingPathComponent(filename)
+-        let file = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+-        guard file.isSymbolicLink != true, file.isRegularFile == true,
+-              let size = file.fileSize, size <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
+-        let data = try Data(contentsOf: url)
+-        guard data.count <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++        let data = try readFile(root.appendingPathComponent(filename))
+         let value = try JSONDecoder().decode(Self.self, from: data)
+         let latest = now.addingTimeInterval(60)
+         guard value.generatedAt <= latest,
