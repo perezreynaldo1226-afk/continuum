@@ -22,7 +22,8 @@
     "LiveContainer_Repository_Import.patch",
     "LiveContainer_Open_App_Management.patch",
     "LiveContainer_App_Change_Admission.patch",
-    "LiveContainer_Signing_Admission.patch"
+    "LiveContainer_Signing_Admission.patch",
+    "LiveContainer_Preparation_Admission_Fixes.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",

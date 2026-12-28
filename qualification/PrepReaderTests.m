@@ -1,0 +1,140 @@
+@import Foundation;
+#import <errno.h>
+#import <fcntl.h>
+#import <math.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <time.h>
+#import <unistd.h>
+
+@interface LCSharedUtils : NSObject
++ (nullable NSURL *)appGroupPath;
++ (BOOL)continuumMayBePreparingContainer:(NSString *)folderName;
++ (BOOL)continuumMayBePreparingContainer:(NSString *)folderName inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime;
+@end
+
+@implementation LCSharedUtils
++ (nullable NSURL *)appGroupPath { return nil; }
+/* EXTRACTED_PREP_READER */
+@end
+
+static void check(BOOL cond, const char *msg) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", msg);
+        exit(1);
+    }
+}
+
+static void writeFile(NSURL *url, NSData *data) {
+    check([data writeToURL:url atomically:YES], "writeFile");
+}
+
+static void writeJSON(NSURL *dir, NSString *name, id obj) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    check(data != nil, "encode JSON");
+    writeFile([dir URLByAppendingPathComponent:name], data);
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        check(argc == 2, "expected temp dir argument");
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSURL *base = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]] isDirectory:YES];
+        NSString *bootA = @"11111111-1111-1111-1111-111111111111";
+        NSString *bootB = @"22222222-2222-2222-2222-222222222222";
+        NSString *tok = @"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA";
+        NSString *tokName = [tok stringByAppendingString:@".json"];
+        NSNumber *liveOtherPID = @(getppid());
+        NSNumber *deadPID = @(999999);
+
+        // 1. Missing preparations directory -> NO.
+        NSURL *rMissing = [base URLByAppendingPathComponent:@"missing" isDirectory:YES];
+        [fm createDirectoryAtURL:rMissing withIntermediateDirectories:YES attributes:nil error:nil];
+        check(![LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rMissing bootID:bootA uptime:100], "missing dir allows launch");
+
+        // 2. Symlink preparations directory -> YES (fail closed).
+        NSURL *rSymDir = [base URLByAppendingPathComponent:@"symdir" isDirectory:YES];
+        NSURL *targetDir = [base URLByAppendingPathComponent:@"targetdir" isDirectory:YES];
+        [fm createDirectoryAtURL:rSymDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtURL:targetDir withIntermediateDirectories:YES attributes:nil error:nil];
+        check(symlink(targetDir.fileSystemRepresentation, [rSymDir URLByAppendingPathComponent:@"ContinuumPreparing-v1"].fileSystemRepresentation) == 0, "symlink dir");
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rSymDir bootID:bootA uptime:100], "symlink dir refuses");
+
+        // 3. Regular file in place of preparations directory -> YES.
+        NSURL *rRegDir = [base URLByAppendingPathComponent:@"regdir" isDirectory:YES];
+        [fm createDirectoryAtURL:rRegDir withIntermediateDirectories:YES attributes:nil error:nil];
+        writeFile([rRegDir URLByAppendingPathComponent:@"ContinuumPreparing-v1"], [@"{}" dataUsingEncoding:NSUTF8StringEncoding]);
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rRegDir bootID:bootA uptime:100], "file in place of dir refuses");
+
+        // 4. Valid live owner for same app -> YES; different app -> NO.
+        NSURL *rValid = [base URLByAppendingPathComponent:@"valid" isDirectory:YES];
+        NSURL *pValid = [rValid URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pValid withIntermediateDirectories:YES attributes:nil error:nil];
+        writeJSON(pValid, tokName, @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @50}});
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rValid bootID:bootA uptime:100], "live owner same app refuses");
+        check(![LCSharedUtils continuumMayBePreparingContainer:@"c2" inRoot:rValid bootID:bootA uptime:100], "live owner other app allows");
+
+        // 5. Pre-restart bootID -> NO; mismatched bootID availability (inconclusive) -> YES.
+        check(![LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rValid bootID:bootB uptime:10], "different bootID allows");
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rValid bootID:nil uptime:10], "inconclusive bootID availability refuses");
+
+        // 6. Dead PID -> NO.
+        NSURL *rDead = [base URLByAppendingPathComponent:@"dead" isDirectory:YES];
+        NSURL *pDead = [rDead URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pDead withIntermediateDirectories:YES attributes:nil error:nil];
+        writeJSON(pDead, tokName, @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": deadPID, @"boot": @{@"bootID": bootA, @"uptime": @50}});
+        check(![LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rDead bootID:bootA uptime:100], "dead PID allows");
+
+        // 7. FIFO .json record must NOT hang and must return YES.
+        NSURL *rFifo = [base URLByAppendingPathComponent:@"fifo" isDirectory:YES];
+        NSURL *pFifo = [rFifo URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pFifo withIntermediateDirectories:YES attributes:nil error:nil];
+        check(mkfifo([pFifo URLByAppendingPathComponent:tokName].fileSystemRepresentation, 0600) == 0, "mkfifo");
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rFifo bootID:bootA uptime:100], "FIFO refuses without hanging");
+
+        // 8. Symlink .json record -> YES.
+        NSURL *rSymFile = [base URLByAppendingPathComponent:@"symfile" isDirectory:YES];
+        NSURL *pSymFile = [rSymFile URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pSymFile withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *realJSON = [pValid URLByAppendingPathComponent:tokName];
+        check(symlink(realJSON.fileSystemRepresentation, [pSymFile URLByAppendingPathComponent:tokName].fileSystemRepresentation) == 0, "symlink json");
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rSymFile bootID:bootA uptime:100], "symlink json refuses");
+
+        // 9. Oversized (>65536) record -> YES.
+        NSURL *rBig = [base URLByAppendingPathComponent:@"big" isDirectory:YES];
+        NSURL *pBig = [rBig URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pBig withIntermediateDirectories:YES attributes:nil error:nil];
+        NSMutableData *bigData = [NSMutableData dataWithLength:65537];
+        writeFile([pBig URLByAppendingPathComponent:tokName], bigData);
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rBig bootID:bootA uptime:100], "oversized record refuses");
+
+        // 10. Malformed schema / bool schema / token mismatch / non-string apps / bool hostPID / missing boot / negative uptime / bad bootID.
+        NSArray<NSDictionary *> *badRecords = @[
+            @{@"schema": @2, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
+            @{@"schema": @YES, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
+            @{@"schema": @1, @"token": @"BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@123], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": @YES, @"boot": @{@"uptime": @1}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID},
+            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @(-1)}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": @"not-a-uuid", @"uptime": @1}},
+        ];
+        for (NSUInteger i = 0; i < badRecords.count; i++) {
+            NSURL *rBad = [base URLByAppendingPathComponent:[NSString stringWithFormat:@"bad-%lu", (unsigned long)i] isDirectory:YES];
+            NSURL *pBad = [rBad URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+            [fm createDirectoryAtURL:pBad withIntermediateDirectories:YES attributes:nil error:nil];
+            writeJSON(pBad, tokName, badRecords[i]);
+            check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rBad bootID:bootA uptime:100], "malformed record refuses");
+        }
+
+        // 11. Corrupt non-JSON file -> YES.
+        NSURL *rCorrupt = [base URLByAppendingPathComponent:@"corrupt" isDirectory:YES];
+        NSURL *pCorrupt = [rCorrupt URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pCorrupt withIntermediateDirectories:YES attributes:nil error:nil];
+        writeFile([pCorrupt URLByAppendingPathComponent:tokName], [@"{not json" dataUsingEncoding:NSUTF8StringEncoding]);
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rCorrupt bootID:bootA uptime:100], "corrupt JSON refuses");
+
+        printf("PrepReaderTests passed (11 suites).\n");
+    }
+    return 0;
+}

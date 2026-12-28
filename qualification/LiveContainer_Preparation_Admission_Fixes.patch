@@ -1,0 +1,497 @@
+diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
+index ff9ef36..17e7a5d 100644
+--- a/LiveContainer/LCSharedUtils.h
++++ b/LiveContainer/LCSharedUtils.h
+@@ -20,6 +20,7 @@
+ + (int)continuumLockAppChanges;
+ + (BOOL)continuumMayUseContainer:(NSString *)folderName;
+ + (BOOL)continuumMayBePreparingContainer:(NSString *)folderName;
+++ (BOOL)continuumMayBePreparingContainer:(NSString *)folderName inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime;
+ + (void)moveSharedAppFolderBack;
+ + (NSBundle*)findBundleWithBundleId:(NSString*)bundleId isSharedAppOut:(bool*)isSharedAppOut;
+ + (void)dumpPreferenceToPath:(NSString*)plistLocationTo dataUUID:(NSString*)dataUUID;
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index d67bb7c..08f0ecd 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -6,6 +6,9 @@
+ #import <fcntl.h>
+ #import <sys/stat.h>
+ #import <sys/file.h>
++#import <sys/sysctl.h>
++#import <time.h>
++#import <math.h>
+ #import <unistd.h>
+ @import MachO;
+ 
+@@ -476,30 +479,152 @@ static int ContinuumLockAppChanges(const char *path) {
+ 
+ // Reads the owners that MultitaskManager.beginPreparing saves. The caller holds
+ // the app change lock and owns none itself. Anything unreadable counts as YES.
++// BEGIN CONTINUUM PREP READER
+++ (nullable NSString *)continuumCurrentBootID {
++    size_t size = 0;
++    if (sysctlbyname("kern.bootsessionuuid", NULL, &size, NULL, 0) != 0 || size <= 1 || size > 128) {
++        return nil;
++    }
++    char buffer[129] = {0};
++    if (sysctlbyname("kern.bootsessionuuid", buffer, &size, NULL, 0) != 0) {
++        return nil;
++    }
++    buffer[sizeof(buffer) - 1] = '\0';
++    NSString *raw = [NSString stringWithUTF8String:buffer];
++    NSUUID *uuid = raw ? [[NSUUID alloc] initWithUUIDString:raw] : nil;
++    return uuid ? uuid.UUIDString : nil;
++}
++
+++ (BOOL)continuumIsIntegralNonBoolNumber:(id)value minValue:(int64_t)minVal maxValue:(int64_t)maxVal outValue:(int64_t *)outVal {
++    if (![value isKindOfClass:NSNumber.class]) return NO;
++    if (CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return NO;
++    double d = [(NSNumber *)value doubleValue];
++    if (!isfinite(d) || floor(d) != d) return NO;
++    if (d < (double)minVal || d > (double)maxVal) return NO;
++    if (outVal) *outVal = (int64_t)d;
++    return YES;
++}
++
+ + (BOOL)continuumMayBePreparingContainer:(NSString *)folderName {
+-    NSURL *folder = [[self appGroupPath] URLByAppendingPathComponent:@"ContinuumPreparing-v1"];
++    NSURL *root = [self appGroupPath];
++    if (!root) return YES;
++    NSString *bootID = [self continuumCurrentBootID];
++    double uptime = (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000.0;
++    return [self continuumMayBePreparingContainer:folderName inRoot:root bootID:bootID uptime:uptime];
++}
++
+++ (BOOL)continuumMayBePreparingContainer:(NSString *)folderName inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime {
++    static const size_t kMaxRecordBytes = 65536;
++    if (folderName.length == 0 || !rootURL) return YES;
++    NSURL *folder = [rootURL URLByAppendingPathComponent:@"ContinuumPreparing-v1"];
+     if (!folder) return YES;
+-    struct stat status;
++    struct stat dirStat;
+     errno = 0;
+-    if (lstat(folder.fileSystemRepresentation, &status) != 0) return errno != ENOENT;
+-    NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder.path error:nil];
+-    if (!names) return YES;
++    if (lstat(folder.fileSystemRepresentation, &dirStat) != 0) {
++        return errno != ENOENT;
++    }
++    if (!S_ISDIR(dirStat.st_mode)) {
++        return YES;
++    }
++    NSError *listError = nil;
++    NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder.path error:&listError];
++    if (!names || listError) {
++        return YES;
++    }
+     for (NSString *name in names) {
+         if (![name.pathExtension isEqualToString:@"json"]) continue;
++        NSString *expectedToken = [name stringByDeletingPathExtension];
+         NSString *path = [folder.path stringByAppendingPathComponent:name];
+-        NSData *data = [NSData dataWithContentsOfFile:path];
+-        // An owner removes its file when it ends.
+-        if (!data && access(path.fileSystemRepresentation, F_OK) != 0 && errno == ENOENT) continue;
+-        NSDictionary *owner = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+-        if (![owner isKindOfClass:NSDictionary.class] || ![owner[@"apps"] isKindOfClass:NSArray.class] ||
+-            ![owner[@"hostPID"] isKindOfClass:NSNumber.class]) return YES;
+-        pid_t pid = [owner[@"hostPID"] intValue];
+-        if (![owner[@"apps"] containsObject:folderName] || pid == getpid()) continue;
++        errno = 0;
++        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++        if (fd < 0) {
++            // Normal completion: owner removed its record between listing and opening.
++            if (errno == ENOENT) continue;
++            return YES;
++        }
++        struct stat st;
++        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size > kMaxRecordBytes) {
++            close(fd);
++            return YES;
++        }
++        NSMutableData *data = [NSMutableData data];
++        uint8_t buffer[4096];
++        BOOL readOK = YES;
++        for (;;) {
++            ssize_t count = read(fd, buffer, sizeof(buffer));
++            if (count < 0) {
++                if (errno == EINTR) continue;
++                readOK = NO;
++                break;
++            }
++            if (count == 0) break;
++            if ((size_t)data.length + (size_t)count > kMaxRecordBytes) {
++                readOK = NO;
++                break;
++            }
++            [data appendBytes:buffer length:(NSUInteger)count];
++        }
++        close(fd);
++        if (!readOK) return YES;
++
++        NSError *jsonError = nil;
++        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
++        if (jsonError || ![parsed isKindOfClass:NSDictionary.class]) return YES;
++        NSDictionary *owner = (NSDictionary *)parsed;
++
++        int64_t schema = 0;
++        if (![self continuumIsIntegralNonBoolNumber:owner[@"schema"] minValue:1 maxValue:1 outValue:&schema]) return YES;
++
++        id token = owner[@"token"];
++        if (![token isKindOfClass:NSString.class] || ((NSString *)token).length == 0 ||
++            ![(NSString *)token isEqualToString:expectedToken] ||
++            ![[NSUUID alloc] initWithUUIDString:token]) {
++            return YES;
++        }
++
++        id apps = owner[@"apps"];
++        if (![apps isKindOfClass:NSArray.class]) return YES;
++        for (id item in (NSArray *)apps) {
++            if (![item isKindOfClass:NSString.class]) return YES;
++        }
++
++        int64_t hostPID64 = 0;
++        if (![self continuumIsIntegralNonBoolNumber:owner[@"hostPID"] minValue:1 maxValue:INT32_MAX outValue:&hostPID64]) return YES;
++        pid_t pid = (pid_t)hostPID64;
++
++        id bootObj = owner[@"boot"];
++        if (![bootObj isKindOfClass:NSDictionary.class]) return YES;
++        NSDictionary *boot = (NSDictionary *)bootObj;
++        id uptimeObj = boot[@"uptime"];
++        if (![uptimeObj isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)uptimeObj) == CFBooleanGetTypeID()) return YES;
++        double recordUptime = [(NSNumber *)uptimeObj doubleValue];
++        if (!isfinite(recordUptime) || recordUptime < 0) return YES;
++
++        NSString *recordBootID = nil;
++        id bootIDObj = boot[@"bootID"];
++        if (bootIDObj && bootIDObj != NSNull.null) {
++            if (![bootIDObj isKindOfClass:NSString.class]) return YES;
++            NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:bootIDObj];
++            if (!uuid) return YES;
++            recordBootID = uuid.UUIDString;
++        }
++
++        // Exact parity with ContinuumBootStamp.predatesRestart(_:).
++        BOOL predatesRestart = NO;
++        if (recordBootID && currentBootID) {
++            predatesRestart = [recordBootID caseInsensitiveCompare:currentBootID] != NSOrderedSame;
++        } else if (!recordBootID && !currentBootID) {
++            predatesRestart = isfinite(currentUptime) && currentUptime < recordUptime;
++        }
++        if (predatesRestart) continue;
++
++        if (![(NSArray *)apps containsObject:folderName] || pid == getpid()) continue;
+         errno = 0;
+         if (getpgid(pid) != -1 || errno != ESRCH) return YES;
+     }
+     return NO;
+ }
++// END CONTINUUM PREP READER
+ 
+ // Only a missing or readable record can show that an app is not open.
+ + (BOOL)continuumMayUseContainer:(NSString *)folderName {
+diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
+index d553cff..8fa950a 100644
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -484,58 +484,140 @@ public class LCAppModel: NSObject, ObservableObject {
+         appInfo.containers.map(\.folderName) + [appInfo.bundlePath()].compactMap { $0 }
+     }
+ 
++    private var appTweakFolderURL: URL? {
++        guard let tweakFolder = appInfo.tweakFolder, !tweakFolder.isEmpty else { return nil }
++        return appInfo.isShared
++            ? LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
++            : LCPath.tweakPath.appendingPathComponent(tweakFolder)
++    }
++
++    private func needsAppPatchOrSign(force: Bool) -> Bool {
++        if force { return true }
++        guard let appPath = appInfo.bundlePath(), let info = appInfo.info() else { return true }
++        let currentPatchRev = 7
++        let patchRev = (info["LCPatchRevision"] as? NSNumber)?.intValue ?? 0
++        if patchRev < currentPatchRev { return true }
++        if LCSharedUtils.certificatePassword() == nil || appInfo.is32bit || appInfo.dontSign {
++            return false
++        }
++        let plistURL = URL(fileURLWithPath: appPath).appendingPathComponent("Info.plist")
++        guard let plist = NSDictionary(contentsOf: plistURL),
++              let execName = plist["CFBundleExecutable"] as? String else {
++            return true
++        }
++        let execPath = (appPath as NSString).appendingPathComponent(execName)
++        return !checkCodeSignature(execPath)
++    }
++
++    private func signNeeds(force: Bool) -> ContinuumPreparationPlan.Needs {
++        let appNeeds = needsAppPatchOrSign(force: force)
++        guard let tweakFolderURL = appTweakFolderURL else {
++            return .init(app: appNeeds, appTweaks: false, globalTweaks: false)
++        }
++        if force {
++            return .init(app: appNeeds, appTweaks: true, globalTweaks: true)
++        }
++        return .init(
++            app: appNeeds,
++            appTweaks: LCUtils.hasUnsignedTweaks(tweakFolderUrl: tweakFolderURL),
++            globalTweaks: LCUtils.hasUnsignedTweaks(tweakFolderUrl: LCPath.tweakPath)
++        )
++    }
++
+     func signApp(force: Bool = false) async throws {
+         // The signing manager is part of LiveContainer and is not signed here.
+         if appInfo is BuiltInSideStoreAppInfo {
+-            return try await signAppFiles(force: force)
++            return try await signAppFiles(
++                force: force,
++                signAppBundle: true,
++                signAppTweaks: true,
++                signGlobalTweaks: true
++            )
+         }
+-        try await MultitaskManager.preparing(apps: changeKeys, onlyIfClosed: force) {
+-            // Another copy may have removed or moved it since the list was read.
++
++        var initialNeeds = signNeeds(force: force)
++        if !force && !initialNeeds.any {
++            // Read-only launch: verify no other copy is mutating this app, then re-check
++            // without claiming the app so sibling containers can open concurrently.
++            try MultitaskManager.assertNotPreparing(apps: changeKeys)
+             guard let path = appInfo.bundlePath(), FileManager.default.fileExists(atPath: path) else {
+                 throw "This app is no longer installed here. Reopen LiveContainer to update the list."
+             }
+-            try await signAppFiles(force: force)
++            initialNeeds = signNeeds(force: false)
++            if !initialNeeds.any {
++                return
++            }
++        }
++
++        let claimedNeeds = initialNeeds
++        let keys = ContinuumPreparationPlan.keys(
++            containers: appInfo.containers.map(\.folderName),
++            bundlePath: appInfo.bundlePath(),
++            appTweakPath: appTweakFolderURL?.standardizedFileURL.path,
++            globalTweakPath: LCPath.tweakPath.standardizedFileURL.path,
++            needs: claimedNeeds
++        )
++        // Always require closed state before mutating app or tweak files.
++        try await MultitaskManager.preparing(apps: keys, onlyIfClosed: true) {
++            // Another copy may have removed, moved, or finished signing it before we claimed it.
++            guard let path = appInfo.bundlePath(), FileManager.default.fileExists(atPath: path) else {
++                throw "This app is no longer installed here. Reopen LiveContainer to update the list."
++            }
++            let currentNeeds = signNeeds(force: force)
++            guard currentNeeds.any else {
++                return
++            }
++            guard ContinuumPreparationPlan.claimedCovers(claimed: claimedNeeds, current: currentNeeds) else {
++                throw "This app's tweaks changed while preparing. Try again."
++            }
++            try await signAppFiles(
++                force: force,
++                signAppBundle: currentNeeds.app,
++                signAppTweaks: currentNeeds.appTweaks,
++                signGlobalTweaks: currentNeeds.globalTweaks
++            )
+         }
+     }
+ 
+-    private func signAppFiles(force: Bool) async throws {
++    private func signAppFiles(
++        force: Bool,
++        signAppBundle: Bool,
++        signAppTweaks: Bool,
++        signGlobalTweaks: Bool
++    ) async throws {
+         var signError : String? = nil
+         var signSuccess = false
+         defer { finishSigning() }
+ 
+-        await withUnsafeContinuation({ c in
+-            appInfo.patchExecAndSignIfNeed(completionHandler: { success, error in
+-                signError = error;
+-                signSuccess = success;
+-                c.resume()
+-            }, progressHandler: { signProgress in
+-                guard let signProgress else {
+-                    return
++        if signAppBundle {
++            await withUnsafeContinuation({ c in
++                appInfo.patchExecAndSignIfNeed(completionHandler: { success, error in
++                    signError = error;
++                    signSuccess = success;
++                    c.resume()
++                }, progressHandler: { signProgress in
++                    guard let signProgress else {
++                        return
++                    }
++                    self.observeSigning(signProgress)
++                }, forceSign: force)
++            })
++            if let signError {
++                if !signSuccess {
++                    throw signError.loc
+                 }
+-                self.observeSigning(signProgress)
+-            }, forceSign: force)
+-        })
+-        if let signError {
+-            if !signSuccess {
+-                throw signError.loc
+             }
+         }
+-        
+-        // sign its tweak
+-        guard let tweakFolder = appInfo.tweakFolder else {
++
++        guard let tweakFolderUrl = appTweakFolderURL else {
+             return
+         }
+-        
+-        let tweakFolderUrl : URL
+-        if(appInfo.isShared) {
+-            tweakFolderUrl = LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
+-        } else {
+-            tweakFolderUrl = LCPath.tweakPath.appendingPathComponent(tweakFolder)
++        if signAppTweaks {
++            try await LCUtils.signTweaks(tweakFolderUrl: tweakFolderUrl, force: force, progressHandler: observeSigning)
++        }
++        if signGlobalTweaks {
++            try await LCUtils.signTweaks(tweakFolderUrl: LCPath.tweakPath, force: force, progressHandler: observeSigning)
+         }
+-        try await LCUtils.signTweaks(tweakFolderUrl: tweakFolderUrl, force: force, progressHandler: observeSigning)
+-        
+-        // sign global tweak
+-        try await LCUtils.signTweaks(tweakFolderUrl: LCPath.tweakPath, force: force, progressHandler: observeSigning)
+     }
+ 
+     @MainActor
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index babc0bb..485eb72 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -818,6 +818,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         return unlink(preparationURL(token).path) == 0
+     }
+ 
++    // Read-only check used by launches that require no file mutations.
++    func assertNotPreparing(_ apps: [String]) throws {
++        try holdingAppChangeLock {
++            if try isPreparing(apps) { throw Denial.changing }
++        }
++    }
++
+     // Caller holds the app change lock. Only an owner that has certainly ended
+     // is cleared; anything unreadable refuses the change.
+     private func isPreparing(_ apps: [String]) throws -> Bool {
+@@ -1196,6 +1203,37 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         try? FileManager.default.removeItem(at: observationURL)
+     }
+ }
++
++enum ContinuumPreparationPlan {
++    struct Needs: Equatable {
++        let app: Bool
++        let appTweaks: Bool
++        let globalTweaks: Bool
++        var any: Bool { app || appTweaks || globalTweaks }
++    }
++
++    static func keys(
++        containers: [String],
++        bundlePath: String?,
++        appTweakPath: String?,
++        globalTweakPath: String?,
++        needs: Needs
++    ) -> [String] {
++        var result = containers
++        if let bundlePath, !bundlePath.isEmpty { result.append(bundlePath) }
++        if needs.appTweaks, let appTweakPath, !appTweakPath.isEmpty {
++            result.append("tweak:" + appTweakPath)
++        }
++        if needs.globalTweaks, let globalTweakPath, !globalTweakPath.isEmpty {
++            result.append("tweak:" + globalTweakPath)
++        }
++        return result
++    }
++
++    static func claimedCovers(claimed: Needs, current: Needs) -> Bool {
++        (!current.appTweaks || claimed.appTweaks) && (!current.globalTweaks || claimed.globalTweaks)
++    }
++}
+ // END CONTINUUM GUEST RECOVERY
+ 
+ @objc class MultitaskManager : NSObject {
+@@ -1331,6 +1369,15 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         guard coordinator.endPreparing(token) else { throw "This app changed while it was being prepared. Try again." }
+     }
+ 
++    class func assertNotPreparing(apps: [String]) throws {
++        guard let coordinator else { throw changeMessage(.storage) }
++        do {
++            try coordinator.assertNotPreparing(apps)
++        } catch let reason as WarmSessionCoordinator.Denial {
++            throw changeMessage(reason)
++        }
++    }
++
+     // Apps opened without a warm session.
+     private class func mayBeOpenElsewhere(_ containers: [String]) -> Bool {
+         containers.contains { LCSharedUtils.continuumMayUseContainer($0) }
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+index db38f17..1bce271 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
++++ b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+@@ -10,6 +10,51 @@ import LocalAuthentication
+ extension LCUtils {
+     public static let appGroupUserDefault = UserDefaults.init(suiteName: LCSharedUtils.appGroupID()) ?? UserDefaults.standard
+     
++    public static func hasUnsignedTweaks(tweakFolderUrl: URL) -> Bool {
++        guard LCSharedUtils.certificatePassword() != nil else {
++            return false
++        }
++        let fm = FileManager.default
++        var isFolder: ObjCBool = false
++        if !fm.fileExists(atPath: tweakFolderUrl.path, isDirectory: &isFolder) {
++            return false
++        }
++        let fileURLs: [URL]
++        if isFolder.boolValue {
++            guard let entries = try? fm.contentsOfDirectory(at: tweakFolderUrl, includingPropertiesForKeys: nil) else {
++                return true
++            }
++            fileURLs = entries
++        } else {
++            fileURLs = [tweakFolderUrl]
++        }
++        for entry in fileURLs {
++            var targetURL = entry
++            guard let attributes = try? fm.attributesOfItem(atPath: targetURL.path) else {
++                return true
++            }
++            let fileType = attributes[.type] as? FileAttributeType
++            if fileType != .typeDirectory && fileType != .typeRegular {
++                continue
++            }
++            let name = targetURL.lastPathComponent
++            let baseName = name.hasSuffix(".disabled") ? String(name.dropLast(".disabled".count)) : name
++            if fileType == .typeDirectory {
++                guard baseName.hasSuffix(".framework") else { continue }
++                guard let frameworkBundle = Bundle(url: targetURL), let executableURL = frameworkBundle.executableURL else {
++                    continue
++                }
++                targetURL = executableURL
++            } else if !baseName.hasSuffix(".dylib") {
++                continue
++            }
++            if !checkCodeSignature((targetURL.path as NSString).utf8String) {
++                return true
++            }
++        }
++        return false
++    }
++
+     public static func signTweaks(tweakFolderUrl: URL, force : Bool = false, progressHandler : ((Progress) -> Void)? = nil) async throws {
+         guard LCSharedUtils.certificatePassword() != nil else {
+             return

@@ -109,6 +109,7 @@ struct GuestRecoveryTests {
         try centralizedLaunchAdmission()
         try dispatchBootStampFirstReboot()
         try windowCloseAfterExit()
+        try preparationAdmissionAndTweakKeys()
         try restartEvidencePreserved()
         try pendingRecoveryAdmission()
         try appFileChanges()
@@ -1042,5 +1043,79 @@ struct GuestRecoveryTests {
             "window can close after exit callback"
         )
         check(try w.guests()["a"] == token, "window dismissal does not release uncertain reservation")
+    }
+
+    static func preparationAdmissionAndTweakKeys() throws {
+        // Order 1: sibling container c1 is open -> mutating preparation for c2/shared bundle is refused.
+        let w1 = World()
+        let hostA1 = w1.host(10)
+        let hostB1 = w1.host(20)
+        let appAKeys = ContinuumPreparationPlan.keys(
+            containers: ["c1", "c2"],
+            bundlePath: "/Apps/Shared.app",
+            appTweakPath: "/Tweaks/Shared",
+            globalTweakPath: "/Tweaks",
+            needs: .init(app: true, appTweaks: false, globalTweaks: false)
+        )
+        let resToken = try hostA1.reserve("c1")
+        check(hostA1.markRequested("c1", token: resToken), "c1 requested")
+        var deniedInUse = false
+        do {
+            _ = try hostB1.beginPreparing(appAKeys, onlyIfClosed: true)
+        } catch let d as WarmSessionCoordinator.Denial {
+            deniedInUse = (d == .inUse)
+        }
+        check(deniedInUse, "mutating preparation refused while sibling container c1 is open")
+        hostA1.release("c1", token: resToken)
+
+        // Order 2: preparation held -> read-only assertNotPreparing and sibling reserve are refused until endPreparing.
+        let prepToken = try hostA1.beginPreparing(appAKeys, onlyIfClosed: true)
+        var assertDenied = false
+        do { try hostB1.assertNotPreparing(["c2"]) } catch let d as WarmSessionCoordinator.Denial { assertDenied = (d == .changing) }
+        check(assertDenied, "assertNotPreparing refuses launch while another copy prepares app")
+        var reserveDenied = false
+        do { _ = try hostB1.reserve("c2") } catch let d as WarmSessionCoordinator.Denial { reserveDenied = (d == .changing) }
+        check(reserveDenied, "sibling container reserve refused while app is preparing")
+        check(hostA1.endPreparing(prepToken), "endPreparing succeeds")
+        try hostB1.assertNotPreparing(["c2"])
+        let c2Token = try hostB1.reserve("c2")
+        hostB1.release("c2", token: c2Token)
+
+        // Two different apps signing the same global tweak folder serialize via tweak:<path> key.
+        let w2 = World()
+        let h1 = w2.host(10)
+        let h2 = w2.host(20)
+        let aGlobal = ContinuumPreparationPlan.keys(
+            containers: ["a1"], bundlePath: "/Apps/A.app",
+            appTweakPath: "/Tweaks/A", globalTweakPath: "/Tweaks",
+            needs: .init(app: false, appTweaks: false, globalTweaks: true)
+        )
+        let bGlobal = ContinuumPreparationPlan.keys(
+            containers: ["b1"], bundlePath: "/Apps/B.app",
+            appTweakPath: "/Tweaks/B", globalTweakPath: "/Tweaks",
+            needs: .init(app: false, appTweaks: false, globalTweaks: true)
+        )
+        let bOwnOnly = ContinuumPreparationPlan.keys(
+            containers: ["b1"], bundlePath: "/Apps/B.app",
+            appTweakPath: "/Tweaks/B", globalTweakPath: "/Tweaks",
+            needs: .init(app: false, appTweaks: true, globalTweaks: false)
+        )
+        let gTok = try h1.beginPreparing(aGlobal, onlyIfClosed: true)
+        var globalConflict = false
+        do { _ = try h2.beginPreparing(bGlobal, onlyIfClosed: true) } catch let d as WarmSessionCoordinator.Denial { globalConflict = (d == .changing) }
+        check(globalConflict, "two apps cannot sign global tweaks simultaneously")
+        let bOwnTok = try h2.beginPreparing(bOwnOnly, onlyIfClosed: true)
+        check(h2.endPreparing(bOwnTok), "app B signs its own unrelated tweak folder cleanly")
+        check(h1.endPreparing(gTok), "global tweak preparation ended")
+
+        // Post-claim re-check helper detects newly needed tweak folder outside claimed keys.
+        check(!ContinuumPreparationPlan.claimedCovers(
+            claimed: .init(app: true, appTweaks: false, globalTweaks: false),
+            current: .init(app: true, appTweaks: true, globalTweaks: false)
+        ), "unclaimed app tweak folder rejected")
+        check(ContinuumPreparationPlan.claimedCovers(
+            claimed: .init(app: true, appTweaks: true, globalTweaks: true),
+            current: .init(app: false, appTweaks: true, globalTweaks: false)
+        ), "subset of claimed tweak folders allowed")
     }
 }
