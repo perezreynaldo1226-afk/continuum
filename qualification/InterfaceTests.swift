@@ -180,7 +180,35 @@ struct InterfaceTests {
         print("PASS: install ownership and app file changes")
     }
 
+    static func setup() throws {
+        var state = LCSetup(hasSharedStorage: true, hasCertificate: false, skipsSigning: false, hasApps: false, hasOpenedApp: false)
+        func states() -> [LCSetup.State] { state.steps.map(state.state) }
+        try require(state.steps == [.signing, .addApp, .openApp] && states() == [.next, .later, .later], "new installation")
+        try require(state.progress == "0 of 3" && !state.isComplete, "nothing done")
+        state.hasCertificate = true
+        try require(states() == [.done, .next, .later] && state.progress == "1 of 3", "certificate imported")
+        state.hasApps = true
+        try require(states() == [.done, .done, .next], "app added")
+        state.hasOpenedApp = true
+        try require(state.isComplete && state.progress == "Done", "complete")
+        state.hasCertificate = false
+        try require(states() == [.next, .done, .done] && state.progress == "2 of 3", "certificate removed later")
+        state.skipsSigning = true
+        try require(state.isComplete, "unsigned by choice")
+        state.hasSharedStorage = false
+        try require(state.steps.first == .storage && state.state(of: .storage) == .next && !state.isComplete, "missing storage comes first")
+
+        func welcome(_ shown: Bool, _ primary: Bool, _ apps: Bool, _ busy: Bool) -> Bool {
+            LCSetup.showsWelcome(alreadyShown: shown, isPrimary: primary, hasApps: apps, isBusy: busy)
+        }
+        try require(welcome(false, true, false, false), "new installation is welcomed")
+        try require(!welcome(true, true, false, false) && !welcome(false, false, false, false)
+                    && !welcome(false, true, true, false) && !welcome(false, true, false, true), "nobody else is")
+        print("PASS: setup steps")
+    }
+
     static func main() throws {
+        try setup()
         try tabs()
         try renewal()
         try sources()

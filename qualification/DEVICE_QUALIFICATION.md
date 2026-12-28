@@ -27,6 +27,8 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | App replacement | Replacing an app keeps its settings and data. If the new version cannot be signed, or the app is stopped during the install, the installed version still opens. |
 | App changes and signing | While one LiveContainer copy signs a shared app, another copy refuses to change it. After the first copy is force-closed, the change works. |
 | App changes and launches | While one LiveContainer copy installs over, moves or uninstalls a shared app, another copy refuses to open it, then opens it normally afterwards. |
+| Welcome and setup | A new installation shows the welcome sheet once; an installation with apps never does. Steps tick off after importing a certificate, adding an app and opening it. |
+| Settings pages | Every earlier option is in Settings or under Advanced, and keeps its saved value. |
 | Tab order | A fresh install shows Apps, Sources, Renewal, Tweaks and Settings. After an update, a saved order, hidden tabs and the startup tab are unchanged. |
 | Renewal list and history | Each signed app, its date, paused state and latest result match the signing manager. A renewal that was cut off shows no result, not success. A summary written by the previous version shows totals only until the signing manager opens. |
 | Bridge | Progress, terminal results and timeout correlate to request; lost reply, cancellation and peer exit do not become false success. |

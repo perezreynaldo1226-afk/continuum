@@ -10,7 +10,7 @@ def block(rel,name):
     return text.split(start,1)[1].split(end,1)[0]
 tabs=block("Models/LCTab.swift","TAB ORDER")
 model=block("Models/LCRenewalSummary.swift","DASHBOARD SNAPSHOT")+block("Models/LCRenewalSummary.swift","RENEWAL PRESENTATION")
-repos=block("Models/LCRepositoryImport.swift","REPOSITORY IMPORT")+block("Models/LCAppFileChange.swift","APP FILE CHANGE")
+repos=block("Models/LCRepositoryImport.swift","REPOSITORY IMPORT")+block("Models/LCAppFileChange.swift","APP FILE CHANGE")+block("Models/LCSetup.swift","SETUP STEPS")
 def tags(text,pattern):
     found=re.findall(pattern,text)
     if len(found)!=1:raise RuntimeError("expected one tag list")
@@ -27,6 +27,15 @@ if loads==on or shows!=on:raise RuntimeError("Repos and Sources are not switched
 if reserved!=builtin+(["sources"] if on else []) or len(set(builtin))!=5:raise RuntimeError("built-in tabs and reserved tags differ")
 print("Repository screen:","Repos" if on else "Sources AddOn")
 print("Built-in tabs are reserved:",", ".join(builtin))
+# Settings moved options to their own page. Every option is still there once.
+settings=(app/"Views/Settings/LCSettingsView.swift").read_text()
+page=settings.split("private var advancedSections",1)[1].split("\n    }\n",1)[0]
+assert settings.count("Form { advancedSections }")==1
+for option in ("LCMultiLCManagementView()","$JITEnabler","$selected32BitEmulator","LCAddOnsView()","$frameShortIcon","$silentSwitchApp","$silentOpenWebPage","$strictHiding","$dontSignApp","clearNotifications()"):
+    assert page.count(option)==1,option
+for option in ("importCertificate()","removeCertificate()","LCMultitaskSettingView()","LCTabManagementView()","$iconColumns","$darkModeIcon","LCStorageManagementView()","LCDataManagementView()","LCSetupView()"):
+    assert option in settings.replace(page,""),option
+print("PASS: every setting is still available")
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as tmp:
     tmp=pathlib.Path(tmp);src=tmp/"Interface.swift";src.write_text("import CryptoKit\nimport Darwin\nimport Foundation\n"+tabs+model+repos)

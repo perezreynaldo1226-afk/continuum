@@ -50,7 +50,9 @@
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
         "LiveContainerSwiftUI/Models/LCRepositoryImport.swift",
         "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift",
-        "LiveContainerSwiftUI/Models/LCAppFileChange.swift"
+        "LiveContainerSwiftUI/Models/LCAppFileChange.swift",
+        "LiveContainerSwiftUI/Models/LCSetup.swift",
+        "LiveContainerSwiftUI/Views/Settings/LCSetupView.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
