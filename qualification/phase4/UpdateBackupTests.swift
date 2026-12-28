@@ -209,6 +209,7 @@ extension UpdateContractTests {
         case "resume": try restore.resume()
         case "recover original": try restore.recover(.original) { true }
         case "recover restored": try restore.recover(.restored) { true }
+        case "delete aside": try restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: identity(12))
         case "start over": try restore.startOver(root.appendingPathComponent("backup"), current: identity(12), available: plenty) { true }
         default: try restore.finish()
         }
@@ -338,7 +339,7 @@ extension UpdateContractTests {
                 guard try run(root, "resume", killAt: killAt) else { break }
                 killAt += 1
                 let other = root.appendingPathComponent(keepsRestored ? "restore/old" : "restore/discarded")
-                let deleting = !manager.fileExists(atPath: other.path)
+                let deleting = !["Data", "Groups", "Tweaks"].allSatisfy { manager.fileExists(atPath: other.appendingPathComponent($0).path) }
                 if manager.fileExists(atPath: root.appendingPathComponent("restore/restore.json").path) {
                     try lose("live/Data")(root)
                     let restore = try open(root)
@@ -652,7 +653,9 @@ extension UpdateContractTests {
                 try manager.createDirectory(at: inside, withIntermediateDirectories: false)
                 try refuses(.damaged("kept record"), good)
                 try manager.removeItem(at: inside)
-                try restore.deleteSetAside(backup: damage == "emptied" ? good : made("newer", at: now.addingTimeInterval(1), sources(root)), current: me)
+                // It has all the sources, but only what the apps have now. That can be the damage.
+                try refuses(.changed("backup"), made("newer", at: now.addingTimeInterval(1), sources(root)))
+                try require(restore.deleteSetAside(backup: good, current: me) == [], name + ": all of it")
                 try require(restore.setAside.isEmpty && !restore.needsItsBackup, name + ": deleted with a whole backup")
             }
         }
@@ -725,6 +728,189 @@ extension UpdateContractTests {
         }
         print("PASS: partial losses")
     }
+
+    // Deleting is stopped, or comes after other restores. It never goes on
+    // because of something that was only true before.
+    static func cleanups() throws {
+        let manager = FileManager.default, me = identity(12), names = ["Data", "Groups", "Tweaks"]
+        func open(_ root: URL) throws -> UpdateRestore { try UpdateRestore(folder: root.appendingPathComponent("restore"), live: live(root)) }
+        func files(_ url: URL) throws -> [String: Data] {
+            var result: [String: Data] = [:]
+            for path in (try? manager.subpathsOfDirectory(atPath: url.path)) ?? [] {
+                var info = stat()
+                let file = url.appendingPathComponent(path)
+                if lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG { result[path] = try Data(contentsOf: file) }
+            }
+            return result
+        }
+        func made(_ root: URL, _ name: String, _ sources: [UpdateBackup.Source]) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            _ = try UpdateBackup.create(sources, in: url, owner: me, now: now.addingTimeInterval(9), available: plenty) { true }
+            return url
+        }
+        func start(_ restore: UpdateRestore, _ backup: URL) throws { try restore.start(backup, current: me, available: plenty) { true } }
+        func used(_ root: URL, _ text: String = "used") throws { try Data(text.utf8).write(to: root.appendingPathComponent("live/Data/A/big")) }
+
+        // Stopped at every step of finishing. Then what stays is damaged.
+        for undone in [false, true] {
+            var killAt = 0, refused = 0
+            while true {
+                let (root, _, _) = try changed(), other = root.appendingPathComponent(undone ? "restore/discarded" : "restore/old")
+                try require(!run(root, "start", killAt: -1) && (!undone || !run(root, "undo", killAt: -1)), "prepared")
+                let whole = try files(other)
+                guard try run(root, "finish", killAt: killAt) else { break }
+                killAt += 1
+                let name = "finish stopped at \(killAt), undone: \(undone)", left = try files(other)
+                let folders = names.filter { manager.fileExists(atPath: other.appendingPathComponent($0).path) }
+                try used(root, "damage")
+                let restore = try open(root)
+                if folders.isEmpty {
+                    try restore.resume()
+                    try require(restore.phase == nil, name + ": nothing left to lose")
+                    continue
+                }
+                refused += 1
+                for _ in 0..<2 { try rejects(UpdateBackupError.changed(undone ? "original" : "restored"), name) { try restore.resume() } }
+                try require(try files(other) == left, name + ": nothing more deleted")
+                let copy: UpdateRestore.Copy = undone ? .restored : .original
+                try require(restore.recoverable() == (folders == names ? [copy] : []), name + ": only a whole one is offered")
+                if folders == names {
+                    try require(left == whole, name + ": whole")
+                    try restore.recover(copy) { true }
+                    try require(restore.finish() == .verified && files(root.appendingPathComponent("live")) == whole, name + ": brought back")
+                } else { try require(restore.mustStartOver(), name + ": needs a backup") }
+            }
+            try require(refused >= 3, "stopped while deleting")
+        }
+
+        // Stopped while deleting what was put aside.
+        do {
+            var killAt = 0
+            while true {
+                let (root, _, _) = try changed(), aside = root.appendingPathComponent("restore/aside")
+                do {
+                    let restore = try open(root)
+                    try begin(restore, root)
+                    try used(root)
+                    try require(restore.finish() == .changed, "used")
+                }
+                guard try run(root, "delete aside", killAt: killAt) else { break }
+                killAt += 1
+                let restore = try open(root), left = try files(aside), name = "deleting stopped at \(killAt)"
+                try restore.resume()
+                // The next restore cleans up as well, but not this.
+                try begin(restore, root)
+                try require(restore.finish() == .verified && files(aside) == left, name + ": kept")
+                let newer = try made(root, "newer", sources(root))
+                if !left.isEmpty { try rejects(UpdateBackupError.changed("backup"), name) { try restore.deleteSetAside(backup: newer, current: me) } }
+                try require(files(aside) == left, name + ": still kept")
+                try require(restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: me) == [] && !restore.needsItsBackup, name + ": goes on")
+            }
+            try require(killAt >= 4, "stopped while deleting what was aside")
+        }
+
+        // Later restores prove nothing about an older copy.
+        do {
+            let (root, _, _) = try changed(), first = root.appendingPathComponent("backup"), restore = try open(root)
+            try begin(restore, root)
+            try used(root)
+            try require(restore.finish() == .changed, "used")
+            let old = try require1(restore.setAside, "first"), place = root.appendingPathComponent("restore/aside/" + old), content = try files(place)
+            func refuses(_ backup: URL, _ name: String) throws {
+                try rejects(UpdateBackupError.changed("backup"), name) { try restore.deleteSetAside(backup: backup, current: me) }
+                try require(files(place) == content, name + ": still there")
+            }
+            let part = try made(root, "part", Array(sources(root).prefix(1))), all = try made(root, "all", sources(root))
+            for backup in [part, all] {
+                try start(restore, backup)
+                try require(restore.finish() == .verified && restore.setAside == [old], "whole again")
+                try refuses(backup, "backup of a later restore: " + backup.lastPathComponent)
+                try refuses(made(root, "after " + backup.lastPathComponent, sources(root)), "even newer")
+            }
+            // Two copies, and each has its own backup.
+            try start(restore, part)
+            try used(root, "used again")
+            try require(restore.finish() == .changed && restore.setAside.count == 2, "a second one")
+            try require(restore.deleteSetAside(backup: part, current: me) == [old] && files(place) == content, "only the one of that restore")
+            try require(restore.deleteSetAside(backup: first, current: me) == [] && !restore.needsItsBackup, "then the first one")
+        }
+
+        // Another backup is enough only if it has every file.
+        do {
+            for (name, change, isEnough) in [
+                ("same files", { _ in }, true), ("one more file in the backup", { try write("more", $0.appendingPathComponent("Data/more")) }, true),
+                ("one file is missing", { try manager.removeItem(at: $0.appendingPathComponent("Data/C/added")) }, false),
+                ("one file is different, but as long", { try write("NEW", $0.appendingPathComponent("Data/C/added")) }, false),
+                ("one file is elsewhere", { try manager.moveItem(at: $0.appendingPathComponent("Data/C/added"), to: $0.appendingPathComponent("Data/C/moved")) }, false)
+            ] as [(String, (URL) throws -> Void, Bool)] {
+                for extra in ["", "link", "secret"] where isEnough || extra.isEmpty {
+                    let (root, _, _) = try changed(), restore = try open(root)
+                    for name in names { try? manager.createDirectory(at: root.appendingPathComponent("live/" + name), withIntermediateDirectories: false) }
+                    // A backup leaves these out, so they have to go first.
+                    for path in try manager.subpathsOfDirectory(atPath: root.appendingPathComponent("live").path) {
+                        let url = root.appendingPathComponent("live/" + path)
+                        var info = stat()
+                        if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK || UpdateBackup.isSecret(url.lastPathComponent) { try manager.removeItem(at: url) }
+                    }
+                    if extra == "link" { try manager.createSymbolicLink(atPath: root.appendingPathComponent("live/Data/link").path, withDestinationPath: "A") }
+                    if extra == "secret" { try write("secret", root.appendingPathComponent("live/Data/a.p12")) }
+                    try begin(restore, root)
+                    try used(root)
+                    try restore.finish()
+                    let copy = root.appendingPathComponent("restore/aside").appendingPathComponent(try require1(restore.setAside, name)), before = try files(copy)
+                    let twin = root.appendingPathComponent("twin")
+                    try manager.copyItem(at: copy, to: twin)
+                    try change(twin)
+                    let backup = try made(root, "twin backup", names.map { .init(name: $0, url: twin.appendingPathComponent($0)) })
+                    if isEnough, extra.isEmpty {
+                        try require(restore.deleteSetAside(backup: backup, current: me) == [], name)
+                    } else {
+                        try rejects(UpdateBackupError.changed("backup"), name + " " + extra) { try restore.deleteSetAside(backup: backup, current: me) }
+                        try require(files(copy) == before, name + ": kept")
+                    }
+                }
+            }
+        }
+
+        // What is missing is known for every source.
+        do {
+            let (root, _, _) = try changed(), restore = try open(root)
+            try begin(restore, root)
+            try Data("damage".utf8).write(to: root.appendingPathComponent("restore/old/Data/A/big"))
+            try restore.undo(acceptingChanges: true) { true }
+            try require(restore.finish() == .incomplete, "damaged")
+            let part = try made(root, "part", Array(sources(root).prefix(1)))
+            try start(restore, part)
+            try require(restore.finish() == .verified && restore.isIncomplete, "the other sources are still incomplete")
+            // Now only this one is whole, so it can go like any other.
+            let count = restore.setAside.count
+            try start(restore, part)
+            try require(restore.finish() == .verified && restore.setAside.count == count && restore.isIncomplete, "this one is not")
+            try begin(restore, root)
+            try require(restore.finish() == .verified && !restore.isIncomplete, "all of them are whole")
+        }
+        // Started over with a backup that does not have everything.
+        do {
+            let (root, _, _) = try changed(), restore = try open(root)
+            let part = try made(root, "part", Array(sources(root).prefix(1)))
+            try begin(restore, root)
+            for path in ["restore/old", "live"] { try Data("damage".utf8).write(to: root.appendingPathComponent(path + "/Data/A/big")) }
+            try manager.moveItem(at: root.appendingPathComponent("live/Groups"), to: root.appendingPathComponent("away"))
+            try rejects(UpdateBackupError.unexpected("Groups"), "blocked") { try restore.resume() }
+            try restore.startOver(part, current: me, available: plenty) { true }
+            try require(restore.finish() == .verified && restore.isIncomplete, "the rest is still lost")
+            // The second restore has a copy of its own, and that one may go.
+            let count = restore.setAside.count, left = try restore.deleteSetAside(backup: part, current: me)
+            try require(count == 2 && left.count == 1 && restore.setAside == left, "the one from before has more sources")
+            // Settled is settled. A later restore of everything does not change that.
+            try begin(restore, root)
+            try restore.finish()
+            try rejects(UpdateBackupError.changed("backup"), "later restore") { try restore.deleteSetAside(backup: part, current: me) }
+            try require(Set(left).isSubset(of: restore.setAside) && !restore.isIncomplete, "still kept")
+        }
+        print("PASS: deleting copies")
+    }
+
     static func require1(_ names: [String], _ name: String) throws -> String {
         try require(names.count == 1, name + ": one copy aside")
         return names[0]
