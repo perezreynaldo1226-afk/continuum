@@ -372,6 +372,25 @@ extension UpdateContractTests {
             try restore.finish(emptied: ["Groups"])
             try require(left(root).isEmpty, "emptied by the user")
         }
+        do {
+            // The original is emptied after it came back.
+            let (root, _, _) = try prepare(undo) { try manager.removeItem(at: $0.appendingPathComponent("live/Tweaks/added.dylib")) }
+            for name in try manager.contentsOfDirectory(atPath: root.appendingPathComponent("live/Tweaks").path) { try manager.removeItem(at: root.appendingPathComponent("live/Tweaks/" + name)) }
+            let restore = try open(root)
+            try rejects(UpdateBackupError.emptied("Tweaks"), "emptied original") { try restore.finish() }
+        }
+        do {
+            // A backup that never had more than folders is not an emptied one.
+            let root = try ready()
+            for name in try manager.contentsOfDirectory(atPath: root.appendingPathComponent("live/Groups").path) { try manager.removeItem(at: root.appendingPathComponent("live/Groups/" + name)) }
+            try manager.createDirectory(at: root.appendingPathComponent("live/Groups/empty"), withIntermediateDirectories: false)
+            _ = try back(root)
+            try manager.createDirectory(at: root.appendingPathComponent("restore"), withIntermediateDirectories: false)
+            let restore = try open(root)
+            try begin(restore, root)
+            try restore.finish()
+            try require(left(root).isEmpty, "only folders")
+        }
         for (steps, other, copy) in [(start, "restore/old/Data", .restored), (undo, "restore/discarded/Data", .original)] as [([(String, Int)], String, UpdateRestore.Copy)] {
             // The other copy is missing. That has to be settled first, not skipped.
             let (root, _, _) = try prepare(steps, lose(other)), restore = try open(root), phase = restore.phase
@@ -380,6 +399,7 @@ extension UpdateContractTests {
             // Lost after the recovery as well.
             try restore.recover(copy) { true }
             try manager.moveItem(at: root.appendingPathComponent("live/Data"), to: root.appendingPathComponent("away2"))
+            try rejects(UpdateBackupError.unexpected("Data"), "opening without the kept copy") { try restore.resume() }
             try rejects(UpdateBackupError.unexpected("Data"), "finishing without the kept copy") { try restore.finish() }
             try require(restore.phase == .recovered && manager.fileExists(atPath: root.appendingPathComponent("away2").path), "still not decided")
         }
