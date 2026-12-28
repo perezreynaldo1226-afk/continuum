@@ -23,7 +23,19 @@
         "LiveContainerSwiftUI/Views/LCTabView.swift": "893d589182455d9077784f6b9ffa023f00a7a99e",
         "LiveContainerSwiftUI/Models/LCTab.swift": "f9efd1f8d7c079a050f711454aa63551e57b2215",
         "LiveContainerSwiftUI/Utilities/Shared.swift": "6e0ce4f306a6bda2a60e76151cea7d17088b7938",
-        "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "82dc67b08986d527de6cd732185b528a4d89cd56"
+        "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "82dc67b08986d527de6cd732185b528a4d89cd56",
+        "LiveContainer/LCBootstrap.m": "857a6f17c63ec7957f87259afc589f57497e2bba",
+        "LiveContainer/LCSharedUtils.h": "daf7b7b852928545dcb4cf284ecb67453f65ab71",
+        "LiveContainer/LCSharedUtils.m": "902ea83bf2dbd77967b0350cc3eaf712cf89b971",
+        "LiveContainer.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": "53c23c5d54ced4d8ec8e20143ae74205821819ad",
+        "LiveContainerSwiftUI/Models/LCAppModel.swift": "c8bfdb51af62f3abc164f84b82adba0d727a1deb",
+        "LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift": "a3c404480f5b8fa0cd65272c35daf44cc13683eb",
+        "LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift": "b62065c6fa1d2e8adc8d1d359f8310c7fa1c9a9f",
+        "LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift": "755ad42d363bbe420abf639cb14e06f15edbf405",
+        "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift": "bdf24b6778c5d549a3969f0eddeb62854cd276d6",
+        "LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift": "362d3c079bb7fe4f799fe7d895f666580516463a",
+        "ShareExtension/ShareExtensionViewModel.swift": "d3d798e59fa6ebeb81cb9332d7ae9097caf56ffd",
+        "SideStoreSupport/SideStoreHooks.m": "8541a3a7db8b35a5c89c68a3a7853fe1b10c7143"
       },
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
@@ -50,7 +62,14 @@
         "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "0d6bb0c39f5fca58b7fa257f3df1670e7b23f73e",
         "AltStore/AppDelegate.swift": "eb41f3e35f9e27feeb1d7137b7aca74b6263e254",
         "AltStore/SceneDelegate.swift": "b3b01cfdfef6d178c902c9ee3f91466b006b40c7",
-        "AltStore/My Apps/MyAppsViewController.swift": "0721a46491c1872de337a71e3642d2decb39cba0"
+        "AltStore/My Apps/MyAppsViewController.swift": "0721a46491c1872de337a71e3642d2decb39cba0",
+        "SideStore/Core/DeviceApi/MinimuxerWrapper.swift": "9dfb2c5d9f8a52efc34b9dbefb4447712ee88587",
+        "SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift": "c49030884ccc0e880c35d55c5fe443afa58abc96",
+        "SideStore/Core/Operations/PipelineOperations/UninstallAppOperation.swift": "fc0b4afba52b10c7b112b72812cbcbabd8637663",
+        "SideStore/Core/Operations/OperationContexts.swift": "b08563796b940f6183f7199baf7ed37f167aca84",
+        "SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift": "9504071fed766863e1add5253c7cc3e03a048ad4",
+        "SideStore/Core/Operations/PipelineOperations/CleanStagedAppOperation.swift": "6c4f67a907382c67115e883005ee4185eb6fa5e5",
+        "SideStore/Core/Operations/PipelineOperations/RemoveAppOperation.swift": "502b28925cd332ab2487a9ba0b68abd38455d0d9"
       },
       "gitlinks": {
         "Dependencies/SideSign": "752d1ef602aa792a432ffa1e71646dc1ecf7363c",

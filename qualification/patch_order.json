@@ -9,7 +9,9 @@
     "LiveContainer_Local_Artifact_Packaging.patch",
     "WorkA_Bridge_Completion.patch",
     "LiveContainer_Warm_Session_Recovery.patch",
-    "LiveContainer_Dashboard_Session_Controls.patch"
+    "LiveContainer_Dashboard_Session_Controls.patch",
+    "LiveContainer_Warm_Session_UI_Corrections.patch",
+    "LiveContainer_Window_Close_After_Exit.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",

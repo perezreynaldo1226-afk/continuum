@@ -57,7 +57,15 @@ struct GuestRecoveryTests {
         try persistenceFailure()
         try maintenance()
         try concurrentHosts()
-        print("PASS: guest recovery, launch stages, restart evidence, contention, maintenance")
+        try markRunningPersistenceFailure()
+        try boundedFileGuards()
+        try bootIdentityPreservation()
+        try closeRegistryWiring()
+        try pidCallbackIsolation()
+        try closePollUnavailableStatus()
+        try centralizedLaunchAdmission()
+        try windowCloseAfterExit()
+        print("PASS: guest recovery, launch stages, restart evidence, contention, maintenance, registries, close poll, launch admission, window close")
     }
 
     static func hostDeath() throws {
@@ -324,5 +332,263 @@ struct GuestRecoveryTests {
         let count = try w.guests().count
         check(count > 0 && count <= 3, "shared limit")
         check(w.recordCount() == count, "one record per reservation")
+    }
+
+    static func markRunningPersistenceFailure() throws {
+        let w = World()
+        let host = w.host(10)
+        let token = try host.reserve("a")
+        check(host.markRequested("a", token: token), "requested")
+        let recordsDir = w.root.appendingPathComponent("ContinuumGuests-v1")
+        let backup = w.root.appendingPathComponent("ContinuumGuests-v1-backup")
+        try FileManager.default.moveItem(at: recordsDir, to: backup)
+        try Data("not-a-directory".utf8).write(to: recordsDir)
+        check(!host.markRunning("a", token: token, pid: 101), "markRunning fails when save fails")
+        try FileManager.default.removeItem(at: recordsDir)
+        try FileManager.default.moveItem(at: backup, to: recordsDir)
+        check(try host.status().sessions.first?.phase == .starting, "in-memory state does not advance to running")
+        host.markUnknown("a", token: token)
+        check(try host.status().sessions.first?.phase == .needsRestart, "identity not recorded without disk persistence")
+        w.gone = [10, 101]
+        host.reconcile()
+        check(try w.guests()["a"] == token, "unpersisted PID cannot release requested reservation")
+    }
+
+    static func boundedFileGuards() throws {
+        let w = World()
+        let token = try launch(w.host(10), "a", pid: 101)
+        let good = try Data(contentsOf: w.recordURL(token))
+        let external = w.root.appendingPathComponent("external-record.json")
+        try good.write(to: external)
+        try FileManager.default.removeItem(at: w.recordURL(token))
+        check(symlink(external.path, w.recordURL(token).path) == 0, "create record symlink")
+        w.gone = [10, 101]
+        w.host(20).reconcile()
+        check(try w.guests()["a"] == token, "symlinked record is ignored")
+        try FileManager.default.removeItem(at: w.recordURL(token))
+        try Data(repeating: 0x20, count: 65_537).write(to: w.recordURL(token))
+        w.host(20).reconcile()
+        check(try w.guests()["a"] == token, "oversized record is ignored")
+
+        let m = World()
+        let observer = m.host(10)
+        _ = observer.denial("warmup")
+        let lease = try m.fence.beginMaintenance()
+        try lease.markDispatched()
+        let seenURL = m.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
+        let seenTarget = m.root.appendingPathComponent("seen-target.json")
+        try Data("{}".utf8).write(to: seenTarget)
+        check(symlink(seenTarget.path, seenURL.path) == 0, "create observation symlink")
+        check(try observer.status().maintenance == .unresolved(restartObserved: false), "symlinked observation fails closed")
+        var st = stat()
+        check(lstat(seenURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK, "observation symlink is not overwritten")
+        try FileManager.default.removeItem(at: seenURL)
+        try Data(repeating: 0x7b, count: 16_385).write(to: seenURL)
+        check(try observer.status().maintenance == .unresolved(restartObserved: false), "oversized observation fails closed")
+        try FileManager.default.removeItem(at: seenURL)
+        try Data("{bad".utf8).write(to: seenURL)
+        check(try observer.status().maintenance == .unresolved(restartObserved: false), "corrupt observation fails closed")
+        withExtendedLifetime(lease) {}
+
+        // Symlinked owner lock file must fail closed on clearMaintenanceAfterRestart.
+        let s = World()
+        _ = s.host(10).denial("warmup")
+        do { let temp = try s.fence.beginMaintenance(); try temp.markDispatched() }
+        let marker = try s.fence.snapshot().maintenance!
+        check(try s.host(10).status().maintenance == .unresolved(restartObserved: false), "initial observation")
+        let ownerURL = s.root.appendingPathComponent("ContinuumFence-v1-owner-" + marker + ".lock")
+        let decoy = s.root.appendingPathComponent("decoy-owner.lock")
+        try Data().write(to: decoy)
+        try FileManager.default.removeItem(at: ownerURL)
+        check(symlink(decoy.path, ownerURL.path) == 0, "create owner symlink")
+        s.uptime = 5
+        do {
+            try s.host(20).clearMaintenanceAfterRestart()
+            check(false, "symlinked owner lock must fail closed")
+        } catch {}
+        check(try s.fence.snapshot().maintenance == marker, "maintenance marker preserved")
+    }
+
+    static func bootIdentityPreservation() throws {
+        // Mismatched bootID availability is inconclusive.
+        let a = ContinuumBootStamp(bootID: "A", uptime: 1000)
+        let nilProbe = ContinuumProbe(processID: 2, bootID: nil, uptime: { 5 }, isGone: { _ in false })
+        check(!a.predatesRestart(nilProbe), "bootID to nil must not imply restart")
+        let n = ContinuumBootStamp(bootID: nil, uptime: 1000)
+        let idProbe = ContinuumProbe(processID: 2, bootID: "A", uptime: { 5 }, isGone: { _ in false })
+        check(!n.predatesRestart(idProbe), "nil to bootID must not imply restart")
+
+        // Observation preserves reliable bootID when later probe returns nil.
+        let w = World()
+        w.bootID = "BOOT-A"
+        let hostA = w.host(10)
+        _ = hostA.denial("warmup")
+        do { let lease = try w.fence.beginMaintenance(); try lease.markDispatched() }
+        check(try hostA.status().maintenance == .unresolved(restartObserved: false), "record BOOT-A")
+        w.bootID = nil
+        w.uptime = 5
+        check(try w.host(20).status().maintenance == .unresolved(restartObserved: false), "nil bootID does not imply restart")
+        let seenURL = w.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
+        let seenText = String(decoding: try Data(contentsOf: seenURL), as: UTF8.self)
+        check(seenText.contains("BOOT-A"), "reliable bootID preserved on disk")
+        w.bootID = "BOOT-B"
+        w.uptime = 90_000
+        check(try w.host(20).status().maintenance == .unresolved(restartObserved: true), "new bootID proves restart")
+
+        // Earliest uptime watermark is preserved instead of sliding forward.
+        let u = World()
+        u.bootID = nil
+        u.uptime = 1000
+        let first = u.host(10)
+        _ = first.denial("warmup")
+        do { let lease = try u.fence.beginMaintenance(); try lease.markDispatched() }
+        check(try first.status().maintenance == .unresolved(restartObserved: false), "record initial uptime")
+        let initialData = try Data(contentsOf: u.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json"))
+        u.uptime = 5000
+        check(try first.status().maintenance == .unresolved(restartObserved: false), "later uptime still pending")
+        let afterData = try Data(contentsOf: u.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json"))
+        check(initialData == afterData, "earliest observation stamp preserved")
+    }
+
+    static func closeRegistryWiring() throws {
+        let registry = WarmCloseRegistry()
+        var closed: [String] = []
+        registry.set(container: "a", token: "old") { closed.append("old") }
+        registry.set(container: "a", token: "new") { closed.append("new") }
+        registry.clear(container: "a", token: "old")
+        check(registry.hasHandler(container: "a", token: "new"), "stale clear leaves new handler")
+        check(registry.requestClose(container: "a"), "new handler runs")
+        check(closed == ["new"], "only new handler invoked")
+        check(!registry.requestClose(container: "missing"), "missing container returns false")
+
+        // Wire coordinator release & reconcile directly into WarmCloseRegistry.
+        let w = World()
+        let host = WarmSessionCoordinator(
+            root: w.root,
+            probe: ContinuumProbe(
+                processID: 10,
+                bootID: nil,
+                uptime: { w.lock.lock(); defer { w.lock.unlock() }; w.uptime += 0.001; return w.uptime },
+                isGone: { w.lock.lock(); defer { w.lock.unlock() }; return w.gone.contains($0) }
+            ),
+            onSessionEnded: { container, token in
+                registry.clear(container: container, token: token)
+            }
+        )
+        let t1 = try launch(host, "a", pid: 101)
+        registry.set(container: "a", token: t1) { closed.append(t1) }
+        check(host.release("a", token: t1), "release succeeds")
+        check(!registry.hasHandler(container: "a", token: t1), "release removes handler")
+
+        let t2 = try launch(host, "b", pid: 102)
+        registry.set(container: "b", token: t2) { closed.append(t2) }
+        w.gone.insert(102)
+        host.reconcile()
+        check(!registry.hasHandler(container: "b", token: t2), "reconcile removes dead session handler")
+    }
+
+    static func pidCallbackIsolation() throws {
+        let callbacks = WarmPIDCallbackRegistry()
+        var events: [String] = []
+        callbacks.set(dataUUID: "uuid-a") { pid, error in
+            events.append("a:\(pid):\(error != nil)")
+        }
+        callbacks.set(dataUUID: "uuid-b") { pid, error in
+            events.append("b:\(pid):\(error != nil)")
+        }
+        check(callbacks.hasPending(dataUUID: "uuid-a") && callbacks.hasPending(dataUUID: "uuid-b"), "both pending")
+        check(callbacks.complete(dataUUID: "uuid-b", pid: 202, error: nil), "complete b")
+        check(events == ["b:202:false"], "only b invoked")
+        check(callbacks.hasPending(dataUUID: "uuid-a") && !callbacks.hasPending(dataUUID: "uuid-b"), "a stays pending")
+        let err = NSError(domain: "ContinuumTest", code: 1)
+        check(callbacks.complete(dataUUID: "uuid-a", pid: 0, error: err), "complete a with error")
+        check(events == ["b:202:false", "a:0:true"], "a receives its own error")
+        check(!callbacks.complete(dataUUID: "uuid-a", pid: 101, error: nil), "no double completion")
+    }
+
+    static func closePollUnavailableStatus() throws {
+        check(!WarmClosePoll.allTargetsClosed(targets: ["a"], status: nil), "nil status is never closed")
+        let runningA = WarmSessionCoordinator.Status(
+            sessions: [.init(id: "a", phase: .running, ownedHere: true)],
+            maintenance: .idle
+        )
+        let runningB = WarmSessionCoordinator.Status(
+            sessions: [.init(id: "b", phase: .running, ownedHere: true)],
+            maintenance: .idle
+        )
+        check(!WarmClosePoll.allTargetsClosed(targets: ["a"], status: runningA), "target still present")
+        check(WarmClosePoll.allTargetsClosed(targets: ["a"], status: runningB), "target absent in valid status")
+        check(!WarmClosePoll.allTargetsClosed(targets: ["a", "b"], status: runningB), "partial close is not closed")
+    }
+
+    static func centralizedLaunchAdmission() throws {
+        let w = World()
+        let host = w.host(10)
+        var sideStorePresent = false
+        let adapter = WarmLaunchAdmission(
+            sideStoreAvailable: { sideStorePresent },
+            coordinatorDenial: { mode in
+                mode == .signingManager ? host.signingManagerDenial() : host.directLaunchDenial()
+            }
+        )
+        check(adapter.failureMessage(for: .signingManager) == "Built-in signing manager unavailable.", "missing signing manager denied")
+        check(adapter.failureMessage(for: .directLaunch) == nil, "idle direct launch allowed")
+        sideStorePresent = true
+        check(adapter.failureMessage(for: .signingManager) == nil, "idle signing manager allowed")
+
+        let token = try launch(host, "a", pid: 101)
+        check(adapter.failureMessage(for: .signingManager)?.contains("Close all open apps") == true, "open guest denies signing manager")
+        check(adapter.failureMessage(for: .directLaunch)?.contains("single-app mode") == true, "open guest denies direct launch")
+        w.gone.insert(101)
+        check(adapter.failureMessage(for: .signingManager) == nil, "reconciled dead guest allows signing manager")
+        check(host.release("a", token: token) == true, "already released")
+
+        let lease = try w.fence.beginMaintenance()
+        check(adapter.failureMessage(for: .signingManager) == WarmSessionCoordinator.Denial.maintenance.localizedDescription, "maintenance denies signing manager")
+        check(adapter.failureMessage(for: .directLaunch) == WarmSessionCoordinator.Denial.maintenance.localizedDescription, "maintenance denies direct launch")
+        withExtendedLifetime(lease) {}
+
+        let broken = WarmLaunchAdmission(sideStoreAvailable: { true }, coordinatorDenial: { _ in .storage })
+        check(broken.failureMessage(for: .signingManager)?.contains("could not be read") == true, "storage failure denies signing manager")
+        check(broken.failureMessage(for: .directLaunch)?.contains("could not be read") == true, "storage failure denies direct launch")
+    }
+
+    static func windowCloseAfterExit() throws {
+        // Crashed/exited after starting with an active reservation: close must dismiss the window.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: true, didStart: true, hasReservation: true) == .dismissNow,
+            "close after exit callback dismisses terminated window"
+        )
+        // Repeat close after dismissal is ignored (idempotent).
+        check(
+            WarmWindowClosePolicy.action(didDismiss: true, didExit: true, didStart: true, hasReservation: true) == .ignore,
+            "repeat close after dismissal is ignored"
+        )
+        // Still starting with a reservation and no exit callback yet: wait for exit.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: false, didStart: false, hasReservation: true) == .waitForExit,
+            "closing while starting with reservation waits for exit"
+        )
+        // Running with a reservation and no exit callback yet: wait for exit.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: false, didStart: true, hasReservation: true) == .waitForExit,
+            "closing while running waits for exit"
+        )
+        // Failed before acquiring a reservation: dismiss immediately.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: false, didStart: false, hasReservation: false) == .dismissNow,
+            "closing unstarted window without reservation dismisses immediately"
+        )
+        // Post-exit window dismissal must not release an unconfirmed guest reservation.
+        let w = World()
+        let host = w.host(10)
+        let token = try host.reserve("a")
+        check(host.markRequested("a", token: token), "requested")
+        host.markUnknown("a", token: token)
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: true, didStart: true, hasReservation: true) == .dismissNow,
+            "window can close after exit callback"
+        )
+        check(try w.guests()["a"] == token, "window dismissal does not release uncertain reservation")
     }
 }
