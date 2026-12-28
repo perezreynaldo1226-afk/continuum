@@ -70,6 +70,19 @@ enum UpdateFile {
         guard fsync(fd) == 0 else { throw Unusable() }
     }
 
+    // A real folder at the end of a path the app did not redirect. Links that
+    // belong to the system, like /var, are fine.
+    static func isRealFolder(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
+        var folder = url.standardizedFileURL.deletingLastPathComponent()
+        while folder.path != "/" {
+            if lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK, info.st_uid != 0 { return false }
+            folder = folder.deletingLastPathComponent()
+        }
+        return true
+    }
+
     // Changes whenever the content was written.
     static func version(_ info: stat) -> [Int] {
         #if os(Linux)

@@ -11,12 +11,6 @@ struct LaunchEvidence {
     let dataReady: Bool
 }
 
-struct BackupReceipt: Codable, Equatable {
-    let id: UUID
-    // Read back and compared after it was written.
-    let verified: Bool
-}
-
 enum UpdateJournalError: Error, Equatable {
     case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable
 }
@@ -136,19 +130,20 @@ final class UpdateJournal {
     // The copy made before an update is kept until the new version has proved itself.
     var mayDeleteBackup: Bool { record.attempt?.phase == .updated }
 
-    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
+    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: URL) throws {
         if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
         guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
         guard plan.release == release.accepted else { throw UpdateJournalError.staleRelease }
         try checkPermission(plan, release.file, at: now)
-        guard backup.verified else { throw UpdateJournalError.backupMissing }
         if let accepted = record.accepted {
             guard plan.release.sequence > accepted.sequence
                     || (plan.release.sequence == accepted.sequence && plan.release.digest == accepted.digest) else { throw UpdateJournalError.staleRelease }
         }
+        // Reads the whole backup, and only takes one of the copy being updated.
+        guard let receipt = try? UpdateBackup.verify(backup).receipt, receipt.owner == plan.previous else { throw UpdateJournalError.backupMissing }
         try save {
             $0.accepted = plan.release
-            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: backup)
+            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: receipt)
         }
     }
 
@@ -227,10 +222,12 @@ final class UpdateJournal {
 
     // Asked for once per attempt. Whatever the answer, only the next launch
     // can tell what happened. `ask` gets the name of the finished upload.
-    func install(boot: String, at now: Date, _ ask: (UUID) throws -> Bool) throws {
+    // The backup is read again, because this is the last moment it can be replaced.
+    func install(boot: String, at now: Date, backup: URL, _ ask: (UUID) throws -> Bool) throws {
         guard case .staged(let upload) = record.attempt?.phase else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
         try checkPermission(at: now)
+        guard try UpdateBackup.verify(backup).receipt == record.attempt?.backup else { throw UpdateJournalError.backupMissing }
         try save {
             $0.attempt?.installBoot = boot
             $0.attempt?.phase = .installing(boot: boot, answer: nil)
