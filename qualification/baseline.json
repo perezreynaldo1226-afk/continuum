@@ -45,7 +45,8 @@
         "LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift": "6cf1aaeba91dcc255371fd0c61f31b6e50013c8b",
         "LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift": "2a06026e83f12d459d1dcf84b7bca2be6287c1cc",
         "LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift": "50e8528468fd5454c9e507d9d47e25bec345e791",
-        "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift": "8af714c276a6f5eae4816b1da654ea621de5e391"
+        "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift": "8af714c276a6f5eae4816b1da654ea621de5e391",
+        "TweakLoader/TweakLoader.m": "31e151075f36c336872b12ef59b8c685622dc5a1"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
@@ -53,7 +54,9 @@
         "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift",
         "LiveContainerSwiftUI/Models/LCAppFileChange.swift",
         "LiveContainerSwiftUI/Models/LCSetup.swift",
-        "LiveContainerSwiftUI/Views/Settings/LCSetupView.swift"
+        "LiveContainerSwiftUI/Views/Settings/LCSetupView.swift",
+        "LiveContainerSwiftUI/Models/LCTweakCompatibility.swift",
+        "LiveContainerSwiftUI/Views/Repos/LCReposView.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"

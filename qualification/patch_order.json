@@ -25,7 +25,9 @@
     "LiveContainer_Signing_Admission.patch",
     "LiveContainer_Settings_Onboarding.patch",
     "LiveContainer_Dashboard_Safe_Read.patch",
-    "LiveContainer_Preparation_Admission_Fixes.patch"
+    "LiveContainer_Preparation_Admission_Fixes.patch",
+    "LiveContainer_Repos_View.patch",
+    "LiveContainer_Tweaks_Safety_And_Compatibility.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
