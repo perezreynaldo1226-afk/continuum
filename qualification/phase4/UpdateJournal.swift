@@ -9,10 +9,13 @@ struct LaunchEvidence {
     let identity: CopyIdentity
     // The database opened, migrated if needed, and lists the same guest apps.
     let dataReady: Bool
+    // The certificate it is signed with. Needed only after a replacement.
+    var certificateSerial: String? = nil
 }
 
 enum UpdateJournalError: Error, Equatable {
     case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable, notEnoughAppIDs
+    case certificateUnknown
 }
 
 // Remembers an update across crashes and restarts. A step that changes
@@ -43,6 +46,8 @@ final class UpdateJournal {
         // The signed release, checked again before every outside step.
         let release: Data
         let backup: BackupReceipt
+        // Only when the certificate is replaced. `plan` is part of it then.
+        var certificate: CertificatePlan? = nil
         var registered: [String] = []
         // Set when the installer is asked, and kept for the whole attempt.
         var installBoot: String?
@@ -156,6 +161,18 @@ final class UpdateJournal {
     func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: URL) throws {
         if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
         guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
+        try begin(plan, nil, release: release, at: now, backup: backup)
+    }
+
+    // Replaces the certificate. One at a time with updates, with the same steps
+    // and the same rules, but it needs to know more before each of them.
+    func begin(_ plan: CertificatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<CertificatePlan.Confirmation>, backup: URL) throws {
+        if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
+        guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
+        try begin(plan.update, plan, release: release, at: now, backup: backup)
+    }
+
+    private func begin(_ plan: UpdatePlan, _ certificate: CertificatePlan?, release: VerifiedRelease, at now: Date, backup: URL) throws {
         guard plan.release == release.accepted else { throw UpdateJournalError.staleRelease }
         try checkPermission(plan, release.file, at: now)
         if let accepted = record.accepted {
@@ -166,7 +183,7 @@ final class UpdateJournal {
         guard let receipt = try? UpdateBackup.verify(backup).receipt, receipt.owner == plan.previous else { throw UpdateJournalError.backupMissing }
         try save {
             $0.accepted = plan.release
-            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: receipt)
+            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: receipt, certificate: certificate)
         }
     }
 
@@ -195,6 +212,16 @@ final class UpdateJournal {
     private func checkPermission(at now: Date) throws {
         guard let attempt = record.attempt else { throw UpdateJournalError.wrongStep }
         try checkPermission(attempt.plan, attempt.release, at: now)
+    }
+
+    private func checkCertificate(_ evidence: CertificateEvidence?, at now: Date) throws {
+        guard let plan = record.attempt?.certificate else {
+            // An ordinary update is not the way to change it.
+            guard evidence == nil else { throw UpdateJournalError.wrongStep }
+            return
+        }
+        guard let evidence else { throw UpdateJournalError.certificateUnknown }
+        try plan.check(evidence, at: now)
     }
 
     // Nothing outside was changed yet, or only App IDs that stay usable. An
@@ -265,9 +292,10 @@ final class UpdateJournal {
 
     // Signs and uploads into a folder with this name only. The installed app is
     // not touched, so this can fail and be repeated at once, under a new name.
-    func stage(at now: Date, _ work: (UUID) throws -> Void) throws {
+    func stage(at now: Date, certificate evidence: CertificateEvidence? = nil, _ work: (UUID) throws -> Void) throws {
         guard next == .stage else { throw UpdateJournalError.wrongStep }
         try checkPermission(at: now)
+        try checkCertificate(evidence, at: now)
         let upload = UUID()
         try setPhase(.staging(upload))
         try work(upload)
@@ -277,10 +305,11 @@ final class UpdateJournal {
     // Asked for once per attempt. Whatever the answer, only the next launch
     // can tell what happened. `ask` gets the name of the finished upload.
     // The backup is read again, because this is the last moment it can be replaced.
-    func install(boot: String, at now: Date, backup: URL, _ ask: (UUID) throws -> Bool) throws {
+    func install(boot: String, at now: Date, backup: URL, certificate evidence: CertificateEvidence? = nil, _ ask: (UUID) throws -> Bool) throws {
         guard case .staged(let upload) = record.attempt?.phase else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
         try checkPermission(at: now)
+        try checkCertificate(evidence, at: now)
         guard try UpdateBackup.verify(backup).receipt == record.attempt?.backup else { throw UpdateJournalError.backupMissing }
         try save {
             $0.attempt?.installBoot = boot
@@ -294,9 +323,16 @@ final class UpdateJournal {
         guard let attempt = record.attempt, let boot = attempt.installBoot, !attempt.isFinished else { throw UpdateJournalError.wrongStep }
         guard !evidence.boot.isEmpty else { throw UpdateJournalError.noBootSession }
         let plan = attempt.plan
-        if evidence.identity == plan.target {
+        var isTarget = evidence.identity == plan.target, isPrevious = evidence.identity == plan.previous
+        if let certificate = attempt.certificate {
+            // The identity can be the same before and after.
+            guard let serial = evidence.certificateSerial, !serial.isEmpty else { throw UpdateJournalError.certificateUnknown }
+            isTarget = isTarget && serial == plan.certificateSerial
+            isPrevious = isPrevious && serial == certificate.oldSerial
+        }
+        if isTarget {
             try setPhase(evidence.dataReady ? .updated : .needsRecovery)
-        } else if evidence.identity == plan.previous {
+        } else if isPrevious {
             // The installer may still be working until the device restarts.
             guard evidence.boot != boot else { return }
             try setPhase(evidence.dataReady ? .notInstalled : .needsRecovery)
