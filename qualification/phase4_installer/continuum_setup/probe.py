@@ -8,6 +8,7 @@ The report has only yes, no and numbers. No names, identifiers or keys."""
 import hashlib
 import json
 import os
+import re
 import sys
 
 from baristore import ashell
@@ -16,6 +17,7 @@ from baristore.device import services, session
 from . import Stop, __main__ as program, apple, files, link, phone
 
 REPORT = "probe.json"
+EVIDENCE = re.compile("hash|sign|cert|profile|team|code|valid", re.I)
 READS = ({"Request": "RSDCheckin"}, {"Command": "Browse"}, {"MessageType": "CopyAll"})
 
 
@@ -63,6 +65,12 @@ def describe(items):
             "team": count(items, entitled("com.apple.developer.team-identifier")), "groups": count(items, entitled(apple.GROUPS))}
 
 
+def hints(items):
+    """Names of what iOS adds to every one of them by itself, that could tell who signed it or which code it is."""
+    common = set.intersection(*(set(a) for a in items)) if items else set()
+    return {"everyOneHas": len(common), "couldProve": sorted(k for k in common if EVIDENCE.search(k) and not k.startswith(("CF", "UI", "NS", "LS", "DT")))}
+
+
 def look(session, salt, last=None):
     """The report. Changes nothing. `last`: an earlier one, from before a restart."""
     p = session.properties
@@ -81,6 +89,9 @@ def look(session, salt, last=None):
     apps, extensions, profiles = [], [], []
     part("apps", lambda: describe(apps.extend(phone.listed(session, "User")) or apps))
     part("extensions", lambda: describe(extensions.extend(phone.listed(session, "PluginKitPlugin")) or extensions))
+
+    part("allAboutApps", lambda: hints(phone.listed(session, "User", None)))
+    part("allAboutExtensions", lambda: hints(phone.listed(session, "PluginKitPlugin", None)))
 
     def permissions():
         found = services.installed_profiles(session)

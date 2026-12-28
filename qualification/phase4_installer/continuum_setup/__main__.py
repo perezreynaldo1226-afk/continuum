@@ -87,8 +87,10 @@ def main(arguments=None):
     phone = None
     try:
         if o.command == "cancel":
-            s.cancel()
-            return say("Cancelled. Nothing was installed.")
+            left = s.cancel()
+            for name in left:
+                say("If it is still there, delete this file in Files, in Continuum's folder: " + name)
+            return say("Ended. Continuum is on the iPhone, but wasn't confirmed." if left else "Cancelled. Nothing was installed.")
         if o.command == "forget":
             s.check_nothing_waits()
             if not yes("The signing key and the pairing will be deleted here. A full repair then needs a new certificate, and pairing again. Go on?"):
@@ -122,7 +124,8 @@ def main(arguments=None):
         file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
         say("Open Continuum. In Settings, Pairing File, choose the file %s in its own folder. It is deleted afterwards." % file)
         works = yes("Does Continuum open, and did it take the file?")
-        s.opened(works, phone)
+        for name in s.opened(works, phone):
+            say("This file is not the one that was put there, so it was left alone: " + name)
         return say("Continuum opens. Whether it can renew itself shows only at its first renewal: start one in Renewal now, while it still works."
                    if works else "Nothing was deleted. Don't remove Continuum: your data is still in it.")
     finally:

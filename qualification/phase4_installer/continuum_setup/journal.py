@@ -24,7 +24,8 @@ class Journal:
                     uuid.UUID(u) for u in self.record["uploads"]) or (a is not None and (
                     a["phase"] not in FINISHED + (PREPARED, STAGED, INSTALLING, PRESENT) or type(a["dispatched"]) is not bool or
                     (a["dispatched"] and not a["boot"]) or not isinstance(a["target"]["bundles"], dict) or not uuid.UUID(a["id"]) or any(
-                    type(q["seen"]) is not bool or not q["digest"] or q["until"] < 0 or "boot" not in q for q in a["profiles"].values()))):
+                    type(q["seen"]) is not bool or not q["digest"] or q["until"] < 0 or "boot" not in q for q in a["profiles"].values()) or
+                    not isinstance(a["pairings"], list) or not isinstance(a["code"], dict))):
                 raise ValueError("damaged")
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the installation is damaged. Nothing was changed.") from None
@@ -46,7 +47,7 @@ class Journal:
     def begin(self, attempt):
         if self.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
-        self._save(lambda record: record.update(attempt=dict(attempt, phase=PREPARED, dispatched=False, boot=None, profiles={})))
+        self._save(lambda record: record.update(attempt=dict(attempt, phase=PREPARED, dispatched=False, boot=None, profiles={}, pairings=[], code={})))
 
     def new_upload(self):
         """A name for one, on disk before the phone has it: only what is listed here is ever removed from there."""
@@ -69,11 +70,22 @@ class Journal:
                 except OSError:
                     pass
 
+    def waits(self):
+        """Whether a permission was sent and never seen on the phone. That it ran out does not settle it."""
+        return any(q["boot"] and not q["seen"] for q in self.attempt["profiles"].values())
+
+    def new_pairing(self):
+        """A name for one, on disk before the phone has it."""
+        name = "Continuum-%s.mobiledevicepairing" % uuid.uuid4()
+        self._save(lambda record: record["attempt"]["pairings"].append(name))
+        return name
+
     def abandon(self):
         a = self.attempt
-        # Permissions that ran out can't change anything any more.
-        waiting = a is not None and any(q["boot"] and not q["seen"] and q["until"] > files.now() for q in a["profiles"].values())
-        if a is None or a["dispatched"] or waiting:
+        if a is not None and a["phase"] == PRESENT:
+            # Everything that was asked for is settled. Only the user's part is missing.
+            return self.finish(NEEDS_REPAIR)
+        if a is None or a["dispatched"] or self.waits():
             raise Stop("This can't be cancelled any more. Run: continuum continue")
         self._save(lambda record: record.update(attempt=None))
         self.clear_staged()

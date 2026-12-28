@@ -8,7 +8,9 @@ import plistlib
 import socket
 import types
 import unittest
+import warnings
 import zipfile
+import zlib
 from http import client
 
 import world as w
@@ -17,7 +19,7 @@ from world import BASE, DAY, TEAM, Clock, World
 from baristore import http, state
 from baristore.apple import anisette, gsa, portal
 from baristore.device import services
-from baristore.sign import bundle, p12
+from baristore.sign import bundle, codesign, p12
 from continuum_setup import __main__ as program
 import continuum_setup
 from continuum_setup import Stop, apple, files, link, journal, ledger, package, phone, probe, setup, trust, verify
@@ -113,7 +115,7 @@ class Install(Case):
         d.files["/%s/Documents/mine.mobiledevicepairing" % HOST] = b"mine"
         name = self.w.run()
         # What Continuum needs to renew itself: one new file for the user to choose, and nothing else.
-        self.assertEqual(d.files.pop("/%s/Documents/%s" % (HOST, name)), self.w.record.remote_only_xml())
+        self.assertEqual(d.files["/%s/Documents/%s" % (HOST, name)], self.w.record.remote_only_xml())
         self.assertNotIn(b"peer_", self.w.record.remote_only_xml())
         self.assertEqual(self.w.run(), name)
         self.assertIn("/%s/Documents/%s" % (HOST, name), d.files)
@@ -327,16 +329,16 @@ class Install(Case):
         d.restart()
         good, extensions, profiles = d.apps[HOST], d.extensions, d.profiles
         d.extensions = []                   # The iPhone doesn't tell.
-        self.assertIn("neither the old nor the new", self.w.run())
+        self.assertIn("can't be proven whether", self.w.run())
         d.extensions, d.profiles = extensions, profiles[1:]
-        self.assertIn("neither the old nor the new", self.w.run())
+        self.assertIn("can't be proven whether", self.w.run())
         d.profiles = profiles[1:] + [w.profile(TEAM, HOST, [c for c, _ in self.w.service.certs], [w.UDID], [setup.GROUP + TEAM], 8)]
-        self.assertIn("neither the old nor the new", self.w.run())      # One that fits, but not the one that was installed.
+        self.assertIn("can't be proven whether", self.w.run())      # One that fits, but not the one that was installed.
         d.profiles = profiles
         d.apps[HOST][phone.MARKER]["certificate"] = hashlib.sha256(other).hexdigest()
-        self.assertIn("neither the old nor the new", self.w.run())
+        self.assertIn("can't be proven whether", self.w.run())
         del d.apps[HOST][phone.MARKER]
-        self.assertIn("neither the old nor the new", self.w.run())
+        self.assertIn("can't be proven whether", self.w.run())
         self.assertEqual(d.installs, 1)
 
     def test_the_same_phone_and_account(self):
@@ -376,10 +378,52 @@ class Install(Case):
             self.assertIn("didn't arrive", self.w.run())
         finally:
             w.Afc.write_file = kept
-        self.assertFalse([f for f in self.w.device.files if "Documents" in f])
-        self.assertIn(".mobiledevicepairing", self.w.run())
-        self.w.device.apps.clear()
-        self.assertIn("can't be proven", self.w.run())
+        d = self.w.device
+        bad = next(f for f in d.files if "Documents" in f)
+        good = self.w.run()
+        self.assertEqual(d.files["/%s/Documents/%s" % (HOST, good)], self.w.record.remote_only_xml())
+        self.assertEqual(d.files[bad], b"?")            # Not written over.
+        self.stops("there already", self.w.phone.give_pairing, HOST, [], lambda: bad.rsplit("/", 1)[1])
+        self.assertEqual(d.files[bad], b"?")
+        self.assertEqual(self.w.run(), good)
+        part = self.w.setup.journal.new_pairing()
+        d.files["/%s/Documents/%s" % (HOST, part)] = self.w.record.remote_only_xml()[:50]
+        self.assertEqual(self.w.setup.opened(True, self.w.phone), [bad.rsplit("/", 1)[1]])
+        self.assertEqual([f for f in d.files if "Documents" in f], [bad])
+
+    def test_the_evidence_is_asked_for_every_time(self):
+        """Also once the installation was confirmed: before the pairing is given, and before it is taken back."""
+        self.w.begin()
+        self.w.run()
+        d = self.w.device
+        d.restart()
+        self.w.run()
+        app, extensions, profiles, code = d.apps[HOST], d.extensions, d.profiles, d.code
+        given = {f for f in d.files if "Documents" in f}
+        other = w.profile(TEAM, HOST, [c for c, _ in self.w.service.certs], [w.UDID], [setup.GROUP + TEAM], 9)
+
+        # All of it says another certificate, and that one could open it, too.
+        fresh = w.issue(w.helpers_key().public_key())
+        swapped = {i: dict(c, certificate=hashlib.sha256(fresh).hexdigest()) for i, c in code.items()}
+        wider = [w.profile(TEAM, n, [fresh], [w.UDID], [setup.GROUP + TEAM], 9) for n in NAMES]
+        marked = dict(app, **{phone.MARKER: dict(app[phone.MARKER], certificate=hashlib.sha256(fresh).hexdigest())})
+
+        def changed(app=app, extensions=extensions, profiles=profiles, code=code, shift=0):
+            d.apps, d.extensions, d.profiles, d.code, Clock.shift = {HOST: app} if app else {}, extensions, profiles, code, shift
+        for what in ({"app": marked, "code": swapped, "profiles": profiles + wider}, {"app": None}, {"extensions": extensions[1:]}, {"profiles": profiles[1:] + [other]}, {"code": {}}, {"shift": 8 * DAY},
+                     {"code": dict(code, **{NAMES[2]: dict(code[NAMES[2]], cdhash="0" * 40)})},
+                     {"code": dict(code, **{NAMES[2]: dict(code[NAMES[2]], certificate="0" * 64)})},
+                     {"app": dict(app, **{phone.MARKER: dict(app[phone.MARKER], digest="other")})}):
+            changed(**what)
+            with self.subTest(str(what)[:60]):
+                self.stops("can't be proven", self.w.setup.settle, self.w.phone)
+                self.stops("can't be proven", self.w.setup.opened, True, self.w.phone)
+                self.assertEqual({f for f in d.files if "Documents" in f}, given)
+        # Nothing is open any more, so the user can end it.
+        self.assertEqual(["/%s/Documents/%s" % (HOST, n) for n in self.w.setup.cancel()], list(given))
+        self.assertEqual(self.w.setup.journal.record["attempt"]["phase"], journal.NEEDS_REPAIR)
+        changed()
+        self.stops("on this iPhone already", self.w.plan)
 
     def test_forget(self):
         self.w.begin()
@@ -517,6 +561,131 @@ class Signed(Case):
         _, release = self.w.setup.verify(self.w.keys, w.release(w.manifest(self.w.package, sequence=6)), "27.2")
         self.stops("allowed to do", package.inspect, self.w.package, release)
 
+    def test_all_slices_say_the_same(self):
+        """The phone picks one of them."""
+        w.make_package(self.w.package, fat=("share",))
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.begin()
+        self.w.device.faults = {}
+        self.assertIn("Restart", self.w.run())
+        share, own = "Payload/Continuum.app/PlugIns/Share.appex/share", self.w.account.own_certificate(self.w.team)
+        with open(os.path.join(self.w.home, "copy.ipa"), "wb") as f:
+            f.write(next(iter(self.w.device.files.values())))
+        with zipfile.ZipFile(f.name) as z:
+            good = z.read(share)
+        self.assertEqual(len(verify.slices(good)), 2)
+        self.w.device.restart()
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        first, second = verify.slices(good)
+        entry = lambda n: good[8 + n * 20:28 + n * 20]
+        twice = w.fat_program(first, first)
+        swapped = good[:8] + entry(1)[:8] + entry(0)[8:] + entry(0)[:8] + entry(1)[8:] + good[48:]
+        for bad in (twice, swapped, good + b"x", good[:8] + entry(0) + entry(0) + good[48:], good[:8] + entry(0)[:8] + entry(1)[8:] + entry(1) + good[48:],
+                    good[:60] + b"x" + good[61:]):
+            self.stops("Signing went wrong", verify.slices, bad)
+        a, b = (verify.Signed(x, own) for x in (first, second))
+        self.assertTrue(a.is_same(b))
+        self.assertNotEqual(a.cdhash, b.cdhash)
+        for name, value in {"name": "x", "team": "x", "seals": {}, "entitlements": {}}.items():
+            self.assertFalse(a.is_same(types.SimpleNamespace(**dict(vars(b), **{name: value}))))
+
+    def test_a_second_slice_of_someone_else(self):
+        """Signed as it should be, but it may do more."""
+        w.make_package(self.w.package, fat=("share",))
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.begin()
+        name = "Payload/Continuum.app/PlugIns/Share.appex/share"
+
+        def change(inside):
+            data = inside[name]
+            code = verify.slices(data)
+            target = codesign.Target(NAMES[3], {"more": True}, None, None)
+            own = self.w.account.own_certificate(self.w.team)
+            leaf = package.der.cert_info(own["der"])
+            who = codesign.Identity(own["der"], package.chain(leaf), own["key"], TEAM, "x")
+            with zipfile.ZipFile(self.w.package) as z:
+                second = verify.slices(z.read(name))[1]
+            inside[name] = w.fat_program(code[0], codesign._sign_in_memory(second, target, who))
+        self.assertIn("another team", self.after(change))
+
+    def test_the_same_checksum_is_not_the_same_file(self):
+        data = b"data" * 8
+        target = zlib.crc32(data)
+        # Any four bytes at the end can give any CRC32.
+        start = b"evil" * 7
+        want = target ^ zlib.crc32(start + bytes(4))
+        rows = [(zlib.crc32(start + (1 << n).to_bytes(4, "little")) ^ zlib.crc32(start + bytes(4)), 1 << n) for n in range(32)]
+        value = 0
+        for bit in range(32):
+            pivot = next((row for row in rows if row[0] >> bit & 1), None)
+            if pivot is None:
+                continue
+            rows = [(r[0] ^ pivot[0], r[1] ^ pivot[1]) if r is not pivot and r[0] >> bit & 1 else r for r in rows if r is not pivot]
+            if want >> bit & 1:
+                want, value = want ^ pivot[0], value ^ pivot[1]
+        other = start + value.to_bytes(4, "little")
+        self.assertEqual((zlib.crc32(other), len(other)), (target, len(data)))
+        name = "Payload/Continuum.app/data.txt"
+        w.make_package(self.w.package, more=[(name, data, 0o644)])
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.begin()
+        kept = package.sign
+
+        def sign(path, *more):
+            changed = os.path.join(self.w.home, "other.ipa")
+            with zipfile.ZipFile(path) as z, zipfile.ZipFile(changed, "w") as out:
+                for info in z.infolist():
+                    out.writestr(info, other if info.filename == name else z.read(info))
+            kept(changed, *more)
+        package.sign = sign
+        self.addCleanup(setattr, package, "sign", kept)
+        self.assertIn("a changed file", self.w.run())
+
+    def test_names_that_could_be_mixed_up(self):
+        def archive(*names):
+            path = os.path.join(self.w.home, "names.zip")
+            with warnings.catch_warnings(), zipfile.ZipFile(path, "w") as z:
+                warnings.simplefilter("ignore")
+                for name in names:
+                    z.writestr(name, b"")
+            with zipfile.ZipFile(path) as z:
+                return verify.files_of(z)
+        self.assertEqual(list(archive("Payload/a", "Payload/b/", "Payload/b/c")), ["Payload/a", "Payload/b/c"])
+        for names in (("Payload/a", "Payload/a"), ("Payload/a", "Payload/A"), ("Payload/\u00e9", "Payload/e\u0301"), ("Payload/../a",), ("Payload//a",),
+                      ("Payload/./a",), ("other",), ("Payload/a\\b",)):
+            self.stops("Signing went wrong", archive, *names)
+
+    def test_the_key_that_is_put_in(self):
+        """It has to be the approved one, whatever signing did."""
+        own, kept = self.w.account.certificate(self.w.team, self.w.setup.journal), p12.pkcs12
+        self.addCleanup(setattr, p12, "pkcs12", kept)
+        other, fresh = w.helpers_key(), w.issue(w.helpers_key().public_key())
+        again = w.issue(own["key"].public_key())        # The same key, but not the approved certificate.
+        for made in (lambda der, key, *more: kept(again, key, *more), lambda der, key, *more: kept(fresh, other, *more), lambda der, key, *more: kept(der, other, *more), lambda *a: b"none",
+                     lambda der, key, word, name: kept(der, key, "another", name)):
+            p12.pkcs12 = made
+            self.assertIn("Signing went wrong", self.w.run())
+        self.assertEqual(self.w.device.files, {})
+        verify.key_file(kept(own["der"], own["key"], own["machine"], "Continuum"), own)
+
+    def test_a_file_that_became_another_kind(self):
+        name = "Payload/Continuum.app/PlugIns/Share.appex/share"
+
+        def linked(path, *more):
+            with zipfile.ZipFile(path) as z:
+                inside = [(i, z.read(i)) for i in z.infolist()]
+            with zipfile.ZipFile(path, "w") as z:
+                for info, data in inside:
+                    if info.filename == name:
+                        info.external_attr = 0o100644 << 16
+                    z.writestr(info, data)
+            return self.kept(path, *more)
+        package.check_signed = linked
+        self.assertIn("another kind of file", self.w.run())
+
     def test_another_signer(self):
         other = w.x509.load_der_x509_certificate(w.issue(w.helpers_key().public_key()))
 
@@ -582,12 +751,40 @@ class Repair(Case):
         self.assertEqual(sorted(self.s.apps), sorted(NAMES))
 
     def test_the_signer_has_to_be_certain(self):
-        self.s.certs.append((w.issue(w.helpers_key().public_key()), "other"))      # The same name.
-        self.stops("isn't certain", self.w.plan, setup.RENEW)
-        self.s.certs[-1] = (w.issue(w.helpers_key().public_key(), called="Other"), "other")
+        """The name is the same for every certificate of a person. Only the certificate itself counts, for each part."""
+        d = self.d
+        code, other = d.code, hashlib.sha256(w.issue(w.helpers_key().public_key())).hexdigest()
+        for wrong in ({}, dict(code, **{HOST: dict(code[HOST], certificate=other)}), dict(code, **{NAMES[3]: dict(code[NAMES[3]], certificate=other)}),
+                      {k: v for k, v in code.items() if k != NAMES[1]}):
+            d.code = wrong
+            for kind in (setup.RENEW, setup.REPAIR):
+                self.stops("can't be proven", self.w.plan, kind)
+        d.code = code
         self.w.begin(setup.RENEW)
-        self.d.apps[HOST] = dict(self.first, SignerIdentity="Apple Development: Other")
+        d.code = {}
         self.assertIn("changed in the meantime", self.w.run())
+        self.assertEqual(len(d.sent), 0)
+
+    def test_an_iphone_is_not_known_to_tell_it(self):
+        self.assertEqual(w.REAL_IDENTITIES(None), {})
+
+    def test_nothing_starts_that_can_not_be_proven(self):
+        setup.SIGNER_CAN_BE_PROVEN = False
+        self.addCleanup(setattr, setup, "SIGNER_CAN_BE_PROVEN", True)
+        for method in (setup.PHONE, setup.COMPUTER):
+            for kind in (setup.INSTALL, setup.RENEW, setup.REPAIR):
+                self.stops("no way yet to prove", self.w.setup.plan, kind, method, self.w.keys, self.w.manifest, self.w.account, self.w.team,
+                           self.w.phone)
+
+    def test_a_renewed_copy_has_to_be_the_same_copy(self):
+        """Another place means that something installed over it."""
+        self.w.begin(setup.RENEW)
+        self.w.run()
+        d, old = self.d, self.d.apps[HOST]["Path"]
+        d.apps[HOST] = dict(d.apps[HOST], Path=old + "x")
+        d.extensions = [dict(e, Path=e["Path"].replace(old, old + "x")) for e in d.extensions]
+        self.stops("can't be proven", self.w.setup.settle, self.w.phone)
+        self.stops("can't be proven", self.w.setup.opened, True, self.w.phone)
 
     def test_renewing_does_not_need_the_key(self):
         os.remove(state.mine("signing-key.der"))
@@ -639,13 +836,32 @@ class Repair(Case):
         self.assertIn(".mobiledevicepairing", self.w.run())
         self.assertEqual(len(self.d.sent), 4)
 
-    def test_permissions_that_ran_out_are_replaced(self):
+    def test_an_open_permission_stays_open_when_it_ran_out(self):
         self.w.begin(setup.RENEW)
         self.d.faults = {"deaf": True}
         self.w.run()
+        before, q = self.s.count("downloadTeamProvisioningProfile"), self.w.setup.attempt()["profiles"]["host"]
+        Clock.shift += 8 * DAY
+        self.d.restart()
+        for _ in range(2):
+            self.assertIn("permission 1 of 4", self.w.run())
+        self.stops("can't be cancelled", self.w.setup.cancel)
+        self.assertEqual((len(self.d.sent), self.s.count("downloadTeamProvisioningProfile")), (1, before))
+        self.assertEqual(self.w.setup.attempt()["profiles"]["host"], q)
+        self.d.profiles.append(files.b64(q["data"]))        # There it is. Now new ones may follow.
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.assertEqual(len(self.d.sent), 5)
+
+    def test_permissions_that_were_never_sent_are_replaced(self):
+        self.w.begin(setup.RENEW)
+        look, self.w.setup.look = self.w.setup.look, None
+        reading = self.w.phone.read()
+        self.w.setup.look = lambda phone: (_ for _ in ()).throw(Stop("closed"))
+        self.stops("closed", self.w.setup.renew, self.w.account, self.w.team, self.w.phone, reading)
+        self.w.setup.look = look
         Clock.shift += 8 * DAY
         self.assertIn(".mobiledevicepairing", self.w.run())
-        self.assertEqual(self.d.sent.count(self.d.sent[0]), 1)
+        self.assertEqual(len(self.d.sent), 4)
 
     def test_a_permission_the_phone_did_not_keep(self):
         self.w.begin(setup.RENEW)
@@ -748,6 +964,7 @@ class Repair(Case):
         other["GroupContainers"] = {setup.GROUP + "OTHER": "/shared"}
         self.d.apps[other["CFBundleIdentifier"]] = other
         self.d.extensions += [dict(change(e)) for e in self.d.extensions]
+        self.d.code.update({change(i): c for i, c in self.d.code.items()})
         self.stops("Name the one", self.w.plan, setup.REPAIR)
         self.assertEqual(self.w.plan(setup.REPAIR, host=HOST)[0]["target"]["bundles"]["host"], HOST)
         self.stops("another Apple ID", self.w.plan, setup.REPAIR, host=other["CFBundleIdentifier"])
@@ -1026,6 +1243,9 @@ class Probe(Case):
         self.assertEqual({r["extensions"][k] for k in ("path", "signer", "entitlements", "name", "team", "groups", "groupContainers")}, {3})
         self.assertEqual(r["profiles"], {"count": 5, "readable": 4, "expired": 0, "sameBytesTwice": True})
         self.assertEqual(set(r["ownApps"].values()), {1})
+        # The names of what every one has, if they could be evidence. Never what only one of them has.
+        self.assertEqual(r["allAboutApps"], {"everyOneHas": 1, "couldProve": []})
+        self.assertEqual(r["allAboutExtensions"]["couldProve"], ["SignerIdentity"])
         for secret in (TEAM, BASE, w.UDID, "Test", "boot-1", "boot-2"):
             self.assertNotIn(secret, "".join(self.said) + files.read(os.path.join(self.w.home, probe.REPORT)).decode())
         self.assertFalse({"salt", "start"} & set(r))

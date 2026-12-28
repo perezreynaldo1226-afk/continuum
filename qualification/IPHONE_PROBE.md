@@ -18,7 +18,7 @@ that an installation or repair worked. No computer is needed.
 
 | # | Do this | You should see | Result |
 | --- | --- | --- | --- |
-| 1 | In a-Shell, in the program folder: `python3 -m continuum_setup.probe` | A report with yes, no and numbers. | |
+| 1 | In a-Shell, in the program folder: `python3 -m continuum_setup.probe` | A report with yes, no, numbers and the names of some kinds of values. | |
 | 2 | Run it again without a restart. | `sameStartAsBefore` is `true`. | |
 | 3 | Restart the iPhone, turn the VPN on, and run it again. | `sameStartAsBefore` is `false`. | |
 | 4 | Look at the Home Screen and open one app. | Everything is as before. | |
@@ -35,8 +35,8 @@ Send all three reports. They have no names, identifiers or keys. Don't send anyt
 | `apps`: `signer`, `entitlements`, `team` and `groups` for each app in `ownApps` | a first installation | stays closed |
 | `extensions`: `count` above 0, with `path`, `signer` and `entitlements` for each | proving every part, after an installation and before a repair | another proof is needed first; stays closed |
 | `profiles`: `sameBytesTwice` | recognizing the very permission that was sent | stays closed |
-| `ownApps`: `signerIsInProfile` for each | who signed a copy | no repair |
-| `ownApps`: `signerIsOneCertificate` | renewing only the permission | only a full repair |
+| `allAboutApps`, `allAboutExtensions`: `couldProve` names a value that is the certificate or the code itself | any installation or repair | another proof is needed first; stays closed |
+| `ownApps`: `signerIsInProfile`, `signerIsOneCertificate` | only a hint: a name is not a certificate | nothing changes |
 
 `ownApps` counts apps signed with a personal or paid Apple ID. If it is 0, the look says nothing about them: say so, don't guess. The best phone for
 this has one app with extensions that was installed with SideStore, AltStore or Xcode.
