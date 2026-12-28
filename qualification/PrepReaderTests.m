@@ -175,9 +175,15 @@ int main(int argc, const char *argv[]) {
         NSURL *linkParent = [base URLByAppendingPathComponent:@"linkParent" isDirectory:YES];
         [fm createDirectoryAtURL:realParent withIntermediateDirectories:YES attributes:nil error:nil];
         check(symlink(realParent.fileSystemRepresentation, linkParent.fileSystemRepresentation) == 0, "symlink parent");
-        NSString *normViaLink = [LCSharedUtils continuumNormalizeTweakPath:[linkParent URLByAppendingPathComponent:@"DoesNotExist"].path];
-        NSString *normViaReal = [LCSharedUtils continuumNormalizeTweakPath:[realParent URLByAppendingPathComponent:@"DoesNotExist"].path];
-        check([normViaLink isEqualToString:normViaReal], "nonexistent path normalizes symlinked ancestor identically");
+        NSURL *createdViaLink = [linkParent URLByAppendingPathComponent:@"CreatedLater" isDirectory:YES];
+        NSURL *createdViaReal = [realParent URLByAppendingPathComponent:@"CreatedLater" isDirectory:YES];
+        NSString *beforeViaLink = [LCSharedUtils continuumNormalizeTweakPath:createdViaLink.path];
+        NSString *beforeViaReal = [LCSharedUtils continuumNormalizeTweakPath:createdViaReal.path];
+        check([beforeViaLink isEqualToString:beforeViaReal], "nonexistent path normalizes symlinked ancestor identically");
+        check([fm createDirectoryAtURL:createdViaReal withIntermediateDirectories:YES attributes:nil error:nil], "create folder");
+        NSString *afterViaLink = [LCSharedUtils continuumNormalizeTweakPath:createdViaLink.path];
+        NSString *afterViaReal = [LCSharedUtils continuumNormalizeTweakPath:createdViaReal.path];
+        check([beforeViaLink isEqualToString:afterViaLink] && [afterViaLink isEqualToString:afterViaReal], "normalized key matches before and after folder creation");
 
         printf("PrepReaderTests passed (12 suites).\n");
     }

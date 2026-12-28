@@ -1262,11 +1262,31 @@ struct GuestRecoveryTests {
         try mh2.changeApp(toPrivMoveKeys) { moveAllowedAfterClose = true }
         check(moveAllowedAfterClose, "movePrivateDoc succeeds after app B closes")
 
-        // Nonexistent destination path resolves symlinks on deepest existing ancestor.
+        // Nonexistent destination path resolves symlinks on deepest existing ancestor
+        // and stays identical before and after creation (avoiding Apple URL /private drift).
         let linkParent = wMove.root.appendingPathComponent("sharedLink", isDirectory: true)
         try FileManager.default.createSymbolicLink(at: linkParent, withDestinationURL: sharedBase)
-        let normViaLink = ContinuumTweakKeys.normalizePath(linkParent.appendingPathComponent("NonExistentFolder").path)
-        let normViaReal = ContinuumTweakKeys.normalizePath(sharedBase.appendingPathComponent("NonExistentFolder").path)
-        check(normViaLink == normViaReal, "nonexistent path normalizes symlinked ancestor identically")
+        let missingViaLink = linkParent.appendingPathComponent("CreatedLater", isDirectory: true)
+        let missingViaReal = sharedBase.appendingPathComponent("CreatedLater", isDirectory: true)
+        let beforeViaLink = ContinuumTweakKeys.normalizePath(missingViaLink.path)
+        let beforeViaReal = ContinuumTweakKeys.normalizePath(missingViaReal.path)
+        check(beforeViaLink == beforeViaReal, "nonexistent path normalizes symlinked ancestor identically")
+        try FileManager.default.createDirectory(at: missingViaReal, withIntermediateDirectories: true)
+        let afterViaLink = ContinuumTweakKeys.normalizePath(missingViaLink.path)
+        let afterViaReal = ContinuumTweakKeys.normalizePath(missingViaReal.path)
+        check(beforeViaLink == afterViaLink && afterViaLink == afterViaReal, "normalized key matches before and after folder creation")
+
+        // Creating/changing a missing `global` folder is refused while an app with tweaks is open.
+        let missingGlobalBase = wMove.root.appendingPathComponent("noGlobalYet", isDirectory: true)
+        try FileManager.default.createDirectory(at: missingGlobalBase, withIntermediateDirectories: true)
+        let missingGlobalKeys = ContinuumTweakKeys.guestKeys(tweakRoot: missingGlobalBase.path, tweakFolder: nil, dontInjectTweakLoader: false)
+        let gAppTok = try mh1.reserve("globalApp", tweakKeys: missingGlobalKeys)
+        check(mh1.markRequested("globalApp", token: gAppTok), "app open before global exists")
+        let missingGlobalPath = missingGlobalBase.appendingPathComponent("global").path
+        var missingGlobalDenied = false
+        do { try mh2.changeApp(["tweak:" + ContinuumTweakKeys.normalizePath(missingGlobalPath)]) { } }
+        catch let d as WarmSessionCoordinator.Denial { missingGlobalDenied = (d == .inUse) }
+        check(missingGlobalDenied, "changing missing global folder refused while app with tweaks is open")
+        mh1.release("globalApp", token: gAppTok)
     }
 }
