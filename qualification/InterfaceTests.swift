@@ -63,8 +63,77 @@ struct InterfaceTests {
         try require(summary(0, 0, 1) == "1 with no result", "interrupted entry claims nothing else")
     }
 
+    static func sources() throws {
+        let replace = LCTabOrdering.replacingSources
+        try require(replace(["apps", "sources", "settings"]) == ["apps", "repos", "settings"], "Repos takes the saved place of Sources")
+        try require(replace(["repos", "apps", "sources"]) == ["repos", "apps"], "a saved Repos place wins")
+        try require(replace(replace(["sources"])) == ["repos"] && replace(["apps"]) == ["apps"] && replace([]) == [], "repeating the change does nothing")
+
+        func address(_ link: String) -> String? { URL(string: link).flatMap(LCRepositoryLink.address) }
+        try require(address("livecontainer://source?url=https://example.com/apps.json") == "https://example.com/apps.json", "existing repository link")
+        try require(address("livecontainer://SOURCE?x=1&url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%3D2") == "https://example.com/a?b=1&c=2", "encoded address kept whole")
+        for link in ["livecontainer://source", "livecontainer://source?url=", "livecontainer://source?url=%20", "livecontainer://install?url=https://example.com",
+                     "livecontainer://source?url=" + String(repeating: "a", count: 2049)] {
+            try require(address(link) == nil, "rejected link \(link.prefix(48))")
+        }
+    }
+
+    static func imports(_ root: URL) throws {
+        let fm = FileManager.default
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" // SHA-256 of "abc"
+        func file(_ name: String = "app.ipa", _ text: String = "abc") throws -> URL {
+            let url = root.appendingPathComponent(name)
+            try? fm.removeItem(at: url)
+            try Data(text.utf8).write(to: url)
+            return url
+        }
+        func rejects(_ url: URL, _ hash: String, _ expected: LCRepositoryPackage.ImportError, _ name: String) throws {
+            do { _ = try LCRepositoryPackage(file: url, sha256: hash).claim(in: root) } catch let error as LCRepositoryPackage.ImportError {
+                return try require(error == expected, name)
+            }
+            throw Failure.assertion(name)
+        }
+        func leftovers() -> [String] { (try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("ContinuumImport").path)) ?? [] }
+
+        let original = try file()
+        let claimed = try LCRepositoryPackage(file: original, sha256: digest).claim(in: root)
+        try require(try Data(contentsOf: claimed) == Data("abc".utf8) && claimed.pathExtension == "ipa", "verified bytes accepted")
+        try require(!fm.fileExists(atPath: original.path), "sender no longer holds the file")
+        try rejects(original, digest, .unreadable, "same package cannot be imported twice")
+        _ = try LCRepositoryPackage(file: file("App.TIPA"), sha256: digest.uppercased()).claim(in: root)
+        try require(leftovers().count == 1, "interrupted import removed by the next one")
+
+        try rejects(file("app.ipa", "abd"), digest, .changed, "changed file rejected")
+        try require(leftovers().isEmpty, "rejected file deleted")
+        try rejects(URL(string: "https://example.com/app.ipa")!, digest, .notLocalPackage, "remote address rejected")
+        try rejects(file("app.deb"), digest, .notLocalPackage, "other package type rejected")
+        let unchecked = try file()
+        for hash in ["", String(digest.dropLast()), String(digest.dropLast()) + "g", digest + "0"] {
+            try rejects(unchecked, hash, .notLocalPackage, "malformed hash rejected")
+        }
+        try require(fm.fileExists(atPath: unchecked.path), "file kept when the request is malformed")
+        try fm.linkItem(at: unchecked, to: root.appendingPathComponent("second"))
+        try rejects(unchecked, digest, .unreadable, "hard-linked file rejected")
+        let link = root.appendingPathComponent("link.ipa")
+        try fm.createSymbolicLink(at: link, withDestinationURL: try file("target"))
+        try rejects(link, digest, .unreadable, "symbolic link rejected")
+        try require(fm.fileExists(atPath: root.appendingPathComponent("target").path), "link target untouched")
+        let folder = root.appendingPathComponent("folder.ipa")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try rejects(folder, digest, .unreadable, "folder rejected")
+
+        // Larger than one read.
+        let large = root.appendingPathComponent("large.ipa")
+        try Data(repeating: 0x61, count: 3 << 20).write(to: large)
+        let expected = CommandLine.arguments[2]
+        _ = try LCRepositoryPackage(file: large, sha256: expected).claim(in: root)
+        print("PASS: large file")
+    }
+
     static func main() throws {
         try tabs()
         try renewal()
+        try sources()
+        try imports(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
     }
 }

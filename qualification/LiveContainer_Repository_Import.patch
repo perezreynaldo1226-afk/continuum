@@ -1,0 +1,241 @@
+diff --git a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
+new file mode 100644
+index 0000000..c528067
+--- /dev/null
++++ b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
+@@ -0,0 +1,73 @@
++import CryptoKit
++import Foundation
++
++// BEGIN CONTINUUM REPOSITORY IMPORT
++// A package that Repos has finished downloading. There is no URL to fetch
++// again: the import reads this file or fails.
++struct LCRepositoryPackage: Equatable, Sendable {
++    let file: URL
++    // SHA-256 of the downloaded bytes, computed by Repos during the download
++    // and already compared with the hash the repository declares, if any.
++    let sha256: String
++
++    enum ImportError: LocalizedError, Equatable {
++        case notLocalPackage, unreadable, changed
++        var errorDescription: String? {
++            switch self {
++            case .notLocalPackage: return "Only a downloaded IPA file can be installed from a repository."
++            case .unreadable: return "The downloaded app could not be read. Download it again."
++            case .changed: return "The downloaded app does not match its verified download. It was deleted and not installed."
++            }
++        }
++    }
++
++    // Takes the file away from its sender, then checks what was taken, so the
++    // bytes that are checked are the bytes that get installed. The caller
++    // removes the result. Only one import runs at a time.
++    func claim(in root: URL) throws -> URL {
++        let format = file.pathExtension.lowercased()
++        guard file.isFileURL, ["ipa", "tipa"].contains(format), Self.isDigest(sha256) else { throw ImportError.notLocalPackage }
++        let fm = FileManager.default
++        let folder = root.appendingPathComponent("ContinuumImport", isDirectory: true)
++        // An import that was cut off leaves its file here.
++        try? fm.removeItem(at: folder)
++        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
++        let claimed = folder.appendingPathComponent(UUID().uuidString + "." + format)
++        do { try fm.moveItem(at: file, to: claimed) } catch { throw ImportError.unreadable }
++        do {
++            let attributes = try fm.attributesOfItem(atPath: claimed.path)
++            // A second hard link could still change the file after the check.
++            guard attributes[.type] as? FileAttributeType == .typeRegular,
++                  (attributes[.referenceCount] as? NSNumber)?.intValue == 1 else { throw ImportError.unreadable }
++            guard try Self.digest(of: claimed) == sha256.lowercased() else { throw ImportError.changed }
++            return claimed
++        } catch {
++            try? fm.removeItem(at: claimed)
++            throw error as? ImportError ?? ImportError.unreadable
++        }
++    }
++
++    private static func isDigest(_ text: String) -> Bool {
++        text.utf8.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
++    }
++
++    private static func digest(of url: URL) throws -> String {
++        let handle = try FileHandle(forReadingFrom: url)
++        defer { try? handle.close() }
++        var hash = SHA256()
++        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hash.update(data: chunk) }
++        return hash.finalize().map { String(format: "%02x", $0) }.joined()
++    }
++}
++
++// livecontainer://source?url=<address>, as existing repository links use it.
++enum LCRepositoryLink {
++    static func address(in link: URL) -> String? {
++        guard link.host?.lowercased() == "source",
++              let value = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value
++        else { return nil }
++        let address = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        return address.isEmpty || address.utf8.count > 2048 ? nil : address
++    }
++}
++// END CONTINUUM REPOSITORY IMPORT
+diff --git a/LiveContainerSwiftUI/Models/LCTab.swift b/LiveContainerSwiftUI/Models/LCTab.swift
+index 2525df9..80db935 100644
+--- a/LiveContainerSwiftUI/Models/LCTab.swift
++++ b/LiveContainerSwiftUI/Models/LCTab.swift
+@@ -12,6 +12,10 @@ enum LCTabOrdering {
+     // LCUITweakHelper reserves the same tags, so an AddOn cannot replace one.
+     static let builtIn = ["apps", "repos", "renewal", "tweaks", "settings"]
+ 
++    // Turned on in the change that adds the Repos screen and stops loading the
++    // Sources AddOn, so that there is never both or neither.
++    static let reposReplacesSources = false
++
+     // AddOn tabs, such as Sources, follow Apps and Repos.
+     static func standard(addOns: [String]) -> [String] {
+         ["apps", "repos"] + addOns.filter { !builtIn.contains($0) } + ["renewal", "tweaks", "settings"]
+@@ -29,6 +33,12 @@ enum LCTabOrdering {
+         }
+         return result
+     }
++
++    // Repos takes the place that a saved layout gave to Sources.
++    static func replacingSources(in saved: [String]) -> [String] {
++        if saved.contains("repos") { return saved.filter { $0 != "sources" } }
++        return saved.map { $0 == "sources" ? "repos" : $0 }
++    }
+ }
+ // END CONTINUUM TAB ORDER
+ 
+@@ -45,6 +55,24 @@ struct LCTabLayout {
+         }
+     }
+ 
++    init() {
++        guard LCTabOrdering.reposReplacesSources else { return }
++        let ids = LCTabOrdering.replacingSources(in: order)
++        if ids != order {
++            order = ids
++            UserDefaults.standard.set(order, forKey: Self.orderKey)
++        }
++        if hidden.contains("sources") {
++            hidden = Set(LCTabOrdering.replacingSources(in: Array(hidden)))
++            UserDefaults.standard.set(Array(hidden), forKey: Self.hiddenKey)
++        }
++        if startupTabID == "sources" {
++            startupTabID = "repos"
++            // Property observers do not run in an initializer.
++            UserDefaults.standard.set(startupTabID, forKey: Self.startupKey)
++        }
++    }
++
+     func sorted(_ tabs: [LCTab]) -> [LCTab] {
+         let standard = LCTabOrdering.standard(addOns: tabs.map(\.id))
+         let ids = LCTabOrdering.arrange(standard.filter { id in tabs.contains { $0.id == id } }, saved: order)
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index 4be91f5..8cc4baf 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -63,11 +63,17 @@ class SharedModel: ObservableObject {
+     enum AppRequest: Equatable {
+         case open(URL)
+         case install(URL)
++        case importPackage(LCRepositoryPackage)
+         case manageSigning
+     }
+ 
+     @Published var appRequest: AppRequest?
+     @Published var settingsDeepLink: URL?
++    // Set by Repos to install a finished download. The tab view passes it on.
++    @Published var repositoryImport: LCRepositoryPackage?
++    // Address from a repository link. Repos takes it, clears it and asks
++    // before adding it: any web page can open such a link.
++    @Published var pendingRepositoryAddress: String?
+     
+     @Published var isHiddenAppUnlocked = false
+     @Published var developerMode = false
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 47dd99d..4831406 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -23,6 +23,8 @@ extension LCAppListViewController {
+             handleURL(url: url)
+         case .install(let url):
+             Task { await installFromUrl(urlStr: url.absoluteString) }
++        case .importPackage(let package):
++            Task { await importPackage(package) }
+         case .manageSigning:
+             guard canOpenSigningManager(recovery: true) else { return }
+             // Reuse the existing UI delegate; no fabricated URL or signing command.
+@@ -115,6 +117,28 @@ extension LCAppListViewController {
+         }
+     }
+ 
++    // Installs a download from Repos through the same steps as any other IPA.
++    func importPackage(_ package: LCRepositoryPackage) async {
++        if installing {
++            showError("Another app is being installed. Try again when it has finished.")
++            return
++        }
++        if sharedModel.multiLCStatus == 2 {
++            showError("lc.appList.manageInPrimaryTip".loc)
++            return
++        }
++        installing = true
++        defer { installing = false }
++        do {
++            let root = FileManager.default.temporaryDirectory
++            let claimed = try await Task.detached { try package.claim(in: root) }.value
++            defer { try? FileManager.default.removeItem(at: claimed) }
++            try await installIpaFile(claimed)
++        } catch {
++            showError(error.localizedDescription)
++        }
++    }
++
+     nonisolated func decompress(_ path: String, _ destination: String ,_ progress: Progress) async -> Int32 {
+         extract(path, destination, progress)
+     }
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 3e6691c..4d7804a 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -106,6 +106,12 @@ struct LCTabView: View {
+                 openAppsPage(.install(url))
+             }
+         }
++        .onChange(of: sharedModel.repositoryImport) { _ in
++            // Read the current value: another window may have taken it.
++            guard let package = sharedModel.repositoryImport else { return }
++            sharedModel.repositoryImport = nil
++            openAppsPage(.importPackage(package))
++        }
+         .onOpenURL { url in
+             dispatchURL(url: url)
+         }
+@@ -144,11 +150,27 @@ struct LCTabView: View {
+         case "certificate":
+             sharedModel.selectedTab = "settings"
+             sharedModel.settingsDeepLink = url
++        case "source" where LCTabOrdering.reposReplacesSources:
++            openRepositoryLink(url)
+         default:
+             LCUITweakHelper.handle(url)
+         }
+     }
+ 
++    private func openRepositoryLink(_ url: URL) {
++        guard let address = LCRepositoryLink.address(in: url) else {
++            errorInfo = "This repository link has no usable address."
++            errorShow = true
++            return
++        }
++        guard LCUITweakHelper.selectTab("repos") else {
++            errorInfo = "Turn on the Repos tab in Settings, then open the link again."
++            errorShow = true
++            return
++        }
++        sharedModel.pendingRepositoryAddress = address
++    }
++
+     private func openAppsPage(_ request: SharedModel.AppRequest) {
+         sharedModel.appRequest = request
+         if sharedModel.tabLayout.isVisible("apps") {
