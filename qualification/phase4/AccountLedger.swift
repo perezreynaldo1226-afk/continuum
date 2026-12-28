@@ -3,6 +3,11 @@ import Foundation
 import Darwin
 #endif
 
+enum UpdateJournalError: Error, Equatable {
+    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable, notEnoughAppIDs
+    case certificateUnknown
+}
+
 // What belongs to the Apple account and the publisher, not to one update or one
 // installation: open App ID requests, the accepted key list and the newest
 // accepted release. There is one for this device, and every flow that asks the
@@ -178,6 +183,37 @@ final class AccountLedger {
         guard let place = record.plans.firstIndex(where: { $0.flow == flow && $0.attempt == attempt && $0.team == team }),
               record.plans[place].identifiers.contains(identifier), !isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
         try checkIsNotOlder(record.plans[place].release)
+        // A flow that planned earlier may still take a place.
+        guard try !request(identifier, team, needs: wanted + record.plans[..<place].filter { $0.team == team }.flatMap(\.identifiers), at: now, portal) else { return true }
+        do { try ask(identifier) } catch let error as NotSent {
+            try notSent(identifier, team: team)
+            throw error
+        }
+        return false
+    }
+
+    // The same for an app that no flow planned, such as one the user installs.
+    // Every plan comes first. The caller asks right after this returned false,
+    // and calls `notSent` only when nothing can still arrive.
+    func request(_ identifier: String, team: String, at now: Date, _ portal: PortalSnapshot) throws -> Bool {
+        guard !isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
+        return try request(identifier, team, needs: record.plans.filter { $0.team == team }.flatMap(\.identifiers), at: now, portal)
+    }
+
+    func notSent(_ identifier: String, team: String) throws {
+        try save { record in
+            for index in record.requests.indices where record.requests[index].isFor(identifier, team) { record.requests[index].state = .notSent }
+        }
+    }
+
+    // The account itself answered that it made this App ID. An error, or an
+    // answer without the App ID, is not enough. See `checkRequests` for those.
+    func answered(_ identifier: String, team: String, at now: Date) throws {
+        guard isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
+        try save { Self.settle([identifier], .init(team: team, takenAt: now, isComplete: false, identifiers: [identifier], remaining: nil), &$0) }
+    }
+
+    private func request(_ identifier: String, _ team: String, needs: [String], at now: Date, _ portal: PortalSnapshot) throws -> Bool {
         guard portal.isCurrent(team, at: now), isNewer(portal) else { throw UpdateJournalError.portalUnusable }
         if portal.contains(identifier) {
             try save { Self.settle([identifier], portal, &$0) }
@@ -186,10 +222,8 @@ final class AccountLedger {
         // Another App ID that was seen and is not in this list has expired only
         // if the list is newer. Otherwise the number of places is not true either.
         guard record.found.allSatisfy({ $0.team != team || portal.contains($0.identifier) || portal.takenAt > $0.seenAt }) else { throw UpdateJournalError.portalUnusable }
-        // Another open request may still take a place, and so may a flow that
-        // planned earlier.
-        let earlier = record.plans[..<place].filter { $0.team == team }.flatMap(\.identifiers)
-        let all = [identifier] + wanted + earlier + openRequests.filter { $0.team == team }.map(\.identifier)
+        // Another open request may still take a place as well.
+        let all = [identifier] + needs + openRequests.filter { $0.team == team }.map(\.identifier)
         guard let remaining = portal.remaining, Set(all.filter { !portal.contains($0) }.map { $0.lowercased() }).count <= remaining else {
             throw UpdateJournalError.notEnoughAppIDs
         }
@@ -197,12 +231,6 @@ final class AccountLedger {
             $0.requests.removeAll { $0.isFor(identifier, team) }
             $0.found.removeAll { $0.isFor(identifier, team) }
             $0.requests.append(Request(team: team, identifier: identifier, askedAt: now))
-        }
-        do { try ask(identifier) } catch let error as NotSent {
-            try save { record in
-                for index in record.requests.indices where record.requests[index].isFor(identifier, team) { record.requests[index].state = .notSent }
-            }
-            throw error
         }
         return false
     }

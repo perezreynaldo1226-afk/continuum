@@ -51,6 +51,7 @@
     "SideStore_Pending_Recovery_Corrections.patch",
     "SideStore_Renewal_Summary_History.patch",
     "SideStore_Dashboard_Safe_Read.patch",
-    "SideStore_Scheduled_Renewal.patch"
+    "SideStore_Scheduled_Renewal.patch",
+    "SideStore_Account_Ledger.patch"
   ]
 }
