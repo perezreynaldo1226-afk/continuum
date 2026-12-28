@@ -65,6 +65,8 @@ extension UpdateContractTests {
         try refuses([.incompleteRecord], "another one is installed") { try replacement(old: current("0C")) }
         try refuses([.incompleteRecord], "installed by another team") { try replacement(old: current(team: "OTHER")) }
         try refuses([.sameCertificate], "same certificate, other serial") { try replacement(old: current(print: newPrint)) }
+        let signedByNew = InstalledCopy(variant: .primary, identity: identity(12), certificateSerial: "0B", otherCopies: [])
+        try refuses([.sameCertificate], "the very same certificate is only for a repair") { try replacement(nil, signedByNew, old: current("0B", print: newPrint)) }
         try refuses([.sameCertificate], "same certificate") { try replacement(nil, copy(sequence: 12), grants(), certificate(serial: "0A"), account(["0A"])) }
         try refuses([.differentTeam], "other team") { try replacement(nil, copy(sequence: 12), grants(), certificate(team: "OTHER")) }
         try refuses([.differentTeam, .accountUnusable, .update(.portalUnusable)], "other account") {

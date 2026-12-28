@@ -57,6 +57,7 @@ run("sh",str(HERE/"run_profile_tests.sh"))
 run(sys.executable,str(HERE/"run_update_contract_tests.py"))
 run(sys.executable,str(HERE/"run_appid_diagnostics_tests.py"))
 run(sys.executable,str(HERE/"run_phase4_flow_tests.py"))
+run(sys.executable,str(HERE/"run_bootstrap_tests.py"))
 print("FAILED: "+", ".join(failed) if failed else "Native core tests passed; not full app compilation.",flush=True)
 for key,spec in zip(roots,specs):check_sources(key,spec)
 projects=[("sidestore",roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),
