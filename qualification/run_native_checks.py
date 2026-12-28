@@ -39,7 +39,8 @@ for script,opts in [
     ("run_fence_tests.py",["--livecontainer",host,"--sidestore",store]),
     ("run_device_transaction_tests.py",["--sidestore",store]),
     ("run_dashboard_tests.py",["--livecontainer",host,"--sidestore",store]),
-    ("run_bridge_tests.py",["--livecontainer",host])
+    ("run_bridge_tests.py",["--livecontainer",host]),
+    ("run_interface_tests.py",["--livecontainer",host])
 ]:
     run(sys.executable,str(HERE/script),*opts)
 run("sh",str(HERE/"run_profile_tests.sh"))

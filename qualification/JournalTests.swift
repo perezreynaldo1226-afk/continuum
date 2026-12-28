@@ -21,6 +21,8 @@ struct JournalTests {
         case "begin":
             let empty = try j.scan()
             try require(empty.unfinished == 0, "new journal")
+            let none = try j.recent(limit: 5)
+            try require(none.attempts.isEmpty && none.unreadable == 0, "new journal has no history")
             try rejects("reject empty") { _ = try j.begin(targets: []) }
             try rejects("reject duplicate") { _ = try j.begin(targets: [target, target]) }
             _ = try j.begin(targets: [target])
@@ -44,6 +46,20 @@ struct JournalTests {
         case "check":
             let state = try j.scan()
             try require(state.unfinished == 1 && state.reportedUnverified == 3, "all reports are unverified")
+            // One record is oldest by write time but newest by start time.
+            let names = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for (index, url) in names.enumerated() {
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000 + Double(index))], ofItemAtPath: url.path)
+            }
+            let all = try j.recent(limit: 10)
+            try require(all.attempts.count == 4 && all.unreadable == 0, "history reads every record")
+            try require(all.attempts.map(\.startedAt) == all.attempts.map(\.startedAt).sorted(by: >), "history newest first")
+            try require(all.attempts.filter { $0.reports == nil }.count == 1, "history keeps unfinished attempts")
+            let bounded = try j.recent(limit: 2)
+            try require(Set(bounded.attempts.map { $0.id.uuidString + ".json" }) == Set(names.suffix(2).map(\.lastPathComponent)), "history bounded to the latest writes")
+            let zero = try j.recent(limit: 0)
+            try require(zero.attempts.isEmpty && zero.unreadable == 0, "empty limit")
             try Data("malformed".utf8).write(to: directory.appendingPathComponent("bad.json"))
             let corrupt = try j.scan()
             try require(corrupt.unfinished == 1 && corrupt.reportedUnverified == 3 && corrupt.unreadable == 1, "corruption visible")
@@ -55,6 +71,8 @@ struct JournalTests {
             try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: linkTarget)
             let hardened = try j.scan()
             try require(hardened.unfinished == 1 && hardened.reportedUnverified == 3 && hardened.unreadable == 3, "oversized and symlink records unreadable")
+            let mixed = try j.recent(limit: 10)
+            try require(mixed.attempts.count == 4 && mixed.unreadable == 3, "history reports unreadable records")
             let altered = try j.begin(targets: [target])
             let otherTarget = ContinuumRefreshJournal.Target(originalID: "test.other", installedID: "test.other.signed",
                                                              previousExpiry: target.previousExpiry)
