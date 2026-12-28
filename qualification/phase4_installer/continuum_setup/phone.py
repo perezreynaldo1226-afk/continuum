@@ -3,7 +3,6 @@ session and services do the talking."""
 
 import hashlib
 import io
-import plistlib
 
 from baristore.device import services, session
 
@@ -11,8 +10,6 @@ from . import Stop, apple, check_live, files, trust
 
 MARKER = "ContinuumInstallation"
 PREFIX = "continuum-setup-"
-INSIDE = "/Documents/SideStore/Documents/"
-PREFERENCES = "/Documents/SideStore/Library/Preferences/com.SideStore.SideStore.plist"
 
 
 class NotAsked(Stop):
@@ -20,35 +17,56 @@ class NotAsked(Stop):
 
 
 def marker(release, team, group, identifiers, certificate):
-    """Goes into the app's signed Info.plist: what a later repair has to keep."""
+    """Goes into the app's signed Info.plist. A later repair takes it as a hint, and compares all of it with what iOS says."""
     return {"schema": 1, "sequence": release["sequence"], "digest": release["digest"], "team": team, "group": group,
             "bundles": dict(identifiers), "certificate": certificate}
 
 
-class Copy:
-    """A copy of Continuum whose whole identity could be read from the phone."""
+def allowed(app, team):
+    """What iOS says that this app or extension may do, if it says so in full."""
+    e = app.get("Entitlements")
+    if not isinstance(e, dict) or e.get("application-identifier") != "%s.%s" % (team, app["CFBundleIdentifier"]) or \
+            e.get("com.apple.developer.team-identifier") != team or not isinstance(e.get(apple.GROUPS), list):
+        raise ValueError("not certain")
+    return e
 
-    def __init__(self, app, profiles):
+
+class Copy:
+    """A copy of Continuum. Its marker says what to look for. Each part, its team, signer, storage and permissions have to
+    be what iOS itself says about them."""
+
+    def __init__(self, app, reading):
         m = app.get(MARKER)
-        entitlements = app.get("Entitlements")
         self.host, self.path = app["CFBundleIdentifier"], app.get("Path") or ""
         try:
             self.team, self.group, self.bundles, self.certificate = m["team"], m["group"], dict(m["bundles"]), m["certificate"]
             self.sequence, self.digest = m["sequence"], m["digest"]
-            # What the app says has to be what iOS knows about it.
             good = (m["schema"] == 1 and trust.integer(self.sequence) and all(isinstance(v, str) and v for v in (
                 self.team, self.group, self.certificate, self.digest)) and self.bundles["host"] == self.host and
                 "liveProcess" in self.bundles and set(self.bundles) <= set(trust.ROLES) and
-                all(trust.is_identifier(i) and (r == "host" or i.startswith(self.host + ".")) for r, i in self.bundles.items()) and
-                entitlements["application-identifier"] == self.team + "." + self.host and
-                self.group in entitlements[apple.GROUPS])
+                all(trust.is_identifier(i) and (r == "host" or i.startswith(self.host + ".")) for r, i in self.bundles.items()))
+            self.signer = app["SignerIdentity"]
+            inside = [e for e in reading.extensions if self.path and str(e.get("Path")).startswith(self.path + "/")]
+            parts = {e["CFBundleIdentifier"]: e for e in [app] + inside}
+            good = good and isinstance(self.signer, str) and self.signer != "" and len(parts) == len(inside) + 1 and \
+                set(parts) == set(self.bundles.values()) and all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
+                bool(app["Container"]) and self.group in app["GroupContainers"]
+            self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items()} if good else {}
+            # No other app has this storage.
+            good = good and all(self.group in e[apple.GROUPS] for e in self.entitlements.values()) and \
+                set(reading.groups()[self.group]) == set(parts)
         except (KeyError, TypeError, ValueError):
             good = False
         if not good:
             raise ValueError("not a readable copy")
-        known = [p for p in profiles if p["team"] == self.team and self.certificate in p["certificates"]]
+        known = [p for p in reading.profiles if p["team"] == self.team and self.certificate in p["certificates"] and
+                 apple.has(p["devices"], reading.udid)]
         # Until when it opens: as long as every part has a profile.
         self.until = min(max([p["until"] for p in known if p["identifier"].lower() == i.lower()] or [0]) for i in self.bundles.values())
+
+    def signed_with(self, certificates):
+        """Whether it can only have been this certificate: iOS tells the signer's name, and no other one has it."""
+        return [f for f, name in certificates.items() if name == self.signer] == [self.certificate]
 
     def same_identity(self, other):
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])
@@ -57,11 +75,15 @@ class Copy:
 class Reading:
     """One whole look at the phone."""
 
-    def __init__(self, taken, udid, boot, os, apps, profiles):
-        self.taken, self.udid, self.boot, self.os, self.apps, self.profiles = taken, udid, boot, os, apps, profiles
+    def __init__(self, udid, boot, os, build, apps, extensions, profiles):
+        self.udid, self.boot, self.os, self.build = udid, boot, os, build
+        self.apps, self.extensions, self.profiles = apps, extensions, profiles
+
+    def has_profile(self, digest):
+        return any(p["digest"] == digest for p in self.profiles)
 
     def app(self, identifier):
-        return next((a for a in self.apps if a["CFBundleIdentifier"].lower() == identifier.lower()), None)
+        return next((a for a in self.apps + self.extensions if a["CFBundleIdentifier"].lower() == identifier.lower()), None)
 
     def copies(self):
         """(the readable copies, the identifiers of those that are Continuum but can't be read)"""
@@ -69,15 +91,15 @@ class Reading:
         for a in self.apps:
             if MARKER in a:
                 try:
-                    found.append(Copy(a, self.profiles))
+                    found.append(Copy(a, self))
                 except ValueError:
                     unclear.append(a["CFBundleIdentifier"])
         return found, unclear
 
     def groups(self):
-        """{app group: the apps that use it}"""
+        """{app group: the apps and extensions that use it}"""
         out = {}
-        for a in self.apps:
+        for a in self.apps + self.extensions:
             e = a.get("Entitlements")
             for g in (e.get(apple.GROUPS) or []) if isinstance(e, dict) else []:
                 out.setdefault(g, []).append(a["CFBundleIdentifier"])
@@ -98,32 +120,63 @@ class Phone:
         self.session.close()
 
     def read(self):
-        taken, p = files.now(), self.session.properties
-        boot, os, udid = p.get("BootSessionUUID"), p.get("OSVersion"), self.session.udid
-        if not all(isinstance(v, str) and v for v in (boot, os, udid)):
+        p = self.session.properties
+        said = [self.session.udid] + [p.get(k) for k in ("BootSessionUUID", "OSVersion", "BuildVersion")]
+        if not all(isinstance(v, str) and v for v in said):
             raise Stop("The phone doesn't say which start or iOS version this is, so an installation could not be checked afterwards.")
-        apps = [a for a in services.installed_apps(self.session, MARKER, "Entitlements") if isinstance(a.get("CFBundleIdentifier"), str)]
+        apps, extensions = self.listed("User"), self.listed("PluginKitPlugin")
         profiles = []
         for data in services.installed_profiles(self.session):
             try:
                 profiles.append(apple.read_profile(data))
             except Exception:       # Someone else's broken profile is no profile of ours.
                 continue
-        return Reading(taken, udid, boot, os, apps, profiles)
+        return Reading(*said, apps, extensions, profiles)
 
-    def upload(self, path, name, status):
-        """Sends the package, and reads it back. Can be done again at any time: nothing uses the file yet."""
-        remote = "%s/%s%s.ipa" % (services.STAGING, PREFIX, name)
-        size, digest = trust.digest(path)
+    def listed(self, kind):
+        """Extensions are asked for by the name MobileInstallation has for them. Not proven on an iPhone: if it gives
+        nothing, no copy counts as certain."""
+        s = services.ServiceConn.open(self.session, services.INSTALL)
+        try:
+            s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": kind, "ReturnAttributes": [
+                "CFBundleIdentifier", "Path", "Container", "GroupContainers", "SignerIdentity", "Entitlements", MARKER]}})
+            out = []
+            while True:
+                reply = s.recv()
+                if "Error" in reply:
+                    raise Stop("The iPhone didn't list its apps. Nothing was changed.")
+                out += [a for a in reply.get("CurrentList") or [] if isinstance(a, dict) and isinstance(a.get("CFBundleIdentifier"), str)]
+                if reply.get("Status") == "Complete":
+                    return out
+        finally:
+            s.close()
+
+    @staticmethod
+    def remote(name):
+        return "%s/%s%s.ipa" % (services.STAGING, PREFIX, name)
+
+    def remove(self, names):
+        """Takes away uploads that no installation can use any more. Only these: others may belong to someone else."""
+        afc = services.Afc.open(self.session)
+        try:
+            there = afc.read_dir(services.STAGING)
+            for name in names:
+                if self.remote(name).rsplit("/", 1)[1] in there:
+                    afc.remove(self.remote(name))
+        finally:
+            afc.close()
+
+    def upload(self, path, name, checked, status):
+        """Sends the package, and reads it back. `checked`: what trust.digest gave for the one that was checked.
+        Can be done again at any time, under another name: nothing uses the file yet."""
+        remote = self.remote(name)
+        size, digest = checked
         afc = services.Afc.open(self.session)
         try:
             try:
                 afc.mkdir(services.STAGING)
             except services.ServiceError:
                 pass                # It is there already.
-            for old in afc.read_dir(services.STAGING):
-                if old.startswith(PREFIX):
-                    afc.remove(services.STAGING + "/" + old)
             with open(path, "rb") as f:
                 afc.write_file(remote, f, size, lambda done, total: status("Sending", done * 100 // max(total, 1)))
             h, at = hashlib.sha256(), 0
@@ -157,35 +210,33 @@ class Phone:
             s.close()
 
     def add_profile(self, data):
-        """Lets an app that is signed already open for longer. Doing it twice changes nothing more."""
+        """Lets an app that is signed already open for longer. Written down by the caller first: its answer can get lost."""
         services.install_profile(self.session, data)
 
-    def give_pairing(self, host):
-        """So that Continuum can renew itself without this program."""
-        xml = self.record.remote_only_xml()
-        afc = services.app_container(self.session, host, False)
+    # Continuum takes the pairing in by itself, checks it, and keeps the old one if it is not good. So it only gets a new file
+    # in its own Documents, where the user chooses it. None of its own files are touched.
+
+    @staticmethod
+    def pairing_name(attempt):
+        return "Continuum-%s.mobiledevicepairing" % attempt[:8]
+
+    def give_pairing(self, host, attempt):
+        xml, name = self.record.remote_only_xml(), self.pairing_name(attempt)
+        afc = services.app_container(self.session, host, True)
         try:
-            folder, name = PREFERENCES.rsplit("/", 1)
-            for path in (INSIDE.rstrip("/"), folder):
-                at = ""
-                for part in path.strip("/").split("/"):
-                    at += "/" + part
-                    try:
-                        afc.mkdir(at)
-                    except services.ServiceError:
-                        pass        # It is there already.
-            settings = {}
-            if name in afc.read_dir(folder):
-                try:
-                    settings = plistlib.loads(afc.read_file(PREFERENCES, 1 << 20))
-                    if not isinstance(settings, dict):
-                        raise ValueError("not settings")
-                except Exception as e:
-                    raise Stop("Continuum's settings can't be read, so they were left alone. Choose the pairing file in Continuum instead.") from e
-            for file in ("ALTPairingFile.mobiledevicepairing", "PairingFile_RemoteRP.plist"):
-                afc.write_file(INSIDE + file, io.BytesIO(xml), len(xml))
-            settings.update(isPairingReset=False, activePairingProtocol="rppairing")
-            data = plistlib.dumps(settings, fmt=plistlib.FMT_BINARY)
-            afc.write_file(PREFERENCES, io.BytesIO(data), len(data))
+            if name not in afc.read_dir("/Documents"):
+                afc.write_file("/Documents/" + name, io.BytesIO(xml), len(xml))
+            if afc.read_file("/Documents/" + name, len(xml) + 1) != xml:
+                afc.remove("/Documents/" + name)
+                raise Stop("The pairing file didn't arrive as it was sent. Run: continuum continue")
+        finally:
+            afc.close()
+        return name
+
+    def take_back_pairing(self, host, attempt):
+        afc = services.app_container(self.session, host, True)
+        try:
+            if self.pairing_name(attempt) in afc.read_dir("/Documents"):
+                afc.remove("/Documents/" + self.pairing_name(attempt))
         finally:
             afc.close()

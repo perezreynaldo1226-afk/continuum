@@ -17,6 +17,7 @@ The same program works in two places:
 | `continuum continue` | Goes on after an interruption or a restart. |
 | `continuum check` | Looks for App IDs that Apple never confirmed. Sends nothing again. |
 | `continuum cancel` | Only before the iPhone was asked to install. |
+| `continuum forget` | Deletes the signing key and the pairing here, once nothing is waiting. |
 
 `continuum` stands for `python3 -m continuum_setup` in the folder that `materialize.py` makes. That folder gets only the BariStore files listed in
 `baristore.json`, from one commit, each checked against its SHA-256.
@@ -25,10 +26,25 @@ The same program works in two places:
 
 - The release and its key list are checked against the owner's root key, and the package against the release, before anything is asked for.
 - The user agrees to every App ID and certificate first. Nothing is ever revoked or deleted.
-- App IDs, certificates, devices and groups are asked for once. Without an answer they are only looked for.
+- App IDs, certificates, devices and groups are asked for once. After that they are only looked for, whatever the answer was. The one exception is a
+  connection that this very request wrote nothing to: that is counted, not guessed from the error.
+- The signed package is read again from the file by code that did not sign it (`verify.py`): every page, file, seal, signature, permission, and that
+  the programs are the ones of the release.
 - A failed upload can be repeated at once. The request to install is written down first and never sent again. What came of it is read from the iPhone
   after a restart.
-- A repair takes the team, identifiers and storage from the iPhone. If they can't be proven, it stops and changes nothing.
+- What the app says about itself is only a hint. Its parts, team, signer, storage and permissions have to be what iOS says about each of them, and no
+  other app may use its storage. Otherwise it stops and changes nothing.
+- `continuum repair` changes nothing in the Apple account. Each permission is written down before it is sent. If the iPhone doesn't list that very
+  one afterwards, it is not sent again before a restart.
+- Only uploads of this program are removed from the iPhone, and only once no installation can use them.
+- The pairing goes into Continuum's Documents as a new file. The user chooses it in Continuum, which checks it. None of Continuum's files are changed.
+
+## What stays closed
+
+- **Repairing** (`REPAIR_IS_DESIGNED`), until Continuum's own record of App ID requests and this one can't both ask. iOS keeps the two files apart, and
+  a fresh list from Apple doesn't show what the other one is about to do.
+- **Installing** needs the user's word that nothing else asks for App IDs meanwhile. An open request or unfinished update stops it.
+- **Without a computer**, on every iOS version and build that is not in `QUALIFIED`. None is.
 
 ## What BariStore may not do here
 
@@ -38,9 +54,10 @@ modules, enterprise and update parts are not included, nor are its functions tha
 ## Limits
 
 - Pairing, installing, the restart check, and handing over the pairing file are not proven on any iPhone.
-- The record of App ID requests here has the format and rules of the one in Continuum, but iOS keeps the two apart: neither can read the other's file
-  on the iPhone. Each reads the whole list from Apple right before it asks.
-- That Continuum opens and can renew is the user's answer, not a measurement.
+- It is not known whether an iPhone lists extensions with their permissions and signer when asked as `phone.py` does. If not, no copy counts as certain:
+  an installation can't be confirmed, and repairing stops.
+- That Continuum opens is the user's answer. That it can renew itself shows only at its first renewal.
+- A refusal by Apple (no room for an App ID or certificate) also counts as unknown, so that request stays blocked until it shows up.
 - Copies installed another way have no `ContinuumInstallation` entry, and are not repaired. Updates inside Continuum have to keep that entry.
 - A backup is not checked. The user is told so.
 - The signing key and the pairing are files that only this program's folder protects.

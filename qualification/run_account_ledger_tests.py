@@ -28,6 +28,7 @@ if "addAppID" in again or "fetchAppIDs" not in again:raise RuntimeError("Check A
 if "ask: { throw ContinuumAppIDError.busy }).checkAgain(" not in text:raise RuntimeError("Check Again could send a request")
 view=(a.sidestore/"SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift").read_text()
 if "viewModel.checkAppIDsAgain(" not in view or "viewModel.openAppIDRequests" not in view:raise RuntimeError("Check Again cannot be reached")
+if "notSent" in text.split("// END CONTINUUM CONTRACT AccountLedger",1)[1]:raise RuntimeError("an error could reopen a request")
 print("Contracts, switch and the only way to ask for an App ID checked.")
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as tmp:

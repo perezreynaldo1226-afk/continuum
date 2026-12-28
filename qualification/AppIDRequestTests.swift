@@ -39,7 +39,6 @@ private final class Account: @unchecked Sendable {
                 try await whileListing()
                 return found
             },
-            didNothing: { $0 is Offline },
             ask: { [self] in
                 asked.append(identifier)
                 try await answer(identifier)
@@ -59,7 +58,6 @@ private final class Account: @unchecked Sendable {
                 try await whileListing()
                 return found
             },
-            didNothing: { _ in false },
             ask: { check(false, "check again sent a request"); return "" },
             pause: { [self] in pauses += 1 }
         ).checkAgain(team: team)
@@ -106,14 +104,14 @@ struct AppIDRequestTests {
         _ = try await a.add("app")
         check(try a.isOpen("app"), "another App ID is no answer")
 
-        // Certainly never sent, or refused.
+        // Offline, or refused. Neither proves that it can't still arrive.
         a = try account()
         a.answer = { _ in throw Offline() }
         do { _ = try await a.add("app"); check(false, "offline") } catch is Offline {}
-        check(try !a.isOpen("app"), "nothing is open")
         a.answer = { _ in }
-        _ = try await a.add("app")
-        check(a.asked == ["app", "app"], "sent again after a new look")
+        check(try a.isOpen("app"), "it stays open")
+        check(await a.error("app") == .unanswered("app"), "not asked for again")
+        check(a.asked == ["app"], "sent once")
 
         // The last places.
         a = try account()

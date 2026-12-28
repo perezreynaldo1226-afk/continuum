@@ -5,11 +5,12 @@ import json
 import os
 import uuid
 
-from . import Stop, files
+from . import Stop, files, ledger
 
 PREPARED, STAGED, INSTALLING, PRESENT = "prepared", "staged", "installing", "present"
-INSTALLED, NOT_INSTALLED, NEEDS_REPAIR = "installed", "notInstalled", "needsRepair"
-FINISHED = (INSTALLED, NOT_INSTALLED, NEEDS_REPAIR)
+# "opened" is only what the user said. It does not prove that Continuum can renew itself.
+OPENED, NOT_INSTALLED, NEEDS_REPAIR = "opened", "notInstalled", "needsRepair"
+FINISHED = (OPENED, NOT_INSTALLED, NEEDS_REPAIR)
 
 
 class Journal:
@@ -17,11 +18,13 @@ class Journal:
         self.folder, self.path = folder, os.path.join(folder, "attempt.json")
         try:
             data = files.read(self.path)
-            self.record = files.loads(data) if data is not None else {"schema": 1, "attempt": None, "asked": {}}
+            self.record = files.loads(data) if data is not None else {"schema": 1, "attempt": None, "asked": {}, "uploads": []}
             a = self.record["attempt"]
-            if self.record["schema"] != 1 or not isinstance(self.record["asked"], dict) or (a is not None and (
+            if self.record["schema"] != 1 or not isinstance(self.record["asked"], dict) or not all(
+                    uuid.UUID(u) for u in self.record["uploads"]) or (a is not None and (
                     a["phase"] not in FINISHED + (PREPARED, STAGED, INSTALLING, PRESENT) or type(a["dispatched"]) is not bool or
-                    (a["dispatched"] and not a["boot"]) or not isinstance(a["target"]["bundles"], dict) or not uuid.UUID(a["id"]))):
+                    (a["dispatched"] and not a["boot"]) or not isinstance(a["target"]["bundles"], dict) or not uuid.UUID(a["id"]) or any(
+                    type(q["seen"]) is not bool or not q["digest"] or q["until"] < 0 or "boot" not in q for q in a["profiles"].values()))):
                 raise ValueError("damaged")
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the installation is damaged. Nothing was changed.") from None
@@ -43,24 +46,34 @@ class Journal:
     def begin(self, attempt):
         if self.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
-        self._save(lambda record: record.update(attempt=dict(attempt, phase=PREPARED, dispatched=False, boot=None, staged=None)))
+        self._save(lambda record: record.update(attempt=dict(attempt, phase=PREPARED, dispatched=False, boot=None, profiles={})))
+
+    def new_upload(self):
+        """A name for one, on disk before the phone has it: only what is listed here is ever removed from there."""
+        name = str(uuid.uuid4())
+        self._save(lambda record: record["uploads"].append(name))
+        return name
+
+    def removed(self, names):
+        self._save(lambda record: record.update(uploads=[u for u in record["uploads"] if u not in names]))
 
     def staged_path(self, name):
         return os.path.join(self.folder, "staged-%s.ipa" % name)
 
     def clear_staged(self):
-        """Only files with a name given here, and only once no step needs them."""
-        a = self.attempt
-        kept = a["staged"]["id"] if a and a["staged"] else None
+        """The packages made here. One that is signed has the key in it, so none is kept longer than one run."""
         for name in os.listdir(self.folder):
-            if name.startswith("staged-") and name.endswith(".ipa") and name != "staged-%s.ipa" % kept:
+            if name.startswith("staged-") and name.endswith(".ipa"):
                 try:
                     os.remove(os.path.join(self.folder, name))
                 except OSError:
                     pass
 
     def abandon(self):
-        if self.attempt is None or self.attempt["dispatched"]:
+        a = self.attempt
+        # Permissions that ran out can't change anything any more.
+        waiting = a is not None and any(q["boot"] and not q["seen"] and q["until"] > files.now() for q in a["profiles"].values())
+        if a is None or a["dispatched"] or waiting:
             raise Stop("This can't be cancelled any more. Run: continuum continue")
         self._save(lambda record: record.update(attempt=None))
         self.clear_staged()
@@ -72,6 +85,9 @@ class Journal:
             raise Stop("The phone can't be asked to install now.")
         self.update(dispatched=True, boot=boot, phase=INSTALLING)
 
+    def profile(self, role, **values):
+        self._save(lambda record: record["attempt"]["profiles"][role].update(values))
+
     def finish(self, phase):
         self.update(phase=phase)
         self.clear_staged()
@@ -81,9 +97,9 @@ class Journal:
     def is_asked(self, what):
         return what in self.record["asked"]
 
-    def once(self, what, look, ask, not_sent):
-        """What `look` finds; else asks for it once and looks again. Without an answer it is only looked for from then
-        on. `not_sent(error)`: whether nothing can have been made."""
+    def once(self, what, look, ask):
+        """What `look` finds; else asks for it once and looks again. Unless that ended with NotSent it is only looked for
+        from then on."""
         found = look()
         if found is not None:
             if self.is_asked(what):
@@ -94,9 +110,8 @@ class Journal:
         self._save(lambda record: record["asked"].update({what: files.now()}))
         try:
             ask()
-        except Exception as e:
-            if not_sent(e):
-                self._save(lambda record: record["asked"].pop(what))
+        except ledger.NotSent:
+            self._save(lambda record: record["asked"].pop(what))
             raise
         found = look()
         if found is None:

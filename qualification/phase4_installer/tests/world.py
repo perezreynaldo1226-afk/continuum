@@ -8,6 +8,7 @@ import os
 import plistlib
 import tempfile
 import time
+import types
 
 import helpers      # BariStore's own: a program that does nothing, and its scratch folders.
 from cryptography import x509
@@ -20,10 +21,13 @@ from baristore import http, state
 from baristore.apple import portal
 from baristore.device import services, session
 from baristore.pairing import identity
-from baristore.sign import bundle
+from baristore import der
+from baristore.sign import bundle, codesign
 from continuum_setup import apple, files, phone, setup, trust
 
 continuum_setup.LIVE = True         # For the pretend world only: every way out of it is replaced below.
+BUILD = "24C100"
+setup.REPAIR_IS_DESIGNED, setup.QUALIFIED = True, frozenset({("27.2", BUILD)})
 BASE, TEAM, UDID = "com.example.continuum", "TEAM123456", "00008130-000A1B2C3D4E001E"
 PARTS = {"host": ("", ""), "launchApp": ("PlugIns/LaunchApp.appex", ".LaunchApp"), "liveProcess": ("PlugIns/LiveProcess.appex", ".LiveProcess"),
          "share": ("PlugIns/Share.appex", ".Share")}
@@ -73,19 +77,38 @@ def release(value):
     return signed(value, "release", RELEASE, trust.RELEASE_CONTEXT)
 
 
-def make_package(path, parts=PARTS, store=True, version="1.0", build="5"):
-    root, inside, code = "Payload/Continuum.app", [], helpers.macho(0x4000)
+KEYCHAIN = [".com.kdt.livecontainer.shared", ".com.kdt.livecontainer.shared.1"]
+
+
+def program(identifier, keychain, kept={}):
+    """One as Xcode leaves it: it says which keychain groups it uses."""
+    if not keychain:
+        return helpers.macho(0x4000)
+    if identifier not in kept:
+        leaf = issue(helpers_key().public_key())
+        who = codesign.Identity(leaf, [], helpers_key(), "AAAAAAAAAA", "x")
+        target = codesign.Target(identifier, {"keychain-access-groups": ["AAAAAAAAAA" + g for g in KEYCHAIN]}, None, None)
+        kept[identifier] = codesign._sign_in_memory(helpers.macho(0x4000), target, who)
+    return kept[identifier]
+
+
+def make_package(path, parts=PARTS, store=True, version="1.0", build="5", keychain=("host", "liveProcess"), more=()):
+    root, inside = "Payload/Continuum.app", list(more)
 
     def part(folder, name, identifier, kind):
         info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": name, "CFBundlePackageType": kind, "CFBundleShortVersionString": version,
                 "CFBundleVersion": build, "MinimumOSVersion": "17.0"}
         inside.append((folder + "/Info.plist", plistlib.dumps(info), 0o644))
-        inside.append((folder + "/" + name, code, 0o755))
+        inside.append((folder + "/" + name, program(identifier, name in keychain), 0o755))
     for role, (at, suffix) in parts.items():
         part(root + ("/" + at if at else ""), role, BASE + suffix, "APPL" if role == "host" else "XPC!")
     if store:
         part(root + "/Frameworks/SideStoreApp.framework", "SideStoreApp", "com.SideStore.SideStore", "FMWK")
     helpers.make_ipa(path, inside)
+
+
+class NotWritten(portal.PortalError):
+    """The connection failed before anything was written to it."""
 
 
 class Account(portal.Portal):
@@ -94,7 +117,8 @@ class Account(portal.Portal):
                  "listApplicationGroups", "addApplicationGroup", "assignApplicationGroupToAppId", "downloadTeamProvisioningProfile"}
 
     def __init__(self, team=TEAM):
-        self.gs = self.account = None
+        self.account = None
+        self.gs = types.SimpleNamespace(http=apple.Client(fresh=True))
         self.team, self.free = team, True
         self.calls, self.faults = [], {}
         self.certs, self.devices, self.apps, self.groups = [], [], {}, {}
@@ -107,7 +131,9 @@ class Account(portal.Portal):
         assert endpoint in self.ENDPOINTS, "never asked for: " + endpoint
         assert team in (None, self.team), "another team"
         self.calls.append(endpoint)
-        fault = self.faults.pop(endpoint, None)
+        fault, written = self.faults.pop(endpoint, None), self.gs.http.written
+        if not isinstance(fault, NotWritten):
+            written[endpoint] = written.get(endpoint, 0) + 1
         if fault not in (None, "lost"):
             raise fault
         answer = getattr(self, endpoint)(body or {})
@@ -166,9 +192,9 @@ class Account(portal.Portal):
         return {"provisioningProfile": {"encodedProfile": profile(self.team, i, [c for c, _ in self.certs], self.devices, sorted(self.apps[i]), self.days)}}
 
 
-def issue(public, days=365):
+def issue(public, days=365, called="Test"):
     now = datetime.datetime.fromtimestamp(files.now(), datetime.timezone.utc)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Apple Development: Test")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Apple Development: " + called)])
     signer = helpers_key()
     return x509.CertificateBuilder().subject_name(name).issuer_name(ISSUER).public_key(public).serial_number(x509.random_serial_number()).not_valid_before(
         now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=days)).sign(signer, hashes.SHA256()).public_bytes(
@@ -194,16 +220,26 @@ class iPhone:
     """`faults`: {"upload" | "damage" | "open" | "lost" | "never" | "refuse": True}, each used once."""
 
     def __init__(self):
-        self.boots, self.udid, self.os = 1, UDID, "27.2"
+        self.boots, self.udid, self.os, self.build = 1, UDID, "27.2", BUILD
+        self.extensions, self.sent = [], []
         self.apps, self.profiles, self.files, self.installs, self.faults = {}, [], {}, 0, {}
         self.paths = 0
         self.staged = None
 
     def properties(self):
-        return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os}
+        return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os, "BuildVersion": self.build}
 
     def restart(self):
         self.boots += 1
+
+    def take(self, data):
+        """A permission. "deaf": it never arrives. "mute": it does, and nobody hears of it."""
+        self.sent.append(hashlib.sha256(data).hexdigest())
+        if not self.fault("deaf"):
+            self.profiles.append(data)
+            if not self.fault("mute"):
+                return
+        raise services.ServiceError("the connection closed")
 
     def fault(self, name):
         return self.faults.pop(name, False)
@@ -211,10 +247,21 @@ class iPhone:
     def add(self, path):
         ipa = bundle.Ipa(path)
         main = ipa.main_app()
-        with bundle.archive(path) as reader:
-            entitlements = ipa.signed_entitlements(main.dir + "/" + main.executable, reader)
         self.paths += 1
-        self.apps[main.id] = dict(main.info, CFBundleIdentifier=main.id, Entitlements=entitlements, Path="/private/%d/Continuum.app" % self.paths)
+        at = "/private/%d/Continuum.app" % self.paths
+        self.extensions = [e for e in self.extensions if not e["CFBundleIdentifier"].startswith(main.id)]
+        with bundle.archive(path) as reader:
+            for b in ipa.bundles():
+                if b.kind == bundle.FRAMEWORK:
+                    continue
+                e = ipa.signed_entitlements(b.dir + "/" + b.executable, reader)
+                leaf = plistlib.loads(ipa.files[b.dir + "/embedded.mobileprovision"].data[7:-3])["DeveloperCertificates"][-1]
+                app = dict(b.info, CFBundleIdentifier=b.id, Entitlements=e, Path=at + b.dir[len(main.dir):], Container="/data/" + b.id,
+                           SignerIdentity=der.name_value(der.cert_info(leaf).subject, "2.5.4.3"), GroupContainers={g: "/shared" for g in e[apple.GROUPS]})
+                if b.dir == main.dir:
+                    self.apps[b.id] = app
+                else:
+                    self.extensions.append(app)
         self.profiles += [ipa.files[b.dir + "/embedded.mobileprovision"].data for b in ipa.bundles() if b.kind != bundle.FRAMEWORK]
 
 
@@ -262,6 +309,10 @@ class Conn:
 
     def send(self, request):
         d = self.device
+        if request["Command"] == "Browse":
+            kind = request["ClientOptions"]["ApplicationType"]
+            self.answer = {"Status": "Complete", "CurrentList": {"User": list(d.apps.values()), "PluginKitPlugin": d.extensions}[kind]}
+            return
         assert request["Command"] == "Install" and request["ClientOptions"] == {"PackageType": "Developer"}
         d.installs += 1
         if d.fault("never"):
@@ -276,7 +327,7 @@ class Conn:
         self.answer = {"Status": "Complete"}
 
     def recv(self, timeout=60):
-        if self.device.fault("lost"):
+        if "CurrentList" not in self.answer and self.device.fault("lost"):
             raise OSError("the connection closed")
         return self.answer
 
@@ -290,15 +341,17 @@ class Session:
 
 
 def open_conn(s, names):
-    if s.device.fault("open"):
-        raise services.ServiceError("no answer")
+    left = s.device.faults.get("open")
+    if left:                            # The n-th from now on.
+        s.device.faults["open"] = left - 1
+        if left == 1:
+            raise services.ServiceError("no answer")
     return Conn(s.device)
 
 
 session.Session = Session
-services.installed_apps = lambda s, *more: [dict(a) for a in s.device.apps.values()]
 services.installed_profiles = lambda s: list(s.device.profiles) + [b"someone else's"]
-services.install_profile = lambda s, data: s.device.profiles.append(data)
+services.install_profile = lambda s, data: s.device.take(data)
 services.Afc.open = lambda s: Afc(s.device, "")
 services.app_container = lambda s, host, documents: Afc(s.device, "/" + host)
 services.ServiceConn.open = open_conn
@@ -353,7 +406,7 @@ class World:
         self.run()
         self.device.restart()
         host = self.run()
-        self.setup.opened(True)
+        self.setup.opened(True, self.phone)
         return host
 
 

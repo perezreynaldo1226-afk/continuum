@@ -1,6 +1,7 @@
 import base64
 import builtins
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -8,6 +9,7 @@ import socket
 import types
 import unittest
 import zipfile
+from http import client
 
 import world as w
 from world import BASE, DAY, TEAM, Clock, World
@@ -17,17 +19,14 @@ from baristore.apple import anisette, gsa, portal
 from baristore.device import services
 from baristore.sign import bundle, p12
 from continuum_setup import __main__ as program
-from continuum_setup import Stop, apple, files, link, journal, ledger, package, phone, setup, trust
+from continuum_setup import Stop, apple, files, link, journal, ledger, package, phone, setup, trust, verify
 
 HOST = "%s.%s" % (BASE, TEAM)
 NAMES = [HOST + s for _, s in w.PARTS.values()]
 
 
 def no_connection():
-    e = portal.PortalError("developer services: refused")
-    e.__cause__ = http.HttpError("refused")
-    e.__cause__.__cause__ = ConnectionRefusedError()
-    return e
+    return w.NotWritten("developer services: refused")
 
 
 def timeout():
@@ -103,27 +102,31 @@ class Trust(Case):
 class Install(Case):
     def test_from_nothing(self):
         asked = self.w.begin()
-        self.assertEqual(asked, ["certificate"] + ["app-id:" + n for n in NAMES] + ["method"])
+        self.assertEqual(asked, ["certificate"] + ["app-id:" + n for n in NAMES] + ["exclusive", "method"])
         self.assertIn("Restart your iPhone", self.w.run())
         self.assertIn("still be working", self.w.run())
         self.w.device.restart()
-        self.assertEqual(self.w.run(), HOST)
-        self.w.setup.opened(True)
         s, d = self.w.service, self.w.device
+        on_phone = next(v for k, v in d.files.items() if k.startswith(services.STAGING))
+        d.files[services.STAGING + "/" + phone.PREFIX + "of-another.ipa"] = b"kept"
+        d.files["/%s/Documents/mine.mobiledevicepairing" % HOST] = b"mine"
+        name = self.w.run()
+        # What Continuum needs to renew itself: one new file for the user to choose, and nothing else.
+        self.assertEqual(d.files.pop("/%s/Documents/%s" % (HOST, name)), self.w.record.remote_only_xml())
+        self.assertNotIn(b"peer_", self.w.record.remote_only_xml())
+        self.assertEqual(self.w.run(), name)
+        self.assertIn("/%s/Documents/%s" % (HOST, name), d.files)
+        self.w.setup.opened(True, self.w.phone)
+        self.assertEqual(sorted(d.files.values()), [b"kept", b"mine"])
         self.assertEqual([s.count(e) for e in ("addAppId", "submitDevelopmentCSR", "addDevice", "addApplicationGroup")], [4, 1, 1, 1])
         self.assertEqual((d.installs, list(d.apps)), (1, [HOST]))
-        self.assertEqual(self.w.setup.journal.record["attempt"]["phase"], journal.INSTALLED)
+        self.assertEqual(self.w.setup.journal.record["attempt"]["phase"], journal.OPENED)
         self.assertFalse([f for f in os.listdir(self.w.home) if f.startswith("staged")])
-        # What Continuum needs to renew itself.
         copy = self.w.phone.read().copies()[0][0]
         self.assertEqual((copy.team, copy.bundles), (TEAM, dict(zip(w.PARTS, NAMES))))
-        inside = "/%s%s" % (HOST, phone.INSIDE)
-        self.assertEqual(d.files[inside + "PairingFile_RemoteRP.plist"], self.w.record.remote_only_xml())
-        self.assertEqual(plistlib.loads(d.files["/" + HOST + phone.PREFERENCES]), {"isPairingReset": False, "activePairingProtocol": "rppairing"})
-        self.assertNotIn(b"peer_", d.files[inside + "PairingFile_RemoteRP.plist"])
         path = os.path.join(self.w.home, "copy.ipa")
         with open(path, "wb") as f:
-            f.write(next(v for k, v in d.files.items() if k.startswith(services.STAGING)))
+            f.write(on_phone)
         ipa, own = bundle.Ipa(path), self.w.account.own_certificate(self.w.team)
         store = "Payload/Continuum.app/Frameworks/SideStoreApp.framework"
         with zipfile.ZipFile(path) as z:
@@ -151,12 +154,20 @@ class Install(Case):
         d.apps = {"b": {"CFBundleIdentifier": "b.c", "Entitlements": {apple.GROUPS: [setup.GROUP + TEAM]}}}
         self.stops("uses the storage", self.w.plan)
         d.apps = {}
+        d.extensions = [{"CFBundleIdentifier": NAMES[1]}]
+        self.stops("has the name", self.w.plan)
+        d.extensions = []
         s.apps = {"x.%d" % n: set() for n in range(7)}
         self.stops("no App IDs left", self.w.plan)
         s.apps, d.os = {}, "16.0"
-        self.stops("needs iOS 17.0", self.w.plan)
-        d.properties = lambda: {"OSVersion": "27.2"}
-        self.stops("which start", self.w.plan)
+        self.stops("not tried on iOS 16.0", self.w.plan)
+        self.stops("needs iOS 17.0", self.w.setup.plan, setup.INSTALL, setup.COMPUTER, self.w.keys, self.w.manifest, self.w.account, self.w.team, self.w.phone)
+        d.os, d.build = "27.2", "24C101"
+        self.stops("(24C101) yet", self.w.plan)
+        good = d.properties()
+        for name in good:
+            d.properties = lambda: {k: v for k, v in good.items() if k != name}
+            self.stops("which start", self.w.plan)
 
     def test_only_one_at_a_time(self):
         self.stops("already running", setup.Setup, self.w.home, w.valid)
@@ -194,12 +205,23 @@ class Install(Case):
     def test_app_id_certainly_not_sent(self):
         s = self.w.service
         self.w.begin()
-        for fault in (no_connection(), portal.HeadersUnavailable("no"), portal.PortalError("taken", 35)):
-            s.faults["addAppId"] = fault
-            with self.assertRaises(ledger.NotSent):
-                self.w.run()
+        for _ in range(2):
+            s.faults["addAppId"] = no_connection()
+            self.assertIn("Nothing was asked for", self.w.run())
         self.assertIn("Restart", self.w.run())
-        self.assertEqual(s.count("addAppId"), 7)
+        self.assertEqual(s.count("addAppId"), 6)
+
+    def test_a_refusal_proves_nothing(self):
+        for fault in (portal.PortalError("taken", 35), portal.PortalError("full", 37), portal.HeadersUnavailable("no"), ConnectionRefusedError()):
+            with self.subTest(fault=str(fault)):
+                self.w.setup.close()
+                self.w = World()
+                self.w.begin()
+                self.w.service.faults["addAppId"] = fault
+                with self.assertRaises(type(fault)):
+                    self.w.run()
+                self.assertIn("continuum check", self.w.run())
+                self.assertEqual(self.w.service.count("addAppId"), 1)
 
     def test_app_id_ran_out_in_between(self):
         s = self.w.service
@@ -225,8 +247,7 @@ class Install(Case):
             self.w = World()
             self.w.begin()
             self.w.service.faults[endpoint] = no_connection()
-            with self.assertRaises(portal.PortalError):
-                self.w.run()
+            self.assertIn("Nothing was asked for", self.w.run())
             self.assertIn("Restart", self.w.run())
 
     def test_no_room_for_a_certificate(self):
@@ -244,11 +265,18 @@ class Install(Case):
             self.w.run()
         d.faults = {"damage": True}
         self.assertIn("received something else", self.w.run())
-        d.faults = {"open": True}
+        d.faults = {"open": 5}
         self.assertIn("Nothing was installed", self.w.run())
         self.assertEqual((d.installs, d.boots), (0, 1))
         self.assertIn("Restart", self.w.run())
         self.assertEqual((d.installs, len([f for f in d.files if services.STAGING in f])), (1, 1))
+        # The key is in it, so it does not stay. On the iPhone only until it can't be needed any more.
+        self.assertFalse([f for f in os.listdir(self.w.home) if f.startswith("staged")])
+        self.w.setup.tidy(self.w.phone)
+        self.assertTrue([f for f in d.files if services.STAGING in f])
+        d.restart()
+        self.w.run()
+        self.assertFalse([f for f in d.files if services.STAGING in f])
 
     def test_install_answer_lost(self):
         d = self.w.device
@@ -263,23 +291,23 @@ class Install(Case):
                 for _ in range(3):
                     self.assertIn("Restart", self.w.run())
                 self.stops("can't be cancelled", self.w.setup.cancel)
-                self.stops("not on the iPhone yet", self.w.setup.opened, True)
+                self.stops("not on the iPhone yet", self.w.setup.opened, True, self.w.phone)
                 self.assertEqual(d.installs, 1)
                 d.restart()
                 if there:
-                    self.assertEqual(self.w.run(), HOST)
+                    self.assertIn(".mobiledevicepairing", self.w.run())
                 else:
                     self.assertIn("was not installed", self.w.run())
-                    self.assertEqual(self.w.begin(), ["method"])
+                    self.assertEqual(self.w.begin(), ["exclusive", "method"])
                     self.w.run()
                     d.restart()
-                    self.assertEqual(self.w.run(), HOST)
+                    self.assertIn(".mobiledevicepairing", self.w.run())
                     self.assertEqual((d.installs, self.w.service.count("addAppId")), (2, 4))
 
     def test_closed_right_before_the_request(self):
         self.w.begin()
         kept, sent = w.Conn.send, []
-        w.Conn.send = lambda c, r: sent.append(json.loads(files.read(self.w.setup.journal.path))["attempt"]) or (_ for _ in ()).throw(KeyboardInterrupt())
+        w.Conn.send = lambda c, r: kept(c, r) if r["Command"] == "Browse" else sent.append(json.loads(files.read(self.w.setup.journal.path))["attempt"]) or (_ for _ in ()).throw(KeyboardInterrupt())
         try:
             with self.assertRaises(KeyboardInterrupt):
                 self.w.run()
@@ -290,15 +318,25 @@ class Install(Case):
         self.assertEqual(self.w.device.installs, 0)
 
     def test_something_else_is_there_afterwards(self):
-        d, other = self.w.device, w.issue(w.helpers_key().public_key())
+        d = self.w.device
+        other = w.issue(w.helpers_key().public_key())
         self.w.service.certs.append((other, "other"))
         self.w.begin()
         self.w.run()
         d.restart()
+        good, extensions, profiles = d.apps[HOST], d.extensions, d.profiles
+        d.extensions = []                   # The iPhone doesn't tell.
+        self.assertIn("neither the old nor the new", self.w.run())
+        d.extensions, d.profiles = extensions, profiles[1:]
+        self.assertIn("neither the old nor the new", self.w.run())
+        d.profiles = profiles[1:] + [w.profile(TEAM, HOST, [c for c, _ in self.w.service.certs], [w.UDID], [setup.GROUP + TEAM], 8)]
+        self.assertIn("neither the old nor the new", self.w.run())      # One that fits, but not the one that was installed.
+        d.profiles = profiles
         d.apps[HOST][phone.MARKER]["certificate"] = hashlib.sha256(other).hexdigest()
         self.assertIn("neither the old nor the new", self.w.run())
         del d.apps[HOST][phone.MARKER]
         self.assertIn("neither the old nor the new", self.w.run())
+        self.assertEqual(d.installs, 1)
 
     def test_the_same_phone_and_account(self):
         self.w.begin()
@@ -308,6 +346,12 @@ class Install(Case):
         self.w.service.team = "OTHER"
         self.assertIn("another Apple ID", self.w.run())
         self.w.service.team = TEAM
+        self.w.device.build = "24C101"
+        self.assertIn("iOS was updated", self.w.run())
+        self.w.device.build = w.BUILD
+        self.w.device.apps["b.c"] = {"CFBundleIdentifier": "b.c", "Entitlements": {apple.GROUPS: [setup.GROUP + TEAM]}}
+        self.assertIn("uses its storage", self.w.run())
+        self.w.device.apps.clear()
         self.w.device.apps[NAMES[1]] = {"CFBundleIdentifier": NAMES[1]}
         self.assertIn("has the name", self.w.run())
         self.assertEqual(self.w.service.count("addAppId"), 0)
@@ -322,17 +366,164 @@ class Install(Case):
         Clock.shift = 31 * DAY
         self.assertIn("old key list", self.w.run())
 
-    def test_settings_that_cannot_be_read_are_kept(self):
+    def test_a_pairing_that_arrives_damaged(self):
         self.w.begin()
         self.w.run()
         self.w.device.restart()
-        path = "/" + HOST + phone.PREFERENCES
-        self.w.device.files[path] = b"?"
-        self.assertIn("left alone", self.w.run())
-        self.assertEqual(self.w.device.files[path], b"?")
-        self.w.device.files[path] = plistlib.dumps({"kept": 1})
-        self.assertEqual(self.w.run(), HOST)
-        self.assertEqual(plistlib.loads(self.w.device.files[path])["kept"], 1)
+        kept, w.Afc.write_file = w.Afc.write_file, lambda afc, path, f, total: afc.device.files.update({afc._path(path): b"?"})
+        try:
+            self.assertIn("didn't arrive", self.w.run())
+        finally:
+            w.Afc.write_file = kept
+        self.assertFalse([f for f in self.w.device.files if "Documents" in f])
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.w.device.apps.clear()
+        self.assertIn("can't be proven", self.w.run())
+
+    def test_forget(self):
+        self.w.begin()
+        self.stops("isn't finished", self.w.setup.check_nothing_waits)
+        self.w.setup.cancel()
+        self.w.setup.check_nothing_waits()
+        self.w.setup.journal.new_upload()
+        self.stops("isn't finished", self.w.setup.check_nothing_waits)
+        self.w.setup.tidy(self.w.phone)
+        self.w.setup.check_nothing_waits()
+
+
+class Signed(Case):
+    """What signing made is read back by code that did not sign it."""
+
+    def setUp(self):
+        super().setUp()
+        self.w.begin()
+        self.kept, self.saw = package.check_signed, []
+        self.addCleanup(setattr, package, "check_signed", self.kept)
+        self.w.device.faults = {"upload": True}
+
+    def after(self, change):
+        """Changes the signed package before it is checked. `change` gets and gives {name: bytes}."""
+        def check(path, *more):
+            self.kept(path, *more)
+            with zipfile.ZipFile(path) as z:
+                infos, inside = {i.filename: i for i in z.infolist()}, {n: z.read(n) for n in z.namelist()}
+            inside = change(inside) or inside
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                for name, data in inside.items():
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = infos[name].external_attr if name in infos else 0o100644 << 16
+                    z.writestr(info, data)
+            return self.kept(path, *more)
+        package.check_signed = check
+        return self.w.run()
+
+    def test_any_change_is_found(self):
+        app, share = "Payload/Continuum.app/", "Payload/Continuum.app/PlugIns/Share.appex/"
+        w.make_package(self.w.package, more=[(app + "data.txt", b"data", 0o644)])
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.begin()
+
+        def byte(name, at):
+            def change(inside):
+                data = bytearray(inside[name])
+                data[at] ^= 1
+                inside[name] = bytes(data)
+            return change
+        size = 0x8000
+        for what in (byte(app + "host", 0x2000), byte(app + "host", size + 200), byte(app + "host", -4000), byte(share + "share", 0x1500), byte(app + "data.txt", 0),
+                     byte(app + "Info.plist", -20), byte(app + "embedded.mobileprovision", 3), byte(app + "_CodeSignature/CodeResources", -30),
+                     byte(app + "Frameworks/SideStoreApp.framework/ALTCertificate.p12", 50), byte(app + "Frameworks/SideStoreApp.framework/SideStoreApp", 0x3000),
+                     lambda inside: inside.update({app + "more.txt": b"x"}), lambda inside: {k: v for k, v in inside.items() if k != app + "data.txt"},
+                     lambda inside: inside.update({app + "Info.plist": inside[app + "Info.plist"] + b"\n"}),
+                     lambda inside: inside.update({app + "share": inside[share + "share"]}),
+                     lambda inside: inside.update({app + "host": inside[share + "share"]})):
+            self.assertIn("Signing went wrong", self.after(what))
+        self.assertEqual(self.w.device.files, {})
+
+    def test_a_changed_program_alone(self):
+        self.w.device.faults = {}
+        self.w.run()
+        own = self.w.account.own_certificate(self.w.team)
+        path = os.path.join(self.w.home, "copy.ipa")
+        with open(path, "wb") as f:
+            f.write(next(iter(self.w.device.files.values())))
+        with zipfile.ZipFile(path) as z:
+            code = z.read("Payload/Continuum.app/host")
+        self.assertEqual(verify.Signed(code, own).name, HOST)
+        for at in (0x1800, 0x5000):
+            self.stops("changed program", verify.Signed, code[:at] + bytes([code[at] ^ 1]) + code[at + 1:], own)
+
+    def test_signed_with_something_else(self):
+        """The signer itself puts in what it was not told."""
+        kept, wrong = package.sign, {}
+        self.addCleanup(setattr, package, "sign", kept)
+
+        def sign(path, out, release, target, certificate, profiles, marker, status):
+            profiles = {role: dict(q, **{k: change(q[k]) for k, change in wrong.items() if k != "marker"}) for role, q in profiles.items()}
+            kept(path, out, release, target, certificate, profiles, wrong.get("marker", marker), status)
+        package.sign = sign
+        for text, change in {"missing permissions": {"entitlements": lambda e: dict(e, more=True)}, "another permission": {"data": lambda d: d + b" "},
+                             "changed description": {"marker": {"schema": 1}}}.items():
+            wrong.clear()
+            wrong.update(change)
+            self.assertIn(text, self.w.run())
+
+    def test_signing_may_not_change_the_code(self):
+        """Even if everything about it is signed correctly."""
+        w.make_package(self.w.package, more=[("Payload/Continuum.app/data.txt", b"data", 0o644)])
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.begin()
+        kept, extra = package.sign, {}
+
+        def sign(path, *more):
+            with zipfile.ZipFile(path) as z:
+                inside = [(i, z.read(i)) for i in z.infolist()]
+            other = os.path.join(self.w.home, "other.ipa")
+            with zipfile.ZipFile(other, "w") as z:
+                for info, data in inside:
+                    z.writestr(info, change(data) if info.filename.endswith("/share") else extra.get(info.filename, data))
+                for name in set(extra) - {i.filename for i, _ in inside}:
+                    z.writestr(name, extra[name])
+            kept(other, *more)
+        package.sign = sign
+        self.addCleanup(setattr, package, "sign", kept)
+        for at in (24, 88, 400, 0x2000, 0x7FF0):
+            change = lambda data: data[:at] + bytes([data[at] ^ 1]) + data[at + 1:]
+            with self.subTest(at=at):
+                self.assertIn("Signing went wrong", self.w.run())
+        change = lambda data: data
+        for name in ("data.txt", "more.txt"):
+            extra.clear()
+            extra["Payload/Continuum.app/" + name] = b"x"
+            self.assertIn("Signing went wrong", self.w.run())
+        extra.clear()
+        with self.assertRaises(services.ServiceError):      # The upload, that fails in this test.
+            self.w.run()
+
+    def test_the_right_permissions(self):
+        self.assertTrue(verify.covers({"a": ["T.*"], "b": True}, {"a": ["T.x", "T.*"], "b": True}))
+        for asked in ({"a": ["U.x"]}, {"b": True}, {"a": True}, {"c": "x"}):
+            self.assertFalse(verify.covers({"a": ["T.*"], "b": False}, asked))
+        kept = package.keychain
+        package.keychain = lambda e, team: kept(e, team) | {team + ".missing"}
+        try:
+            self.assertIn("missing permissions", self.w.run())
+        finally:
+            package.keychain = kept
+        w.make_package(self.w.package, keychain=("host",))
+        _, release = self.w.setup.verify(self.w.keys, w.release(w.manifest(self.w.package, sequence=6)), "27.2")
+        self.stops("allowed to do", package.inspect, self.w.package, release)
+
+    def test_another_signer(self):
+        other = w.x509.load_der_x509_certificate(w.issue(w.helpers_key().public_key()))
+
+        def swapped(path, source, release, target, certificate, *more):
+            return self.kept(path, source, release, target, dict(certificate, **change), *more)
+        package.check_signed = swapped
+        for change in ({"der": other.public_bytes(w.serialization.Encoding.DER)}, {"key": w.helpers_key()}, {"team": "OTHER"}):
+            self.assertIn("Signing went wrong", self.w.run())
 
 
 class Repair(Case):
@@ -348,74 +539,146 @@ class Repair(Case):
     def test_an_expired_copy_opens_again(self):
         self.assertLess(self.w.phone.read().copies()[0][0].until, files.now())
         self.assertEqual(self.w.begin(setup.RENEW), ["method"])
-        self.assertEqual(self.w.run(), HOST)
-        self.w.setup.opened(True)
+        sent = len(self.d.sent)
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.w.setup.opened(True, self.w.phone)
+        self.assertEqual(len(self.d.sent) - sent, 4)
         self.assertGreater(self.w.phone.read().copies()[0][0].until, files.now() + 6 * DAY)
         self.assertEqual((self.d.installs, self.d.apps[HOST]), (1, self.first))
         self.assertEqual(self.s.count("addAppId") + self.s.count("submitDevelopmentCSR"), 0)
 
-    def test_expired_app_ids_are_the_same_again(self):
+    def test_switched_off_until_there_is_one_record(self):
+        setup.REPAIR_IS_DESIGNED = False
+        try:
+            for kind in (setup.RENEW, setup.REPAIR):
+                self.stops("not available yet", self.w.plan, kind)
+        finally:
+            setup.REPAIR_IS_DESIGNED = True
+
+    def test_renewing_changes_nothing_in_the_account(self):
+        s = self.s
+        kept = (dict(s.apps), dict(s.groups), list(s.devices))
+        for change in (lambda: s.apps.pop(NAMES[3]), lambda: s.groups.clear(), lambda: s.devices.clear()):
+            change()
+            self.stops("repair --full", self.w.plan, setup.RENEW)
+            s.apps, s.groups, s.devices = dict(kept[0]), dict(kept[1]), list(kept[2])
+        self.w.begin(setup.RENEW)
+        s.apps[NAMES[2]] = set()                # It lost its storage.
+        self.assertIn("doesn't fit this copy", self.w.run())
+        s.apps = dict(kept[0])
+        app = self.d.extensions[0]
+        app["Entitlements"] = dict(app["Entitlements"], more=True)
+        self.assertIn("doesn't fit this copy", self.w.run())
+        self.assertEqual([c for c in s.calls if not c.startswith(("list", "download"))], [])
+        self.assertEqual(len(self.d.sent), 0)
+        self.w.setup.cancel()
+        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "exclusive", "method"])
+
+    def test_full_repair_asks_for_expired_app_ids(self):
         self.s.apps.clear()
-        self.assertEqual(self.w.begin(setup.RENEW), ["app-id:" + n for n in NAMES] + ["method"])
-        self.assertEqual(self.w.run(), HOST)
+        self.assertEqual(self.w.begin(setup.REPAIR), ["data"] + ["app-id:" + n for n in NAMES] + ["exclusive", "method"])
+        self.assertIn("Restart", self.w.run())
         self.assertEqual(sorted(self.s.apps), sorted(NAMES))
+
+    def test_the_signer_has_to_be_certain(self):
+        self.s.certs.append((w.issue(w.helpers_key().public_key()), "other"))      # The same name.
+        self.stops("isn't certain", self.w.plan, setup.RENEW)
+        self.s.certs[-1] = (w.issue(w.helpers_key().public_key(), called="Other"), "other")
+        self.w.begin(setup.RENEW)
+        self.d.apps[HOST] = dict(self.first, SignerIdentity="Apple Development: Other")
+        self.assertIn("changed in the meantime", self.w.run())
 
     def test_renewing_does_not_need_the_key(self):
         os.remove(state.mine("signing-key.der"))
         self.w.begin(setup.RENEW)
-        self.assertEqual(self.w.run(), HOST)
+        self.assertIn(".mobiledevicepairing", self.w.run())
         self.assertEqual(self.s.count("submitDevelopmentCSR"), 0)
+
+    def test_the_answer_to_a_permission_gets_lost(self):
+        for n in range(4):
+            with self.subTest(part=n):
+                self.w.setup.close()
+                self.setUp()
+                self.w.begin(setup.RENEW)
+                kept, times = self.d.take, []
+
+                def take(data):
+                    times.append(data)
+                    if len(times) == n + 1:
+                        self.d.faults = {"deaf": True}
+                    kept(data)
+                self.d.take = take
+                self.assertIn("permission %d of 4" % (n + 1), self.w.run())
+                downloads = self.s.count("downloadTeamProvisioningProfile")
+                for _ in range(3):              # Not again, and no other one either.
+                    self.assertIn("permission %d of 4" % (n + 1), self.w.run())
+                self.assertEqual(len(times), n + 1)
+                self.stops("can't be cancelled", self.w.setup.cancel)
+                self.d.restart()
+                self.assertIn(".mobiledevicepairing", self.w.run())
+                self.assertEqual((len(times), len(set(times)), times[n]), (5, 4, times[n + 1]))
+                self.assertEqual(self.s.count("downloadTeamProvisioningProfile"), downloads)
+
+    def test_a_permission_that_arrived_without_an_answer(self):
+        self.w.begin(setup.RENEW)
+        self.d.faults = {"mute": True}
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.assertEqual(len(self.d.sent), 4)
+
+    def test_it_arrives_later(self):
+        self.w.begin(setup.RENEW)
+        self.d.faults = {"deaf": True}
+        self.w.run()
+        q = self.w.setup.attempt()["profiles"]["host"]
+        self.assertEqual((q["boot"], q["seen"], q["digest"]), ("boot-2", False, self.d.sent[0]))
+        self.d.profiles.append(files.b64(q["data"]))
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.assertEqual(len(self.d.sent), 4)
+
+    def test_permissions_that_ran_out_are_replaced(self):
+        self.w.begin(setup.RENEW)
+        self.d.faults = {"deaf": True}
+        self.w.run()
+        Clock.shift += 8 * DAY
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.assertEqual(self.d.sent.count(self.d.sent[0]), 1)
 
     def test_a_permission_the_phone_did_not_keep(self):
         self.w.begin(setup.RENEW)
-        kept, services.install_profile = services.install_profile, lambda s, data: None
-        try:
-            self.assertIn("didn't take the new permission", self.w.run())
-        finally:
-            services.install_profile = kept
-        self.assertEqual(self.w.run(), HOST)
+        kept = self.d.take
 
-    def test_renewing_stopped_halfway(self):
-        self.w.begin(setup.RENEW)
-        kept, times = services.install_profile, []
-
-        def once(s, data):
-            if times:
-                raise services.ServiceError("the connection closed")
-            times.append(1)
-            kept(s, data)
-        services.install_profile = once
-        try:
-            with self.assertRaises(services.ServiceError):
-                self.w.run()
-        finally:
-            services.install_profile = kept
-        self.assertEqual(self.w.run(), HOST)
+        def take(data):
+            kept(data)
+            if len(self.d.sent) == 4:
+                self.d.profiles.remove(files.b64(self.w.setup.attempt()["profiles"]["host"]["data"]))
+        self.d.take = take
+        self.assertIn("didn't keep", self.w.run())
+        self.d.take = kept
 
     def test_in_place(self):
-        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "method"])
+        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "exclusive", "method"])
         self.assertIn("Restart", self.w.run())
         self.d.restart()
-        self.assertEqual(self.w.run(), HOST)
+        self.assertIn(".mobiledevicepairing", self.w.run())
         self.assertEqual((self.d.installs, len(self.d.apps), self.s.count("addAppId")), (2, 1, 0))
         copy = self.w.phone.read().copies()[0][0]
         self.assertEqual((copy.bundles, copy.group, copy.sequence), (self.first[phone.MARKER]["bundles"], self.first[phone.MARKER]["group"], 6))
-        self.w.setup.opened(False)
+        self.w.setup.opened(False, self.w.phone)
         self.assertEqual(self.w.setup.journal.record["attempt"]["phase"], journal.NEEDS_REPAIR)
         self.w.begin(setup.REPAIR)
 
     def test_lost_key_means_another_certificate(self):
         os.remove(state.mine("signing-key.der"))
-        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "certificate", "method"])
+        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "certificate", "exclusive", "method"])
         self.assertIn("Restart", self.w.run())
         self.d.restart()
-        self.assertEqual(self.w.run(), HOST)
+        self.assertIn(".mobiledevicepairing", self.w.run())
         self.assertEqual(self.s.count("submitDevelopmentCSR"), 1)
 
     def test_revoked_certificate(self):
         self.s.certs.clear()
         self.stops("--full", self.w.plan, setup.RENEW)
-        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "certificate", "method"])
+        self.assertEqual(self.w.begin(setup.REPAIR), ["data", "certificate", "exclusive", "method"])
 
     def test_not_installed_keeps_the_old_copy(self):
         self.w.begin(setup.REPAIR)
@@ -431,15 +694,35 @@ class Repair(Case):
 
         def changed(**values):
             self.d.apps[HOST] = dict(app, **{phone.MARKER: dict(marker, **values)})
+        extensions = self.d.extensions
+        first = extensions[0]
+        for name, parts in {"none are told": [], "one is missing": extensions[1:], "one more": extensions + [dict(first, CFBundleIdentifier=HOST + ".x")],
+                            "another signer": [dict(first, SignerIdentity="x")] + extensions[1:],
+                            "elsewhere": [dict(first, Path="/private/9/x")] + extensions[1:],
+                            "other permissions": [dict(first, Entitlements=dict(first["Entitlements"], **{apple.GROUPS: []}))] + extensions[1:],
+                            "nothing is told": [{k: v for k, v in first.items() if k != "Entitlements"}] + extensions[1:]}.items():
+            with self.subTest(name):
+                self.d.extensions = parts
+                self.stops("can't be proven", self.w.plan, setup.REPAIR)
+        self.d.extensions = extensions
+        for change in ({"SignerIdentity": ""}, {"Container": ""}, {"GroupContainers": {}}, {"Entitlements": {}},
+                       {"Entitlements": dict(app["Entitlements"], **{"com.apple.developer.team-identifier": "OTHER"})},
+                       {"Entitlements": dict(app["Entitlements"], **{"application-identifier": "OTHER." + HOST})}):
+            self.d.apps[HOST] = dict(app, **change)
+            self.stops("can't be proven", self.w.plan, setup.REPAIR)
+        self.d.apps = {HOST: app, "b.c": {"CFBundleIdentifier": "b.c", "Entitlements": {apple.GROUPS: [marker["group"]]}}}
+        self.stops("can't be proven", self.w.plan, setup.REPAIR)
+        self.d.apps = {HOST: app}
         for values in ({"team": "OTHER"}, {"group": "group.other"}, {"bundles": dict(marker["bundles"], host="com.other.app")}, {"schema": 2},
                        {"bundles": dict(marker["bundles"], share="com.other.share")}, {"certificate": ""}, {"sequence": "5"}):
             changed(**values)
             for kind in (setup.RENEW, setup.REPAIR, setup.INSTALL):
                 self.stops("can't be proven", self.w.plan, kind)
         changed(bundles={k: v for k, v in marker["bundles"].items() if k != "share"})
+        self.stops("can't be proven", self.w.plan, setup.REPAIR)
+        self.d.extensions = [e for e in extensions if e["CFBundleIdentifier"] != NAMES[3]]
         self.stops("other parts", self.w.plan, setup.REPAIR)
-        changed(bundles=dict(marker["bundles"], share=HOST + ".Other"))
-        self.stops("other parts", self.w.plan, setup.REPAIR)
+        self.d.extensions = extensions
         changed(sequence=7)
         self.stops("is newer", self.w.plan, setup.REPAIR)
         self.d.apps[HOST] = {k: v for k, v in app.items() if k != phone.MARKER}
@@ -454,27 +737,36 @@ class Repair(Case):
         self.stops("another Apple ID", self.w.plan, setup.RENEW)
 
     def test_more_than_one_copy(self):
-        other = HOST + "2"
-        m = self.first[phone.MARKER]
-        self.d.apps[other] = dict(self.first, CFBundleIdentifier=other, Entitlements=dict(self.first["Entitlements"], **{
-            "application-identifier": TEAM + "." + other}), **{phone.MARKER: dict(m, bundles={k: v.replace(HOST, other) for k, v in m["bundles"].items()})})
+        """Another one, under another Apple ID and with its own storage."""
+        change = lambda v: {k: change(x) for k, x in v.items()} if isinstance(v, dict) else [change(x) for x in v] if isinstance(v, list) else \
+            v.replace(TEAM, "OTHER") .replace("/private/1", "/private/9") if isinstance(v, str) else v
+        other = change(self.first)
+        other["GroupContainers"] = {setup.GROUP + "OTHER": "/shared"}
+        self.d.apps[other["CFBundleIdentifier"]] = other
+        self.d.extensions += [dict(change(e)) for e in self.d.extensions]
         self.stops("Name the one", self.w.plan, setup.REPAIR)
         self.assertEqual(self.w.plan(setup.REPAIR, host=HOST)[0]["target"]["bundles"]["host"], HOST)
+        self.stops("another Apple ID", self.w.plan, setup.REPAIR, host=other["CFBundleIdentifier"])
+
+    def moved(self):
+        self.d.extensions = [dict(e, Path=e["Path"].replace("/private/1", "/private/new")) for e in self.d.extensions]
+        return dict(self.first, Path="/private/new/Continuum.app")
 
     def test_the_copy_changed_in_the_meantime(self):
         self.w.begin(setup.REPAIR)
-        self.d.apps[HOST] = dict(self.first, Path="/private/new")
+        self.d.apps[HOST] = self.moved()
         self.assertIn("changed in the meantime", self.w.run())
         self.assertEqual(self.d.installs, 1)
 
     def test_the_copy_changed_while_signing(self):
+        extensions = self.d.extensions
         for kind in (setup.RENEW, setup.REPAIR):
-            self.d.apps[HOST] = self.first
+            self.d.apps[HOST], self.d.extensions = self.first, extensions
             self.w.begin(kind)
             kept, known = self.s.downloadTeamProvisioningProfile, list(self.d.profiles)
 
             def change(body):
-                self.d.apps[HOST] = dict(self.first, Path="/private/new")
+                self.d.apps[HOST] = self.moved()
                 return kept(body)
             self.s.downloadTeamProvisioningProfile = change
             self.assertIn("changed in the meantime", self.w.run())
@@ -491,19 +783,18 @@ class Shared(Case):
         plan = {"flow": "update", "attempt": "6F9619FF-8B86-D011-B42D-00CF4FC964FF", "release": {"sequence": 5, "digest": "d", "publisher": "p"},
                 "team": TEAM, "identifiers": ["com.u.%d" % n for n in range(4)]}
         l._save(lambda r: r["plans"].append(plan))
-        self.w.service.apps = {"x.%d" % n: set() for n in range(3)}
-        self.stops("no App IDs left", self.w.plan)
-        l._save(lambda r: r["found"].append({"team": TEAM, "identifier": "com.u.0", "seenAt": now}))
-        self.w.service.apps = {"x.0": set(), "x.1": set(), "com.u.0": set()}
-        self.w.begin()
+        self.stops("update of Continuum is not finished", self.w.plan)
         self.w.start()
-        self.assertEqual([p["flow"] for p in self.w.setup.ledger.record["plans"]], ["update", "bootstrap"])
-        self.w.setup.cancel()
         self.assertEqual(self.w.setup.ledger.record["plans"], [plan])
+        # Even so the rules would leave its places alone.
+        self.assertEqual(self.w.setup.ledger.reserved(TEAM), {"com.u.%d" % n for n in range(4)})
+        l = self.w.setup.ledger
+        l._save(lambda r: r["found"].append({"team": TEAM, "identifier": "com.u.0", "seenAt": now}))
+        self.assertEqual(l.reserved(TEAM), {"com.u.%d" % n for n in range(1, 4)})
 
     def test_an_open_request_of_the_app(self):
         now = files.to_swift(files.now())
-        self.w.setup.ledger._save(lambda r: r["requests"].append({"team": TEAM, "identifier": NAMES[2].upper(), "askedAt": now, "state": "unknown", "checks": 0}))
+        self.w.setup.ledger._save(lambda r: r["requests"].append({"team": TEAM, "identifier": "com.any", "askedAt": now, "state": "unknown", "checks": 0}))
         self.stops("continuum check", self.w.plan)
 
     def test_lists_that_prove_nothing(self):
@@ -564,15 +855,23 @@ class Program(Case):
         self.stops("Restart", self.command, "continue")
         self.w.device.restart()
         self.command("continue")
-        self.assertEqual(self.said[-1], "Done.")
+        self.assertIn("only at its first renewal", self.said[-1])
         self.command("repair")
-        self.assertEqual(self.said[-1], "Done.")
+        self.assertIn("only at its first renewal", self.said[-1])
         self.assertEqual(self.w.device.installs, 1)
         self.answers = ["x", "yes", "no"]
         self.command("repair")
-        self.assertIn("repair --full", self.said[-1])
+        self.assertIn("Don't remove Continuum", self.said[-1])
         self.answers = ["yes"] * 9
         self.stops("Restart", self.command, "repair", "--full")
+        self.stops("isn't finished", self.command, "forget")
+        self.w.device.restart()
+        self.command("continue")
+        self.assertTrue(os.path.exists(state.mine("signing-key.der")))
+        self.answers = ["no", "yes"]
+        self.stops("Nothing was changed", self.command, "forget")
+        self.command("forget")
+        self.assertFalse(os.path.exists(os.path.join(self.w.home, "tools")))
 
     def test_no_check_cancel(self):
         self.answers = ["someone", "no"]
@@ -628,13 +927,51 @@ class Borders(Case):
         self.assertEqual(list(anisette.attempts()), list(apple.ANISETTE))
         self.assertEqual(http.DNS_SERVERS, ())
 
-    def test_only_these_errors_prove_that_nothing_was_sent(self):
-        self.assertTrue(apple.never_sent(no_connection()))
-        e = portal.PortalError("x")
-        e.__cause__ = socket.gaierror()
-        self.assertTrue(apple.never_sent(e))
-        for e in (timeout(), portal.PortalError("HTTP 500"), portal.PortalError("x", 1100), ConnectionResetError(), OSError()):
-            self.assertFalse(apple.never_sent(e))
+    def test_only_an_unused_connection_proves_that_nothing_was_sent(self):
+        """The real client and BariStore's real portal calls, on a socket that is not there or does not answer."""
+        class Socket:
+            def __init__(self):
+                self.sent = b""
+
+            def sendall(self, data):
+                self.sent += bytes(data)
+                if fail_at is not None and len(self.sent) > fail_at:
+                    raise fault
+
+            def makefile(self, *a, **k):
+                return io.BytesIO(b"")
+
+            def close(self):
+                pass
+        gs = types.SimpleNamespace(http=apple.Client(fresh=True))
+        service = portal.Portal(gs, None)
+        service._headers = lambda: {}
+        a, team = apple.Account(service), types.SimpleNamespace(id=TEAM)
+        kept, made = client.HTTPSConnection.connect, []
+        self.addCleanup(setattr, client.HTTPSConnection, "connect", kept)
+
+        def connect(c):
+            if refuse:
+                raise refuse
+            c.sock = Socket()
+            made.append(c.sock)
+        client.HTTPSConnection.connect = connect
+        fail_at = fault = None
+        for refuse in (ConnectionRefusedError(), socket.gaierror(), TimeoutError(), OSError()):
+            with self.assertRaises(ledger.NotSent):
+                a.ask_app_id(team, "com.a")
+        self.assertEqual(made, [])
+        refuse = None
+        # The very same kinds of errors, once something may have left.
+        for fail_at, fault in ((0, ConnectionRefusedError()), (0, BrokenPipeError()), (300, TimeoutError()), (None, None)):
+            with self.assertRaises(portal.PortalError):
+                a.ask_app_id(team, "com.a")
+        self.assertEqual(len(made), 4)          # Each of them once.
+        self.assertIn(b"addAppId.action", made[-1].sent)
+        # Without the count nothing is known.
+        gs.http, refuse = http.Client(fresh=True), ConnectionRefusedError()
+        with self.assertRaises(portal.PortalError):
+            a.ask_app_id(team, "com.a")
 
     def test_switched_off(self):
         import continuum_setup
@@ -642,7 +979,7 @@ class Borders(Case):
         try:
             self.stops("test build", lambda: self.w.phone)
             self.stops("test build", apple.sign_in, "a", "b", None, None)
-            for command in ("install", "repair", "continue", "check", "cancel", "pair"):
+            for command in ("install", "repair", "continue", "check", "cancel", "forget", "pair"):
                 self.stops("test build", program.main, [command])
         finally:
             continuum_setup.LIVE = True

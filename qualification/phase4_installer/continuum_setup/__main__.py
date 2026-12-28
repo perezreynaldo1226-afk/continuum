@@ -1,4 +1,4 @@
-"""continuum install | repair [--full] | continue | check | cancel | pair [FILE]"""
+"""continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]"""
 
 import argparse
 import getpass
@@ -19,7 +19,7 @@ def folder():
 
 def options(arguments):
     p = argparse.ArgumentParser(prog="continuum", description="Installs or repairs Continuum.")
-    p.add_argument("command", choices=("install", "repair", "continue", "check", "cancel", "pair"))
+    p.add_argument("command", choices=("install", "repair", "continue", "check", "cancel", "forget", "pair"))
     p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair")
     p.add_argument("--full", action="store_true", help="install again over the copy that is there")
     p.add_argument("--copy", help="which copy to repair, if there are more")
@@ -77,7 +77,7 @@ def main(arguments=None):
     home = folder()
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.environ["BARISTORE_HOME"] = os.path.join(home, "tools")
-    from baristore import crypto
+    from baristore import crypto, state
     from . import journal, link, setup
     local = ashell.is_ashell()
     if o.command == "pair":
@@ -89,6 +89,14 @@ def main(arguments=None):
         if o.command == "cancel":
             s.cancel()
             return say("Cancelled. Nothing was installed.")
+        if o.command == "forget":
+            s.check_nothing_waits()
+            if not yes("The signing key and the pairing will be deleted here. A full repair then needs a new certificate, and pairing again. Go on?"):
+                raise Stop("Nothing was changed.")
+            state.remove_tree(os.environ["BARISTORE_HOME"])
+            if os.path.exists(os.environ["BARISTORE_HOME"]):
+                raise Stop("Not everything could be deleted. Try again.")
+            return say("Deleted.")
         if o.command == "check":
             found, still = s.check_again(sign_in())
             for name in found:
@@ -99,6 +107,8 @@ def main(arguments=None):
         phone = link.here(status) if local else link.on_wifi(status)
         account = team = None
         waiting = s.journal.attempt
+        if waiting is None:
+            s.tidy(phone)
         if o.command != "continue" or (waiting and not waiting["dispatched"] and waiting["phase"] != journal.PRESENT):
             account = sign_in()
             team = account.team(choose_team)
@@ -109,9 +119,12 @@ def main(arguments=None):
             for _, text in asked:
                 say("- " + text)
             s.begin(attempt, [code for code, _ in asked] if yes("Go on?") else [])
-        s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
-        s.opened(yes("Open Continuum now, and look at Renewal. Does it open, and is it ready to renew?"))
-        return say("Done." if s.journal.record["attempt"]["phase"] == journal.INSTALLED else "Next: continuum repair --full")
+        file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+        say("Open Continuum. In Settings, Pairing File, choose the file %s in its own folder. It is deleted afterwards." % file)
+        works = yes("Does Continuum open, and did it take the file?")
+        s.opened(works, phone)
+        return say("Continuum opens. Whether it can renew itself shows only at its first renewal: start one in Renewal now, while it still works."
+                   if works else "Nothing was deleted. Don't remove Continuum: your data is still in it.")
     finally:
         if phone is not None:
             phone.close()

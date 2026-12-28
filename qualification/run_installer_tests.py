@@ -11,13 +11,14 @@ source={f.name:f.read_text() for f in sorted((home/"continuum_setup").glob("*.py
 text="".join(source.values())
 # Off, and nothing can be trusted yet.
 if source["__init__.py"].count("LIVE = False\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = False\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
+if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
     if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")
 # What it must never ask for, by itself or through BariStore.
 for word in (".revoke(","revokedevelopment",".uninstall(","remove_profile(","portal.certificate(","service.certificate(","ensure_device(",".group_id(","services.install(","deleteappid"):
     if word in text.lower():raise RuntimeError("not allowed here: "+word)
-if text.count('"Command": "Install"')!=1 or text.count(".add_app_id(")!=1 or text.count('"submitDevelopmentCSR"')!=1:raise RuntimeError("more than one place asks")
+if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')!=1 or ".add_app_id(" in text or text.count("services.install_profile(")!=1 or text.count('"submitDevelopmentCSR"')!=1:raise RuntimeError("more than one place asks")
 wanted=(home/"requirements.txt").read_text().split()[0].split("==")[1]
 try:python=sys.executable if importlib.metadata.version("cryptography")==wanted else None
 except importlib.metadata.PackageNotFoundError:python=None

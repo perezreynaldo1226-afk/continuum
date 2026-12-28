@@ -30,8 +30,8 @@ class WrongStep(LedgerError):
         super().__init__("Apple hasn't confirmed an earlier request. Run: continuum check")
 
 
-class NotSent(Exception):
-    """The request certainly never left, or was refused as a whole."""
+class NotSent(Stop):
+    """Not one byte of the request left. Nothing else proves that."""
 
 
 class Portal:

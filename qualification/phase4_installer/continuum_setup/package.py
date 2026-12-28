@@ -1,11 +1,12 @@
 """Signs the verified package with BariStore, and reads the result back."""
 
 import pkgutil
+import plistlib
 
 from baristore import der
 from baristore.sign import bundle, codesign, p12
 
-from . import Stop, apple, phone
+from . import Stop, apple, phone, trust, verify
 
 SIDESTORE = "com.SideStore.SideStore"
 INTERMEDIATES = ("AppleWWDRCAG3.cer", "AppleWWDRCAG6.cer", "AppleWWDRCAG2.cer", "AppleWWDRCAG4.cer", "AppleWWDRCAG5.cer")
@@ -27,6 +28,12 @@ def apps_of(ipa):
     return main, bundles, {b.dir[len(main.dir):].lstrip("/"): b for b in bundles if b.kind != bundle.FRAMEWORK}
 
 
+def keychain(entitlements, team):
+    """The keychain groups a program names, under this team. Continuum keeps its apps' sign-ins apart with them."""
+    named = entitlements.get("keychain-access-groups")
+    return {team + g[10:] for g in named if isinstance(g, str) and g[10:11] == "." and g[:10].isalnum()} if isinstance(named, list) else set()
+
+
 def inspect(path, release):
     """The archive against the signed list of its parts: every one, and no other."""
     ipa = bundle.Ipa(path)
@@ -35,6 +42,11 @@ def inspect(path, release):
     if {p: b.id for p, b in parts.items()} != {b["path"]: b["identifier"] for b in release.bundles} or main.version != m["version"] or \
             main.info.get("CFBundleVersion") != m["build"] or main.info.get("MinimumOSVersion") != m["minimumOS"]:
         raise Stop("The download doesn't contain what the release says. Nothing was installed.")
+    with bundle.archive(path) as reader:
+        for role in ("host", "liveProcess"):
+            part = parts[next(b["path"] for b in release.bundles if b["role"] == role)]
+            if not keychain(ipa.signed_entitlements(part.dir + "/" + part.executable, reader), ""):
+                raise Stop("The download doesn't say what Continuum has to be allowed to do. Nothing was installed.")
     stores = [b for b in bundles if b.kind == bundle.FRAMEWORK and b.id == SIDESTORE]
     if len(stores) != 1:
         raise Stop("The download can't renew itself. Nothing was installed.")
@@ -60,27 +72,34 @@ def sign(path, out, release, target, certificate, profiles, marker, status):
     ipa.write(packing)
 
 
-def check_signed(path, release, target, certificate, marker, now):
-    """The finished package, read again from the file."""
+def check_signed(path, source, release, target, certificate, profiles, marker, now):
+    """Reads the finished package from the file, and checks all of it (verify.py). Its size and SHA-256."""
+    before = trust.digest(path)
+    old, main, parts, store = inspect(source, release)
     ipa = bundle.Ipa(path)
-    main, bundles, parts = apps_of(ipa)
-    wanted = {b["path"]: target["bundles"][b["role"]] for b in release.bundles}
-    good = {p: b.id for p, b in parts.items()} == wanted and main.info.get(phone.MARKER) == marker
-    with bundle.archive(path) as reader:
-        for p, b in parts.items():
-            entry = ipa.files.get(b.dir + "/embedded.mobileprovision")
-            if entry is None:
-                raise Stop("Signing failed. Nothing was installed.")
-            allowed = apple.read_profile(entry.data)
-            asked = ipa.signed_entitlements(b.dir + "/" + b.executable, reader)
-            name = "%s.%s" % (target["team"], b.id)
-            good = good and fits(allowed, target, b.id, certificate["fingerprint"], now) and \
-                asked.get("application-identifier") == name and target["group"] in (asked.get(apple.GROUPS) or [])
-    if not good:
-        raise Stop("Signing failed. Nothing was installed.")
+    roles = {parts[b["path"]].dir: b["role"] for b in release.bundles}
+    names = {b.dir: target["bundles"][roles[b.dir]] if b.dir in roles else b.id for b in old.bundles()}
+    changed = {d + "/" + f for d in roles for f in ("Info.plist", "embedded.mobileprovision")} | {
+        store.dir + "/Info.plist", store.dir + "/ALTCertificate.p12"}
+    found = verify.package(path, source, names, certificate, changed)
+    with bundle.archive(source) as reader:
+        for part, role in roles.items():
+            allowed, asked = profiles[role], found[part].entitlements
+            wanted = keychain(old.signed_entitlements(part + "/" + next(b.executable for b in parts.values() if b.dir == part), reader), target["team"])
+            verify.need(ipa.files[part + "/embedded.mobileprovision"].data == allowed["data"], "another permission")
+            verify.need(fits(allowed, target, names[part], certificate["fingerprint"], now) and verify.covers(allowed["entitlements"], asked) and
+                        asked.get("application-identifier") == "%s.%s" % (target["team"], names[part]) and
+                        target["group"] in asked[apple.GROUPS] and wanted <= set(asked.get("keychain-access-groups") or []), "missing permissions")
+    for part in list(roles) + [store.dir]:
+        was, now_is = (plistlib.loads(i.files[part + "/Info.plist"].data) for i in (old, ipa))
+        own = {"ALTCertificateID": certificate["serial"]} if part == store.dir else {
+            "CFBundleIdentifier": names[part], "ALTAppGroups": [target["group"]], **({phone.MARKER: marker} if part == main.dir else {})}
+        verify.need(now_is == dict(was, **own), "a changed description")
+    verify.need(trust.digest(path) == before, "a changed file")
+    return before
 
 
 def fits(profile, target, identifier, fingerprint, now, udid=None):
     return (profile["team"] == target["team"] and profile["identifier"].lower() == identifier.lower() and fingerprint in profile["certificates"] and
             profile["until"] > now and target["group"] in profile["groups"] and
-            (udid is None or udid.replace("-", "").lower() in [d.replace("-", "").lower() for d in profile["devices"]]))
+            (udid is None or apple.has(profile["devices"], udid)))
