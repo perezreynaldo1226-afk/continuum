@@ -690,7 +690,7 @@ index 0000000..91bf182
 +
 +// END CONTINUUM TWEAK COMPAT CORE
 diff --git a/LiveContainerSwiftUI/Views/LCTweaksView.swift b/LiveContainerSwiftUI/Views/LCTweaksView.swift
-index a50f724..08ee311 100644
+index a50f724..f53db95 100644
 --- a/LiveContainerSwiftUI/Views/LCTweaksView.swift
 +++ b/LiveContainerSwiftUI/Views/LCTweaksView.swift
 @@ -15,48 +15,92 @@ struct LCTweakItem : Hashable {
@@ -928,7 +928,7 @@ index a50f724..08ee311 100644
                              Label("lc.tweakView.newFolder".loc, systemImage: "folder.badge.plus")
                          }
                      } label: {
-@@ -178,65 +215,88 @@ struct LCTweakFolderView : View {
+@@ -178,65 +215,89 @@ struct LCTweakFolderView : View {
                  } else {
                      ProgressView().progressViewStyle(.circular)
                  }
@@ -1043,12 +1043,13 @@ index a50f724..08ee311 100644
 +            isFramework: tweakItem.isFramework,
 +            isTweak: tweakItem.isTweak,
 +            isEnabled: enabled,
-+            compatibilityStatus: tweakItem.compatibilityStatus
++            compatibilityStatus: tweakItem.compatibilityStatus,
++            isUnsignedImport: tweakItem.isUnsignedImport
 +        )
      }
  
      func deleteTweakItem(indexSet: IndexSet) {
-@@ -244,154 +304,137 @@ struct LCTweakFolderView : View {
+@@ -244,154 +305,137 @@ struct LCTweakFolderView : View {
          let fm = FileManager()
          do {
              for i in indexSet {
@@ -1150,7 +1151,7 @@ index a50f724..08ee311 100644
 -            guard let indexToRename2 = indexToRename2 else {
 -                return
 -            }
-+        tweakItems.insert(LCTweakItem.make(fileUrl: newUrl), at: indexToRename)
++        tweakItems.insert(LCTweakItem.make(fileUrl: newUrl, isUnsignedImport: tweakItem.isUnsignedImport), at: indexToRename)
 +        if isRoot, let indexToRename2 = sharedModel.tweakFolderNames.firstIndex(of: tweakItem.displayName) {
              sharedModel.tweakFolderNames.remove(at: indexToRename2)
              sharedModel.tweakFolderNames.insert(newName, at: indexToRename2)
@@ -1284,7 +1285,7 @@ index a50f724..08ee311 100644
          }
      }
  }
-@@ -402,6 +445,5 @@ struct LCTweaksView: View {
+@@ -402,6 +446,5 @@ struct LCTweaksView: View {
              LCTweakFolderView(baseUrl: LCPath.tweakPath, isRoot: true)
          }
          .navigationViewStyle(StackNavigationViewStyle())

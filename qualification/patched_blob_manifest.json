@@ -21,7 +21,7 @@
     "LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift": "9870e1dcd74db0cfd576465db2244da192fb8bed41d53d24570431f432ccc06d",
     "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift": "c13f90ddd48e0c95754c1d96a61de5ad436cf3cc78ea87ec40806fa0fef78381",
     "LiveContainerSwiftUI/Views/LCTabView.swift": "1ae344dc01ca32b7fdc10ed1aa4543b73155a9310822f2312f258942652aafe5",
-    "LiveContainerSwiftUI/Views/LCTweaksView.swift": "1118680d8ad8f0cd0078a6c4a613070c35c7a6505b01ddaea2812027b921a6c9",
+    "LiveContainerSwiftUI/Views/LCTweaksView.swift": "fdffafa4440a7288ea4ab0bffea77ec480e7ea5deb48111229a3d494797516c4",
     "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift": "904798b0be95e3bd67aa5c6d7f11485fcb96554842eeb27384c0b8f1889fb49e",
     "LiveContainerSwiftUI/Views/Repos/LCReposView.swift": "ed6b28c9fb329be5caa2b5f1bc18833b65071d5e602ff9e0c357141872b69002",
     "LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift": "1dc31345fe19f50140d1934f4115322283c57928b65d7af66a011f3a23250ed6",
