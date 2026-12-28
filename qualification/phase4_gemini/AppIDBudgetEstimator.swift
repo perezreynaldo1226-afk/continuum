@@ -202,7 +202,12 @@ struct AppIDBudgetEstimate: Equatable {
     let pendingNotSentIDs: [String]
     /// Advisory only — never automatically stripped.
     let optionalExtensionsPresent: [ExtensionDescriptor]
+    /// Missing optional target IDs (distinct future registration count if omitted).
     let optionalMissingIDs: [String]
+    /// Missing optional target IDs NOT already reserved by an unsettled same-team pending request.
+    let optionalFreeableIDs: [String]
+    /// Capacity freed right now by omitting optional extensions (exact reservation-set delta:
+    /// omits any ID already held by an unsettled .unknown or .notSent pending request).
     let potentialAppIDSavingsIfOptionalOmitted: Int
 }
 
@@ -237,7 +242,7 @@ enum AppIDBudgetEstimator {
                 status: .blockedIdentityMismatch(reasons: ["Target identity is incomplete or contains duplicate roles."]),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: 0,
                 registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
-                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: [], optionalFreeable: []
             )
         }
         if req.variant == .secondary && bundles.count != 1 {
@@ -314,7 +319,7 @@ enum AppIDBudgetEstimator {
                 status: .blockedIdentityMismatch(reasons: identityErrors),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
-                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: [], optionalFreeable: []
             )
         }
 
@@ -323,7 +328,7 @@ enum AppIDBudgetEstimator {
                 status: .blockedActiveAppSlotLimit(neededSlots: max(slotsNeeded, 0), maxSlots: max(req.maxActiveAppSlots, 0)),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
-                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: [], optionalFreeable: []
             )
         }
 
@@ -333,7 +338,7 @@ enum AppIDBudgetEstimator {
                 status: .blockedPortalUnusable,
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
-                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: [], optionalFreeable: []
             )
         }
 
@@ -348,14 +353,22 @@ enum AppIDBudgetEstimator {
                     status: .blockedPortalUnusable,
                     req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                     registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
-                    unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
+                    unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: [], optionalFreeable: []
                 )
             }
         }
 
+        // Reconcile against #23 UpdateJournal.Request entries for the same team.
+        // Any absent same-team pending request reserves an App ID slot (deduplicated
+        // case-insensitively with missing target IDs), matching UpdateJournal.register.
+        let absentPendingRequests = sameTeamPending.filter { !req.portal.contains($0.identifier) }
+        let absentPendingLower = Set(absentPendingRequests.map { $0.identifier.lowercased() })
+
         var registered: [String] = []
         var missing: [String] = []
         var optionalMissing: [String] = []
+        var optionalFreeable: [String] = []
+        var optionalFreeableBundles: [InstalledBundle] = []
         let optionalRoles = Set(optionalPresent.map(\.role))
 
         for bundle in standaloneBundles {
@@ -365,19 +378,23 @@ enum AppIDBudgetEstimator {
                 missing.append(bundle.identifier)
                 if optionalRoles.contains(bundle.role) {
                     optionalMissing.append(bundle.identifier)
+                    // Only an ID NOT already held by an unsettled same-team pending request
+                    // leaves the reservation set if omitted right now; otherwise omitting it
+                    // merely moves it into unrelatedPendingReservedIDs and frees 0 capacity.
+                    if !absentPendingLower.contains(bundle.identifier.lowercased()) {
+                        optionalFreeable.append(bundle.identifier)
+                        optionalFreeableBundles.append(bundle)
+                    }
                 }
             }
         }
 
-        // Reconcile against #23 UpdateJournal.Request entries for the same team.
-        // Any absent same-team pending request reserves an App ID slot (deduplicated
-        // case-insensitively with missing target IDs), matching UpdateJournal.register.
         let relevantMissingLower = Set(missing.map { $0.lowercased() })
         var reservedLower = relevantMissingLower
         var unrelatedReserved: [String] = []
         var unknownIDs: [String] = []
         var notSentIDs: [String] = []
-        for request in sameTeamPending where !req.portal.contains(request.identifier) {
+        for request in absentPendingRequests {
             let lower = request.identifier.lowercased()
             if !relevantMissingLower.contains(lower) && reservedLower.insert(lower).inserted {
                 unrelatedReserved.append(request.identifier)
@@ -404,7 +421,8 @@ enum AppIDBudgetEstimator {
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
                 reservedTotal: reservedTotal, unknown: unknownIDs, notSent: notSentIDs,
-                optionalPresent: optionalPresent, optionalMissing: optionalMissing
+                optionalPresent: optionalPresent, optionalMissing: optionalMissing,
+                optionalFreeable: optionalFreeable
             )
         }
 
@@ -414,7 +432,8 @@ enum AppIDBudgetEstimator {
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: registered, missing: [], unrelatedReserved: unrelatedReserved,
                 reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
-                optionalPresent: optionalPresent, optionalMissing: []
+                optionalPresent: optionalPresent, optionalMissing: [],
+                optionalFreeable: []
             )
         }
 
@@ -424,19 +443,20 @@ enum AppIDBudgetEstimator {
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
                 reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
-                optionalPresent: optionalPresent, optionalMissing: optionalMissing
+                optionalPresent: optionalPresent, optionalMissing: optionalMissing,
+                optionalFreeable: optionalFreeable
             )
         }
 
         if remaining < reservedTotal {
-            let optionalMissingBundles = bundles.filter { optionalRoles.contains($0.role) && !req.portal.contains($0.identifier) }
-            let advisory = optionalMissingBundles.map { ExtensionInventory.descriptor(for: $0.role) }
+            let advisory = optionalFreeableBundles.map { ExtensionInventory.descriptor(for: $0.role) }
             return makeEstimate(
                 status: .blockedInsufficientAppIDs(needed: reservedTotal, remaining: remaining, optionalExtensions: advisory),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
                 registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
                 reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
-                optionalPresent: optionalPresent, optionalMissing: optionalMissing
+                optionalPresent: optionalPresent, optionalMissing: optionalMissing,
+                optionalFreeable: optionalFreeable
             )
         }
 
@@ -445,7 +465,8 @@ enum AppIDBudgetEstimator {
             req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
             registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
             reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
-            optionalPresent: optionalPresent, optionalMissing: optionalMissing
+            optionalPresent: optionalPresent, optionalMissing: optionalMissing,
+            optionalFreeable: optionalFreeable
         )
     }
 
@@ -461,7 +482,8 @@ enum AppIDBudgetEstimator {
         unknown: [String],
         notSent: [String],
         optionalPresent: [ExtensionDescriptor],
-        optionalMissing: [String]
+        optionalMissing: [String],
+        optionalFreeable: [String]
     ) -> AppIDBudgetEstimate {
         AppIDBudgetEstimate(
             status: status,
@@ -476,7 +498,8 @@ enum AppIDBudgetEstimator {
             pendingNotSentIDs: notSent,
             optionalExtensionsPresent: optionalPresent,
             optionalMissingIDs: optionalMissing,
-            potentialAppIDSavingsIfOptionalOmitted: optionalMissing.count
+            optionalFreeableIDs: optionalFreeable,
+            potentialAppIDSavingsIfOptionalOmitted: optionalFreeable.count
         )
     }
 }

@@ -1,11 +1,11 @@
 import Foundation
 
-// Pure offline classifier mapping typed SideSign, SideStore OperationError,
-// and Minimuxer/DeviceGateway codes to static plain-language guidance.
+// Pure offline classifier mapping explicit allowlisted (source, code) pairs from
+// pinned SideSign, SideStore OperationError, Minimuxer, DeviceGateway, and Phase 4
+// UpdateJournal/UpdatePlan contracts to static plain-language guidance.
 //
-// SECURITY: Never echoes arbitrary raw error strings (which can contain Bearer tokens,
-// quoted passwords, JSON secrets, or multi-value Cookie headers). Only allowlisted
-// typed error codes and static messages are ever emitted.
+// SECURITY: Never echoes arbitrary raw error strings. Unknown sources (even when
+// carrying a familiar code string) fail closed to `.unknown` / `.neverAutoRetry`.
 //
 // SAFETY: Explicit `transactionState` overrides all retry guidance (including
 // cancellation) when a write request may already have been dispatched.
@@ -62,115 +62,121 @@ struct SigningErrorInput: Equatable {
 }
 
 enum SigningDiagnostics {
-    private static let allowlistedCodes: [String: SigningDiagnosticCategory] = [
-        // Cancellation
-        "usercancelled": .userCancelled,
+    private struct SourceCodeKey: Hashable {
+        let source: String
+        let code: String
+    }
 
-        // Ambiguous / recovery
-        "unknownresult": .ambiguousTransaction,
-        "needsrecovery": .ambiguousTransaction,
-        "unansweredappidrequest": .ambiguousTransaction,
+    private static let allowlistedSourceCodes: [SourceCodeKey: SigningDiagnosticCategory] = [
+        // SideSign — DeveloperPortalError / CertificateError / SignerError
+        .init(source: "sidesign", code: "usercancelled"): .userCancelled,
+        .init(source: "sidesign", code: "accountrepairrequired"): .accountRepair,
+        .init(source: "sidesign", code: "requirestwofactorauthentication"): .twoFactor,
+        .init(source: "sidesign", code: "incorrectverificationcode"): .twoFactor,
+        .init(source: "sidesign", code: "invalid2faresponse"): .twoFactor,
+        .init(source: "sidesign", code: "incorrectcredentials"): .credentials,
+        .init(source: "sidesign", code: "appspecificpasswordrequired"): .credentials,
+        .init(source: "sidesign", code: "noteams"): .credentials,
+        .init(source: "sidesign", code: "invalidanisettedata"): .anisette,
+        .init(source: "sidesign", code: "authenticationhandshakefailed"): .anisette,
+        .init(source: "sidesign", code: "maximumappidlimitreached"): .appIDQuota,
+        .init(source: "sidesign", code: "bundleidentifierunavailable"): .appIDConflict,
+        .init(source: "sidesign", code: "appiddoesnotexist"): .appIDConflict,
+        .init(source: "sidesign", code: "invalidbundleidentifier"): .appIDConflict,
+        .init(source: "sidesign", code: "invalidappidname"): .appIDConflict,
+        .init(source: "sidesign", code: "certificatedoesnotexist"): .certificate,
+        .init(source: "sidesign", code: "toomanycertificates"): .certificate,
+        .init(source: "sidesign", code: "invalidcertificaterequest"): .certificate,
+        .init(source: "sidesign", code: "pkcs12importfailed"): .certificate,
+        .init(source: "sidesign", code: "pkcs12exportfailed"): .certificate,
+        .init(source: "sidesign", code: "csrgenerationfailed"): .certificate,
+        .init(source: "sidesign", code: "decryptionfailed"): .certificate,
+        .init(source: "sidesign", code: "missingprovisioningprofile"): .provisioning,
+        .init(source: "sidesign", code: "provisioningprofiledoesnotexist"): .provisioning,
+        .init(source: "sidesign", code: "invalidprovisioningprofileidentifier"): .provisioning,
+        .init(source: "sidesign", code: "invalidappgroup"): .provisioning,
+        .init(source: "sidesign", code: "appgroupdoesnotexist"): .provisioning,
+        .init(source: "sidesign", code: "invaliddeviceid"): .pairing,
+        .init(source: "sidesign", code: "devicealreadyregistered"): .pairing,
+        .init(source: "sidesign", code: "toomanyattempts"): .network,
+        .init(source: "sidesign", code: "missingappbundle"): .bundleValidation,
+        .init(source: "sidesign", code: "missinginfoplist"): .bundleValidation,
+        .init(source: "sidesign", code: "invalidapp"): .bundleValidation,
 
-        // Account repair / auth / 2FA / Anisette
-        "accountrepairrequired": .accountRepair,
-        "requirestwofactorauthentication": .twoFactor,
-        "incorrectverificationcode": .twoFactor,
-        "invalid2faresponse": .twoFactor,
-        "incorrectcredentials": .credentials,
-        "appspecificpasswordrequired": .credentials,
-        "notauthenticated": .credentials,
-        "noteams": .credentials,
-        "invalidanisettedata": .anisette,
-        "authenticationhandshakefailed": .anisette,
+        // SideStore — OperationError
+        .init(source: "sidestore", code: "usercancelled"): .userCancelled,
+        .init(source: "sidestore", code: "unknownresult"): .ambiguousTransaction,
+        .init(source: "sidestore", code: "notauthenticated"): .credentials,
+        .init(source: "sidestore", code: "certificateexpired"): .certificate,
+        .init(source: "sidestore", code: "certificaterevoked"): .certificate,
+        .init(source: "sidestore", code: "customcertificateexpired"): .certificate,
+        .init(source: "sidestore", code: "customcertificaterevoked"): .certificate,
+        .init(source: "sidestore", code: "missingprivatekey"): .certificate,
+        .init(source: "sidestore", code: "missingprovisioningprofile"): .provisioning,
+        .init(source: "sidestore", code: "missingappgroup"): .provisioning,
+        .init(source: "sidestore", code: "invalidpairingfile"): .pairing,
+        .init(source: "sidestore", code: "pairingnotcomplete"): .pairing,
+        .init(source: "sidestore", code: "unknownudid"): .pairing,
+        .init(source: "sidestore", code: "novpn"): .deviceConnection,
+        .init(source: "sidestore", code: "invalidvpn"): .deviceConnection,
+        .init(source: "sidestore", code: "minimuxernotstarted"): .deviceConnection,
+        .init(source: "sidestore", code: "nodevice"): .deviceConnection,
+        .init(source: "sidestore", code: "unabletoconnectsidejit"): .deviceConnection,
+        .init(source: "sidestore", code: "noconnection"): .network,
+        .init(source: "sidestore", code: "notreachable"): .network,
+        .init(source: "sidestore", code: "timedout"): .network,
+        .init(source: "sidestore", code: "missingappbundle"): .bundleValidation,
+        .init(source: "sidestore", code: "missinginfoplist"): .bundleValidation,
+        .init(source: "sidestore", code: "invalidapp"): .bundleValidation,
 
-        // App IDs
-        "maximumappidlimitreached": .appIDQuota,
-        "notenoughappids": .appIDQuota,
-        "bundleidentifierunavailable": .appIDConflict,
-        "identifiertaken": .appIDConflict,
-        "appiddoesnotexist": .appIDConflict,
-        "invalidbundleidentifier": .appIDConflict,
-        "invalidappidname": .appIDConflict,
+        // Minimuxer & DeviceGateway
+        .init(source: "minimuxer", code: "invalidpairing"): .pairing,
+        .init(source: "minimuxer", code: "pairingnotloaded"): .pairing,
+        .init(source: "minimuxer", code: "novpn"): .deviceConnection,
+        .init(source: "minimuxer", code: "invalidvpn"): .deviceConnection,
+        .init(source: "minimuxer", code: "notstarted"): .deviceConnection,
+        .init(source: "minimuxer", code: "muxernotlistening"): .deviceConnection,
+        .init(source: "minimuxer", code: "nodevice"): .deviceConnection,
+        .init(source: "minimuxer", code: "createdebug"): .deviceConnection,
+        .init(source: "minimuxer", code: "createinstproxy"): .deviceConnection,
+        .init(source: "minimuxer", code: "createlockdown"): .deviceConnection,
+        .init(source: "minimuxer", code: "createcoredevice"): .deviceConnection,
+        .init(source: "minimuxer", code: "createsoftwaretunnel"): .deviceConnection,
+        .init(source: "minimuxer", code: "xpchandshake"): .deviceConnection,
+        .init(source: "minimuxer", code: "noconnection"): .network,
+        .init(source: "minimuxer", code: "notreachable"): .network,
+        .init(source: "devicegateway", code: "invalidpairingfile"): .pairing,
+        .init(source: "devicegateway", code: "noconnection"): .network,
+        .init(source: "devicegateway", code: "notinitialized"): .deviceConnection,
 
-        // Certificates
-        "certificateexpired": .certificate,
-        "certificaterevoked": .certificate,
-        "customcertificateexpired": .certificate,
-        "customcertificaterevoked": .certificate,
-        "certificatedoesnotexist": .certificate,
-        "toomanycertificates": .certificate,
-        "invalidcertificaterequest": .certificate,
-        "pkcs12importfailed": .certificate,
-        "pkcs12exportfailed": .certificate,
-        "csrgenerationfailed": .certificate,
-        "decryptionfailed": .certificate,
-        "missingprivatekey": .certificate,
-
-        // Provisioning
-        "missingprovisioningprofile": .provisioning,
-        "provisioningprofiledoesnotexist": .provisioning,
-        "invalidprovisioningprofileidentifier": .provisioning,
-        "missingappgroup": .provisioning,
-        "invalidappgroup": .provisioning,
-        "appgroupdoesnotexist": .provisioning,
-
-        // Pairing
-        "invalidpairing": .pairing,
-        "invalidpairingfile": .pairing,
-        "pairingnotloaded": .pairing,
-        "pairingnotcomplete": .pairing,
-        "unknownudid": .pairing,
-        "invaliddeviceid": .pairing,
-        "devicealreadyregistered": .pairing,
-
-        // Local device connection / VPN / minimuxer
-        "novpn": .deviceConnection,
-        "invalidvpn": .deviceConnection,
-        "minimuxernotstarted": .deviceConnection,
-        "notstarted": .deviceConnection,
-        "muxernotlistening": .deviceConnection,
-        "nodevice": .deviceConnection,
-        "createdebug": .deviceConnection,
-        "createinstproxy": .deviceConnection,
-        "createlockdown": .deviceConnection,
-        "createcoredevice": .deviceConnection,
-        "createsoftwaretunnel": .deviceConnection,
-        "xpchandshake": .deviceConnection,
-        "unabletoconnectsidejit": .deviceConnection,
-
-        // Network / rate limits
-        "noconnection": .network,
-        "notreachable": .network,
-        "timedout": .network,
-        "toomanyattempts": .network,
-
-        // Bundle validation
-        "missingappbundle": .bundleValidation,
-        "missinginfoplist": .bundleValidation,
-        "invalidapp": .bundleValidation,
-    ]
-
-    private static let allowlistedSources: Set<String> = [
-        "sidesign", "sidestore", "minimuxer", "devicegateway", "updatejournal", "updateplan",
+        // Phase 4 contracts — UpdateJournal / UpdatePlan
+        .init(source: "updatejournal", code: "unansweredappidrequest"): .ambiguousTransaction,
+        .init(source: "updatejournal", code: "needsrecovery"): .ambiguousTransaction,
+        .init(source: "updatejournal", code: "notenoughappids"): .appIDQuota,
+        .init(source: "updatejournal", code: "certificateexpired"): .certificate,
+        .init(source: "updateplan", code: "notenoughappids"): .appIDQuota,
+        .init(source: "updateplan", code: "identifiertaken"): .appIDConflict,
+        .init(source: "updateplan", code: "missingprivatekey"): .certificate,
+        .init(source: "updateplan", code: "certificateexpired"): .certificate,
     ]
 
     static func classify(_ input: SigningErrorInput) -> SigningDiagnostic {
         let normalizedSource = input.source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedCode = input.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matchedCode = normalizedCode.flatMap { allowlistedCodes[$0] != nil ? $0 : nil }
-        let safeCode: String? = (allowlistedSources.contains(normalizedSource) || matchedCode != nil)
-            ? matchedCode
-            : nil
+        let matchedKey = normalizedCode.map { SourceCodeKey(source: normalizedSource, code: $0) }
+        let matchedCategory = matchedKey.flatMap { allowlistedSourceCodes[$0] }
+        let safeCode = matchedCategory != nil ? matchedKey?.code : nil
 
-        // Explicit dispatch uncertainty overrides ALL other categories (including cancellation).
+        // Explicit dispatch uncertainty overrides ALL other categories (including cancellation and unknown source).
         if input.transactionState == .dispatchedOrUncertain {
             return diagnostic(for: .ambiguousTransaction, typedCode: safeCode)
         }
 
-        if let matchedCode, let category = allowlistedCodes[matchedCode] {
-            return diagnostic(for: category, typedCode: safeCode)
+        if let matchedCategory {
+            return diagnostic(for: matchedCategory, typedCode: safeCode)
         }
 
+        // Unknown source or unallowlisted code never suggests typed retry actions.
         return diagnostic(for: .unknown, typedCode: nil)
     }
 
@@ -349,7 +355,7 @@ enum SigningDiagnostics {
             return SigningDiagnostic(
                 category: .unknown,
                 title: "Unexpected signing error",
-                explanation: "The error did not match a known typed signing or connection code. Raw error text is omitted to protect account and certificate secrets.",
+                explanation: "The error did not match an allowlisted (source, code) pair. Raw error text is omitted to protect account and certificate secrets.",
                 recommendedActions: [
                     "Inspect account and portal status with a read-only refresh.",
                     "Do not repeatedly retry write operations until the cause is understood.",

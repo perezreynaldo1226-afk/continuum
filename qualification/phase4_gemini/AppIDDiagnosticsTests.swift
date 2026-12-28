@@ -202,6 +202,64 @@ struct AppIDDiagnosticsTests {
         if case .blockedIdentityMismatch = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: noLiveProcess, previous: prev, activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now)).status {
             print("PASS: missing LiveProcess refused")
         } else { throw TestFailure(message: "expected missing LiveProcess refusal") }
+
+        // 12. Reservation-set delta for optional-extension savings:
+        // (a) Missing optional widget with unsettled .unknown request (even with different casing)
+        //     frees 0 capacity now because omitting it merely moves it to unrelatedPendingReservedIDs.
+        let unknownWidgetUpper = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID.uppercased(), askedAt: askedEarlier, state: .unknown)
+        let unknownOptEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal,
+            pendingRequests: [unknownWidgetUpper], now: now
+        ))
+        try check(unknownOptEst.optionalMissingIDs == [widgetID], "unknown pending widget stays in optionalMissingIDs")
+        try check(unknownOptEst.optionalFreeableIDs.isEmpty && unknownOptEst.potentialAppIDSavingsIfOptionalOmitted == 0, "unknown pending widget promises 0 immediate savings")
+        let unknownOptOmitted = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: prevFour, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal,
+            pendingRequests: [unknownWidgetUpper], now: now
+        ))
+        try check(unknownOptOmitted.totalReservedIDs == unknownOptEst.totalReservedIDs - unknownOptEst.potentialAppIDSavingsIfOptionalOmitted && unknownOptOmitted.unrelatedPendingReservedIDs == [widgetID.uppercased()], "omitting unknown pending widget moves it into unrelatedPendingReservedIDs with 0 delta")
+
+        // (b) Missing optional widget with unsettled .notSent request when remaining == 0 ->
+        //     blockedInsufficientAppIDs must NOT suggest omitting widget as freeing capacity.
+        let notSentOptEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal,
+            pendingRequests: [notSentReq], now: now
+        ))
+        if case .blockedInsufficientAppIDs(let needed, let remaining, let optional) = notSentOptEst.status {
+            try check(needed == 1 && remaining == 0 && optional.isEmpty, "notSent pending widget not suggested as freeing capacity")
+        } else {
+            throw TestFailure(message: "expected blockedInsufficientAppIDs for notSent pending widget, got \(notSentOptEst.status)")
+        }
+        try check(notSentOptEst.optionalMissingIDs == [widgetID], "notSent pending widget stays in optionalMissingIDs")
+        try check(notSentOptEst.optionalFreeableIDs.isEmpty && notSentOptEst.potentialAppIDSavingsIfOptionalOmitted == 0, "notSent pending widget promises 0 immediate savings")
+        let notSentOptOmitted = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: prevFour, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal,
+            pendingRequests: [notSentReq], now: now
+        ))
+        try check(notSentOptOmitted.totalReservedIDs == notSentOptEst.totalReservedIDs - notSentOptEst.potentialAppIDSavingsIfOptionalOmitted && notSentOptOmitted.unrelatedPendingReservedIDs == [widgetID], "omitting notSent pending widget moves it into unrelatedPendingReservedIDs with 0 delta")
+
+        // (c) Mixed case: 2 missing optional extensions (widget pending .notSent, share freeable) with remaining == 1 ->
+        //     optionalMissingIDs has both, optionalFreeableIDs/advisory list only share, savings == 1.
+        let shareID = "com.example.continuum.ShareExtension"
+        let threeBundles = allBundles.filter { $0.role != .widget && $0.role != .share }
+        let prevThree = CopyIdentity(sequence: 1, version: "1.0", build: "1", team: "TEAM123456", bundles: threeBundles)
+        let threePortalOneLeft = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: threeBundles.map(\.identifier), remaining: 1)
+        let mixedOptEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevThree, activeHostAppsOnDevice: 1, portal: threePortalOneLeft,
+            pendingRequests: [notSentReq], now: now
+        ))
+        if case .blockedInsufficientAppIDs(let needed, let remaining, let optional) = mixedOptEst.status {
+            try check(needed == 2 && remaining == 1 && optional.map(\.role) == [.share], "mixed case suggests only the unreserved freeable extension")
+        } else {
+            throw TestFailure(message: "expected blockedInsufficientAppIDs for mixed optional extensions, got \(mixedOptEst.status)")
+        }
+        try check(mixedOptEst.optionalMissingIDs == [shareID, widgetID], "mixed case retains both missing optional IDs as future registration count")
+        try check(mixedOptEst.optionalFreeableIDs == [shareID] && mixedOptEst.potentialAppIDSavingsIfOptionalOmitted == 1, "mixed case counts only freeable delta of 1")
+        let mixedOptOmitted = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: prevThree, previous: prevThree, activeHostAppsOnDevice: 1, portal: threePortalOneLeft,
+            pendingRequests: [notSentReq], now: now
+        ))
+        try check(mixedOptOmitted.totalReservedIDs == mixedOptEst.totalReservedIDs - mixedOptEst.potentialAppIDSavingsIfOptionalOmitted && mixedOptOmitted.unrelatedPendingReservedIDs == [widgetID], "mixed case delta matches omitting all optional extensions")
     }
 
     private static func testSigningDiagnostics() throws {
@@ -248,5 +306,23 @@ struct AppIDDiagnosticsTests {
             let diag = SigningDiagnostics.classify(.init(source: "SideStore", code: raw, transactionState: .notDispatched))
             try check(diag.category == .unknown && diag.typedCode == nil, "raw/unallowlisted code never misclassified or echoed")
         }
+
+        // Unknown source or mismatched (source, code) pair must fail closed without typed retry guidance.
+        let untrustedPairs: [(String, String)] = [
+            ("untrusted", "noVPN"),
+            ("untrusted", "userCancelled"),
+            ("untrusted", "timedOut"),
+            ("Minimuxer", "userCancelled"),
+            ("SideSign", "unknownResult"),
+            ("UpdateJournal", "noVPN"),
+        ]
+        for (source, code) in untrustedPairs {
+            let diag = SigningDiagnostics.classify(.init(source: source, code: code, transactionState: .notDispatched))
+            try check(diag.category == .unknown && diag.typedCode == nil && diag.retrySafety == .neverAutoRetry, "untrusted (\(source), \(code)) fails closed")
+        }
+
+        // Even with an unknown source, explicit dispatch uncertainty still returns .ambiguousTransaction with typedCode: nil.
+        let unknownSourceAfterSend = SigningDiagnostics.classify(.init(source: "untrusted", code: "noVPN", transactionState: .dispatchedOrUncertain))
+        try check(unknownSourceAfterSend.category == .ambiguousTransaction && unknownSourceAfterSend.typedCode == nil && unknownSourceAfterSend.retrySafety == .neverAutoRetry, "dispatched/uncertain with unknown source returns ambiguousTransaction with nil typedCode")
     }
 }
