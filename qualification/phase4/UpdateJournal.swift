@@ -90,21 +90,10 @@ final class UpdateJournal {
 
     // Only a missing file means that no update was started.
     private static func load(_ url: URL) throws -> Record {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd < 0, errno == ENOENT { return Record() }
-        guard fd >= 0 else { throw UpdateJournalError.unreadable }
-        defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else { throw UpdateJournalError.unreadable }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let count = pread(fd, &buffer, buffer.count, off_t(data.count))
-            if count < 0, errno == EINTR { continue }
-            guard count >= 0, data.count + count <= maxBytes else { throw UpdateJournalError.unreadable }
-            if count == 0 { break }
-            data.append(contentsOf: buffer[..<count])
-        }
+        errno = 0
+        if lstat(url.path, &info) != 0, errno == ENOENT { return Record() }
+        guard let data = try? UpdateFile.read(url, maxBytes: maxBytes) else { throw UpdateJournalError.unreadable }
         guard let record = try? JSONDecoder().decode(Record.self, from: data), record.schema == 1 else { throw UpdateJournalError.unreadable }
         return record
     }
@@ -115,38 +104,8 @@ final class UpdateJournal {
         change(&next)
         let data = try JSONEncoder().encode(next)
         guard data.count <= Self.maxBytes else { throw UpdateJournalError.unreadable }
-        let temporary = folder.appendingPathComponent("update.\(UUID().uuidString).tmp").path
-        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw UpdateJournalError.unreadable }
-        defer { close(fd) }
-        var done = 0
-        let written = data.withUnsafeBytes { bytes -> Bool in
-            while done < bytes.count {
-                let count = write(fd, bytes.baseAddress! + done, bytes.count - done)
-                if count < 0, errno == EINTR { continue }
-                guard count > 0 else { return false }
-                done += count
-            }
-            return true
-        }
-        guard written, Self.flush(fd), rename(temporary, folder.appendingPathComponent("update.json").path) == 0 else {
-            unlink(temporary)
-            throw UpdateJournalError.unreadable
-        }
-        // The new file is in place. Follow it even if the folder cannot be flushed.
+        do { try UpdateFile.write(data, to: folder.appendingPathComponent("update.json")) } catch { throw UpdateJournalError.unreadable }
         record = next
-        let directory = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard directory >= 0 else { throw UpdateJournalError.unreadable }
-        defer { close(directory) }
-        guard fsync(directory) == 0 else { throw UpdateJournalError.unreadable }
-    }
-
-    private static func flush(_ fd: Int32) -> Bool {
-        #if os(Linux)
-        return fsync(fd) == 0
-        #else
-        return fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
-        #endif
     }
 
     private func setPhase(_ phase: Phase) throws { try save { $0.attempt?.phase = phase } }

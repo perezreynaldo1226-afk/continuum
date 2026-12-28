@@ -691,6 +691,9 @@ struct UpdateContractTests {
     static func main() throws {
         let arguments = CommandLine.arguments
         if arguments.count == 4, arguments[1] == "child" { return try child(URL(fileURLWithPath: arguments[2]), killAt: arguments[3]) }
+        if arguments.count == 5, arguments[1] == "restore-child" {
+            return try restoreChild(URL(fileURLWithPath: arguments[2], isDirectory: true), action: arguments[3], killAt: Int(arguments[4])!)
+        }
         work = URL(fileURLWithPath: arguments[1], isDirectory: true)
         keys = try root.verify(rooted(list([listed("2027", publisher)])), accepted: nil, now: now)
         try releases()
@@ -699,5 +702,7 @@ struct UpdateContractTests {
         try plans()
         try journals()
         try killed()
+        try backups()
+        try restores()
     }
 }
