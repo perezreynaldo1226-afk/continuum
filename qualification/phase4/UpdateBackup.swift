@@ -266,13 +266,15 @@ struct UpdateBackup: Codable, Equatable {
         return result
     }
 
-    // True if every file in these folders is in the backup as well, in the same
-    // place. A link, or anything else that a backup leaves out, never is.
+    // True if everything in these folders is in the backup as well, in the same
+    // place. A link, or anything else that a backup leaves out, never is. The
+    // owner's rights to a folder do not count, because deleting changes them.
     fileprivate func covers(_ places: [String: URL]) throws -> Bool {
         let known = Dictionary(uniqueKeysWithValues: items.map { ($0.path, $0) })
         return try Self.inventory(places).entries.allSatisfy {
             guard let item = known[$0.path] else { return false }
-            return $0.kind == .folder ? item.kind == .folder : $0.kind == .file && item.kind == .file && $0.size == item.size && $0.sha256 == item.sha256
+            if $0.kind == .folder { return item.kind == .folder && $0.mode | 0o700 == item.mode | 0o700 }
+            return $0.kind == .file && item.kind == .file && $0.mode == item.mode && $0.size == item.size && $0.sha256 == item.sha256
         }
     }
 
@@ -347,8 +349,9 @@ final class UpdateRestore {
             let source: String?
             // Of the restore it comes from.
             let sources: Set<String>
-            // The backup that took its place. nil while that is not over, or if
-            // that backup does not have all of the sources.
+            // The backup that took its place, to tell the user. nil while that is
+            // not over, or if that backup does not have all of the sources. It
+            // does not allow to delete anything.
             var backup: BackupReceipt?
             var isSettled = false
         }
@@ -841,10 +844,10 @@ final class UpdateRestore {
     var needsItsBackup: Bool { record != nil || !setAside.isEmpty || !kept.incomplete.isEmpty }
 
     // Only when the user asks for it, and only once nothing is open anymore.
-    // That is no proof that the data is safe, so each copy needs a whole backup
-    // as well: the very one that took its place, or one that has all of its
-    // files. A newer backup alone proves nothing, because it may have been made
-    // from damaged data. Returns what this backup does not allow to delete.
+    // That is no proof that the data is safe, so a whole backup must have every
+    // file of a copy as well. The backup that took its place is no exception:
+    // the copy can have newer files. Returns what this backup does not allow to
+    // delete. There is no way yet to give up such a copy knowingly.
     @discardableResult func deleteSetAside(backup backupFolder: URL, current: CopyIdentity) throws -> [String] {
         guard record == nil else { throw UpdateBackupError.wrongStep }
         let aside = place("aside")
@@ -853,9 +856,9 @@ final class UpdateRestore {
             guard Set(found).isSubset(of: kept.entries.map(\.folder)) else { throw UpdateBackupError.damaged("kept record") }
             let own = folder.standardizedFileURL.resolvingSymlinksInPath().path + "/"
             guard !(backupFolder.standardizedFileURL.resolvingSymlinksInPath().path + "/").hasPrefix(own) else { throw UpdateBackupError.unexpected("backup") }
-            let (backup, receipt) = try UpdateBackup.verify(backupFolder)
+            let backup = try UpdateBackup.verify(backupFolder).backup
             guard backup.owner.team == current.team, let host = current.hostIdentifier, backup.owner.hostIdentifier == host else { throw UpdateBackupError.differentIdentity }
-            let safe = try kept.entries.filter { try found.contains($0.folder) && ($0.backup == receipt || isCovered($0, by: backup)) }
+            let safe = try kept.entries.filter { try found.contains($0.folder) && isCovered($0, by: backup) }
             guard found.isEmpty || !safe.isEmpty else { throw UpdateBackupError.changed("backup") }
             for entry in safe { try delete(aside.appendingPathComponent(entry.folder)) }
             if rmdir(aside.path) == 0 { try UpdateFile.flushFolder(folder) }

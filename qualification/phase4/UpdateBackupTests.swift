@@ -209,7 +209,7 @@ extension UpdateContractTests {
         case "resume": try restore.resume()
         case "recover original": try restore.recover(.original) { true }
         case "recover restored": try restore.recover(.restored) { true }
-        case "delete aside": try restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: identity(12))
+        case "delete aside": try restore.deleteSetAside(backup: root.appendingPathComponent("whole"), current: identity(12))
         case "start over": try restore.startOver(root.appendingPathComponent("backup"), current: identity(12), available: plenty) { true }
         default: try restore.finish()
         }
@@ -224,6 +224,52 @@ extension UpdateContractTests {
         let killed = process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL
         try require(killed || (process.terminationReason == .exit && process.terminationStatus == 0), "\(action) \(killAt)")
         return killed
+    }
+
+    // A backup with everything that one copy aside has, as far as a backup can.
+    static func twin(_ root: URL, _ entry: String) throws -> URL {
+        let copy = root.appendingPathComponent("restore/aside/" + entry), first = String(entry.split(separator: ".")[0]), names = ["Data", "Groups", "Tweaks"]
+        let sources: [UpdateBackup.Source] = names.contains(first) ? [.init(name: first, url: copy)]
+            : try FileManager.default.contentsOfDirectory(atPath: copy.path).map { .init(name: $0, url: copy.appendingPathComponent($0)) }
+        let url = root.appendingPathComponent("twin." + entry)
+        _ = try UpdateBackup.create(sources, in: url, owner: identity(12), now: now, available: plenty) { true }
+        return url
+    }
+    // The backup of the restore never costs a file that it does not have. After
+    // that, every copy goes with a backup of its own.
+    static func deleteAll(_ restore: UpdateRestore, _ root: URL, _ name: String) throws {
+        let manager = FileManager.default
+        func contents() throws -> Set<String> {
+            var found: Set<String> = []
+            for place in ["live", "restore", "backup/data"] {
+                let base = root.appendingPathComponent(place)
+                for path in try manager.subpathsOfDirectory(atPath: base.path) where !path.hasSuffix(".json") {
+                    let url = base.appendingPathComponent(path)
+                    var info = stat()
+                    guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+                    found.insert(path.components(separatedBy: "/").last! + updateHex(SHA256.hash(data: try Data(contentsOf: url))))
+                }
+            }
+            return found
+        }
+        let before = try contents()
+        do { try restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: identity(12)) } catch UpdateBackupError.changed("backup") {}
+        try require(contents() == before, name + ": every file is still somewhere")
+        for entry in restore.setAside {
+            let copy = root.appendingPathComponent("restore/aside/" + entry)
+            let special = try manager.subpathsOfDirectory(atPath: copy.path).contains {
+                var info = stat()
+                let url = copy.appendingPathComponent($0)
+                return UpdateBackup.isSecret(url.lastPathComponent) || (lstat(url.path, &info) == 0 && ![S_IFREG, S_IFDIR].contains(info.st_mode & S_IFMT))
+            }
+            let backup = try twin(root, entry)
+            if special {
+                try rejects(UpdateBackupError.changed("backup"), name + ": links and secrets") { try restore.deleteSetAside(backup: backup, current: identity(12)) }
+                continue
+            }
+            try restore.deleteSetAside(backup: backup, current: identity(12))
+            try require(!restore.setAside.contains(entry), name + ": deleted with its own backup")
+        }
     }
 
     // Something is lost in the middle of a restore. The set that is still whole
@@ -297,7 +343,7 @@ extension UpdateContractTests {
                 for item in aside { try require(String(contentsOf: root.appendingPathComponent("restore/aside/\(item)/file"), encoding: .utf8) == "stranger", "stranger is whole") }
                 try restore.resume()
                 try require(restore.setAside == aside, "kept until asked")
-                try restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: identity(12))
+                try deleteAll(restore, root, name)
                 try require(left(root).isEmpty, "deleted when asked")
             }
             try require(killAt > 1, name + ": was stopped")
@@ -520,8 +566,7 @@ extension UpdateContractTests {
                 try rejects(UpdateBackupError.wrongStep, name + ": again") { try restore.startOver(backup(root), current: identity(12), available: plenty) { true } }
                 try restore.finish()
                 try require(picture(root) == saved && left(root) == ["aside"], name + ": finished")
-                try restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: identity(12))
-                try require(left(root).isEmpty, name + ": deleted when asked")
+                try deleteAll(restore, root, name)
                 killAt += 1
             }
             try require(killAt > 8 && sawEmpty, name + ": was stopped")
@@ -655,8 +700,13 @@ extension UpdateContractTests {
                 try manager.removeItem(at: inside)
                 // It has all the sources, but only what the apps have now. That can be the damage.
                 try refuses(.changed("backup"), made("newer", at: now.addingTimeInterval(1), sources(root)))
-                try require(restore.deleteSetAside(backup: good, current: me) == [], name + ": all of it")
-                try require(restore.setAside.isEmpty && !restore.needsItsBackup, name + ": deleted with a whole backup")
+                // The one of this restore has everything only if the copy came from it.
+                if kept == .original {
+                    try require(restore.deleteSetAside(backup: good, current: me) == [] && !restore.needsItsBackup, name + ": deleted with a whole backup")
+                } else {
+                    try refuses(.changed("backup"), good)
+                    try deleteAll(restore, root, name)
+                }
             }
         }
         do {
@@ -785,7 +835,7 @@ extension UpdateContractTests {
 
         // Stopped while deleting what was put aside.
         do {
-            var killAt = 0
+            var killAt = 0, sawPart = false
             while true {
                 let (root, _, _) = try changed(), aside = root.appendingPathComponent("restore/aside")
                 do {
@@ -793,6 +843,13 @@ extension UpdateContractTests {
                     try begin(restore, root)
                     try used(root)
                     try require(restore.finish() == .changed, "used")
+                    for path in try manager.subpathsOfDirectory(atPath: aside.path) {
+                        // A backup leaves these out.
+                        let url = aside.appendingPathComponent(path)
+                        var info = stat()
+                        if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK || UpdateBackup.isSecret(url.lastPathComponent) { try manager.removeItem(at: url) }
+                    }
+                    try manager.moveItem(at: twin(root, require1(restore.setAside, "aside")), to: root.appendingPathComponent("whole"))
                 }
                 guard try run(root, "delete aside", killAt: killAt) else { break }
                 killAt += 1
@@ -802,11 +859,14 @@ extension UpdateContractTests {
                 try begin(restore, root)
                 try require(restore.finish() == .verified && files(aside) == left, name + ": kept")
                 let newer = try made(root, "newer", sources(root))
-                if !left.isEmpty { try rejects(UpdateBackupError.changed("backup"), name) { try restore.deleteSetAside(backup: newer, current: me) } }
+                if left.keys.contains(where: { $0.hasSuffix("added") || $0.hasSuffix("added.dylib") }) {
+                    for backup in [newer, root.appendingPathComponent("backup")] { try rejects(UpdateBackupError.changed("backup"), name) { try restore.deleteSetAside(backup: backup, current: me) } }
+                    sawPart = true
+                }
                 try require(files(aside) == left, name + ": still kept")
-                try require(restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: me) == [] && !restore.needsItsBackup, name + ": goes on")
+                try require(restore.deleteSetAside(backup: root.appendingPathComponent("whole"), current: me) == [] && !restore.needsItsBackup, name + ": goes on")
             }
-            try require(killAt >= 4, "stopped while deleting what was aside")
+            try require(killAt >= 4 && sawPart, "stopped while deleting what was aside")
         }
 
         // Later restores prove nothing about an older copy.
@@ -827,12 +887,13 @@ extension UpdateContractTests {
                 try refuses(backup, "backup of a later restore: " + backup.lastPathComponent)
                 try refuses(made(root, "after " + backup.lastPathComponent, sources(root)), "even newer")
             }
-            // Two copies, and each has its own backup.
+            // Two copies, and this backup has the files of the second one only.
             try start(restore, part)
             try used(root, "used again")
             try require(restore.finish() == .changed && restore.setAside.count == 2, "a second one")
-            try require(restore.deleteSetAside(backup: part, current: me) == [old] && files(place) == content, "only the one of that restore")
-            try require(restore.deleteSetAside(backup: first, current: me) == [] && !restore.needsItsBackup, "then the first one")
+            try require(restore.deleteSetAside(backup: part, current: me) == [old] && files(place) == content, "only the one that it has")
+            try refuses(first, "the backup that took its place does not have its files")
+            try deleteAll(restore, root, "the first one")
         }
 
         // Another backup is enough only if it has every file.
@@ -841,6 +902,9 @@ extension UpdateContractTests {
                 ("same files", { _ in }, true), ("one more file in the backup", { try write("more", $0.appendingPathComponent("Data/more")) }, true),
                 ("one file is missing", { try manager.removeItem(at: $0.appendingPathComponent("Data/C/added")) }, false),
                 ("one file is different, but as long", { try write("NEW", $0.appendingPathComponent("Data/C/added")) }, false),
+                ("one file has other rights", { chmod($0.appendingPathComponent("Data/C/added").path, 0o600) }, false),
+                ("one folder has other rights", { chmod($0.appendingPathComponent("Data/C").path, 0o700) }, false),
+                ("one folder was opened to delete it", { chmod($0.appendingPathComponent("Data/A/locked").path, 0o700) }, true),
                 ("one file is elsewhere", { try manager.moveItem(at: $0.appendingPathComponent("Data/C/added"), to: $0.appendingPathComponent("Data/C/moved")) }, false)
             ] as [(String, (URL) throws -> Void, Bool)] {
                 for extra in ["", "link", "secret"] where isEnough || extra.isEmpty {
@@ -899,10 +963,10 @@ extension UpdateContractTests {
             try rejects(UpdateBackupError.unexpected("Groups"), "blocked") { try restore.resume() }
             try restore.startOver(part, current: me, available: plenty) { true }
             try require(restore.finish() == .verified && restore.isIncomplete, "the rest is still lost")
-            // The second restore has a copy of its own, and that one may go.
-            let count = restore.setAside.count, left = try restore.deleteSetAside(backup: part, current: me)
-            try require(count == 2 && left.count == 1 && restore.setAside == left, "the one from before has more sources")
-            // Settled is settled. A later restore of everything does not change that.
+            let left = restore.setAside
+            try rejects(UpdateBackupError.changed("backup"), "damaged data is kept as well") { try restore.deleteSetAside(backup: part, current: me) }
+            try require(left.count == 2 && restore.setAside == left, "both of them")
+            // A later restore of everything does not change that.
             try begin(restore, root)
             try restore.finish()
             try rejects(UpdateBackupError.changed("backup"), "later restore") { try restore.deleteSetAside(backup: part, current: me) }
