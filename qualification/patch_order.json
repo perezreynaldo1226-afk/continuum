@@ -23,7 +23,8 @@
     "LiveContainer_Open_App_Management.patch",
     "LiveContainer_App_Change_Admission.patch",
     "LiveContainer_Signing_Admission.patch",
-    "LiveContainer_Settings_Onboarding.patch"
+    "LiveContainer_Settings_Onboarding.patch",
+    "LiveContainer_Dashboard_Safe_Read.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
@@ -42,6 +43,7 @@
     "SideStore_Isolated_Upload_Corrections.patch",
     "SideStore_Dispatch_Boot_Stamp_Recovery.patch",
     "SideStore_Pending_Recovery_Corrections.patch",
-    "SideStore_Renewal_Summary_History.patch"
+    "SideStore_Renewal_Summary_History.patch",
+    "SideStore_Dashboard_Safe_Read.patch"
   ]
 }

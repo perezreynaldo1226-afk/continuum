@@ -166,10 +166,46 @@ struct DashboardSnapshotTests {
         }
 
         // Only a regular file is a summary.
+        func refused(_ name: String) throws {
+            do { _ = try read() } catch let error as CocoaError where error.code == .fileReadCorruptFile {
+                print("PASS: " + name)
+                return
+            } catch { throw Failure.assertion(name + ": \(error)") }
+            throw Failure.assertion(name)
+        }
         try old().write(to: path)
         let elsewhere = root.appendingPathComponent("elsewhere.json")
         try FileManager.default.moveItem(at: path, to: elsewhere)
         try FileManager.default.createSymbolicLink(at: path, withDestinationURL: elsewhere)
         try reject("symbolic link") { _ = try read() }
+        try FileManager.default.removeItem(at: path)
+        try reject("missing file") { _ = try read() }
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        try refused("folder")
+        try FileManager.default.removeItem(at: path)
+        // A pipe nobody writes to must be refused at once, not waited for.
+        try require(mkfifo(path.path, 0o600) == 0, "pipe created")
+        try refused("pipe")
+        try FileManager.default.removeItem(at: path)
+
+        // Valid JSON of exactly the limit is read whole; one byte more is not.
+        try mutated { _ in }
+        let valid = try Data(contentsOf: path)
+        try (valid + Data(repeating: 0x20, count: Snapshot.maxBytes - valid.count)).write(to: path)
+        try require(try read().schema == 2, "largest allowed file is read completely")
+        try (valid + Data(repeating: 0x20, count: Snapshot.maxBytes - valid.count + 1)).write(to: path)
+        try reject("one byte over the limit") { _ = try read() }
+
+        // The file is replaced while it is read: always one whole version.
+        let small = try old()
+        let writer = Thread { while !Thread.current.isCancelled {
+            try? small.write(to: path, options: .atomic)
+            try? valid.write(to: path, options: .atomic)
+        } }
+        try small.write(to: path, options: .atomic)
+        writer.start()
+        defer { writer.cancel() }
+        for _ in 0..<2_000 { _ = try read() }
+        print("PASS: replaced while being read")
     }
 }
