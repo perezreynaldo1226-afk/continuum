@@ -16,7 +16,7 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | Self-renewal / replacement | Exact replacement profile and draft token reconcile on startup or through the existing refresh intent before any new device mutation; mismatch preserves pending state and does not report success. |
 | Recovery after process death | A reserved but undispatched transaction can recover; dispatched ambiguous work remains blocked pending valid evidence. |
 | Restart recovery | Pending maintenance is not silently cleared; documented confirmation and evidence govern recovery. |
-| Opening the signing manager while pending | After a self-replacement or an interrupted install, SideStore opens, settles a matching replacement, refuses other device changes, and apps stay blocked until settled. |
+| Opening the signing manager while pending | After a self-replacement or an interrupted install, Manage signed apps in the Renewal tab opens SideStore, which settles a matching replacement and refuses other device changes. The share sheet, sidestore links, shortcuts and the SideStore button stay blocked, as do apps. |
 | First restart counts | Interrupt an install and restart without opening the Renewal tab: the pending status can be cleared after that one restart. |
 | Warm apps | Three distinct guests at most, fourth denied; repeated launch does not create a duplicate. |
 | Guest death and close | Closing stays pending until exit evidence; force termination and late PID callback do not remove a new session. |

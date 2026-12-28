@@ -1,77 +1,222 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index f0558a6..2a5f0f2 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -759,6 +759,12 @@ int LiveContainerMain(int argc, char *argv[]) {
+     NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
+     NSString *selectedContainer = [lcUserDefaults stringForKey:@"selectedContainer"];
+     NSString *launchUrl = nil;
++    BOOL opensForRecovery = NO;
++    if(!isLiveProcess) {
++        // Good for this start only, whatever it ends up opening.
++        opensForRecovery = [LCSharedUtils continuumOpensForRecovery:lcUserDefaults];
++        [lcUserDefaults removeObjectForKey:@"ContinuumOpenForRecovery"];
++    }
+     do {
+         if(selectedApp) {
+             launchUrl = [lcUserDefaults stringForKey:@"launchAppUrlScheme"];
+@@ -827,7 +833,9 @@ int LiveContainerMain(int argc, char *argv[]) {
+     if([lcUserDefaults boolForKey:@"LCOpenSideStore"] || [selectedApp isEqualToString:@"builtinSideStore"]) {
+         if(sideStoreExist) {
+             if(!isLiveProcess) {
+-                NSString *denial = [LCSharedUtils continuumDirectLaunchDenialForSigningManager:YES];
++                NSString *denial = opensForRecovery
++                    ? [LCSharedUtils continuumRecoveryLaunchDenial]
++                    : [LCSharedUtils continuumDirectLaunchDenialForSigningManager:YES];
+                 if(denial) {
+                     [lcUserDefaults setBool:NO forKey:@"LCOpenSideStore"];
+                     [lcUserDefaults removeObjectForKey:@"selected"];
+diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
+index 9e16e46..ae0e3f4 100644
+--- a/LiveContainer/LCSharedUtils.h
++++ b/LiveContainer/LCSharedUtils.h
+@@ -7,6 +7,8 @@
+ + (NSString *)certificatePassword;
+ + (NSString *)continuumMaintenanceDenial;
+ + (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager;
+++ (NSString *)continuumRecoveryLaunchDenial;
+++ (BOOL)continuumOpensForRecovery:(NSUserDefaults *)defaults;
+ + (BOOL)launchToGuestAppWithClassicMode:(NSUInteger)classicMode;
+ + (BOOL)launchToGuestAppWithURL:(NSURL *)url;
+ + (void)setWebPageUrlForNextLaunch:(NSString*)urlString;
 diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
-index 4ba1dc4..908cd6b 100644
+index 931fd5b..ac947d1 100644
 --- a/LiveContainer/LCSharedUtils.m
 +++ b/LiveContainer/LCSharedUtils.m
-@@ -224,6 +224,16 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+@@ -17,7 +17,7 @@ NSString* FBSOpenApplicationOptionKeyActivateAsClassic = @"__ActivateAsClassic";
+ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+ 
+ @interface LCSharedUtils ()
+-+ (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager;
+++ (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery;
+ @end
+ 
+ @implementation LCSharedUtils
+@@ -132,7 +132,7 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+     return [nud objectForKey:@"LCCertificatePassword"];
+ }
+ 
+-+ (NSString *)continuumFenceDenialRequireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager {
+++ (NSString *)continuumFenceDenialRequireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery {
+     NSURL *root = [self appGroupPath];
+     if (!root) {
+         return @"Shared app storage could not be read. Try again.";
+@@ -157,13 +157,13 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+             flock(lockFD, LOCK_SH | LOCK_NB) != 0) {
+             return @"Shared app storage could not be read. Try again.";
+         }
+-        return [self continuumReadFenceState:stateURL requireNoGuests:requireNoGuests forSigningManager:forSigningManager];
++        return [self continuumReadFenceState:stateURL requireNoGuests:requireNoGuests forSigningManager:forSigningManager recovery:recovery];
+     } @finally {
+         close(lockFD);
+     }
+ }
+ 
+-+ (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager {
+++ (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery {
+     int fd = open(stateURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+     if (fd < 0) {
+         return @"Shared app storage could not be read. Try again.";
+@@ -243,6 +243,22 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
              [(NSDictionary *)guests count] != 0) {
              return @"Shared app storage could not be read. Try again.";
          }
-+        // Same rule as ContinuumFence.pendingOwnerHasExited: the signing manager
-+        // settles pending work, so it may open once the sender has exited.
-+        if (forSigningManager) {
++        // Same rule as ContinuumFence.pendingOwnerHasExited.
++        if (recovery) {
 +            NSString *owner = [NSString stringWithFormat:@"ContinuumFence-v1-owner-%@.lock", maintenance];
 +            NSURL *ownerURL = [stateURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:owner];
 +            int ownerFD = open(ownerURL.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-+            BOOL exited = ownerFD >= 0 && flock(ownerFD, LOCK_SH | LOCK_NB) == 0;
-+            if (ownerFD >= 0) close(ownerFD);
++            if (ownerFD < 0) return @"Shared app storage could not be read. Try again.";
++            struct stat ownerStat;
++            BOOL regular = fstat(ownerFD, &ownerStat) == 0 && S_ISREG(ownerStat.st_mode);
++            BOOL exited = regular && flock(ownerFD, LOCK_SH | LOCK_NB) == 0;
++            BOOL running = regular && !exited && (errno == EWOULDBLOCK || errno == EAGAIN);
++            close(ownerFD);
 +            if (exited) return nil;
++            return running
++                ? @"A renewal or installation is still running. Wait for it to finish before opening Manage signed apps."
++                : @"Shared app storage could not be read. Try again.";
 +        }
          return @"Renewal or installation is pending. Check the Renewal tab before opening an app.";
      }
      if (requireNoGuests && [(NSDictionary *)guests count] > 0) {
+@@ -254,19 +270,34 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+ }
+ 
+ + (NSString *)continuumMaintenanceDenial {
+-    return [self continuumFenceDenialRequireNoGuests:NO forSigningManager:NO];
++    return [self continuumFenceDenialRequireNoGuests:NO forSigningManager:NO recovery:NO];
+ }
+ 
+ + (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager {
+-    return [self continuumFenceDenialRequireNoGuests:YES forSigningManager:forSigningManager];
++    return [self continuumFenceDenialRequireNoGuests:YES forSigningManager:forSigningManager recovery:NO];
++}
++
+++ (NSString *)continuumRecoveryLaunchDenial {
++    return [self continuumFenceDenialRequireNoGuests:YES forSigningManager:YES recovery:YES];
++}
++
++// Only the Renewal tab sets this, and only for one start with nothing to
++// install. Links, shared files and automatic opens never qualify.
+++ (BOOL)continuumOpensForRecovery:(NSUserDefaults *)defaults {
++    return [defaults boolForKey:@"ContinuumOpenForRecovery"] &&
++        [[defaults stringForKey:@"selected"] isEqualToString:@"builtinSideStore"] &&
++        ![defaults objectForKey:@"launchAppUrlScheme"];
+ }
+ 
+ + (BOOL)launchToGuestAppWithClassicMode:(NSUInteger)classicMode {
+     NSUserDefaults *defaults = lcUserDefaults ?: NSUserDefaults.standardUserDefaults;
+     BOOL isSigningManager = [defaults boolForKey:@"LCOpenSideStore"] ||
+         [[defaults stringForKey:@"selected"] isEqualToString:@"builtinSideStore"];
+-    NSString *denial = [self continuumDirectLaunchDenialForSigningManager:isSigningManager];
++    NSString *denial = [self continuumOpensForRecovery:defaults]
++        ? [self continuumRecoveryLaunchDenial]
++        : [self continuumDirectLaunchDenialForSigningManager:isSigningManager];
+     if (denial) {
++        [defaults removeObjectForKey:@"ContinuumOpenForRecovery"];
+         [defaults setBool:NO forKey:@"LCOpenSideStore"];
+         [defaults removeObjectForKey:@"selected"];
+         [defaults removeObjectForKey:@"selectedContainer"];
+diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
+index 1107b7f..2221dc5 100644
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -221,7 +221,7 @@ public class LCAppModel: NSObject, ObservableObject {
+     }
+     
+     // You should let LCAppModel.runApp to decide whether to run in multitask mode, but you may override the multitask parameter if necessary
+-    @nonobjc func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil) async throws{
++    @nonobjc func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil, recovery: Bool = false) async throws{
+         if isAppRunning {
+             return
+         }
+@@ -248,7 +248,7 @@ public class LCAppModel: NSObject, ObservableObject {
+         let multitask = isSigningManager ? false : (classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false)
+ 
+         if isSigningManager {
+-            if let reason = LCUtils.signingManagerAdmissionFailure() {
++            if let reason = LCUtils.signingManagerAdmissionFailure(recovery: recovery) {
+                 throw reason
+             }
+         }
+@@ -326,14 +326,14 @@ public class LCAppModel: NSObject, ObservableObject {
+             }
+             
+             if let reason = isSigningManager
+-                ? LCUtils.signingManagerAdmissionFailure()
++                ? LCUtils.signingManagerAdmissionFailure(recovery: recovery)
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 throw reason
+             }
+         }
+         if !multitask {
+             if let reason = isSigningManager
+-                ? LCUtils.signingManagerAdmissionFailure()
++                ? LCUtils.signingManagerAdmissionFailure(recovery: recovery)
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 throw reason
+             }
+@@ -351,7 +351,7 @@ public class LCAppModel: NSObject, ObservableObject {
+ 
+         if !multitask {
+             if let reason = isSigningManager
+-                ? LCUtils.signingManagerAdmissionFailure()
++                ? LCUtils.signingManagerAdmissionFailure(recovery: recovery)
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 throw reason
+             }
+@@ -365,6 +365,11 @@ public class LCAppModel: NSObject, ObservableObject {
+         if let urlStr {
+             UserDefaults.standard.setValue(urlStr, forKey: "launchAppUrlScheme")
+         }
++        if isSigningManager && recovery {
++            // Consumed by the next start. Never open to recover with a leftover URL.
++            UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
++            UserDefaults.standard.set(true, forKey: "ContinuumOpenForRecovery")
++        }
+         UserDefaults.standard.set(uiSelectedContainer?.folderName, forKey: "selectedContainer")
+         
+         var jitNeeded = appInfo.isJITNeeded || appInfo.is32bit
+@@ -408,11 +413,12 @@ public class LCAppModel: NSObject, ObservableObject {
+             try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
+         } else {
+             if let reason = isSigningManager
+-                ? LCUtils.signingManagerAdmissionFailure()
++                ? LCUtils.signingManagerAdmissionFailure(recovery: recovery)
+                 : MultitaskManager.admissionFailureForDirectLaunch() {
+                 UserDefaults.standard.removeObject(forKey: "selected")
+                 UserDefaults.standard.removeObject(forKey: "selectedContainer")
+                 UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
++                UserDefaults.standard.removeObject(forKey: "ContinuumOpenForRecovery")
+                 throw reason
+             }
+             if #available(iOS 26.0, *), FileManager.default.fileExists(atPath: "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE") {
 diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
-index 2192c70..d8cb0a8 100644
+index 69b6d69..4163f14 100644
 --- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
 +++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
-@@ -89,12 +89,31 @@ struct ContinuumFence: Sendable {
-         }
-     }
-     enum Stage: String, Codable, Equatable, Sendable { case reserved, dispatched }
-+    // Which boot a request was sent in. A nil id means it could not be read.
-+    struct Boot: Codable, Equatable, Sendable {
-+        let id: String?
-+        let uptime: Double
-+
-+        static func current() -> Boot {
-+            var id: String?
-+            var size = 0
-+            if sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 {
-+                var value = [CChar](repeating: 0, count: size)
-+                if sysctlbyname("kern.bootsessionuuid", &value, &size, nil, 0) == 0 {
-+                    id = UUID(uuidString: String(cString: value))?.uuidString
-+                }
-+            }
-+            return Boot(id: id, uptime: Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000)
-+        }
-+    }
-     struct State: Codable, Equatable, Sendable {
-         var schema = 1
-         var guests: [String: String] = [:]
-         var maintenance: String? = nil
-         // Legacy markers have no stage; never infer they were unsent.
-         var maintenanceStage: Stage? = nil
-+        // Written with every dispatch; meaningful only while dispatched.
-+        var maintenanceBoot: Boot? = nil
-     }
-     enum Recovery: Equatable, Sendable {
-         case idle, activeOrBusy, recoveredBeforeDispatch, needsTerminalEvidence
-@@ -118,6 +137,7 @@ struct ContinuumFence: Sendable {
-         func cancel() throws { try fence.cancelMaintenance(token) }
-     }
-     let root: URL
-+    var boot: @Sendable () -> Boot = { Boot.current() }
-     private var lockURL: URL { root.appendingPathComponent("ContinuumFence-v1.lock") }
-     private var stateURL: URL { root.appendingPathComponent("ContinuumFence-v1.json") }
-     private func ownerURL(_ token: String) -> URL {
-@@ -232,6 +252,7 @@ struct ContinuumFence: Sendable {
-             guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
-             // MUST succeed before any request that changes installed apps or profiles.
-             state.maintenanceStage = .dispatched
-+            state.maintenanceBoot = boot()
-         }
-     }
-     private func cancelMaintenance(_ token: String) throws {
-@@ -251,6 +272,16 @@ struct ContinuumFence: Sendable {
+@@ -310,6 +310,20 @@ struct ContinuumFence: Sendable {
          try? FileManager.default.removeItem(at: ownerURL(token))
      }
  
@@ -79,25 +224,63 @@ index 2192c70..d8cb0a8 100644
 +    // the store may open to check it. Not evidence of what the device did.
 +    func pendingOwnerHasExited() throws -> Bool {
 +        guard let token = try snapshot().maintenance else { return false }
-+        let fd = ownerURL(token).path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
-+        guard fd >= 0 else { return false }
++        let fd = ownerURL(token).path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
++        guard fd >= 0 else { throw FenceError.storage }
 +        defer { Darwin.close(fd) }
-+        return flock(fd, LOCK_SH | LOCK_NB) == 0
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw FenceError.corrupt }
++        if flock(fd, LOCK_SH | LOCK_NB) == 0 { return true }
++        guard errno == EWOULDBLOCK || errno == EAGAIN else { throw FenceError.storage }
++        return false
 +    }
 +
      // Completes one exact dispatched reservation whose process has exited. The
      // caller must already hold independent evidence of the device outcome;
      // this only checks that the reservation is the one the evidence is about.
-@@ -669,13 +700,22 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -528,6 +542,8 @@ enum WarmClosePoll {
+ struct WarmLaunchAdmission {
+     enum Mode: Equatable, Sendable {
+         case signingManager
++        // Opened from the Renewal tab with nothing to install.
++        case signingManagerRecovery
+         case directLaunch
+     }
+ 
+@@ -535,17 +551,19 @@ struct WarmLaunchAdmission {
+     let coordinatorDenial: (Mode) -> WarmSessionCoordinator.Denial?
+ 
+     func failureMessage(for mode: Mode) -> String? {
+-        if mode == .signingManager && !sideStoreAvailable() {
++        if mode != .directLaunch && !sideStoreAvailable() {
+             return "Built-in signing manager unavailable."
+         }
+         guard let denial = coordinatorDenial(mode) else { return nil }
+         switch denial {
+         case .storage:
+             return "Shared app storage could not be read. Try again."
++        case .maintenance where mode == .signingManagerRecovery:
++            return "A renewal or installation is still running. Wait for it to finish before opening Manage signed apps."
+         case .maintenance:
+             return WarmSessionCoordinator.Denial.maintenance.localizedDescription
+         case .inUse, .capacity:
+-            return mode == .signingManager
++            return mode != .directLaunch
+                 ? "Close all open apps before opening the signing manager. The Renewal tab lists them."
+                 : "Close all open apps before launching in single-app mode. The Renewal tab lists them."
+         case .invalid:
+@@ -735,13 +753,25 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          }
      }
  
 +    // A write that was never sent needs no outside evidence once its process
 +    // is gone, so it must not block apps until someone opens the Renewal tab.
++    // The next status still reports it once.
++    private var clearedUnsentWrite = false
 +    private func settledState() throws -> ContinuumFence.State {
 +        let current = try state()
 +        guard current.maintenanceStage == .reserved,
-+              (try? fence.recoverAbandonedReservation()) == .recoveredBeforeDispatch else { return current }
++              try retrying({ try fence.recoverAbandonedReservation() }) == .recoveredBeforeDispatch else { return current }
++        clearedUnsentWrite = true
 +        return try state()
 +    }
 +
@@ -112,7 +295,7 @@ index 2192c70..d8cb0a8 100644
              if current.maintenance != nil { return .maintenance }
              if current.guests[container] != nil || admission.isUsing(container) { return .inUse }
              if max(current.guests.count, admission.count()) >= admission.limit { return .capacity }
-@@ -690,7 +730,7 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -756,7 +786,7 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          let result: Denial? = {
              gate.lock(); defer { gate.unlock() }
              reconcileLocked(ended: &ended)
@@ -121,54 +304,124 @@ index 2192c70..d8cb0a8 100644
              if current.maintenance != nil { return .maintenance }
              if !current.guests.isEmpty || admission.count() > 0 { return .inUse }
              return nil
-@@ -699,7 +739,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
-         return result
+@@ -766,6 +796,15 @@ final class WarmSessionCoordinator: @unchecked Sendable {
      }
  
--    func signingManagerDenial() -> Denial? { hostExclusiveDenial() }
-+    // SideStore holds the evidence that settles a pending write, so it may open
-+    // once the sender has exited. The fence still refuses it any new write.
-+    func signingManagerDenial() -> Denial? {
+     func signingManagerDenial() -> Denial? { hostExclusiveDenial() }
++    // SideStore holds the evidence that settles a pending write, so the Renewal
++    // tab may open it once the sender has exited. Links and shared files may
++    // not. The fence still refuses it any new write.
++    func signingManagerRecoveryDenial() -> Denial? {
 +        let reason = hostExclusiveDenial()
-+        if reason == .maintenance, (try? retrying { try fence.pendingOwnerHasExited() }) == true { return nil }
-+        return reason
++        guard reason == .maintenance else { return reason }
++        do { return try retrying { try fence.pendingOwnerHasExited() } ? nil : .maintenance }
++        catch { return .storage }
 +    }
      func directLaunchDenial() -> Denial? { hostExclusiveDenial() }
  
      // Must succeed before the launch request is sent.
-@@ -855,6 +901,17 @@ final class WarmSessionCoordinator: @unchecked Sendable {
-     // restart from unreadable, symlinked, corrupt, or inconclusive evidence.
-     private func observeRestart(_ current: ContinuumFence.State) -> Bool {
-         guard let token = current.maintenance else { return false }
-+        // Stamped when the request was sent, so the first restart counts even if
-+        // this host never saw the marker before it.
-+        if current.maintenanceStage == .dispatched, let sent = current.maintenanceBoot {
-+            let boot = ContinuumBootStamp(bootID: sent.id, uptime: sent.uptime)
-+            if boot.predatesRestart(probe) {
-+                // Uptime alone stops being conclusive later; keep the finding.
-+                let seen = MaintenanceObservation(token: token, boot: boot, restarted: true)
-+                if !isUntrustedObservation() { try? JSONEncoder().encode(seen).write(to: observationURL, options: .atomic) }
-+                return true
+@@ -903,7 +942,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             }.sorted { $0.id < $1.id }
+             let maintenance: Maintenance
+             if current.maintenance == nil {
+-                maintenance = recovery == .recoveredBeforeDispatch ? .recoveredBeforeDispatch : .idle
++                maintenance = recovery == .recoveredBeforeDispatch || clearedUnsentWrite ? .recoveredBeforeDispatch : .idle
++                clearedUnsentWrite = false
+             } else if current.maintenanceStage == .reserved, recovery != nil {
+                 maintenance = .reserved
+             } else {
+@@ -1038,7 +1078,11 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         sideStoreAvailable: { UserDefaults.sideStoreExist() },
+         coordinatorDenial: { mode in
+             guard let coordinator else { return .storage }
+-            return mode == .signingManager ? coordinator.signingManagerDenial() : coordinator.directLaunchDenial()
++            switch mode {
++            case .signingManager: return coordinator.signingManagerDenial()
++            case .signingManagerRecovery: return coordinator.signingManagerRecoveryDenial()
++            case .directLaunch: return coordinator.directLaunchDenial()
 +            }
-+        }
-         let read = ContinuumFileIO.readRegularFile(at: observationURL, maxBytes: Self.maxObservationBytes)
-         if read.exists {
-             guard let data = read.data,
-@@ -890,6 +947,12 @@ final class WarmSessionCoordinator: @unchecked Sendable {
-         return false
+         }
+     )
+ 
+@@ -1054,6 +1098,10 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         launchAdmission.failureMessage(for: .signingManager)
      }
  
-+    // Never replace unexpected, corrupt or symlinked evidence.
-+    private func isUntrustedObservation() -> Bool {
-+        let read = ContinuumFileIO.readRegularFile(at: observationURL, maxBytes: Self.maxObservationBytes)
-+        return read.exists && read.data.flatMap { try? JSONDecoder().decode(MaintenanceObservation.self, from: $0) } == nil
++    class func admissionFailureForSigningManagerRecovery() -> String? {
++        launchAdmission.failureMessage(for: .signingManagerRecovery)
 +    }
 +
-     func clearMaintenanceAfterRestart() throws {
-         gate.lock(); defer { gate.unlock() }
-         let current = try state()
+     @objc(admissionFailureForDirectLaunch)
+     class func admissionFailureForDirectLaunch() -> String? {
+         launchAdmission.failureMessage(for: .directLaunch)
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+index 28aaf0e..db38f17 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
++++ b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
+@@ -545,8 +545,12 @@ extension LCUtils {
+ 
+     // END CONTINUUM BRIDGE REFRESH GATE
+ 
+-    static func signingManagerAdmissionFailure() -> String? {
+-        if let reason = MultitaskManager.admissionFailureForSigningManager() { return reason }
++    // recovery: opened from the Renewal tab with nothing to install, so it may
++    // open to settle a pending change.
++    static func signingManagerAdmissionFailure(recovery: Bool = false) -> String? {
++        if let reason = recovery
++            ? MultitaskManager.admissionFailureForSigningManagerRecovery()
++            : MultitaskManager.admissionFailureForSigningManager() { return reason }
+         if sideStoreRefreshIsRunning() {
+             return "A background refresh is running. Wait for it to finish before opening the signing manager."
+         }
+@@ -554,15 +558,16 @@ extension LCUtils {
+     }
+ 
+     @discardableResult
+-    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) -> String? {
+-        if let reason = signingManagerAdmissionFailure() {
++    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil, recovery: Bool = false) -> String? {
++        let recovery = recovery && urlStr == nil
++        if let reason = signingManagerAdmissionFailure(recovery: recovery) {
+             return reason
+         }
+         let sideStoreApp = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared, delegate: delegate)
+         
+         Task {
+             do {
+-                try await sideStoreApp.runApp(multitask: false, bundleIdOverride: "builtinSideStore", urlStr: urlStr)
++                try await sideStoreApp.runApp(multitask: false, bundleIdOverride: "builtinSideStore", urlStr: urlStr, recovery: recovery)
+             } catch {
+                 NSLog("[Continuum] Failed to open signing manager: \(error.localizedDescription)")
+             }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index af05301..47dd99d 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -24,9 +24,9 @@ extension LCAppListViewController {
+         case .install(let url):
+             Task { await installFromUrl(urlStr: url.absoluteString) }
+         case .manageSigning:
+-            guard canOpenSigningManager() else { return }
++            guard canOpenSigningManager(recovery: true) else { return }
+             // Reuse the existing UI delegate; no fabricated URL or signing command.
+-            if let reason = LCUtils.openSideStore(delegate: self) {
++            if let reason = LCUtils.openSideStore(delegate: self, recovery: true) {
+                 showError(reason)
+             }
+         }
+@@ -34,8 +34,8 @@ extension LCAppListViewController {
+ 
+     // Opening the signing manager replaces this process, and it cannot renew
+     // while a guest is reserved or maintenance is pending.
+-    func canOpenSigningManager() -> Bool {
+-        if let reason = LCUtils.signingManagerAdmissionFailure() {
++    func canOpenSigningManager(recovery: Bool = false) -> Bool {
++        if let reason = LCUtils.signingManagerAdmissionFailure(recovery: recovery) {
+             showError(reason)
+             return false
+         }
 diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
-index 5dc14f7..4deedbd 100644
+index 5dc14f7..8e17ce5 100644
 --- a/LiveContainerSwiftUI/Views/LCTabView.swift
 +++ b/LiveContainerSwiftUI/Views/LCTabView.swift
 @@ -390,7 +390,7 @@ private struct ContinuumRenewalDashboard: View {
@@ -197,7 +450,7 @@ index 5dc14f7..4deedbd 100644
              return ("Renewal starting", "Wait for the renewal or installation to finish.")
          case .unresolved(restartObserved: false):
 -            return ("Renewal pending", "A renewal or installation is running or was interrupted. If it does not finish, restart this device and check again.")
-+            return ("Renewal pending", "A renewal or installation is running or was interrupted. Open Manage signed apps to check it. If it stays pending, restart this device.")
++            return ("Renewal pending", "A renewal or installation is running or was interrupted. Once it stops, open Manage signed apps to check it. If it stays pending, restart this device.")
          case .unresolved(restartObserved: true):
              return ("Interrupted renewal", "This device restarted before completion was recorded. Clear the pending status to open apps and renew again.")
          case .idle where !status.sessions.isEmpty, .recoveredBeforeDispatch where !status.sessions.isEmpty:

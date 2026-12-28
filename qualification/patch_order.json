@@ -15,6 +15,7 @@
     "LiveContainer_Bridge_Lifecycle_Corrections.patch",
     "LiveContainer_Warm_Session_UI_Corrections.patch",
     "LiveContainer_Integrated_Admission_Corrections.patch",
+    "LiveContainer_Dispatch_Boot_Stamp_Recovery.patch",
     "LiveContainer_Pending_Recovery_Corrections.patch"
   ],
   "sidestore": [
@@ -32,6 +33,7 @@
     "SideStore_Integrated_Replacement_Corrections.patch",
     "SideStore_Integrated_Intent_Recovery.patch",
     "SideStore_Isolated_Upload_Corrections.patch",
+    "SideStore_Dispatch_Boot_Stamp_Recovery.patch",
     "SideStore_Pending_Recovery_Corrections.patch"
   ]
 }

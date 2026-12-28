@@ -26,12 +26,11 @@ private final class World: @unchecked Sendable {
             uptime: { [unowned self] in lock.lock(); defer { lock.unlock() }; uptime += 0.001; return uptime },
             isGone: { [unowned self] in lock.lock(); defer { lock.unlock() }; return gone.contains($0) }))
     }
-    var fence: ContinuumFence {
-        ContinuumFence(root: root, boot: { [unowned self] in
-            lock.lock(); defer { lock.unlock() }
-            return .init(id: bootID, uptime: uptime)
-        })
+    func bootStamp() -> ContinuumFence.BootStamp {
+        lock.lock(); defer { lock.unlock() }
+        return ContinuumFence.BootStamp(bootID: bootID, uptime: uptime)
     }
+    var fence: ContinuumFence { ContinuumFence(root: root) }
     func guests() throws -> [String: String] { try fence.snapshot().guests }
     func recordCount() -> Int {
         ((try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("ContinuumGuests-v1").path)) ?? []).count
@@ -69,9 +68,10 @@ struct GuestRecoveryTests {
         try pidCallbackIsolation()
         try closePollUnavailableStatus()
         try centralizedLaunchAdmission()
-        try dispatchStamp()
+        try dispatchBootStampFirstReboot()
+        try restartEvidencePreserved()
         try pendingRecoveryAdmission()
-        print("PASS: guest recovery, launch stages, restart evidence, contention, maintenance, registries, close poll, launch admission, dispatch stamp, pending recovery admission")
+        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, pending recovery admission")
     }
 
     static func hostDeath() throws {
@@ -273,7 +273,7 @@ struct GuestRecoveryTests {
             withExtendedLifetime(lease) {}
         }
         check(try host.status().maintenance == .recoveredBeforeDispatch, "unsent reservation")
-        func dispatch() throws { let lease = try w.fence.beginMaintenance(); try lease.markDispatched() }
+        func dispatch() throws { let lease = try w.fence.beginMaintenance(); try lease.markDispatched(boot: w.bootStamp()) }
         try dispatch()
         check(try host.status().maintenance == .unresolved(restartObserved: false), "dispatched")
         do { try host.clearMaintenanceAfterRestart(); check(false, "no evidence") } catch {}
@@ -307,19 +307,19 @@ struct GuestRecoveryTests {
         let observer = u.host(10)
         _ = observer.denial("a")
         let finished = try u.fence.beginMaintenance()
-        try finished.markDispatched()
+        try finished.markDispatched(boot: u.bootStamp())
         check(try observer.status().maintenance == .unresolved(restartObserved: false), "first marker")
         try finished.finish()
         u.uptime = 5
         let next = try u.fence.beginMaintenance()
-        try next.markDispatched()
+        try next.markDispatched(boot: u.bootStamp())
         check(try u.host(20).status().maintenance == .unresolved(restartObserved: false), "evidence is per marker")
         withExtendedLifetime(next) {}
         // A live owner always contradicts restart evidence.
         let v = World()
         _ = v.host(10).denial("a")
         let lease = try v.fence.beginMaintenance()
-        try lease.markDispatched()
+        try lease.markDispatched(boot: v.bootStamp())
         check(try v.host(10).status().maintenance == .unresolved(restartObserved: false), "seen")
         v.uptime = 5
         do { try v.host(20).clearMaintenanceAfterRestart(); check(false, "live owner contradicts evidence") } catch {}
@@ -380,7 +380,7 @@ struct GuestRecoveryTests {
         let observer = m.host(10)
         _ = observer.denial("warmup")
         let lease = try m.fence.beginMaintenance()
-        try lease.markDispatched()
+        try lease.markDispatched(boot: m.bootStamp())
         let seenURL = m.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
         let seenTarget = m.root.appendingPathComponent("seen-target.json")
         try Data("{}".utf8).write(to: seenTarget)
@@ -399,7 +399,7 @@ struct GuestRecoveryTests {
         // Symlinked owner lock file must fail closed on clearMaintenanceAfterRestart.
         let s = World()
         _ = s.host(10).denial("warmup")
-        do { let temp = try s.fence.beginMaintenance(); try temp.markDispatched() }
+        do { let temp = try s.fence.beginMaintenance(); try temp.markDispatched(boot: s.bootStamp()) }
         let marker = try s.fence.snapshot().maintenance!
         check(try s.host(10).status().maintenance == .unresolved(restartObserved: false), "initial observation")
         let ownerURL = s.root.appendingPathComponent("ContinuumFence-v1-owner-" + marker + ".lock")
@@ -416,38 +416,44 @@ struct GuestRecoveryTests {
     }
 
     static func bootIdentityPreservation() throws {
+        let bootA = "11111111-1111-1111-1111-111111111111"
+        let bootB = "22222222-2222-2222-2222-222222222222"
         // Mismatched bootID availability is inconclusive.
-        let a = ContinuumBootStamp(bootID: "A", uptime: 1000)
+        let a = ContinuumBootStamp(bootID: bootA, uptime: 1000)
         let nilProbe = ContinuumProbe(processID: 2, bootID: nil, uptime: { 5 }, isGone: { _ in false })
         check(!a.predatesRestart(nilProbe), "bootID to nil must not imply restart")
         let n = ContinuumBootStamp(bootID: nil, uptime: 1000)
-        let idProbe = ContinuumProbe(processID: 2, bootID: "A", uptime: { 5 }, isGone: { _ in false })
+        let idProbe = ContinuumProbe(processID: 2, bootID: bootA, uptime: { 5 }, isGone: { _ in false })
         check(!n.predatesRestart(idProbe), "nil to bootID must not imply restart")
 
-        // Observation preserves reliable bootID when later probe returns nil.
+        // Legacy marker observation preserves reliable bootID when later probe returns nil.
         let w = World()
-        w.bootID = "BOOT-A"
+        w.bootID = bootA
         let hostA = w.host(10)
         _ = hostA.denial("warmup")
-        do { let lease = try w.fence.beginMaintenance(); try lease.markDispatched() }
-        check(try hostA.status().maintenance == .unresolved(restartObserved: false), "record BOOT-A")
+        let legacyToken = UUID().uuidString
+        let legacyJSON = "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(legacyToken)\",\"maintenanceStage\":\"dispatched\"}"
+        try Data(legacyJSON.utf8).write(to: w.root.appendingPathComponent("ContinuumFence-v1.json"), options: .atomic)
+        check(try hostA.status().maintenance == .unresolved(restartObserved: false), "record bootA")
         w.bootID = nil
         w.uptime = 5
         check(try w.host(20).status().maintenance == .unresolved(restartObserved: false), "nil bootID does not imply restart")
         let seenURL = w.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
         let seenText = String(decoding: try Data(contentsOf: seenURL), as: UTF8.self)
-        check(seenText.contains("BOOT-A"), "reliable bootID preserved on disk")
-        w.bootID = "BOOT-B"
+        check(seenText.contains(bootA), "reliable bootID preserved on disk")
+        w.bootID = bootB
         w.uptime = 90_000
         check(try w.host(20).status().maintenance == .unresolved(restartObserved: true), "new bootID proves restart")
 
-        // Earliest uptime watermark is preserved instead of sliding forward.
+        // Legacy marker preserves earliest uptime watermark instead of sliding forward.
         let u = World()
         u.bootID = nil
         u.uptime = 1000
         let first = u.host(10)
         _ = first.denial("warmup")
-        do { let lease = try u.fence.beginMaintenance(); try lease.markDispatched() }
+        let legacyU = UUID().uuidString
+        let legacyUJSON = "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(legacyU)\",\"maintenanceStage\":\"dispatched\"}"
+        try Data(legacyUJSON.utf8).write(to: u.root.appendingPathComponent("ContinuumFence-v1.json"), options: .atomic)
         check(try first.status().maintenance == .unresolved(restartObserved: false), "record initial uptime")
         let initialData = try Data(contentsOf: u.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json"))
         u.uptime = 5000
@@ -559,61 +565,223 @@ struct GuestRecoveryTests {
         check(broken.failureMessage(for: .directLaunch)?.contains("could not be read") == true, "storage failure denies direct launch")
     }
 
-    // The first restart counts even if no host looked before it.
-    static func dispatchStamp() throws {
-        func pending(_ before: String?, _ after: String?, uptime: Double) throws -> (World, WarmSessionCoordinator) {
-            let w = World(); w.bootID = before
+    static func dispatchBootStampFirstReboot() throws {
+        let bootA = "11111111-1111-1111-1111-111111111111"
+        let bootB = "22222222-2222-2222-2222-222222222222"
+
+        // 1. No prior UI observation + new boot (bootID): first reboot suffices.
+        let w = World()
+        w.bootID = bootA
+        w.uptime = 1000
+        _ = w.host(10).denial("warmup")
+        do {
+            let lease = try w.fence.beginMaintenance()
+            try lease.markDispatched(boot: w.bootStamp())
+        }
+        // Device reboots before the Renewal tab is ever opened.
+        w.bootID = bootB
+        w.uptime = 90_000
+        let postReboot = w.host(20)
+        check(try postReboot.status().maintenance == .unresolved(restartObserved: true), "first reboot detected without prior UI observation")
+        try postReboot.clearMaintenanceAfterRestart()
+        let cleared = try w.fence.snapshot()
+        check(cleared.maintenance == nil && cleared.maintenanceStage == nil && cleared.maintenanceBoot == nil, "cleared fence removes maintenanceBoot")
+
+        // 2. No prior UI observation + new boot (bootID == nil, lower uptime): first reboot suffices and stays sticky.
+        let u = World()
+        u.bootID = nil
+        u.uptime = 1000
+        _ = u.host(10).denial("warmup")
+        do {
+            let lease = try u.fence.beginMaintenance()
+            try lease.markDispatched(boot: u.bootStamp())
+        }
+        u.uptime = 5
+        let afterUptimeReboot = u.host(20)
+        check(try afterUptimeReboot.status().maintenance == .unresolved(restartObserved: true), "first reboot detected via uptime without prior UI observation")
+        u.uptime = 5000
+        check(try afterUptimeReboot.status().maintenance == .unresolved(restartObserved: true), "sticky restart survives uptime advancing")
+        try afterUptimeReboot.clearMaintenanceAfterRestart()
+        check(try u.fence.snapshot().maintenance == nil, "cleared after sticky first-reboot recovery")
+
+        // 3. Same boot (equal bootID) wins even with lower uptime and a tampered sidecar claiming restarted == true.
+        let same = World()
+        same.bootID = bootA
+        same.uptime = 1000
+        _ = same.host(10).denial("warmup")
+        let sameToken: String
+        do {
+            let lease = try same.fence.beginMaintenance()
+            sameToken = lease.identifier
+            try lease.markDispatched(boot: same.bootStamp())
+        }
+        let tampered = "{\"schema\":1,\"token\":\"\(sameToken)\",\"boot\":{\"bootID\":\"\(bootA)\",\"uptime\":1000},\"restarted\":true}"
+        try Data(tampered.utf8).write(to: same.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json"), options: .atomic)
+        same.uptime = 5
+        check(try same.host(20).status().maintenance == .unresolved(restartObserved: false), "same bootID beats lower uptime and tampered sidecar")
+        do {
+            try same.host(20).clearMaintenanceAfterRestart()
+            check(false, "same boot must not clear")
+        } catch {}
+
+        // 4. Same boot (nil bootID, higher uptime) remains blocked.
+        let sameNil = World()
+        sameNil.bootID = nil
+        sameNil.uptime = 1000
+        _ = sameNil.host(10).denial("warmup")
+        do {
+            let lease = try sameNil.fence.beginMaintenance()
+            try lease.markDispatched(boot: sameNil.bootStamp())
+        }
+        sameNil.uptime = 9000
+        check(try sameNil.host(20).status().maintenance == .unresolved(restartObserved: false), "same boot nil bootID stays pending")
+
+        // 5. Mismatched bootID availability stays inconclusive.
+        let mismatch = World()
+        mismatch.bootID = bootA
+        mismatch.uptime = 1000
+        _ = mismatch.host(10).denial("warmup")
+        do {
+            let lease = try mismatch.fence.beginMaintenance()
+            try lease.markDispatched(boot: mismatch.bootStamp())
+        }
+        mismatch.bootID = nil
+        mismatch.uptime = 5
+        check(try mismatch.host(20).status().maintenance == .unresolved(restartObserved: false), "bootID -> nil stays inconclusive")
+
+        // 6. Legacy marker without maintenanceBoot stays fail-closed on first sight even after reboot.
+        let legacy = World()
+        legacy.bootID = bootB
+        legacy.uptime = 5
+        _ = legacy.host(10).denial("warmup")
+        let legacyToken = UUID().uuidString
+        let legacyJSON = "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(legacyToken)\",\"maintenanceStage\":\"dispatched\"}"
+        try Data(legacyJSON.utf8).write(to: legacy.root.appendingPathComponent("ContinuumFence-v1.json"), options: .atomic)
+        check(try legacy.host(20).status().maintenance == .unresolved(restartObserved: false), "legacy marker fails closed without prior observation")
+
+        // 7. Corrupt / symlinked sidecar is never overwritten; valid dispatch boot stamp still governs.
+        let sym = World()
+        sym.bootID = bootA
+        sym.uptime = 1000
+        _ = sym.host(10).denial("warmup")
+        do {
+            let lease = try sym.fence.beginMaintenance()
+            try lease.markDispatched(boot: sym.bootStamp())
+        }
+        let seenURL = sym.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
+        let decoy = sym.root.appendingPathComponent("decoy-seen.json")
+        try Data("{corrupt".utf8).write(to: decoy)
+        check(symlink(decoy.path, seenURL.path) == 0, "create sidecar symlink")
+        check(try sym.host(20).status().maintenance == .unresolved(restartObserved: false), "same boot with symlinked sidecar stays pending")
+        sym.bootID = bootB
+        sym.uptime = 90_000
+        check(try sym.host(20).status().maintenance == .unresolved(restartObserved: true), "authoritative dispatch boot stamp detects new boot")
+        var st = stat()
+        check(lstat(seenURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK, "symlinked sidecar is not overwritten")
+
+        // 8. Corrupt maintenanceBoot inside fence state fails closed.
+        let bad = World()
+        _ = bad.host(10).denial("warmup")
+        let badJSON = "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(UUID().uuidString)\",\"maintenanceStage\":\"dispatched\",\"maintenanceBoot\":{\"bootID\":\"NOT-A-UUID\",\"uptime\":10}}"
+        try Data(badJSON.utf8).write(to: bad.root.appendingPathComponent("ContinuumFence-v1.json"), options: .atomic)
+        do {
+            _ = try bad.host(20).status()
+            check(false, "corrupt maintenanceBoot must fail closed")
+        } catch {}
+    }
+
+    // A dispatch stamp decides alone. It never writes weaker evidence beside
+    // itself, and proof never replaces evidence it does not understand.
+    static func restartEvidencePreserved() throws {
+        let bootA = "11111111-1111-1111-1111-111111111111"
+        let bootB = "22222222-2222-2222-2222-222222222222"
+        func pending() throws -> (World, URL, String) {
+            let w = World(); w.bootID = bootA
             _ = w.host(10).denial("a")
-            do { let lease = try w.fence.beginMaintenance(); try lease.markDispatched() }
-            w.bootID = after; w.uptime = uptime
-            return (w, w.host(20))
+            let lease = try w.fence.beginMaintenance()
+            try lease.markDispatched(boot: w.bootStamp())
+            return (w, w.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json"), lease.identifier)
         }
-        for (before, after, uptime) in [("A", "B", 90_000), (nil, nil, 5)] as [(String?, String?, Double)] {
-            let (w, host) = try pending(before, after, uptime: uptime)
-            check(try host.status().maintenance == .unresolved(restartObserved: true), "restart before the first look")
-            w.uptime = 90_000_000
-            check(try host.status().maintenance == .unresolved(restartObserved: true), "finding is kept")
-            try host.clearMaintenanceAfterRestart()
-            check(try host.status().maintenance == .idle, "cleared after one restart")
+        let (w, seen, _) = try pending()
+        for (id, uptime) in [(bootA, 5_000), (nil, 5_000), (nil, 5)] as [(String?, Double)] {
+            w.bootID = id; w.uptime = uptime
+            check(try w.host(20).status().maintenance == .unresolved(restartObserved: false), "inconclusive")
+            check(!FileManager.default.fileExists(atPath: seen.path), "no weaker observation written")
         }
-        for (before, after, uptime) in [("A", "A", 5), (nil, nil, 90_000), ("A", nil, 5), (nil, "B", 5)] as [(String?, String?, Double)] {
-            let (w, host) = try pending(before, after, uptime: uptime)
-            check(try host.status().maintenance == .unresolved(restartObserved: false), "same boot or inconclusive")
-            do { try host.clearMaintenanceAfterRestart(); check(false, "no evidence") } catch {}
-            withExtendedLifetime(w) {}
+        for make in [
+            { Data("{\"schema\":99,\"token\":\"\($0)\",\"boot\":{\"uptime\":1},\"restarted\":false}".utf8) },
+            { _ in Data(repeating: 0x20, count: 1 << 20) },
+            { _ in Data("{bad".utf8) },
+        ] as [(String) -> Data] {
+            let (w, seen, token) = try pending(), evidence = make(token)
+            try evidence.write(to: seen)
+            w.bootID = bootB; w.uptime = 5
+            check(try w.host(20).status().maintenance == .unresolved(restartObserved: true), "stamp is enough")
+            check(try Data(contentsOf: seen) == evidence, "unknown evidence preserved")
         }
-        // Proof from the stamp does not overwrite a file it cannot read.
-        let (w, host) = try pending("A", "B", uptime: 5)
-        let seen = w.root.appendingPathComponent("ContinuumMaintenanceSeen-v1.json")
-        try Data("{bad".utf8).write(to: seen)
-        check(try host.status().maintenance == .unresolved(restartObserved: true), "stamp is independent evidence")
-        check(try Data(contentsOf: seen) == Data("{bad".utf8), "unreadable evidence preserved")
     }
 
     static func pendingRecoveryAdmission() throws {
         let w = World(), host = w.host(10)
-        check(host.signingManagerDenial() == nil, "idle")
+        let adapter = WarmLaunchAdmission(sideStoreAvailable: { true }, coordinatorDenial: { mode in
+            switch mode {
+            case .signingManager: return host.signingManagerDenial()
+            case .signingManagerRecovery: return host.signingManagerRecoveryDenial()
+            case .directLaunch: return host.directLaunchDenial()
+            }
+        })
+        check(host.signingManagerRecoveryDenial() == nil, "idle")
         do {
             let lease = try w.fence.beginMaintenance()
-            check(host.signingManagerDenial() == .maintenance, "live reservation")
-            check(host.denial("a") == .maintenance, "live reservation is not cleared")
+            check(host.signingManagerRecoveryDenial() == .maintenance && host.denial("a") == .maintenance, "live reservation")
             try lease.markDispatched()
-            check(host.signingManagerDenial() == .maintenance, "live sender")
+            check(host.signingManagerRecoveryDenial() == .maintenance, "live sender")
+            check(adapter.failureMessage(for: .signingManagerRecovery)?.contains("still running") == true, "says what to wait for")
             withExtendedLifetime(lease) {}
         }
-        check(host.signingManagerDenial() == nil, "store may open to check a pending write")
+        check(host.signingManagerRecoveryDenial() == nil, "Renewal tab may open the store")
+        check(host.signingManagerDenial() == .maintenance, "links and shared files may not")
         check(host.directLaunchDenial() == .maintenance && host.denial("a") == .maintenance, "apps still wait")
         let marker = try w.fence.snapshot()
-        check(marker.maintenance != nil && marker.maintenanceStage == .dispatched, "opening settles nothing")
+        check(marker.maintenance != nil && marker.maintenanceStage == .dispatched && marker.maintenanceBoot != nil, "opening settles nothing")
         do { _ = try w.fence.beginMaintenance(); check(false, "store cannot write while pending") } catch {}
-        try FileManager.default.removeItem(at: w.root.appendingPathComponent("ContinuumFence-v1-owner-" + marker.maintenance! + ".lock"))
-        check(host.signingManagerDenial() == .maintenance, "missing owner evidence fails closed")
+        // Owner evidence that is not a plain file proves nothing.
+        let owner = w.root.appendingPathComponent("ContinuumFence-v1-owner-" + marker.maintenance! + ".lock")
+        let target = w.root.appendingPathComponent("target")
+        try Data().write(to: target)
+        for replace in [
+            {},
+            { check(mkfifo(owner.path, 0o600) == 0, "fifo") },
+            { try FileManager.default.createDirectory(at: owner, withIntermediateDirectories: false) },
+            { check(symlink(target.path, owner.path) == 0, "symlink") },
+        ] as [() throws -> Void] {
+            try? FileManager.default.removeItem(at: owner)
+            try replace()
+            check(host.signingManagerRecoveryDenial() == .storage, "untrusted owner evidence fails closed")
+            check(host.denial("a") == .maintenance, "still pending")
+        }
         // A crash during an upload leaves an unsent reservation behind.
         for admit in [{ $0.denial("a") }, { $0.directLaunchDenial() }, { $0.signingManagerDenial() }] as [(WarmSessionCoordinator) -> WarmSessionCoordinator.Denial?] {
             let u = World(), later = u.host(10)
             _ = later.denial("a")
             do { let lease = try u.fence.beginMaintenance(); withExtendedLifetime(lease) {} }
             check(admit(later) == nil, "abandoned unsent work does not block")
+            check(try later.status().maintenance == .recoveredBeforeDispatch, "but is still reported")
+            check(try later.status().maintenance == .idle, "once")
         }
+        // Brief contention from the store is waited out; damage is not renewal.
+        let u = World(), later = u.host(10)
+        _ = later.denial("a")
+        do { let lease = try u.fence.beginMaintenance(); withExtendedLifetime(lease) {} }
+        let fd = open(u.root.appendingPathComponent("ContinuumFence-v1.lock").path, O_RDWR)
+        check(flock(fd, LOCK_EX | LOCK_NB) == 0, "store holds the state lock")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.012) { close(fd) }
+        check(later.denial("a") == nil, "short contention retried")
+        let bad = World(), reader = bad.host(10)
+        _ = reader.denial("a")
+        let token = try bad.fence.beginMaintenance().identifier
+        try FileManager.default.removeItem(at: bad.root.appendingPathComponent("ContinuumFence-v1-owner-" + token + ".lock"))
+        check(reader.denial("a") == .storage, "missing evidence is a storage failure")
+        check(try bad.fence.snapshot().maintenance == token, "and nothing was cleared")
     }
 }
