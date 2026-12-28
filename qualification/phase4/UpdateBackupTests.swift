@@ -395,8 +395,16 @@ extension UpdateContractTests {
             chmod(closed.path, 0)
             try begin(restore, root)
             try restore.undo { true }
+            chmod(closed.path, 0o700)
             try manager.removeItem(at: closed)
             try rejects(UpdateBackupError.emptied("Groups"), "unreadable original is gone") { try restore.finish() }
+            // Locked folders in the copy that goes do not stop the cleanup.
+            let locked = root.appendingPathComponent("restore/discarded/Groups/locked/inner")
+            try write("x", locked.appendingPathComponent("file"))
+            chmod(locked.path, 0)
+            chmod(locked.deletingLastPathComponent().path, 0)
+            try restore.finish(emptied: ["Groups"])
+            try require(left(root).isEmpty, "locked folders deleted")
         }
         do {
             // A backup that never had more than folders is not an emptied one.

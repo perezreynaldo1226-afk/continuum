@@ -702,15 +702,21 @@ final class UpdateRestore {
         try emptyTrash()
     }
 
+    // The content of a locked folder can only be deleted once it is open. Every
+    // folder is opened before it is looked into.
+    private static func unlock(_ folder: URL) {
+        chmod(folder.path, 0o700)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            let inner = folder.appendingPathComponent(name)
+            var info = stat()
+            if lstat(inner.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { unlock(inner) }
+        }
+    }
+
     private func emptyTrash() throws {
         let trash = place("trash")
         guard try Self.number(trash) != nil else { return }
-        // The content of a read-only folder can only be deleted once it is writable.
-        for path in FileManager.default.enumerator(atPath: trash.path) ?? .init() {
-            let url = trash.appendingPathComponent(path as? String ?? "")
-            var info = stat()
-            if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR { chmod(url.path, 0o700) }
-        }
+        Self.unlock(trash)
         do { try FileManager.default.removeItem(at: trash) } catch { throw UpdateBackupError.unreadable("trash") }
     }
 }
