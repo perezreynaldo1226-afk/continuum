@@ -6,8 +6,8 @@ import Darwin
 
 // A copy of the user's app data, made on the same device before an update, and
 // a restore that ends with either all of the old data or all of the restored
-// data, even if it is stopped halfway. It is not an export: it is not
-// encrypted and must stay in the app's own storage.
+// data, even if it is stopped halfway. It is not encrypted and must stay in the
+// app's own storage. `UpdateExport` makes the copy that may leave it.
 
 enum UpdateBackupError: Error, Equatable {
     case inUse, notEnoughSpace, unreadable(String), changedWhileCopying(String), damaged(String)
@@ -54,8 +54,8 @@ struct UpdateBackup: Codable, Equatable {
 
     static let maxListBytes = 64 * 1024 * 1024
     static let spareBytes = 64 * 1024 * 1024
-    fileprivate static let list = "backup.json"
-    private static let data = "data"
+    static let list = "backup.json"
+    static let data = "data"
 
     // A second guard in case a guest folder holds a copy of one of these.
     static func isSecret(_ name: String) -> Bool {
@@ -156,7 +156,7 @@ struct UpdateBackup: Codable, Equatable {
         return (backup, BackupReceipt(id: backup.id, owner: backup.owner, digest: updateHex(SHA256.hash(data: bytes))))
     }
 
-    fileprivate static func decode(_ bytes: Data) throws -> UpdateBackup {
+    static func decode(_ bytes: Data) throws -> UpdateBackup {
         struct Version: Codable { let schema: Int }
         guard let version = try? JSONDecoder().decode(Version.self, from: bytes) else { throw UpdateBackupError.damaged("list") }
         guard version.schema == 1 else { throw UpdateBackupError.unsupportedSchema }
@@ -170,7 +170,7 @@ struct UpdateBackup: Codable, Equatable {
         for item in items {
             let parts = item.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
             guard seen.insert(item.path).inserted, item.size >= 0, (0...0o777).contains(item.mode), sources.contains(parts[0]),
-                  parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return false }
+                  parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.utf8.contains(0) }) else { return false }
             // Parents come first and are folders.
             if parts.count > 1 {
                 guard folders.contains(parts.dropLast().joined(separator: "/")) else { return false }
@@ -286,11 +286,11 @@ struct UpdateBackup: Codable, Equatable {
 
     // MARK: Files
 
-    private static func makeFolder(_ url: URL, mode: mode_t) throws {
+    static func makeFolder(_ url: URL, mode: mode_t) throws {
         guard mkdir(url.path, mode) == 0 else { throw UpdateBackupError.unreadable(url.lastPathComponent) }
     }
 
-    private static func flushFolders(_ items: [Item], in root: URL) throws {
+    static func flushFolders(_ items: [Item], in root: URL) throws {
         for path in items.filter({ $0.kind == .folder }).map(\.path).reversed() { try UpdateFile.flushFolder(root.appendingPathComponent(path)) }
         try UpdateFile.flushFolder(root)
     }
