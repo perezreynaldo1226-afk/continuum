@@ -2,8 +2,8 @@
 
 No fetch, signing, build, device communication, remote changes, or rollback.
 """
-import argparse,hashlib,json,pathlib,subprocess,tempfile
-from verify_baseline import check_repo
+import argparse,hashlib,json,pathlib,stat,subprocess,tempfile
+from verify_baseline import absent_paths,check_absent,check_repo,extra_files,unsafe_path
 HERE=pathlib.Path(__file__).resolve().parent
 def git(root,*args):return subprocess.check_output(["git","--no-optional-locks","-C",str(root),*args])
 def run(root,*args):subprocess.run(["git","-C",str(root),*args],check=True)
@@ -14,15 +14,45 @@ def touched(patches):
         for entry in out.split(b"\0"):
             if not entry:continue
             name=entry.decode().split("\t",2)[2]
-            p=pathlib.PurePosixPath(name)
-            if p.is_absolute() or ".." in p.parts: raise ValueError("unsafe patch path")
+            if unsafe_path(name): raise ValueError("unsafe patch path")
             files.add(name)
     return sorted(files)
+def reviewed(files,spec):
+    """Return which of these paths the patches create; reject unreviewed ones."""
+    absent=absent_paths(spec)
+    unknown=set(files)-set(spec["files"])-absent
+    if unknown:raise RuntimeError(f"source paths need separate baseline review: {sorted(unknown)}")
+    return set(files)&absent
+def digest(root,name,*,new=False):
+    path=root/name
+    try:mode=path.lstat().st_mode
+    except (FileNotFoundError,NotADirectoryError):raise RuntimeError("patched file missing: "+name) from None
+    if not stat.S_ISREG(mode):raise RuntimeError("patched path is not a regular file: "+name)
+    if new and mode&0o111:raise RuntimeError("new file must not be executable: "+name)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def check_applied(root,spec,expected):
+    """Require exactly the reviewed changes, new files and bytes on a pinned checkout."""
+    created=reviewed(expected,spec)
+    names=lambda *args:{n.decode() for n in git(root,*args).split(b"\0") if n}
+    if names("diff","--name-only","-z","HEAD")!=set(expected)-created:
+        raise RuntimeError("modified tracked files differ from reviewed patch set")
+    # Xcode builds whatever is in a synchronized folder, ignored by Git or not.
+    if extra_files(root)!=created:
+        raise RuntimeError("new files differ from reviewed patch set")
+    for name,sha in expected.items():
+        if digest(root,name,new=name in created)!=sha:raise RuntimeError("unexpected bytes: "+name)
 def replay(source,spec,patches,*,fixture=False):
     files=touched(patches)
+    created=reviewed(files,spec)
+    if created:
+        # Blobs alone cannot show that a path is new.
+        if fixture:raise RuntimeError("new files need the complete pinned checkout")
+        errors=check_absent(source,spec)
+        if errors:raise RuntimeError(f"absence not proven: {errors}")
     with tempfile.TemporaryDirectory() as tmp:
         root=pathlib.Path(tmp);run(root,"init","-q")
         for name in files:
+            if name in created:continue
             sha=spec["files"][name]
             if fixture:
                 data=git(source,"cat-file","blob",sha)
@@ -35,9 +65,11 @@ def replay(source,spec,patches,*,fixture=False):
         for patch in patches:
             run(root,"apply","--check",str(HERE/patch))
             run(root,"apply",str(HERE/patch))
+            # Record new files so the whitespace check covers them.
+            run(root,"add","--intent-to-add",".")
             run(root,"diff","--check")
             print("PASS:",patch)
-        return {name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in files}
+        return {name:digest(root,name,new=name in created) for name in files}
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--livecontainer",type=pathlib.Path,required=True)
@@ -68,8 +100,7 @@ def main():
         for patch in order[key]:
             run(root,"apply","--check",str(HERE/patch));run(root,"apply",str(HERE/patch))
         run(root,"diff","--check")
-        for name,sha in expected[key].items():
-            if hashlib.sha256((root/name).read_bytes()).hexdigest()!=sha:
-                parser.error(f"{key} applied bytes differ: {name}")
+        try:check_applied(root,spec,expected[key])
+        except RuntimeError as e:parser.error(f"{key}: {e}")
     print("Local review branches prepared. No commit, push, signing, or build performed.")
 if __name__=="__main__":main()

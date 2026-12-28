@@ -1,6 +1,6 @@
 """Mac-only native review tests; optional unsigned compile, never installs or signs."""
-import argparse,hashlib,json,pathlib,platform,shutil,subprocess,sys,tempfile
-from prepare_review import HERE
+import argparse,json,pathlib,platform,shutil,subprocess,sys,tempfile
+from prepare_review import HERE,check_applied
 from build_provenance import verify_project_lock, verify_checkouts, verify_artifacts
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--livecontainer",type=pathlib.Path,required=True)
@@ -17,20 +17,19 @@ roots={"livecontainer":a.livecontainer.resolve(),"sidestore":a.sidestore.resolve
 expected=json.loads((HERE/"patched_blob_manifest.json").read_text())
 baseline=json.loads((HERE/"baseline.json").read_text())
 specs=baseline["repositories"]
+def check_sources(key,spec):
+    try:check_applied(roots[key],spec,expected[key])
+    except (RuntimeError,ValueError) as e:p.error(f"{key}: {e}; use clean dedicated review checkout")
 for key,spec in zip(roots,specs):
     root=roots[key]
     head=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"]).decode().strip()
     if head!=spec["commit"]:p.error(f"{key} HEAD differs from reviewed base; use uncommitted review branch")
-    changes=set(subprocess.check_output(["git","-C",str(root),"diff","--name-only","-z","HEAD"]).decode().strip("\0").split("\0"))
-    if changes!=set(expected[key]):p.error(f"{key} modified tracked files differ from reviewed patch set")
-    for path,sha in expected[key].items():
-        if hashlib.sha256((root/path).read_bytes()).hexdigest()!=sha:p.error(f"{key}: unexpected bytes {path}")
-    untracked=subprocess.check_output(["git","-C",str(root),"ls-files","--others","--exclude-standard"])
-    if untracked.strip():p.error(f"{key} has untracked files; use clean dedicated review checkout")
+    check_sources(key,spec)
     submods=subprocess.check_output(["git","-C",str(root),"submodule","status","--recursive"]).decode().splitlines()
     if any(not line.startswith(" ") for line in submods):p.error(f"{key} submodules not at pinned revisions")
 def run(*args):subprocess.run(args,check=True)
 run(sys.executable,str(HERE/"test_build_provenance.py"))
+run(sys.executable,str(HERE/"test_source_coverage.py"))
 host=str(roots["livecontainer"]);store=str(roots["sidestore"])
 for script,opts in [
     ("run_journal_tests.py",["--sidestore",store]),
@@ -45,6 +44,7 @@ for script,opts in [
     run(sys.executable,str(HERE/script),*opts)
 run("sh",str(HERE/"run_profile_tests.sh"))
 print("Native core tests passed; not full app compilation.")
+for key,spec in zip(roots,specs):check_sources(key,spec)
 projects=[("sidestore",roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),
           ("livecontainer",roots["livecontainer"]/"LiveContainer.xcodeproj",a.host_scheme)]
 # Use fresh, per-project package directories and the exact recorded lockfiles.

@@ -35,7 +35,11 @@
         "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift": "bdf24b6778c5d549a3969f0eddeb62854cd276d6",
         "LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift": "362d3c079bb7fe4f799fe7d895f666580516463a",
         "ShareExtension/ShareExtensionViewModel.swift": "d3d798e59fa6ebeb81cb9332d7ae9097caf56ffd",
-        "SideStoreSupport/SideStoreHooks.m": "8541a3a7db8b35a5c89c68a3a7853fe1b10c7143"
+        "SideStoreSupport/SideStoreHooks.m": "8541a3a7db8b35a5c89c68a3a7853fe1b10c7143",
+        "LiveContainerSwiftUI/Utilities/LCUITweakHelper.m": "638aa130f7ce5937580ccc7a0a4e02bda4a103c3",
+        "LiveContainerSwiftUI/Views/LCTweaksView.swift": "a50f724451e3124eb224a49649f87e2cb0a7d79c",
+        "LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift": "7f695382aa0194f62ab261a0fefc4166a3b4088b",
+        "LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift": "57a4fc71ba98de149c514ac449e58fa540d9494f"
       },
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
