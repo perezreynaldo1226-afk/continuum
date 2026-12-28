@@ -931,6 +931,11 @@ struct UpdateContractTests {
         if arguments.count == 5, arguments[1] == "restore-child" {
             return try restoreChild(URL(fileURLWithPath: arguments[2], isDirectory: true), action: arguments[3], killAt: Int(arguments[4])!)
         }
+        #if COMBINED // Built by run_phase4_flow_tests.py, with the other parts.
+        if arguments.count == 4, arguments[1] == "flow-child" { return try flowChild(URL(fileURLWithPath: arguments[2], isDirectory: true), killAt: Int(arguments[3])!) }
+        work = URL(fileURLWithPath: arguments[1], isDirectory: true)
+        return try flows()
+        #else
         work = URL(fileURLWithPath: arguments[1], isDirectory: true)
         keys = try root.verify(rooted(list([listed("2027", publisher)])), accepted: nil, now: now)
         try releases()
@@ -950,6 +955,7 @@ struct UpdateContractTests {
         try certificates()
         try exports()
         try cleanups()
+        #endif
     }
 }
 
