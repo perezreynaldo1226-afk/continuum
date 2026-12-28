@@ -1,9 +1,9 @@
 diff --git a/SideStore/Core/Auth/ContinuumAccountLedger.swift b/SideStore/Core/Auth/ContinuumAccountLedger.swift
 new file mode 100644
-index 0000000..456413c
+index 0000000..c16d1f9
 --- /dev/null
 +++ b/SideStore/Core/Auth/ContinuumAccountLedger.swift
-@@ -0,0 +1,1114 @@
+@@ -0,0 +1,1157 @@
 +import CryptoKit
 +import Foundation
 +import SideSign
@@ -1029,7 +1029,7 @@ index 0000000..456413c
 +
 +    var errorDescription: String? {
 +        switch self {
-+        case .unanswered(let name): return "Apple has not confirmed an earlier request for \(name). It is not sent again, because it may still arrive. Try again later."
++        case .unanswered(let name): return "Apple has not confirmed an earlier request for \(name). It is not sent again, because it may still arrive. Open App IDs in the developer settings and tap Check Again."
 +        case .noPlace: return "No App ID is left for this app. Some may be kept for an update of Continuum. App IDs of a free account are free again after a week."
 +        case .busy: return "The list of App IDs changed while it was read. Try again."
 +        }
@@ -1087,6 +1087,29 @@ index 0000000..456413c
 +        throw ContinuumAppIDError.busy
 +    }
 +
++    // Only looks. Whatever is in the account now is settled, and nothing is asked
++    // for. What is still missing stays open: a list cannot show that a request
++    // will never arrive.
++    func checkAgain(team: String) async throws -> (found: [String], open: [String]) {
++        for _ in 0..<Self.looks {
++            try Task.checkCancellation()
++            let takenAt = now(), found = try await list()
++            let portal = PortalSnapshot(team: team, takenAt: takenAt, isComplete: true, identifiers: found.map(name), remaining: nil)
++            do {
++                let ledger = try AccountLedger(folder: folder)
++                func open() -> [String] { ledger.openRequests.filter { $0.team == team }.map(\.identifier) }
++                guard !open().isEmpty else { return ([], []) }
++                let settled = try ledger.checkRequests(portal, at: now())
++                return (settled, open())
++            } catch UpdateJournalError.portalUnusable {
++                try await pause()
++            } catch UpdateJournalError.busy {
++                try await pause()
++            }
++        }
++        throw ContinuumAppIDError.busy
++    }
++
 +    private func write(_ change: (AccountLedger) throws -> Void) async throws {
 +        for look in 1...Self.looks {
 +            do { return try change(AccountLedger(folder: folder)) } catch UpdateJournalError.busy where look < Self.looks { try await pause() }
@@ -1100,12 +1123,32 @@ index 0000000..456413c
 +    static let isEnabled = false
 +
 +    static func addAppID(_ identifier: String, team: ALTTeam, list: @escaping () async throws -> [ALTAppID], ask: @escaping () async throws -> ALTAppID) async throws -> ALTAppID {
++        try await requests(team, list: list, ask: ask).add(identifier, team: team.identifier)
++    }
++
++    // For "Check Again". It has no way to send a request.
++    static func checkAgain(team: ALTTeam, list: @escaping () async throws -> [ALTAppID]) async throws -> (found: [String], open: [String]) {
++        guard isEnabled else { return ([], []) }
++        return try await requests(team, list: list, ask: { throw ContinuumAppIDError.busy }).checkAgain(team: team.identifier)
++    }
++
++    // What Apple has not confirmed yet. Reads only what was written down.
++    static func openRequests(team: ALTTeam) throws -> [String] {
++        guard isEnabled else { return [] }
++        return try AccountLedger(folder: folder()).openRequests.filter { $0.team == team.identifier }.map(\.identifier)
++    }
++
++    private static func folder() throws -> URL {
 +        let folder = try ContinuumFence.integratedLocation().root.appendingPathComponent("ContinuumAccount", isDirectory: true)
 +        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-+        return try await ContinuumAppIDRequests<ALTAppID>(
-+            folder: folder, limit: team.type == .free ? Team.maximumFreeAppIDs : nil, name: { $0.bundleIdentifier }, now: { Date() },
++        return folder
++    }
++
++    private static func requests(_ team: ALTTeam, list: @escaping () async throws -> [ALTAppID], ask: @escaping () async throws -> ALTAppID) throws -> ContinuumAppIDRequests<ALTAppID> {
++        try ContinuumAppIDRequests<ALTAppID>(
++            folder: folder(), limit: team.type == .free ? Team.maximumFreeAppIDs : nil, name: { $0.bundleIdentifier }, now: { Date() },
 +            list: list, didNothing: didNothing, ask: ask, pause: { try await Task.sleep(nanoseconds: 500_000_000) }
-+        ).add(identifier, team: team.identifier)
++        )
 +    }
 +
 +    // Either no connection was ever made, or the account answered with one of the
@@ -1119,10 +1162,10 @@ index 0000000..456413c
 +    }
 +}
 diff --git a/SideStore/Core/Auth/DeveloperPortalProxy.swift b/SideStore/Core/Auth/DeveloperPortalProxy.swift
-index 0a8af18..6f1137c 100644
+index 0a8af18..fff9a54 100644
 --- a/SideStore/Core/Auth/DeveloperPortalProxy.swift
 +++ b/SideStore/Core/Auth/DeveloperPortalProxy.swift
-@@ -147,7 +147,14 @@ public class DeveloperPortalProxy {
+@@ -147,7 +147,23 @@ public class DeveloperPortalProxy {
          try ContinuumPortalGuard.shared.check(.appID)
          let session = try await self.getSession()
          let team = try await self.getTeam(team)
@@ -1135,6 +1178,95 @@ index 0a8af18..6f1137c 100644
 +        }, ask: {
 +            try await ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, team: team, session: session)
 +        })
++    }
++
++    // Reads the account again for requests that Apple never confirmed. Sends none.
++    func checkAppIDsAgain() async throws -> (found: [String], open: [String]) {
++        let session = try await self.getSession()
++        let team = try await self.getTeam(nil)
++        return try await ContinuumAccount.checkAgain(team: team) {
++            try await ALTAppleAPI.shared.fetchAppIDs(for: team, session: session)
++        }
      }
  
      @discardableResult
+diff --git a/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift b/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift
+index cfa9c26..b5a3909 100644
+--- a/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift
++++ b/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift
+@@ -34,6 +34,18 @@ struct AppIDsListView: View {
+ 
+     var body: some View {
+         List {
++            if !viewModel.openAppIDRequests.isEmpty {
++                Section(header: Text("Waiting for Apple"),
++                        footer: Text("Apple did not confirm these App IDs. Check Again only looks for them. It never asks for them twice.")) {
++                    ForEach(viewModel.openAppIDRequests, id: \.self) { Text($0).font(.subheadline) }
++                    SwiftUI.Button {
++                        Task { await viewModel.checkAppIDsAgain(presentingViewController: presentingViewController) }
++                    } label: {
++                        Label("Check Again", systemImage: "arrow.clockwise")
++                    }
++                    .disabled(viewModel.isActionLoading)
++                }
++            }
+             Section(header: Text("Registered App IDs (\(viewModel.appIDs.count))")) {
+                 if filteredAppIDs.isEmpty {
+                     if viewModel.isLoading {
+@@ -121,6 +133,7 @@ struct AppIDsListView: View {
+                 }
+             }
+         }
++        .task { await viewModel.loadOpenAppIDRequests() }
+         .refreshable {
+             await viewModel.fetchAppIDs(presentingViewController: presentingViewController, isPullToRefresh: true)
+         }
+diff --git a/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift b/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift
+index 5d784ed..64e4112 100644
+--- a/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift
++++ b/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift
+@@ -12,6 +12,8 @@ import SideSign
+ @MainActor
+ class DeveloperServicesViewModel: ObservableObject {
+     @Published var appIDs: [ALTAppID] = []
++    // Asked for, and never confirmed by Apple.
++    @Published var openAppIDRequests: [String] = []
+     @Published var profiles: [ALTListedProvisioningProfile] = []
+     @Published var appGroups: [ALTAppGroup] = []
+     @Published var devices: [ALTDevice] = []
+@@ -108,6 +110,27 @@ class DeveloperServicesViewModel: ObservableObject {
+         }
+     }
+ 
++    func loadOpenAppIDRequests() async {
++        if self.team == nil { self.team = try? await AuthManager.shared.getAuthenticatedTeam() }
++        guard let team = self.team else { return }
++        do { self.openAppIDRequests = try ContinuumAccount.openRequests(team: team) } catch {
++            debugLog("[DeveloperServices] open App ID requests could not be read: \(error)")
++        }
++    }
++
++    func checkAppIDsAgain(presentingViewController: UIViewController? = nil) async {
++        self.isActionLoading = true
++        defer { self.isActionLoading = false }
++        do {
++            let result = try await DeveloperPortalProxy.shared.checkAppIDsAgain()
++            self.openAppIDRequests = result.open
++            await self.fetchAppIDs(presentingViewController: presentingViewController)
++            self.showToastMessage(result.open.isEmpty ? "Apple confirmed every App ID." : "Still not confirmed. Nothing was sent again.")
++        } catch {
++            self.errorMessage = error.localizedDescription
++        }
++    }
++
+     func createAppID(name: String, bundleIdentifier: String, presentingViewController: UIViewController? = nil) async -> Bool {
+         self.isActionLoading = true
+         defer { self.isActionLoading = false }
+@@ -118,6 +141,7 @@ class DeveloperServicesViewModel: ObservableObject {
+             self.showToastMessage("Registered App ID '\(newAppID.name)'")
+             return true
+         } catch {
++            await self.loadOpenAppIDRequests()
+             self.errorMessage = error.localizedDescription
+             return false
+         }

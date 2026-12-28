@@ -50,6 +50,21 @@ private final class Account: @unchecked Sendable {
         ).add(identifier, team: team)
     }
 
+    func checkAgain(team: String = Account.team) async throws -> (found: [String], open: [String]) {
+        try await ContinuumAppIDRequests<String>(
+            folder: folder, limit: limit, name: { $0 }, now: { [self] in time += 1; return time },
+            list: { [self] in
+                lists += 1
+                let found = ids
+                try await whileListing()
+                return found
+            },
+            didNothing: { _ in false },
+            ask: { check(false, "check again sent a request"); return "" },
+            pause: { [self] in pauses += 1 }
+        ).checkAgain(team: team)
+    }
+
     func error(_ identifier: String) async -> ContinuumAppIDError? {
         do { _ = try await add(identifier); return nil } catch { return error as? ContinuumAppIDError }
     }
@@ -150,6 +165,27 @@ struct AppIDRequestTests {
         try Data("{".utf8).write(to: a.folder.appendingPathComponent("account.json"))
         do { _ = try await a.add("app"); check(false, "damaged") } catch UpdateJournalError.unreadable {}
         check(a.asked.isEmpty, "nothing is asked for when the record is damaged")
+
+        // Check Again only looks.
+        a = try account()
+        check(try await a.checkAgain().open.isEmpty, "nothing to look for")
+        a.answer = { _ in throw Lost() }
+        for id in ["app", "other"] { do { _ = try await a.add(id); check(false, "lost") } catch is Lost {} }
+        a.answer = { _ in }
+        for _ in 0..<3 {
+            let result = try await a.checkAgain()
+            check(result.found.isEmpty && result.open == ["app", "other"], "still open, however often it is looked for")
+        }
+        check(try await a.checkAgain(team: "OTHER").open.isEmpty, "another account sees none of it")
+        a.ids.append("app")
+        let result = try await a.checkAgain()
+        check(result.found == ["app"] && result.open == ["other"] && a.asked == ["app", "other"], "found, and nothing was sent")
+        check(await a.error("other") == .unanswered("other"), "the other one is still not sent again")
+        check(try await a.add("app") == "app" && a.asked.count == 2, "the app can go on")
+        let e = a
+        e.ids = ["app", "APP"]
+        do { _ = try await e.checkAgain(); check(false, "ambiguous") } catch ContinuumAppIDError.busy {}
+        check(try e.isOpen("other"), "a list that cannot be right settles nothing")
 
         // Written down before it is sent.
         a = try account()
