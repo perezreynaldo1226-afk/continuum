@@ -2,8 +2,8 @@ import Foundation
 import CryptoKit
 import Darwin
 
-private func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
-    if !condition() {
+private func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+    if !(try condition()) {
         throw NSError(domain: "ReposTweaksTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }
