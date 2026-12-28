@@ -114,8 +114,7 @@ final class UpdateJournal {
         change(&next)
         let data = try JSONEncoder().encode(next)
         guard data.count <= Self.maxBytes else { throw UpdateJournalError.unreadable }
-        do { try UpdateFile.write(data, to: folder.appendingPathComponent("update.json")) } catch { throw UpdateJournalError.unreadable }
-        record = next
+        do { try UpdateFile.write(data, to: folder.appendingPathComponent("update.json")) { record = next } } catch { throw UpdateJournalError.unreadable }
     }
 
     private func setPhase(_ phase: Phase) throws { try save { $0.attempt?.phase = phase } }

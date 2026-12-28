@@ -332,8 +332,7 @@ final class UpdateRestore {
     }
 
     private func save(_ next: Record) throws {
-        try UpdateFile.write(JSONEncoder().encode(next), to: place("restore.json"))
-        record = next
+        try UpdateFile.write(JSONEncoder().encode(next), to: place("restore.json")) { record = next }
         step("saved \(next.phase.rawValue)")
     }
 
@@ -420,13 +419,14 @@ final class UpdateRestore {
         guard let phase = record?.phase, phase == .replaced || phase == .undone else { throw UpdateBackupError.wrongStep }
         // Without a record, the next start or resume clears what is left.
         guard unlink(place("restore.json").path) == 0 else { throw UpdateBackupError.unreadable("restore record") }
-        try UpdateFile.flushFolder(folder)
         record = nil
         step("finished")
         try clear()
     }
 
     private func clear() throws {
+        // The record must be gone for good before the copies are.
+        try UpdateFile.flushFolder(folder)
         for kind in ["new", "old", "discarded"] where try exists(place(kind)) {
             // The content of a read-only folder can only be deleted once it is writable.
             for path in FileManager.default.enumerator(atPath: place(kind).path) ?? .init() {

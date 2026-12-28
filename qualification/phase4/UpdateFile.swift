@@ -26,7 +26,9 @@ enum UpdateFile {
     }
 
     // Replaces the file in one step, and returns only once it is on disk.
-    static func write(_ data: Data, to url: URL) throws {
+    // `placed` runs when the new file is there, even if flushing then fails, so
+    // that the caller never goes on with an older state than the file has.
+    static func write(_ data: Data, to url: URL, placed: () -> Void = {}) throws {
         let folder = url.deletingLastPathComponent()
         let temporary = folder.appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString).tmp").path
         let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -36,6 +38,7 @@ enum UpdateFile {
             unlink(temporary)
             throw Unusable()
         }
+        placed()
         try flushFolder(folder)
     }
 

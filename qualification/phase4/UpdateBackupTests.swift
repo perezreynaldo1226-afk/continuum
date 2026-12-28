@@ -249,6 +249,34 @@ extension UpdateContractTests {
             try rejects(UpdateBackupError.damaged("restore record"), "damaged record") { _ = try open(root) }
         }
 
+        // Saved, but the folder cannot be flushed. Memory must not fall behind
+        // the file. An administrator can always flush, so nothing fails there.
+        do {
+            let (root, saved, _) = try changed(), place = root.appendingPathComponent("restore")
+            let restore = try open(root)
+            do {
+                try begin(restore, root, isClosed: { chmod(place.path, 0o300) == 0 })
+            } catch is UpdateFile.Unusable {
+                try require(restore.phase == .replacing, "the saved step counts")
+                try rejects(UpdateBackupError.wrongStep, "starting over") { try begin(restore, root) }
+            }
+            try require(chmod(place.path, 0o700) == 0, "mode")
+            try restore.resume()
+            try require(try picture(root) == saved && restore.phase == .replaced, "continued")
+            try require(chmod(place.path, 0o300) == 0, "mode")
+            do { try restore.finish() } catch is UpdateFile.Unusable {}
+            try require(chmod(place.path, 0o700) == 0, "mode")
+            try restore.resume()
+            try require(try picture(root) == saved && left(root).isEmpty && restore.phase == nil, "finished later")
+
+            let folder = try folder(), journal = try started(folder)
+            try require(chmod(folder.path, 0o300) == 0, "mode")
+            do { try journal.stage(at: now) { _ in } } catch UpdateJournalError.unreadable {
+                guard case .staging = journal.attempt?.phase else { throw Failure.assertion("the saved upload name counts") }
+            }
+            try require(chmod(folder.path, 0o700) == 0, "mode")
+        }
+
         // Killed after every step, then again while recovering.
         for action in ["start", "undo", "finish"] {
             var step = 0
