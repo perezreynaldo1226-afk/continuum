@@ -69,9 +69,10 @@ struct GuestRecoveryTests {
         try closePollUnavailableStatus()
         try centralizedLaunchAdmission()
         try dispatchBootStampFirstReboot()
+        try windowCloseAfterExit()
         try restartEvidencePreserved()
         try pendingRecoveryAdmission()
-        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, pending recovery admission")
+        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, window close, pending recovery admission")
     }
 
     static func hostDeath() throws {
@@ -783,5 +784,44 @@ struct GuestRecoveryTests {
         try FileManager.default.removeItem(at: bad.root.appendingPathComponent("ContinuumFence-v1-owner-" + token + ".lock"))
         check(reader.denial("a") == .storage, "missing evidence is a storage failure")
         check(try bad.fence.snapshot().maintenance == token, "and nothing was cleared")
+    }
+
+    static func windowCloseAfterExit() throws {
+        // Crashed/exited after starting with an active reservation: close must dismiss the window.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: true, didStart: true, hasReservation: true) == .dismissNow,
+            "close after exit callback dismisses terminated window"
+        )
+        // Repeat close after dismissal is ignored (idempotent).
+        check(
+            WarmWindowClosePolicy.action(didDismiss: true, didExit: true, didStart: true, hasReservation: true) == .ignore,
+            "repeat close after dismissal is ignored"
+        )
+        // Still starting with a reservation and no exit callback yet: wait for exit.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: false, didStart: false, hasReservation: true) == .waitForExit,
+            "closing while starting with reservation waits for exit"
+        )
+        // Running with a reservation and no exit callback yet: wait for exit.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: false, didStart: true, hasReservation: true) == .waitForExit,
+            "closing while running waits for exit"
+        )
+        // Failed before acquiring a reservation: dismiss immediately.
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: false, didStart: false, hasReservation: false) == .dismissNow,
+            "closing unstarted window without reservation dismisses immediately"
+        )
+        // Post-exit window dismissal must not release an unconfirmed guest reservation.
+        let w = World()
+        let host = w.host(10)
+        let token = try host.reserve("a")
+        check(host.markRequested("a", token: token), "requested")
+        host.markUnknown("a", token: token)
+        check(
+            WarmWindowClosePolicy.action(didDismiss: false, didExit: true, didStart: true, hasReservation: true) == .dismissNow,
+            "window can close after exit callback"
+        )
+        check(try w.guests()["a"] == token, "window dismissal does not release uncertain reservation")
     }
 }

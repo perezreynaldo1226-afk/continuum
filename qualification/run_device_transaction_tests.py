@@ -52,6 +52,23 @@ for path in gateways.glob("*/*Gateway.swift"):
         assert re.search(r"/\\\(bundleId\)[/.\"]", rest), f"{path.name}: staging path not found"
         assert "bundleId" not in re.sub(r"/\\\(bundleId\)", "", rest), f"{path.name}: staging name used as an app identity"
 assert bodies == 8, f"expected eight staging functions in two gateways, found {bodies}"
+# Both gateways must install exactly the path they uploaded. libimobiledevice
+# stages an IPA as one uniquely named file; every other upload has a folder.
+def staged(name, function):
+    text = (gateways / name).read_text()
+    body = re.search(rf"func sync{function}\(bundleId: String.*?\n    \}}\n", text, re.S)[0]
+    values = {"stagingDir": "PublicStaging", "MinimuxerConstants.pkgPath": "PublicStaging", "appURL.lastPathComponent": "APP", "appName": "APP", "bundleId": "KEY"}
+    values.update(re.findall(r'let (\w+) = "([^"\n]*)"', body))
+    def expand(value):
+        while True:
+            new = re.sub(r"\\\(([\w.]+)\)", lambda m: values.get(m[1], m[1]), value)
+            if new == value: return value
+            value = new
+    return {p for p in (expand(v) for v in re.findall(r'"([^"\n]*\\\(\w[^"\n]*)"', body)) if re.fullmatch(r"PublicStaging/KEY(\.ipa|/app\.ipa|/APP)", p)}
+assert re.search(r'pkgPath\s*(?::\s*String\s*)?=\s*"PublicStaging"', "".join(p.read_text() for p in (args.sidestore / "Dependencies/minimuxer").glob("**/*.swift")))
+for name, ipa in (("idevice/IdeviceGateway.swift", "PublicStaging/KEY/app.ipa"), ("libimobiledevice/LibimobiledeviceGateway.swift", "PublicStaging/KEY.ipa")):
+    assert staged(name, "sendIpaAfc") == staged(name, "InstallIpa") == {ipa}, (name, staged(name, "sendIpaAfc"), staged(name, "InstallIpa"))
+    assert staged(name, "sendAppBundleAfc") == staged(name, "InstallAppBundle") == {"PublicStaging/KEY/APP"}, (name, staged(name, "sendAppBundleAfc"), staged(name, "InstallAppBundle"))
 print("PASS: isolated upload staging")
 # Backup cleanup cannot leave a completed uninstall unresolved.
 executor = (OPS / "PipelineExecutor.swift").read_text()
