@@ -501,7 +501,7 @@ struct ReposTweaksTests {
             try await LCTweakCompatibility.stageAndInstallTweak(
                 from: goodDylib,
                 into: dest,
-                patchBinary: { url in try? simulateInsertRPath(at: url); return nil },
+                patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
                 signBinary: { stagingDir, _ in
                     liveExistedDuringSign = FileManager.default.fileExists(atPath: dest.appendingPathComponent("Good.dylib").path)
                     signParentWasDisabled = LCTweakCompatibility.isStagingDirectoryName(stagingDir.lastPathComponent)
