@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
 new file mode 100644
-index 0000000..91bf182
+index 0000000..eabbc23
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,767 @@
 +//
 +//  LCTweakCompatibility.swift
 +//  LiveContainerSwiftUI
@@ -139,9 +139,18 @@ index 0000000..91bf182
 +    private static let sGBZerofill: UInt32 = 0x0B
 +    private static let sThreadLocalZerofill: UInt32 = 0x0C
 +
-+    /// Staging folder name always ends in `.disabled` so TweakLoader.m skips it during copy/patch/sign.
++    static let stagingLockFileName = ".continuum-owner.lock"
++
++    /// Strictly matches generated `.continuum-stage-<UUID>.disabled` directories only,
++    /// so TweakLoader.m skips them and user folders with a similar prefix are never touched.
 +    static func isStagingDirectoryName(_ name: String) -> Bool {
-+        name.hasPrefix(LCTweakPolicy.stagingPrefix) && name.hasSuffix(LCTweakPolicy.disabledSuffix)
++        guard name.hasPrefix(LCTweakPolicy.stagingPrefix),
++              name.hasSuffix(LCTweakPolicy.disabledSuffix) else { return false }
++        let start = name.index(name.startIndex, offsetBy: LCTweakPolicy.stagingPrefix.count)
++        let end = name.index(name.endIndex, offsetBy: -LCTweakPolicy.disabledSuffix.count)
++        guard start < end else { return false }
++        let token = String(name[start..<end])
++        return token.count == 36 && UUID(uuidString: token) != nil
 +    }
 +
 +    static func makeStagingDirectoryName() -> String {
@@ -543,20 +552,88 @@ index 0000000..91bf182
 +        return (isShared ? sharedRoot : privateRoot).appendingPathComponent(safeName, isDirectory: true)
 +    }
 +
-+    static func sweepStaleStagingDirectories(under destinationDir: URL) {
++    static func acquireStagingLock(in stagingDir: URL) throws -> Int32 {
++        let lockURL = stagingDir.appendingPathComponent(stagingLockFileName)
++        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
++        guard fd >= 0 else {
++            throw LCTweakValidationError.ioFailure("Cannot create staging owner lock (errno \(errno)).")
++        }
++        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
++            let saved = errno
++            close(fd)
++            throw LCTweakValidationError.ioFailure("Cannot acquire staging owner lock (errno \(saved)).")
++        }
++        let payload = Data("\(getpid())\n".utf8)
++        payload.withUnsafeBytes { raw in
++            if let base = raw.baseAddress {
++                _ = write(fd, base, raw.count)
++            }
++        }
++        return fd
++    }
++
++    static func releaseStagingLock(_ fd: inout Int32) {
++        if fd >= 0 {
++            let owned = fd
++            fd = -1
++            _ = flock(owned, LOCK_UN)
++            close(owned)
++        }
++    }
++
++    /// Removes only abandoned generated `.continuum-stage-<UUID>.disabled` directories.
++    /// Active stages holding `.continuum-owner.lock` (same process or another copy),
++    /// lockless dirs younger than `minOrphanAgeSeconds`, symlinks, and unrelated user
++    /// folders sharing the prefix are always preserved.
++    static func sweepStaleStagingDirectories(
++        under destinationDir: URL,
++        minOrphanAgeSeconds: TimeInterval = 3600,
++        now: Date = Date()
++    ) {
 +        let fm = FileManager.default
 +        guard let entries = try? fm.contentsOfDirectory(atPath: destinationDir.path) else { return }
-+        for name in entries where name.hasPrefix(LCTweakPolicy.stagingPrefix) {
++        for name in entries where isStagingDirectoryName(name) {
 +            let entryURL = destinationDir.appendingPathComponent(name)
 +            var st = stat()
 +            guard lstat(entryURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
++
++            let lockURL = entryURL.appendingPathComponent(stagingLockFileName)
++            let lockFD = open(lockURL.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK)
++            if lockFD < 0 {
++                if errno == ENOENT {
++                    let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
++                    if now.timeIntervalSince(modified) >= minOrphanAgeSeconds {
++                        try? fm.removeItem(at: entryURL)
++                    }
++                }
++                continue
++            }
++            var ownedFD = lockFD
++            defer { releaseStagingLock(&ownedFD) }
++
++            var lockStat = stat()
++            guard fstat(ownedFD, &lockStat) == 0, (lockStat.st_mode & S_IFMT) == S_IFREG else {
++                continue
++            }
++            // Non-blocking exclusive flock returns EWOULDBLOCK for both other processes
++            // and other open descriptions in the same process (e.g., view recreation).
++            guard flock(ownedFD, LOCK_EX | LOCK_NB) == 0 else {
++                continue
++            }
++            var pathStat = stat()
++            guard lstat(lockURL.path, &pathStat) == 0,
++                  pathStat.st_dev == lockStat.st_dev,
++                  pathStat.st_ino == lockStat.st_ino else {
++                continue
++            }
 +            try? fm.removeItem(at: entryURL)
 +        }
 +    }
 +
-+    /// Copies, validates, patches (idempotently), and signs strictly inside a loader-excluded
-+    /// `.continuum-stage-<uuid>.disabled` directory. Moves to `destinationDir/<name>` ONLY after
-+    /// every required step succeeds, preserving the original enabled/disabled intent.
++    /// Copies, validates, patches (idempotently), and signs strictly inside a locked,
++    /// loader-excluded `.continuum-stage-<UUID>.disabled` directory. Moves to
++    /// `destinationDir/<name>` ONLY after every required step succeeds, preserving
++    /// the original enabled/disabled intent.
 +    static func stageAndInstallTweak(
 +        from sourceURL: URL,
 +        into destinationDir: URL,
@@ -593,7 +670,12 @@ index 0000000..91bf182
 +        guard mkdir(stagingDir.path, 0o700) == 0 else {
 +            throw LCTweakValidationError.ioFailure("Cannot create staging directory (errno \(errno)).")
 +        }
-+        defer { try? fm.removeItem(at: stagingDir) }
++        var lockFD: Int32 = -1
++        defer {
++            try? fm.removeItem(at: stagingDir)
++            releaseStagingLock(&lockFD)
++        }
++        lockFD = try acquireStagingLock(in: stagingDir)
 +
 +        let stagedURL = stagingDir.appendingPathComponent(safeName)
 +        try fm.copyItem(at: sourceURL, to: stagedURL)
@@ -690,7 +772,7 @@ index 0000000..91bf182
 +
 +// END CONTINUUM TWEAK COMPAT CORE
 diff --git a/LiveContainerSwiftUI/Views/LCTweaksView.swift b/LiveContainerSwiftUI/Views/LCTweaksView.swift
-index a50f724..f53db95 100644
+index a50f724..23f148f 100644
 --- a/LiveContainerSwiftUI/Views/LCTweaksView.swift
 +++ b/LiveContainerSwiftUI/Views/LCTweaksView.swift
 @@ -15,48 +15,92 @@ struct LCTweakItem : Hashable {
@@ -797,7 +879,7 @@ index a50f724..f53db95 100644
 -                let isFramework = isFolder.boolValue && baseName.hasSuffix(".framework")
 -                let isTweak = !isFolder.boolValue && baseName.hasSuffix(".dylib")
 -                tmpTweakItems.append(LCTweakItem(fileUrl: fileUrl, isFolder: isFolder.boolValue, isFramework: isFramework, isTweak: isTweak, isEnabled: isEnabled))
-+                if fileName.hasPrefix(LCTweakPolicy.stagingPrefix) { continue }
++                if LCTweakCompatibility.isStagingDirectoryName(fileName) { continue }
 +                tmpTweakItems.append(LCTweakItem.make(fileUrl: baseUrl.appendingPathComponent(fileName)))
              }
              _tweakItems = State(initialValue: tmpTweakItems)

@@ -629,12 +629,55 @@ struct ReposTweaksTests {
         try require(fwRes.isFolder && fwRes.isFramework && !fwRes.isTweak && fwSignParentDisabled, "framework sets isFolder=true and signs via .disabled staging")
         try require(LCTweakCompatibility.inspectItem(at: fwRes.installedURL) == .supportedFramework(executableName: "Good"), "patched framework reloads validly")
 
-        // Stale staging dir sweep leaves normal tweaks intact.
-        let staleStage = dest.appendingPathComponent(".continuum-stage-stale.disabled", isDirectory: true)
-        try FileManager.default.createDirectory(at: staleStage, withIntermediateDirectories: true)
-        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
-        try require(!FileManager.default.fileExists(atPath: staleStage.path), "stale staging swept")
+        // Active stage holding flock must survive sweep even with minOrphanAgeSeconds == 0.
+        let activeStage = dest.appendingPathComponent(LCTweakCompatibility.makeStagingDirectoryName(), isDirectory: true)
+        try FileManager.default.createDirectory(at: activeStage, withIntermediateDirectories: true)
+        var activeLockFD = try LCTweakCompatibility.acquireStagingLock(in: activeStage)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+        try require(FileManager.default.fileExists(atPath: activeStage.path), "active locked stage preserved during sweep")
+
+        // Once lock is released (abandoned stage), sweep removes it.
+        LCTweakCompatibility.releaseStagingLock(&activeLockFD)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 3600)
+        try require(!FileManager.default.fileExists(atPath: activeStage.path), "abandoned unlocked stage swept")
+
+        // Unrelated user folders sharing the prefix must never match or be deleted.
+        let userPrefixed = dest.appendingPathComponent(".continuum-stage-my-notes", isDirectory: true)
+        let userPrefixedDisabled = dest.appendingPathComponent(".continuum-stage-stale.disabled", isDirectory: true)
+        try FileManager.default.createDirectory(at: userPrefixed, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: userPrefixedDisabled, withIntermediateDirectories: true)
+        try require(!LCTweakCompatibility.isStagingDirectoryName(userPrefixed.lastPathComponent), "user folder not treated as staging")
+        try require(!LCTweakCompatibility.isStagingDirectoryName(userPrefixedDisabled.lastPathComponent), "non-UUID .disabled folder not treated as staging")
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+        try require(FileManager.default.fileExists(atPath: userPrefixed.path), "unrelated prefixed folder preserved")
+        try require(FileManager.default.fileExists(atPath: userPrefixedDisabled.path), "unrelated non-UUID .disabled folder preserved")
+        try? FileManager.default.removeItem(at: userPrefixed)
+        try? FileManager.default.removeItem(at: userPrefixedDisabled)
+
+        // Fresh lockless stage (simulating mkdir->lock window) survives within grace window and is swept once expired.
+        let locklessStage = dest.appendingPathComponent(LCTweakCompatibility.makeStagingDirectoryName(), isDirectory: true)
+        try FileManager.default.createDirectory(at: locklessStage, withIntermediateDirectories: true)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 3600)
+        try require(FileManager.default.fileExists(atPath: locklessStage.path), "fresh lockless stage preserved during grace period")
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+        try require(!FileManager.default.fileExists(atPath: locklessStage.path), "expired lockless stage swept")
         try require(FileManager.default.fileExists(atPath: dylibRes.installedURL.path), "normal tweak untouched by sweep")
+
+        // Active stage inside stageAndInstallTweak survives a concurrent sweep during signing.
+        var stageSurvivedSweep = false
+        let sweepTestSrc = dir.appendingPathComponent("SweepSurvive.dylib")
+        try validMachO.write(to: sweepTestSrc)
+        _ = try await LCTweakCompatibility.stageAndInstallTweak(
+            from: sweepTestSrc,
+            into: dest,
+            patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
+            signBinary: { stagingDir, _ in
+                LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+                stageSurvivedSweep = FileManager.default.fileExists(atPath: stagingDir.path)
+                return .signed
+            }
+        )
+        try require(stageSurvivedSweep, "stage inside stageAndInstallTweak survived concurrent sweep")
 
         // Protected TweakLoader.dylib, invalid names, shared/private resolution.
         try require(LCTweakCompatibility.isProtectedLoader(name: "TweakLoader.dylib"), "loader protected")
