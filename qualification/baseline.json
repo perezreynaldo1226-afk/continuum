@@ -94,7 +94,9 @@
         "SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift": "9504071fed766863e1add5253c7cc3e03a048ad4",
         "SideStore/Core/Operations/PipelineOperations/CleanStagedAppOperation.swift": "6c4f67a907382c67115e883005ee4185eb6fa5e5",
         "SideStore/Core/Operations/PipelineOperations/RemoveAppOperation.swift": "502b28925cd332ab2487a9ba0b68abd38455d0d9",
-        "SideStore/Core/Auth/DeveloperPortalProxy.swift": "97ac67f578dddb5a8fb1eb720511e553bda279fa"
+        "SideStore/Core/Auth/DeveloperPortalProxy.swift": "97ac67f578dddb5a8fb1eb720511e553bda279fa",
+        "SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift": "cfa9c26ffc9a123240a85b01760163f9d5e85921",
+        "SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift": "5d784edf061b70e191f0dcf3a6925db07c947848"
       },
       "gitlinks": {
         "Dependencies/SideSign": "752d1ef602aa792a432ffa1e71646dc1ecf7363c",

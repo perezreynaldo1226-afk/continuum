@@ -13,7 +13,7 @@ contracts=("UpdateFile","UpdateKeys","UpdateRelease","UpdatePlan","AccountLedger
 for name in contracts:
     if block("CONTRACT "+name)!=(here/"phase4"/(name+".swift")).read_text():raise RuntimeError(name+" differs from the reviewed contract")
 # Off, and then exactly as before.
-if text.count("isEnabled")!=1 or "static let isEnabled = false\n" not in text:raise RuntimeError("the ledger is not switched off")
+if text.count("static let isEnabled = false\n")!=1 or text.count("isEnabled")!=1+text.count("guard isEnabled else { return")!=3:raise RuntimeError("the ledger is not switched off")
 proxy=(a.sidestore/"SideStore/Core/Auth/DeveloperPortalProxy.swift").read_text()
 add=re.sub(r"\s+"," ",proxy.split("func addAppID(",1)[1].split("\n    }\n",1)[0])
 send="ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, team: team, session: session)"
@@ -22,6 +22,13 @@ if add.index("ContinuumPortalGuard.shared.check(.appID)")>add.index("isEnabled")
 # There is no other way to ask for one.
 calls=[f for f in a.sidestore.glob("**/*.swift") if "Dependencies" not in f.relative_to(a.sidestore).parts and re.search(r"ALTAppleAPI\.shared\s*\.addAppID",f.read_text())]
 if [f.name for f in calls]!=["DeveloperPortalProxy.swift"]:raise RuntimeError("App IDs are asked for elsewhere: "+str(calls))
+# "Check Again" has no way to send a request, and the user can reach it.
+again=proxy.split("func checkAppIDsAgain(",1)[1].split("\n    }\n",1)[0]
+if "addAppID" in again or "fetchAppIDs" not in again:raise RuntimeError("Check Again does more than look")
+if "ask: { throw ContinuumAppIDError.busy }).checkAgain(" not in text:raise RuntimeError("Check Again could send a request")
+view=(a.sidestore/"SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift").read_text()
+if "viewModel.checkAppIDsAgain(" not in view or "viewModel.openAppIDRequests" not in view:raise RuntimeError("Check Again cannot be reached")
+if "notSent" in text.split("// END CONTINUUM CONTRACT AccountLedger",1)[1]:raise RuntimeError("an error could reopen a request")
 print("Contracts, switch and the only way to ask for an App ID checked.")
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as tmp:

@@ -52,8 +52,8 @@
     "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift": "f034ee926baf8eb05b028162cc4ad2be856006090b621a9631484e49bca136dd",
     "AltStore/Managing Apps/AppManager.swift": "e61a8dbd9e22e8a00f373ce014e4fe13bcc999ae92409739bd0bf1061cb1f3e7",
     "AltStore/My Apps/MyAppsViewController.swift": "95da0debbf8ed8ab072056890801f01c521d972fafb78b70982cf94bdf108270",
-    "SideStore/Core/Auth/ContinuumAccountLedger.swift": "8c3dfcd90f5b8b86d171898a22f8a033d2f4a4583ad8a1c8a5a2a6a7eea72f9c",
-    "SideStore/Core/Auth/DeveloperPortalProxy.swift": "0e68fcc40292962877d048b8dfc0feedf83c57016eeb203c08aafd52c85e102d",
+    "SideStore/Core/Auth/ContinuumAccountLedger.swift": "be4de4a965b61e4a558a78f6b1fcb2927a3f161ab4181620e8c2cf708d1ce056",
+    "SideStore/Core/Auth/DeveloperPortalProxy.swift": "34eb1cbc29060c008d1fee45d13eb8f3bcc7818c4a6c162f4ba382322e52b81c",
     "SideStore/Core/DeviceApi/MinimuxerWrapper.swift": "7d2d5ed0551471755f6fe5e47d7de8a63815a72b453b36db2d794744d027770d",
     "SideStore/Core/Operations/PipelineExecutor.swift": "7409329e8fb2bc945a420440d600875f5b7fd43ad3e7760e8fd53cf1f4ccec55",
     "SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift": "875b0f2107e59b45f4cba9824d75005f82a16fb09b5efea09543c7d207fefe6d",
@@ -66,6 +66,8 @@
     "SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift": "546b998af09a84a252e7588c0cb33b079bf55b70fb28cc65cc4a1bed411d7c96",
     "SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift": "575242b1406735d4b0d267c9569e62ac7506bd112949ee376fdd22e1df5869b1",
     "SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift": "5c872cfb7506ec11cd7cbbcc2c5669f1516600c475944a701ec05a64b8a675ca",
-    "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "b72ca8f0fa69f0f29d47d42a58a4457f57975c5f7ffbc4d257ab5bf0fdfd5b83"
+    "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "b72ca8f0fa69f0f29d47d42a58a4457f57975c5f7ffbc4d257ab5bf0fdfd5b83",
+    "SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift": "d534821d3339611aea8e2d553353f408c0d3162863b71bf3fd10959075e36c36",
+    "SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift": "3c62dfff2c3f39ac14f470d2e95620e33b88ff4fc5805257a952ccedd0218a33"
   }
 }
