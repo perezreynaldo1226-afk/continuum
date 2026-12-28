@@ -1,0 +1,123 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+index f74f647..2918876 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m
+@@ -21,6 +21,8 @@
+ @property(nonatomic) bool isAppTerminationRequested;
+ @property(nonatomic) BOOL didStartSuccessfully;
+ @property(nonatomic) BOOL isClosing;
++@property(nonatomic) BOOL didReceiveExitCallback;
++@property(nonatomic) BOOL didDismissWindow;
+ @end
+ 
+ @implementation DecoratedAppSceneViewController
+@@ -250,15 +252,20 @@
+ }
+ 
+ - (void)closeWindow {
++    NSInteger closeAction = [MultitaskManager windowCloseActionWithDidDismiss:self.didDismissWindow
++                                                                      didExit:self.didReceiveExitCallback
++                                                                     didStart:self.didStartSuccessfully
++                                                               hasReservation:self.appSceneVC.warmSessionToken != nil];
++    if(closeAction == 0) return;
+     _isAppTerminationRequested = true;
+-    self.isClosing = YES;
+-    if(self.title.length) {
++    if(!self.isClosing && self.title.length) {
+         self.navigationItem.title = [NSString stringWithFormat:@"%@ — Closing…", self.title];
+     }
++    self.isClosing = YES;
+     [_appSceneVC terminate];
+-    // Wait for exit confirmation when a reservation exists instead of tearing
+-    // down the window prematurely while the guest may still be starting or alive.
+-    if(!_didStartSuccessfully && !_appSceneVC.warmSessionToken) {
++    // Dismiss immediately when the exit callback already fired or no reservation
++    // exists; otherwise wait for exit confirmation without tearing down early.
++    if(closeAction == 2) {
+         [self appSceneVCAppDidExit:self.appSceneVC];
+     }
+ }
+@@ -339,11 +346,15 @@
+ }
+ 
+ - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
++    if(self.didDismissWindow) return;
++    BOOL alreadyExited = self.didReceiveExitCallback;
++    self.didReceiveExitCallback = YES;
+     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
+     BOOL isManual = _isAppTerminationRequested;
+     BOOL neverStarted = !_didStartSuccessfully;
+     if(isManual || skipTerminationScreen || neverStarted) {
+-        
++        self.didDismissWindow = YES;
++
+         MultitaskDockManager *dock = [MultitaskDockManager shared];
+         [dock removeRunningApp:self.dataUUID];
+         
+@@ -364,7 +375,7 @@
+         if(skipTerminationScreen) {
+             [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:self.appSceneVC.bundleId dataUUID:self.dataUUID isManualTermination:isManual];
+         }
+-    } else {
++    } else if(!alreadyExited) {
+         UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];
+         label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+         label.lineBreakMode = NSLineBreakByWordWrapping;
+@@ -385,6 +396,7 @@
+             UIViewController *presenter = self.didStartSuccessfully ? self : (self.parentViewController ?: self);
+             [vc appTerminationCleanUp];
+             if(!self.didStartSuccessfully) {
++                self.didDismissWindow = YES;
+                 [[MultitaskDockManager shared] removeRunningApp:self.dataUUID];
+                 [self.view removeFromSuperview];
+                 [self removeFromParentViewController];
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index a10a83c..ae89ab8 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -413,6 +413,27 @@ enum WarmClosePoll {
+     }
+ }
+ 
++enum WarmWindowCloseAction: Int, Equatable, Sendable {
++    case ignore = 0
++    case waitForExit = 1
++    case dismissNow = 2
++}
++
++enum WarmWindowClosePolicy {
++    // Dismiss immediately when the exit callback has already fired (for example,
++    // after a crash showing the terminated screen) or when no reservation exists.
++    // This only controls window chrome; reservation release still requires proof.
++    static func action(didDismiss: Bool,
++                       didExit: Bool,
++                       didStart: Bool,
++                       hasReservation: Bool) -> WarmWindowCloseAction {
++        if didDismiss { return .ignore }
++        if didExit { return .dismissNow }
++        if !didStart && !hasReservation { return .dismissNow }
++        return .waitForExit
++    }
++}
++
+ struct WarmLaunchAdmission {
+     enum Mode: Equatable, Sendable {
+         case signingManager
+@@ -952,4 +973,17 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     @MainActor class func requestClose(container: String) {
+         _ = closeRegistry.requestClose(container: container)
+     }
++
++    @objc(windowCloseActionWithDidDismiss:didExit:didStart:hasReservation:)
++    class func windowCloseAction(didDismiss: Bool,
++                                 didExit: Bool,
++                                 didStart: Bool,
++                                 hasReservation: Bool) -> Int {
++        WarmWindowClosePolicy.action(
++            didDismiss: didDismiss,
++            didExit: didExit,
++            didStart: didStart,
++            hasReservation: hasReservation
++        ).rawValue
++    }
+ }
