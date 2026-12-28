@@ -17,6 +17,9 @@ def main():
         shared_dir / "UpdatePlan.swift",
         shared_dir / "UpdateFile.swift",
         shared_dir / "UpdateBackup.swift",
+        shared_dir / "UpdateCertificate.swift",
+        shared_dir / "UpdateExport.swift",
+        shared_dir / "AccountLedger.swift",
         shared_dir / "UpdateJournal.swift",
     ]
     gemini_sources = [
