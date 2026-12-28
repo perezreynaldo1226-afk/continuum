@@ -1,5 +1,5 @@
-"""Test the patched tab ordering and renewal wording. No SwiftUI view is compiled here."""
-import argparse,pathlib,re,shutil,subprocess,tempfile
+"""Test the patched tab ordering, renewal wording and repository import. No SwiftUI view is compiled here."""
+import argparse,hashlib,pathlib,re,shutil,subprocess,tempfile
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--livecontainer",type=pathlib.Path,required=True)
 a=p.parse_args()
@@ -10,17 +10,27 @@ def block(rel,name):
     return text.split(start,1)[1].split(end,1)[0]
 tabs=block("Models/LCTab.swift","TAB ORDER")
 model=block("Models/LCRenewalSummary.swift","DASHBOARD SNAPSHOT")+block("Models/LCRenewalSummary.swift","RENEWAL PRESENTATION")
+repos=block("Models/LCRepositoryImport.swift","REPOSITORY IMPORT")
 def tags(text,pattern):
     found=re.findall(pattern,text)
     if len(found)!=1:raise RuntimeError("expected one tag list")
     return re.findall(r'"([^"]+)"',found[0])
 builtin=tags(tabs,r"static let builtIn = \[([^\]]*)\]")
 reserved=tags((app/"Utilities/LCUITweakHelper.m").read_text(),r"\[@\[([^\]]*)\] containsObject:tag\]")
-if builtin!=reserved or len(set(builtin))!=5:raise RuntimeError("built-in tabs and reserved tags differ")
+# Repos and the Sources AddOn change over in one step: never both, never neither.
+switch=re.findall(r"static let reposReplacesSources = (true|false)\n",tabs)
+if len(switch)!=1:raise RuntimeError("Repos switch missing")
+on=switch[0]=="true"
+loads="LCSourceManagerAddOn.dylib" in (a.livecontainer/"LiveContainer/LCBootstrap.m").read_text()
+shows='case "repos":' in (app/"Views/LCTabView.swift").read_text()
+if loads==on or shows!=on:raise RuntimeError("Repos and Sources are not switched together")
+if reserved!=builtin+(["sources"] if on else []) or len(set(builtin))!=5:raise RuntimeError("built-in tabs and reserved tags differ")
+print("Repository screen:","Repos" if on else "Sources AddOn")
 print("Built-in tabs are reserved:",", ".join(builtin))
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as tmp:
-    tmp=pathlib.Path(tmp);src=tmp/"Interface.swift";src.write_text("import Foundation\n"+tabs+model)
+    tmp=pathlib.Path(tmp);src=tmp/"Interface.swift";src.write_text("import CryptoKit\nimport Foundation\n"+tabs+model+repos)
     binary=tmp/"interface-tests"
     subprocess.run(["swiftc","-parse-as-library",str(src),str(pathlib.Path(__file__).with_name("InterfaceTests.swift")),"-o",str(binary)],check=True)
-    subprocess.run([str(binary)],check=True)
+    work=tmp/"work";work.mkdir()
+    subprocess.run([str(binary),str(work),hashlib.sha256(b"a"*(3<<20)).hexdigest()],check=True)

@@ -18,7 +18,8 @@
     "LiveContainer_Dispatch_Boot_Stamp_Recovery.patch",
     "LiveContainer_Pending_Recovery_Corrections.patch",
     "LiveContainer_Window_Close_After_Exit.patch",
-    "LiveContainer_Navigation_Renewal_Screen.patch"
+    "LiveContainer_Navigation_Renewal_Screen.patch",
+    "LiveContainer_Repository_Import.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
