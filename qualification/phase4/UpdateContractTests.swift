@@ -948,6 +948,7 @@ struct UpdateContractTests {
         try losses()
         try certificates()
         try exports()
+        try cleanups()
     }
 }
 

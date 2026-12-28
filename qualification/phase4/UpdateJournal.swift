@@ -9,8 +9,8 @@ struct LaunchEvidence {
     let identity: CopyIdentity
     // The database opened, migrated if needed, and lists the same guest apps.
     let dataReady: Bool
-    // The certificate it is signed with. Needed only after a replacement.
-    var certificateSerial: String? = nil
+    // Read from its own signature. Needed only after a replacement.
+    var certificate: CertificateIdentity? = nil
 }
 
 enum UpdateJournalError: Error, Equatable {
@@ -187,14 +187,14 @@ final class UpdateJournal {
         try checkPermission(attempt.plan, attempt.release, at: now)
     }
 
-    private func checkCertificate(_ evidence: CertificateEvidence?, at now: Date) throws {
+    private func checkCertificate(_ evidence: CertificateEvidence?, at now: Date, isSigned: Bool) throws {
         guard let plan = record.attempt?.certificate else {
             // An ordinary update is not the way to change it.
             guard evidence == nil else { throw UpdateJournalError.wrongStep }
             return
         }
         guard let evidence else { throw UpdateJournalError.certificateUnknown }
-        try plan.check(evidence, at: now)
+        try plan.check(evidence, at: now, isSigned: isSigned)
     }
 
     // Nothing outside was changed yet, or only App IDs that stay usable. An
@@ -236,7 +236,7 @@ final class UpdateJournal {
     func stage(at now: Date, certificate evidence: CertificateEvidence? = nil, _ work: (UUID) throws -> Void) throws {
         guard next == .stage else { throw UpdateJournalError.wrongStep }
         try checkPermission(at: now)
-        try checkCertificate(evidence, at: now)
+        try checkCertificate(evidence, at: now, isSigned: false)
         let upload = UUID()
         try setPhase(.staging(upload))
         try work(upload)
@@ -250,7 +250,7 @@ final class UpdateJournal {
         guard case .staged(let upload) = record.attempt?.phase else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
         try checkPermission(at: now)
-        try checkCertificate(evidence, at: now)
+        try checkCertificate(evidence, at: now, isSigned: true)
         guard try UpdateBackup.verify(backup).receipt == record.attempt?.backup else { throw UpdateJournalError.backupMissing }
         try save {
             $0.attempt?.installBoot = boot
@@ -267,9 +267,9 @@ final class UpdateJournal {
         var isTarget = evidence.identity == plan.target, isPrevious = evidence.identity == plan.previous
         if let certificate = attempt.certificate {
             // The identity can be the same before and after.
-            guard let serial = evidence.certificateSerial, !serial.isEmpty else { throw UpdateJournalError.certificateUnknown }
-            isTarget = isTarget && serial == plan.certificateSerial
-            isPrevious = isPrevious && serial == certificate.oldSerial
+            guard let found = evidence.certificate, found.isComplete else { throw UpdateJournalError.certificateUnknown }
+            isTarget = isTarget && found == certificate.new
+            isPrevious = isPrevious && found == certificate.old.identity
         }
         if isTarget {
             try setPhase(evidence.dataReady ? .updated : .needsRecovery)
