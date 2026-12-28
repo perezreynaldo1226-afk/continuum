@@ -41,23 +41,26 @@ assert install.index("patchExecAndSignIfNeed")<install.index("appToReplace != ni
 assert "removeItem(at: outputFolder)" not in install and "temporaryDirectory" not in install
 assert apps.count("installing = true")==1 and apps.count("= beginInstall()")==3
 settings=text(UI+"Views/AppList/AppSettings/LCAppSettingsView.swift")
-assert settings.count("moveFilesAtomicallyAfterPreflight(moves)")==settings.count("changeApp(containers: model.changeKeys) {\n                try LCUtils.moveFiles")==2
+assert settings.count("moveFilesAtomicallyAfterPreflight(moves)")==settings.count("changeApp(containers: changeKeys) {\n                try LCUtils.moveFiles")==2
+assert settings.count("ContinuumTweakKeys.moveKeys(from: src.path, to: dst.path)")==2
 wrapper=source.split("class func changeApp<T>",1)[1].split("\n    }\n",1)[0]
 assert "guard let coordinator else { throw" in wrapper and "mayBeOpenElsewhere(containers)" in wrapper
 locks=boot.index("continuumAppChangeLock = [LCSharedUtils continuumLockAppChanges]",boot.index("continuumDirectLaunchDenialForSigningManager:NO"))
 assert locks<boot.index("getContainerUsingLCSchemeWithFolderName:selectedContainer")<boot.index("= invokeAppMain(")
-prepared=boot.index("continuumMayBePreparingContainer:selectedContainer")
+prepared=boot.index("continuumMayBePreparingKeys:launchKeys")
 assert locks<prepared<boot.index("continuumReleaseAppChangeLock();",prepared)<boot.index("= invokeAppMain(")
-owner=shared.split("+ (BOOL)continuumMayBePreparingContainer:",1)[1].split("\n}\n",1)[0]
-for part in ("ContinuumPreparing-v1",'@"apps"','@"hostPID"'):assert part in owner
+owner=shared.split("+ (BOOL)continuumMayBePreparingKeys:(NSArray<NSString *> *)keys inRoot:",1)[1].split("\n}\n",1)[0]
+for part in ("ContinuumPreparing-v1",'@"apps"','@"hostPID"','@"schema"','@"token"','@"boot"',"O_NOFOLLOW","O_NONBLOCK","S_ISREG","continuumAnyKey:"):assert part in owner
 register=boot.index("[LCSharedUtils setContainerUsingByLC:")
 assert boot.index("continuumLockAppChanges]")<register<boot.index("continuumReleaseAppChangeLock();",register)
 # Installed apps are patched and signed only by an owner other copies can see.
 model=text(UI+"Models/LCAppModel.swift")
 assert model.count("patchExecAndSignIfNeed(")==1 and "patchExecAndSignIfNeed(" in body(model,"private func signAppFiles(")
 sign=body(model,"func signApp(")
-assert model.count("signAppFiles(force: force)")==2 and sign.count("signAppFiles(force: force)")==2
-assert sign.index("appInfo is BuiltInSideStoreAppInfo")<sign.index("signAppFiles")<sign.index("MultitaskManager.preparing(apps: changeKeys")
+assert model.count("signAppFiles(")==3 and sign.count("signAppFiles(")==2
+assert "onlyIfClosed: force" not in sign and "onlyIfClosed: true" in sign
+assert "assertNotPreparing(apps: changeKeys + guestTweakKeys)" in sign
+assert sign.index("appInfo is BuiltInSideStoreAppInfo")<sign.index("MultitaskManager.preparing(apps: tweakKeys, onlyIfClosed: true)")<sign.index("signAppFiles(")<sign.index("MultitaskManager.preparing(apps: keys, onlyIfClosed: true)")
 assert sum(p.read_text().count("patchExecAndSignIfNeed(") for p in a.livecontainer.glob("**/*.swift"))==2
 print("PASS: app files change only while the app is closed")
 if a.extract_only:

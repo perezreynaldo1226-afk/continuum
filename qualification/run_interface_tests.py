@@ -35,6 +35,14 @@ for option in ("LCMultiLCManagementView()","$JITEnabler","$selected32BitEmulator
     assert page.count(option)==1,option
 for option in ("importCertificate()","removeCertificate()","LCMultitaskSettingView()","LCTabManagementView()","$iconColumns","$darkModeIcon","LCStorageManagementView()","LCDataManagementView()","LCSetupView()"):
     assert option in settings.replace(page,""),option
+# The welcome sheet never covers a link or an import, and says only what is known.
+view=(app/"Views/LCTabView.swift").read_text()
+busy=view.split("let isBusy = ",1)[1].split("guard LCSetup",1)[0]
+for reason in ("openedByLink","sharedModel.pendingRepositoryAddress != nil","sharedModel.repositoryImport != nil","!sharedModel.appRequests.isEmpty","sharedModel.settingsDeepLink != nil"):
+    assert reason in busy,reason
+assert "openedByLink = true" in view.split("func dispatchURL(url: URL) {",1)[1].split("switch",1)[0]
+assert "linkBehindWelcome = url" in view.split(".onOpenURL",1)[1].split("dispatchURL",1)[0]
+assert '"Try opening it"' in (app/"Views/Settings/LCSetupView.swift").read_text()
 print("PASS: every setting is still available")
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as tmp:

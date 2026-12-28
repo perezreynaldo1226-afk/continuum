@@ -1,0 +1,276 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index eb22b97..fc1d485 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -1057,11 +1057,6 @@ int LiveContainerMain(int argc, char *argv[]) {
+ #endif
+             dlopen("@executable_path/Frameworks/TweakLoader.dylib", RTLD_LAZY);
+         }
+-        
+-        if (addOnsEnabled) {
+-            NSNumber* sourceManagerEnabled = [lcUserDefaults objectForKey:@"LCAddOnEnabled.LCSourceManagerAddOn"];
+-            if(!sourceManagerEnabled || [sourceManagerEnabled boolValue]) dlopen("@executable_path/Frameworks/LCSourceManagerAddOn.dylib", RTLD_LAZY);
+-        }
+     }
+ 
+     int (*LiveContainerSwiftUIMain)(void) = dlsym(LiveContainerSwiftUIHandle, "main");
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index a883f41..2ef8c55 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -506,7 +506,13 @@ static int ContinuumLockAppChanges(const char *path) {
+ }
+ 
+ + (NSString *)continuumNormalizeTweakPath:(NSString *)path {
+-    if (path.length == 0) return @"";
++    return [self continuumNormalizeTweakPath:path strict:NO] ?: @"";
++}
++
++// strict: nil when something that exists cannot be resolved, such as a link to
++// nothing. Same rules as ContinuumTweakKeys.normalize in MultitaskManager.swift.
+++ (nullable NSString *)continuumNormalizeTweakPath:(NSString *)path strict:(BOOL)strict {
++    if (path.length == 0) return strict ? nil : @"";
+     NSURL *current = [[NSURL fileURLWithPath:path] URLByStandardizingPath];
+     NSMutableArray<NSString *> *missing = [NSMutableArray array];
+     struct stat st;
+@@ -519,6 +525,8 @@ static int ContinuumLockAppChanges(const char *path) {
+     if (realC) {
+         resolved = [NSString stringWithUTF8String:realC];
+         free(realC);
++    } else if (strict) {
++        return nil;
+     } else {
+         resolved = [[current URLByResolvingSymlinksInPath] URLByStandardizingPath].path;
+     }
+@@ -578,15 +586,17 @@ static int ContinuumLockAppChanges(const char *path) {
+                                   dontInjectTweakLoader:(BOOL)dontInject {
+     if (dontInject) return @[];
+     if (tweakRoot.length == 0) return @[@"tweak:*"];
+-    NSString *root = [self continuumNormalizeTweakPath:tweakRoot];
++    NSString *root = [self continuumNormalizeTweakPath:tweakRoot strict:YES];
+     if (root.length == 0) return @[@"tweak:*"];
+-    NSString *globalDir = [root isEqualToString:@"/"] ? @"/global" : [root stringByAppendingString:@"/global"];
++    // Either folder can be a link. Changes use the name of what it leads to.
++    NSString *globalDir = [self continuumNormalizeTweakPath:[root stringByAppendingPathComponent:@"global"] strict:YES];
++    if (globalDir.length == 0 || ![self continuumPath:globalDir isSameOrInside:root]) return @[@"tweak:*"];
+     NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithObjects:
+         [@"tweak:" stringByAppendingString:root],
+         [@"tweak:" stringByAppendingString:globalDir],
+         nil];
+     if (tweakFolder.length > 0) {
+-        NSString *candidate = [self continuumNormalizeTweakPath:[root stringByAppendingPathComponent:tweakFolder]];
++        NSString *candidate = [self continuumNormalizeTweakPath:[root stringByAppendingPathComponent:tweakFolder] strict:YES];
+         if (candidate.length == 0 || ![self continuumPath:candidate isSameOrInside:root]) {
+             return @[@"tweak:*"];
+         }
+diff --git a/LiveContainerSwiftUI/Models/LCTab.swift b/LiveContainerSwiftUI/Models/LCTab.swift
+index 80db935..b721a17 100644
+--- a/LiveContainerSwiftUI/Models/LCTab.swift
++++ b/LiveContainerSwiftUI/Models/LCTab.swift
+@@ -12,11 +12,11 @@ enum LCTabOrdering {
+     // LCUITweakHelper reserves the same tags, so an AddOn cannot replace one.
+     static let builtIn = ["apps", "repos", "renewal", "tweaks", "settings"]
+ 
+-    // Turned on in the change that adds the Repos screen and stops loading the
+-    // Sources AddOn, so that there is never both or neither.
+-    static let reposReplacesSources = false
++    // The Repos screen replaced the Sources AddOn, which is no longer loaded.
++    // There is never both or neither.
++    static let reposReplacesSources = true
+ 
+-    // AddOn tabs, such as Sources, follow Apps and Repos.
++    // AddOn tabs follow Apps and Repos.
+     static func standard(addOns: [String]) -> [String] {
+         ["apps", "repos"] + addOns.filter { !builtIn.contains($0) } + ["renewal", "tweaks", "settings"]
+     }
+@@ -111,6 +111,10 @@ extension SharedModel {
+         if UserDefaults.sideStoreExist() {
+             items.append(LCTab(id: "renewal", title: "Renewal", systemImage: "arrow.triangle.2.circlepath"))
+         }
++        // Like Sources before it, only in the main LiveContainer.
++        if multiLCStatus == 0 {
++            items.append(LCTab(id: "repos", title: "Repos", systemImage: "books.vertical"))
++        }
+         if multiLCStatus == 0 {
+             items.append(LCTab(id: "tweaks", title: "lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver"))
+         }
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 8ba5743..8f9a76c 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -1234,8 +1234,12 @@ enum ContinuumTweakKeys {
+     static let treePrefix = "tweak-tree:"
+     static let any = "tweak:*"
+ 
+-    static func normalizePath(_ path: String) -> String {
+-        guard !path.isEmpty else { return "" }
++    static func normalizePath(_ path: String) -> String { normalize(path, strict: false) ?? "" }
++
++    // strict: nil when something that exists cannot be resolved, such as a link
++    // to nothing. A guessed name would match no key of anybody else.
++    private static func normalize(_ path: String, strict: Bool) -> String? {
++        guard !path.isEmpty else { return strict ? nil : "" }
+         var current = URL(fileURLWithPath: path).standardizedFileURL
+         var missing: [String] = []
+         var st = stat()
+@@ -1247,6 +1251,8 @@ enum ContinuumTweakKeys {
+         if let realC = realpath(current.path, nil) {
+             resolved = String(cString: realC)
+             free(realC)
++        } else if strict {
++            return nil
+         } else {
+             resolved = current.resolvingSymlinksInPath().standardizedFileURL.path
+         }
+@@ -1314,12 +1320,14 @@ enum ContinuumTweakKeys {
+     static func guestKeys(tweakRoot: String?, tweakFolder: String?, dontInjectTweakLoader: Bool) -> [String] {
+         if dontInjectTweakLoader { return [] }
+         guard let tweakRoot, !tweakRoot.isEmpty else { return [any] }
+-        let root = normalizePath(tweakRoot)
+-        guard !root.isEmpty else { return [any] }
+-        var keys = [prefix + root, prefix + (root == "/" ? "/global" : root + "/global")]
++        guard let root = normalize(tweakRoot, strict: true) else { return [any] }
++        // Either folder can be a link. Changes use the name of what it leads to.
++        guard let global = normalize((root as NSString).appendingPathComponent("global"), strict: true),
++              isSameOrInside(global, of: root) else { return [any] }
++        var keys = [prefix + root, prefix + global]
+         if let tweakFolder, !tweakFolder.isEmpty {
+-            let candidate = normalizePath((root as NSString).appendingPathComponent(tweakFolder))
+-            guard !candidate.isEmpty, isSameOrInside(candidate, of: root) else { return [any] }
++            guard let candidate = normalize((root as NSString).appendingPathComponent(tweakFolder), strict: true),
++                  isSameOrInside(candidate, of: root) else { return [any] }
+             keys.append(treePrefix + candidate)
+         }
+         return keys
+diff --git a/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m b/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
+index 2e9fa25..004f133 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
++++ b/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
+@@ -51,7 +51,7 @@ static NSMutableArray<LCUITweakTabBarItem*>* tabBarItems;
+ }
+ 
+ + (void)registerTabBarItem:(UIViewController* (^)(void))vcBuilder tag:(NSString*)tag tabBarText:(NSString*)tabBarText tabBarSystemImage:(NSString*)tabBarSystemImage {
+-    if (!tag.length || !vcBuilder || [@[@"apps", @"repos", @"renewal", @"tweaks", @"settings"] containsObject:tag]) {
++    if (!tag.length || !vcBuilder || [@[@"apps", @"repos", @"renewal", @"tweaks", @"settings", @"sources"] containsObject:tag]) {
+         return;
+     }
+     for (LCUITweakTabBarItem *existing in tabBarItems) {
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index a483474..904975c 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -62,7 +62,6 @@ class SharedModel: ObservableObject {
+ 
+     enum AppRequest: Equatable {
+         case open(URL)
+-        case install(URL)
+         case importPackage(LCRepositoryPackage)
+         case manageSigning
+     }
+@@ -125,7 +124,13 @@ class SharedModel: ObservableObject {
+         }
+     }
+     
++    // Made before the first screen.
+     init() {
++        // Until this is set, every change to a tweak is refused.
++        LCTweakAdmission.configure(
++            prepare: { try await MultitaskManager.preparing(apps: $0, onlyIfClosed: true, $1) },
++            change: { try MultitaskManager.changeApp(containers: $0, $1) }
++        )
+         updateMultiLCStatus()
+     }
+ }
+@@ -344,10 +349,6 @@ struct JITStreamerEBMountResponse : Codable {
+ 
+ 
+ 
+-extension NSNotification {
+-    static let InstallAppNotification = Notification.Name.init("InstallAppNotification")
+-}
+-
+ enum BatchMoveError: LocalizedError {
+     case emptySource(URL)
+     case sourceDoesNotExist(URL)
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 3e254c1..a227b74 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -21,8 +21,6 @@ extension LCAppListViewController {
+         switch request {
+         case .open(let url):
+             handleURL(url: url)
+-        case .install(let url):
+-            Task { await installFromUrl(urlStr: url.absoluteString) }
+         case .importPackage(let package):
+             Task { await importPackage(package) }
+         case .manageSigning:
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 7acbcc4..d5ec267 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -108,11 +108,6 @@ struct LCTabView: View {
+                 }
+             }
+         }
+-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.InstallAppNotification)) { notification in
+-            if let info = notification.object as? [String: Any], let url = info["url"] as? URL {
+-                openAppsPage(.install(url))
+-            }
+-        }
+         .onChange(of: sharedModel.repositoryImport) { _ in
+             // Read the current value: another window may have taken it.
+             guard let package = sharedModel.repositoryImport else { return }
+@@ -130,6 +125,8 @@ struct LCTabView: View {
+         case "apps":
+             LCAppListView()
+                 .ignoresSafeArea(.container)
++        case "repos":
++            LCReposView()
+         case "renewal":
+             LCRenewalView {
+                 openAppsPage(.manageSigning)
+@@ -171,7 +168,8 @@ struct LCTabView: View {
+             return
+         }
+         guard LCUITweakHelper.selectTab("repos") else {
+-            errorInfo = "Turn on the Repos tab in Settings, then open the link again."
++            errorInfo = sharedModel.multiLCStatus == 0 ? "Turn on the Repos tab in Settings, then open the link again."
++                : "Repositories are only in the main LiveContainer. Open the link there."
+             errorShow = true
+             return
+         }
+diff --git a/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift b/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift
+index 2f55835..f651fbb 100644
+--- a/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift
+@@ -393,7 +393,9 @@ struct LCDataManagementView : View {
+             var lastSkippedTweakReason: String?
+             let sharedTweakFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupTweakPath.path)
+             for tweakFolderInUse in sharedTweakFolders {
+-                if ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(tweakFolderInUse, inUse: tweakFoldersInUse) {
++                // A tweak that is still being installed stays with the lock of its owner.
++                if LCTweakCompatibility.isStagingDirectoryName(tweakFolderInUse)
++                    || ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(tweakFolderInUse, inUse: tweakFoldersInUse) {
+                     continue
+                 }
+                 let src = LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolderInUse)
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift b/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift
+index 57a4fc7..a63a130 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift
+@@ -14,14 +14,6 @@ struct LCAddOnsView: View {
+                 Text("lc.addOns.restart".loc)
+             }
+ 
+-            Section {
+-                ForEach(LCAddOn.builtIns, id: \.identifier) { addOn in
+-                    addOnRow(addOn: addOn)
+-                }
+-            } header: {
+-                Text("lc.addOns.builtIn".loc)
+-            }
+-
+             Section {
+                 if external.isEmpty {
+                     Text("lc.common.none".loc)

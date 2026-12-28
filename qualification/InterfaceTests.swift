@@ -181,7 +181,7 @@ struct InterfaceTests {
     }
 
     static func setup() throws {
-        var state = LCSetup(hasSharedStorage: true, hasCertificate: false, skipsSigning: false, hasApps: false, hasOpenedApp: false)
+        var state = LCSetup(hasSharedStorage: true, hasCertificate: false, skipsSigning: false, hasApps: false, hasTriedOpeningApp: false)
         func states() -> [LCSetup.State] { state.steps.map(state.state) }
         try require(state.steps == [.signing, .addApp, .openApp] && states() == [.next, .later, .later], "new installation")
         try require(state.progress == "0 of 3" && !state.isComplete, "nothing done")
@@ -189,7 +189,7 @@ struct InterfaceTests {
         try require(states() == [.done, .next, .later] && state.progress == "1 of 3", "certificate imported")
         state.hasApps = true
         try require(states() == [.done, .done, .next], "app added")
-        state.hasOpenedApp = true
+        state.hasTriedOpeningApp = true
         try require(state.isComplete && state.progress == "Done", "complete")
         state.hasCertificate = false
         try require(states() == [.next, .done, .done] && state.progress == "2 of 3", "certificate removed later")
