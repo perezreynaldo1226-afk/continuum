@@ -111,6 +111,25 @@ class Reading:
                 a["Entitlements"].get("get-task-allow") is True]
 
 
+def listed(session, kind):
+    """The apps or extensions, as iOS describes them. Extensions are asked for by the name MobileInstallation has for them.
+    Not proven on an iPhone: if it gives nothing, no copy counts as certain."""
+    s = services.ServiceConn.open(session, services.INSTALL)
+    try:
+        s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": kind, "ReturnAttributes": [
+            "CFBundleIdentifier", "Path", "Container", "GroupContainers", "SignerIdentity", "Entitlements", MARKER]}})
+        out = []
+        while True:
+            reply = s.recv()
+            if "Error" in reply:
+                raise Stop("The iPhone didn't list its apps. Nothing was changed.")
+            out += [a for a in reply.get("CurrentList") or [] if isinstance(a, dict) and isinstance(a.get("CFBundleIdentifier"), str)]
+            if reply.get("Status") == "Complete":
+                return out
+    finally:
+        s.close()
+
+
 class Phone:
     def __init__(self, record, where, identified):
         check_live()
@@ -121,10 +140,10 @@ class Phone:
 
     def read(self):
         p = self.session.properties
-        said = [self.session.udid] + [p.get(k) for k in ("BootSessionUUID", "OSVersion", "BuildVersion")]
+        said = [p.get(k) for k in ("UniqueDeviceID", "BootSessionUUID", "OSVersion", "BuildVersion")]
         if not all(isinstance(v, str) and v for v in said):
             raise Stop("The phone doesn't say which start or iOS version this is, so an installation could not be checked afterwards.")
-        apps, extensions = self.listed("User"), self.listed("PluginKitPlugin")
+        apps, extensions = listed(self.session, "User"), listed(self.session, "PluginKitPlugin")
         profiles = []
         for data in services.installed_profiles(self.session):
             try:
@@ -132,24 +151,6 @@ class Phone:
             except Exception:       # Someone else's broken profile is no profile of ours.
                 continue
         return Reading(*said, apps, extensions, profiles)
-
-    def listed(self, kind):
-        """Extensions are asked for by the name MobileInstallation has for them. Not proven on an iPhone: if it gives
-        nothing, no copy counts as certain."""
-        s = services.ServiceConn.open(self.session, services.INSTALL)
-        try:
-            s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": kind, "ReturnAttributes": [
-                "CFBundleIdentifier", "Path", "Container", "GroupContainers", "SignerIdentity", "Entitlements", MARKER]}})
-            out = []
-            while True:
-                reply = s.recv()
-                if "Error" in reply:
-                    raise Stop("The iPhone didn't list its apps. Nothing was changed.")
-                out += [a for a in reply.get("CurrentList") or [] if isinstance(a, dict) and isinstance(a.get("CFBundleIdentifier"), str)]
-                if reply.get("Status") == "Complete":
-                    return out
-        finally:
-            s.close()
 
     @staticmethod
     def remote(name):

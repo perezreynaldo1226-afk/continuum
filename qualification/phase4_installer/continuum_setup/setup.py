@@ -242,8 +242,8 @@ class Setup:
         return apps
 
     def renew(self, account, team, phone, reading):
-        """One permission for each part. Each is written down before it is sent, and settled only by the same one being on
-        the iPhone, or missing after a restart."""
+        """One permission for each part. Each is written down before it is sent, sent once, and settled only by the very
+        same one being on the iPhone. That it is missing, also after a restart, does not prove that it was never taken."""
         a, now = self.attempt(), files.now()
         if not a["profiles"] or min(q["until"] for q in a["profiles"].values()) <= now:
             self.status("Getting permission from Apple")
@@ -266,7 +266,7 @@ class Setup:
             reading = self.look(phone)          # Right before each of them.
             q = self.attempt()["profiles"][role]
             if not reading.has_profile(q["digest"]):
-                if q["boot"] == reading.boot:
+                if q["boot"]:
                     self.unconfirmed(n, roles)
                 self.journal.profile(role, boot=reading.boot)
                 try:
@@ -285,8 +285,7 @@ class Setup:
 
     @staticmethod
     def unconfirmed(n, roles):
-        raise Stop("The iPhone hasn't confirmed permission %d of %d. It is not sent again before a restart. Nothing was lost. %s" % (
-            n, len(roles), RESTART))
+        raise Stop("The iPhone hasn't confirmed permission %d of %d. It is not sent again. Nothing was lost. %s" % (n, len(roles), RESTART))
 
     def copy_of(self, reading):
         host = self.attempt()["target"]["bundles"]["host"]

@@ -43,11 +43,11 @@ def pair_with_file(data):
     state.write_private(flow.record_path(), found.to_xml())
 
 
-def here(status):
-    return phone.Phone(record(), session.endpoint(lambda percent: status("Looking for this iPhone", percent)), False)
+def here(status, connect=phone.Phone):
+    return connect(record(), session.endpoint(lambda percent: status("Looking for this iPhone", percent)), False)
 
 
-def on_wifi(status):
+def on_wifi(status, connect=phone.Phone):
     """The paired iPhone, wherever it answers. It has to prove that it is the one."""
     paired, wifi = record(), netinfo.discover()["wifi"]
     if not wifi:
@@ -58,7 +58,7 @@ def on_wifi(status):
     for host, port, _ in session.advertised(session.SERVICE, asked, LOOK, every=True):
         if netinfo.beside(wifi, host):
             try:
-                return phone.Phone(paired, (host, port), True)
+                return connect(paired, (host, port), True)
             except session.OpenError:
                 continue
     raise Stop("Your iPhone wasn't found. Unlock it, and use the same Wi-Fi as this computer.")

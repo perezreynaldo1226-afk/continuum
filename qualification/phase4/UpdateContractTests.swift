@@ -945,6 +945,7 @@ struct UpdateContractTests {
         try journals()
         try registrations()
         try ledgers()
+        try handoffs()
         try delayed()
         try killed()
         try backups()

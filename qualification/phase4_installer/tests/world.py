@@ -227,7 +227,7 @@ class iPhone:
         self.staged = None
 
     def properties(self):
-        return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os, "BuildVersion": self.build}
+        return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os, "BuildVersion": self.build, "UniqueDeviceID": self.udid}
 
     def restart(self):
         self.boots += 1
