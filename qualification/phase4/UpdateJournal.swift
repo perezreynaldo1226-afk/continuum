@@ -11,12 +11,6 @@ struct LaunchEvidence {
     let dataReady: Bool
 }
 
-struct BackupReceipt: Codable, Equatable {
-    let id: UUID
-    // Read back and compared after it was written.
-    let verified: Bool
-}
-
 enum UpdateJournalError: Error, Equatable {
     case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable
 }
@@ -100,21 +94,10 @@ final class UpdateJournal {
 
     // Only a missing file means that no update was started.
     private static func load(_ url: URL) throws -> Record {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd < 0, errno == ENOENT { return Record() }
-        guard fd >= 0 else { throw UpdateJournalError.unreadable }
-        defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else { throw UpdateJournalError.unreadable }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let count = pread(fd, &buffer, buffer.count, off_t(data.count))
-            if count < 0, errno == EINTR { continue }
-            guard count >= 0, data.count + count <= maxBytes else { throw UpdateJournalError.unreadable }
-            if count == 0 { break }
-            data.append(contentsOf: buffer[..<count])
-        }
+        errno = 0
+        if lstat(url.path, &info) != 0, errno == ENOENT { return Record() }
+        guard let data = try? UpdateFile.read(url, maxBytes: maxBytes) else { throw UpdateJournalError.unreadable }
         guard let record = try? JSONDecoder().decode(Record.self, from: data), record.schema == 1 else { throw UpdateJournalError.unreadable }
         return record
     }
@@ -125,38 +108,7 @@ final class UpdateJournal {
         change(&next)
         let data = try JSONEncoder().encode(next)
         guard data.count <= Self.maxBytes else { throw UpdateJournalError.unreadable }
-        let temporary = folder.appendingPathComponent("update.\(UUID().uuidString).tmp").path
-        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw UpdateJournalError.unreadable }
-        defer { close(fd) }
-        var done = 0
-        let written = data.withUnsafeBytes { bytes -> Bool in
-            while done < bytes.count {
-                let count = write(fd, bytes.baseAddress! + done, bytes.count - done)
-                if count < 0, errno == EINTR { continue }
-                guard count > 0 else { return false }
-                done += count
-            }
-            return true
-        }
-        guard written, Self.flush(fd), rename(temporary, folder.appendingPathComponent("update.json").path) == 0 else {
-            unlink(temporary)
-            throw UpdateJournalError.unreadable
-        }
-        // The new file is in place. Follow it even if the folder cannot be flushed.
-        record = next
-        let directory = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard directory >= 0 else { throw UpdateJournalError.unreadable }
-        defer { close(directory) }
-        guard fsync(directory) == 0 else { throw UpdateJournalError.unreadable }
-    }
-
-    private static func flush(_ fd: Int32) -> Bool {
-        #if os(Linux)
-        return fsync(fd) == 0
-        #else
-        return fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
-        #endif
+        do { try UpdateFile.write(data, to: folder.appendingPathComponent("update.json")) { record = next } } catch { throw UpdateJournalError.unreadable }
     }
 
     private func setPhase(_ phase: Phase) throws { try save { $0.attempt?.phase = phase } }
@@ -178,19 +130,20 @@ final class UpdateJournal {
     // The copy made before an update is kept until the new version has proved itself.
     var mayDeleteBackup: Bool { record.attempt?.phase == .updated }
 
-    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
+    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: URL) throws {
         if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
         guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
         guard plan.release == release.accepted else { throw UpdateJournalError.staleRelease }
         try checkPermission(plan, release.file, at: now)
-        guard backup.verified else { throw UpdateJournalError.backupMissing }
         if let accepted = record.accepted {
             guard plan.release.sequence > accepted.sequence
                     || (plan.release.sequence == accepted.sequence && plan.release.digest == accepted.digest) else { throw UpdateJournalError.staleRelease }
         }
+        // Reads the whole backup, and only takes one of the copy being updated.
+        guard let receipt = try? UpdateBackup.verify(backup).receipt, receipt.owner == plan.previous else { throw UpdateJournalError.backupMissing }
         try save {
             $0.accepted = plan.release
-            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: backup)
+            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: receipt)
         }
     }
 
@@ -269,10 +222,12 @@ final class UpdateJournal {
 
     // Asked for once per attempt. Whatever the answer, only the next launch
     // can tell what happened. `ask` gets the name of the finished upload.
-    func install(boot: String, at now: Date, _ ask: (UUID) throws -> Bool) throws {
+    // The backup is read again, because this is the last moment it can be replaced.
+    func install(boot: String, at now: Date, backup: URL, _ ask: (UUID) throws -> Bool) throws {
         guard case .staged(let upload) = record.attempt?.phase else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
         try checkPermission(at: now)
+        guard try UpdateBackup.verify(backup).receipt == record.attempt?.backup else { throw UpdateJournalError.backupMissing }
         try save {
             $0.attempt?.installBoot = boot
             $0.attempt?.phase = .installing(boot: boot, answer: nil)

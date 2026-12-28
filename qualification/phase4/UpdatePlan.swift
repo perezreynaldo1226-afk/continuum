@@ -27,6 +27,8 @@ struct CopyIdentity: Codable, Equatable {
         self.team = team
         self.bundles = bundles.sorted { $0.role < $1.role }
     }
+
+    var hostIdentifier: String? { bundles.first { $0.role == .host }?.identifier }
 }
 
 struct InstalledCopy {
