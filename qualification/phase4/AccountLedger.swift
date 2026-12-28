@@ -148,6 +148,16 @@ final class AccountLedger {
         try save { $0.plans.removeAll { $0.flow == flow && $0.attempt != attempt } }
     }
 
+    // What a new plan of this flow has to leave room for: every open request,
+    // and what the other flows still plan to ask for. Only to show it to the
+    // user before anything begins. `register` decides for itself.
+    func reservations(besides flow: Flow) -> [Request] {
+        openRequests + record.plans.filter { $0.flow != flow }.flatMap { plan in
+            plan.identifiers.filter { name in !isOpen(name, plan.team) && !record.found.contains { $0.isFor(name, plan.team) } }
+                .map { Request(team: plan.team, identifier: $0, askedAt: .distantPast, state: .notSent) }
+        }
+    }
+
     // MARK: Requests
 
     // A list from before a request, or from the last look at it, says nothing
