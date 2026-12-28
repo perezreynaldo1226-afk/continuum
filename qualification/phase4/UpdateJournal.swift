@@ -18,7 +18,7 @@ struct BackupReceipt: Codable, Equatable {
 }
 
 enum UpdateJournalError: Error, Equatable {
-    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable
+    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable, notEnoughAppIDs
 }
 
 // Remembers an update across crashes and restarts. A step that changes
@@ -30,7 +30,6 @@ final class UpdateJournal {
 
     enum Phase: Codable, Equatable {
         case preparing
-        case registering(String, askedAt: Date)
         // Every upload gets a name of its own, so one that failed or arrives
         // late can never become part of the next.
         case staging(UUID)
@@ -58,11 +57,32 @@ final class UpdateJournal {
         var isFinished: Bool { phase == .updated || phase == .notInstalled }
     }
 
+    // A request for an App ID whose result is not known. It belongs to the
+    // account, not to one update, so it outlives a cancelled update.
+    struct Request: Codable, Equatable {
+        enum State: String, Codable { case unknown, notSent }
+        let team: String
+        let identifier: String
+        let askedAt: Date
+        var state: State = .unknown
+        var checks = 0
+        var checkedAt: Date?
+
+        // Looking more often does not help. There is no limit after which a
+        // missing App ID counts as never requested.
+        var checkAgainAt: Date { checkedAt.map { $0.addingTimeInterval(min(60 * pow(2, Double(checks - 1)), 21_600)) } ?? askedAt }
+
+        fileprivate func isFor(_ identifier: String, _ team: String) -> Bool {
+            self.team == team && self.identifier.lowercased() == identifier.lowercased()
+        }
+    }
+
     private struct Record: Codable {
         var schema = 1
         var keys: AcceptedKeys?
         var accepted: AcceptedRelease?
         var attempt: Attempt?
+        var requests: [Request] = []
     }
 
     static let maxBytes = 1024 * 1024
@@ -76,6 +96,8 @@ final class UpdateJournal {
     var attempt: Attempt? { record.attempt }
     var accepted: AcceptedRelease? { record.accepted }
     var keys: AcceptedKeys? { record.keys }
+    // To be shown to the user, also when no update is active.
+    var openRequests: [Request] { record.requests.filter { $0.state == .unknown } }
 
     // One owner at a time, on this device, until it is released or ends.
     init(folder: URL, root: UpdateRoot, channel: String, os: OperatingSystemVersion) throws {
@@ -123,8 +145,9 @@ final class UpdateJournal {
         guard let attempt = record.attempt else { return .none }
         switch attempt.phase {
         case .preparing:
-            return attempt.plan.registrations.first { !attempt.registered.contains($0) }.map { .register($0) } ?? .stage
-        case .registering(let identifier, _): return .checkRegistration(identifier)
+            guard let identifier = attempt.plan.registrations.first(where: { !attempt.registered.contains($0) }) else { return .stage }
+            let isOpen = openRequests.contains { $0.isFor(identifier, attempt.plan.target.team) }
+            return isOpen ? .checkRegistration(identifier) : .register(identifier)
         case .staging: return .stage
         case .staged: return .install
         case .installing: return .restartAndOpen
@@ -179,7 +202,8 @@ final class UpdateJournal {
         try checkPermission(attempt.plan, attempt.release, at: now)
     }
 
-    // Nothing outside was changed yet, or only App IDs that stay usable.
+    // Nothing outside was changed yet, or only App IDs that stay usable. An
+    // open request is kept, so that a later update cannot send it again.
     func abandon() throws {
         switch record.attempt?.phase {
         case .preparing, .staging, .staged: try save { $0.attempt = nil }
@@ -189,29 +213,58 @@ final class UpdateJournal {
 
     // `ask` throws when the answer is missing or is an error. Either way the
     // account may have changed, so the next step is to look at it. Only
-    // `NotSent` means that nothing can still arrive.
-    func register(at now: Date, _ ask: (String) throws -> Void) throws {
-        guard case .register(let identifier) = next else { throw UpdateJournalError.wrongStep }
+    // `NotSent` means that nothing can still arrive. Takes a new look at the
+    // account first, because it may have changed since the plan was made.
+    func register(at now: Date, _ portal: PortalSnapshot, _ ask: (String) throws -> Void) throws {
+        guard case .register(let identifier) = next, let attempt = record.attempt else { throw UpdateJournalError.wrongStep }
         try checkPermission(at: now)
-        try setPhase(.registering(identifier, askedAt: now))
+        let team = attempt.plan.target.team, age = now.timeIntervalSince(portal.takenAt)
+        guard portal.isComplete, portal.team == team, age >= 0, age <= PortalSnapshot.maxAge,
+              record.requests.allSatisfy({ !$0.isFor(identifier, team) || portal.takenAt > $0.askedAt }) else { throw UpdateJournalError.portalUnusable }
+        if portal.contains(identifier) {
+            return try save { Self.settle(identifier, team, &$0) }
+        }
+        // Another open request may still take a place.
+        let wanted = attempt.plan.registrations.filter { !attempt.registered.contains($0) } + openRequests.filter { $0.team == team }.map(\.identifier)
+        guard let remaining = portal.remaining, Set(wanted.filter { !portal.contains($0) }.map { $0.lowercased() }).count <= remaining else {
+            throw UpdateJournalError.notEnoughAppIDs
+        }
+        try save {
+            $0.requests.removeAll { $0.isFor(identifier, team) }
+            $0.requests.append(Request(team: team, identifier: identifier, askedAt: now))
+        }
         do { try ask(identifier) } catch let error as NotSent {
-            try setPhase(.preparing)
+            try save { record in
+                for index in record.requests.indices where record.requests[index].isFor(identifier, team) { record.requests[index].state = .notSent }
+            }
             throw error
         }
     }
 
+    // Looks for every open request of this team, with or without an update.
     // Finding the App ID settles the request. Not finding it proves nothing: the
     // request may still arrive, so it stays open and is not sent again.
-    // Returns whether it was found.
-    func checkRegistration(_ portal: PortalSnapshot) throws -> Bool {
-        guard let attempt = record.attempt, case .registering(let identifier, let askedAt) = attempt.phase else { throw UpdateJournalError.wrongStep }
-        guard portal.isComplete, portal.team == attempt.plan.target.team, portal.takenAt > askedAt else { throw UpdateJournalError.portalUnusable }
-        guard portal.contains(identifier) else { return false }
-        try save {
-            $0.attempt?.registered.append(identifier)
-            $0.attempt?.phase = .preparing
+    // Returns what was found.
+    func checkRegistrations(_ portal: PortalSnapshot) throws -> [String] {
+        let open = openRequests.filter { $0.team == portal.team && portal.takenAt > $0.askedAt }
+        guard !openRequests.isEmpty else { throw UpdateJournalError.wrongStep }
+        guard portal.isComplete, !open.isEmpty else { throw UpdateJournalError.portalUnusable }
+        let found = open.map(\.identifier).filter(portal.contains)
+        try save { record in
+            for identifier in found { Self.settle(identifier, portal.team, &record) }
+            for index in record.requests.indices where open.contains(record.requests[index]) {
+                record.requests[index].checks += 1
+                record.requests[index].checkedAt = portal.takenAt
+            }
         }
-        return true
+        return found
+    }
+
+    private static func settle(_ identifier: String, _ team: String, _ record: inout Record) {
+        record.requests.removeAll { $0.isFor(identifier, team) }
+        guard let plan = record.attempt?.plan, plan.target.team == team,
+              let planned = plan.registrations.first(where: { $0.lowercased() == identifier.lowercased() }) else { return }
+        record.attempt?.registered.append(planned)
     }
 
     // Signs and uploads into a folder with this name only. The installed app is

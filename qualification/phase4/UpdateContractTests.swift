@@ -526,33 +526,6 @@ struct UpdateContractTests {
             try rejects(UpdateJournalError.wrongStep, "install before staging") { try journal.install(boot: "one", at: now) { _ in true } }
         }
 
-        // App ID: a lost answer is looked up, not asked again.
-        do {
-            let journal = try started(folder(), adding), widget = mine + ".LiveWidget"
-            try rejects(UpdateJournalError.active, "second update") { try journal.begin(adding, confirmed: adding.confirmations, backup: backup) }
-            try rejects(UpdateJournalError.wrongStep, "staging without the App ID") { try journal.stage(at: now) { _ in } }
-            var asked = 0
-            do { try journal.register(at: now) { _ in asked += 1; throw Lost() } } catch is Lost {}
-            try require(journal.next == .checkRegistration(widget), "answer unknown")
-            try rejects(UpdateJournalError.wrongStep, "asking again") { try journal.register(at: now) { _ in asked += 1 } }
-            try rejects(UpdateJournalError.wrongStep, "leaving it open") { try journal.abandon() }
-            for account in [portal([widget], age: 0), portal([widget], team: "OTHER", age: -5), portal([widget], age: -5, complete: false)] {
-                try rejects(UpdateJournalError.portalUnusable, "old, foreign or partial list") { _ = try journal.checkRegistration(account) }
-            }
-            for age in [-5.0, -5_000] {
-                try require(!journal.checkRegistration(portal([], age: age)) && journal.next == .checkRegistration(widget), "missing is not settled")
-                try rejects(UpdateJournalError.wrongStep, "asking again while missing") { try journal.register(at: now) { _ in asked += 1 } }
-                try rejects(UpdateJournalError.wrongStep, "leaving while missing") { try journal.abandon() }
-            }
-            try require(journal.checkRegistration(portal([widget], age: -5)), "arrived late")
-            try require(journal.next == .stage && asked == 1, "found in the account")
-        }
-        do {
-            let journal = try started(folder(), adding), widget = mine + ".LiveWidget"
-            do { try journal.register(at: now) { _ in throw UpdateJournal.NotSent() } } catch is UpdateJournal.NotSent {}
-            try require(journal.next == .register(widget), "a request that was never sent can be sent")
-        }
-
         // Staging fails: try again at once, no restart.
         do {
             let journal = try started(folder())
@@ -670,6 +643,118 @@ struct UpdateContractTests {
         print("PASS: update journal")
     }
 
+    // MARK: App IDs
+
+    static func registrations() throws {
+        struct Lost: Error {}
+        let widget = mine + ".LiveWidget", share = mine + ".ShareExtension"
+        // One update that needs both App IDs, one that needs the widget, one that needs none.
+        func adding(_ roles: Set<UpdateRole>) throws -> UpdatePlan {
+            let old = bundles().filter { !roles.contains($0.role) }
+            return try plan(nil, copy(old), signer(), portal(old.map(\.identifier), remaining: roles.count))
+        }
+        let one = try adding([.widget]), both = try adding([.widget, .share])
+        func begin(_ journal: UpdateJournal, _ value: UpdatePlan) throws { try journal.begin(value, confirmed: value.confirmations, backup: backup) }
+        // An answer that got lost after sending.
+        func lost(_ place: URL, _ value: UpdatePlan? = nil) throws -> UpdateJournal {
+            let journal = try started(place, value ?? one)
+            do { try journal.register(at: now, portal([], remaining: 2)) { _ in throw Lost() } } catch is Lost {}
+            return journal
+        }
+        func silent(_ journal: UpdateJournal, _ name: String, _ time: Date = now, _ account: PortalSnapshot? = nil) throws {
+            try rejects(UpdateJournalError.wrongStep, name) {
+                try journal.register(at: time, account ?? portal([], remaining: 9)) { _ in throw Failure.assertion(name + ": sent again") }
+            }
+        }
+
+        // Missing again and again, then found late.
+        do {
+            let journal = try lost(folder())
+            try rejects(UpdateJournalError.active, "second update") { try begin(journal, one) }
+            try rejects(UpdateJournalError.wrongStep, "staging without the App ID") { try journal.stage(at: now) { _ in } }
+            for account in [portal([widget], age: 0), portal([widget], team: "OTHER", age: -5), portal([widget], age: -5, complete: false)] {
+                try rejects(UpdateJournalError.portalUnusable, "old, foreign or partial list") { _ = try journal.checkRegistrations(account) }
+            }
+            try require(journal.openRequests.first?.checkAgainAt == now, "first look at once")
+            var waits: [TimeInterval] = [], time = now
+            for _ in 0..<12 {
+                time = max(journal.openRequests[0].checkAgainAt, now.addingTimeInterval(1))
+                try require(journal.checkRegistrations(portal([], age: now.timeIntervalSince(time))).isEmpty, "missing")
+                waits.append(journal.openRequests[0].checkAgainAt.timeIntervalSince(time))
+                try require(journal.next == .checkRegistration(widget), "missing is not settled")
+                try silent(journal, "missing", time)
+            }
+            try require(waits == [60, 120, 240, 480, 960, 1_920, 3_840, 7_680, 15_360, 21_600, 21_600, 21_600], "waits longer, up to a limit")
+            try require(journal.checkRegistrations(portal([widget.uppercased()], age: -9_999_999)) == [widget], "arrived late")
+            try require(journal.next == .stage && journal.openRequests.isEmpty, "found in the account")
+            try rejects(UpdateJournalError.wrongStep, "nothing open") { _ = try journal.checkRegistrations(portal(age: -5)) }
+        }
+
+        // Cancelled and reopened. The request stays, and only it is held back.
+        do {
+            let place = try folder()
+            do {
+                let journal = try lost(place)
+                try journal.abandon()
+                try require(journal.next == .none && !journal.mayDeleteBackup, "update put off")
+            }
+            do {
+                let journal = try opened(place)
+                try require(journal.openRequests.map(\.identifier) == [widget] && journal.openRequests[0].team == "TEAM123456", "request remembered")
+                try begin(journal, one)
+                try require(journal.next == .checkRegistration(widget), "a new update does not send it again")
+                try silent(journal, "new update")
+                try journal.abandon()
+                try begin(journal, plan())
+                try journal.stage(at: now) { _ in }
+                try journal.abandon()
+                try require(journal.openRequests.count == 1, "an update without new App IDs goes on")
+                try begin(journal, adding([.share]))
+                for (remaining, error) in [(nil, UpdateJournalError.notEnoughAppIDs), (1, .notEnoughAppIDs)] as [(Int?, UpdateJournalError)] {
+                    try rejects(error, "the open request may take the last place") { try journal.register(at: now, portal([], remaining: remaining)) { _ in } }
+                }
+                try journal.register(at: now, portal([], remaining: 2)) { _ in }
+                try require(Set(journal.openRequests.map(\.identifier)) == [widget, share], "other App ID requested")
+                try require(journal.checkRegistrations(portal([share], age: -5)) == [share] && journal.next == .stage, "each settles alone")
+                try journal.abandon()
+            }
+            // Found while no update is active.
+            let journal = try opened(place)
+            try require(journal.checkRegistrations(portal([widget], age: -5)) == [widget] && journal.openRequests.isEmpty, "settled without an update")
+            // An older plan still lists it, but the account already has it.
+            try begin(journal, one)
+            try journal.register(at: now, portal([widget], remaining: 0)) { _ in throw Failure.assertion("registered twice") }
+            try require(journal.next == .stage && journal.openRequests.isEmpty, "reused")
+        }
+
+        // Certainly not sent: allowed again, but only after a new look.
+        do {
+            let place = try folder()
+            do {
+                let journal = try started(place, both)
+                do { try journal.register(at: now, portal([], remaining: 2)) { _ in throw UpdateJournal.NotSent() } } catch is UpdateJournal.NotSent {}
+            }
+            let journal = try opened(place), later = now.addingTimeInterval(10), first = both.registrations[0], second = both.registrations[1]
+            func look(_ found: [String] = [], remaining: Int? = 2, team: String = "TEAM123456", age: TimeInterval = -10, complete: Bool = true) -> PortalSnapshot {
+                portal(found, remaining: remaining, team: team, age: age, complete: complete)
+            }
+            try require(journal.next == .register(first) && journal.openRequests.isEmpty, "can be sent again")
+            for (name, account, error) in [("look from before", look(age: 0), UpdateJournalError.portalUnusable), ("other team", look(team: "OTHER"), .portalUnusable),
+                                           ("partial", look(complete: false), .portalUnusable), ("from the future", look(age: -11), .portalUnusable),
+                                           ("one place for two", look(remaining: 1), .notEnoughAppIDs), ("unknown places", look(remaining: nil), .notEnoughAppIDs)] {
+                try rejects(error, name) { try journal.register(at: later, account) { _ in throw Failure.assertion(name + ": sent") } }
+            }
+            try rejects(UpdateJournalError.portalUnusable, "too old") { try started(folder(), one).register(at: now, portal([], remaining: 2, age: 301)) { _ in } }
+            var asked: [String] = []
+            try journal.register(at: now.addingTimeInterval(50), look()) { asked.append($0) }
+            try silent(journal, "sent now")
+            _ = try journal.checkRegistrations(look([first], age: -55))
+            try journal.register(at: now.addingTimeInterval(56), look([first], remaining: 1, age: -56)) { asked.append($0) }
+            try require(asked == [first, second], "each sent once")
+        }
+        print("PASS: App ID requests")
+    }
+
     // MARK: Killed process
 
     // The simulated account and device are lines in a file, so they survive
@@ -686,9 +771,9 @@ struct UpdateContractTests {
         let journal = try opened(place, root: .init(keys: ["root": Data(contentsOf: place.appendingPathComponent("root"))]))
         while true {
             switch journal.next {
-            case .register: try journal.register(at: now) { try act("register", $0) }
+            case .register: try journal.register(at: now, portal(happened(), remaining: 1, age: 0)) { try act("register", $0) }
             case .checkRegistration:
-                guard try journal.checkRegistration(portal(happened(), age: -5)) else { return }
+                guard try !journal.checkRegistrations(portal(happened(), age: -5)).isEmpty else { return }
             case .stage: try journal.stage(at: now) { try act("stage", "stage \($0)") }
             case .install: try journal.install(boot: "one", at: now) { try act("install", "install \($0)"); return true }
             case .restartAndOpen, .recover, .none: return
@@ -761,7 +846,7 @@ struct UpdateContractTests {
                 let adding = try plan(nil, copy(oldLayout), signer(expires: value.certificate), portal(oldLayout.map(\.identifier), remaining: 1))
                 do {
                     let journal = try started(place, adding)
-                    if step != "register" { try journal.register(at: now) { _ in }; _ = try journal.checkRegistration(portal([mine + ".LiveWidget"], age: -5)) }
+                    if step != "register" { try journal.register(at: now, portal([], remaining: 1)) { _ in }; _ = try journal.checkRegistrations(portal([mine + ".LiveWidget"], age: -5)) }
                     if step == "install" { try journal.stage(at: now) { _ in } }
                     if let keys = value.keys { try journal.adopt(keys) }
                 }
@@ -769,7 +854,7 @@ struct UpdateContractTests {
                 var asked = false
                 func act(_ time: Date) throws {
                     switch step {
-                    case "register": try journal.register(at: time) { _ in asked = true }
+                    case "register": try journal.register(at: time, .init(team: "TEAM123456", takenAt: time, isComplete: true, identifiers: [], remaining: 1)) { _ in asked = true }
                     case "stage": try journal.stage(at: time) { _ in asked = true }
                     default: try journal.install(boot: "one", at: time) { _ in asked = true; return true }
                     }
@@ -800,6 +885,7 @@ struct UpdateContractTests {
         try packages(real: Array(arguments.dropFirst(2)))
         try plans()
         try journals()
+        try registrations()
         try delayed()
         try killed()
         try backups()
