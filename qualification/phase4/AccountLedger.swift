@@ -44,6 +44,7 @@ final class AccountLedger {
     private struct Plan: Codable, Equatable {
         let flow: Flow
         let attempt: UUID
+        let release: AcceptedRelease
         let team: String
         let identifiers: [String]
     }
@@ -69,7 +70,8 @@ final class AccountLedger {
     func isOpen(_ identifier: String, _ team: String) -> Bool { openRequests.contains { $0.isFor(identifier, team) } }
 
     // One owner at a time, until it is released or ends. Flows in the same
-    // process share the object and use it from one thread.
+    // process share the object and use it from one thread. A flow opens this
+    // first and its own record second, so two processes cannot wait for each other.
     init(folder: URL) throws {
         let fd = open(folder.appendingPathComponent("account.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw UpdateJournalError.unreadable }
@@ -120,6 +122,8 @@ final class AccountLedger {
         }
     }
 
+    // Asked before every outside step as well: another flow may have accepted a
+    // newer release since this one was planned.
     func checkIsNotOlder(_ release: AcceptedRelease) throws {
         guard let accepted = record.accepted else { return }
         guard release.sequence > accepted.sequence || (release.sequence == accepted.sequence && release.digest == accepted.digest) else { throw UpdateJournalError.staleRelease }
@@ -133,7 +137,7 @@ final class AccountLedger {
         try save {
             $0.accepted = release
             $0.plans.removeAll { $0.flow == flow }
-            $0.plans.append(Plan(flow: flow, attempt: attempt, team: team, identifiers: identifiers))
+            $0.plans.append(Plan(flow: flow, attempt: attempt, release: release, team: team, identifiers: identifiers))
         }
     }
 
@@ -155,6 +159,7 @@ final class AccountLedger {
                   _ ask: (String) throws -> Void) throws -> Bool {
         guard let place = record.plans.firstIndex(where: { $0.flow == flow && $0.attempt == attempt && $0.team == team }),
               record.plans[place].identifiers.contains(identifier), !isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
+        try checkIsNotOlder(record.plans[place].release)
         guard portal.isCurrent(team, at: now), record.requests.allSatisfy({ !$0.isFor(identifier, team) || portal.takenAt > $0.askedAt }) else { throw UpdateJournalError.portalUnusable }
         if portal.contains(identifier) {
             try save { Self.settle([identifier], portal, &$0) }

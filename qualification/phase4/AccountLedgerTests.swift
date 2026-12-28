@@ -182,6 +182,30 @@ extension UpdateContractTests {
             try require(ledger.keys == update.keys && ledger.accepted == newest, "shared")
         }
 
+        // The other flow accepts a newer release while this one waits.
+        for step in ["register", "stage", "install"] {
+            let (place, ledger) = try world(), update = try journal(place, ledger)
+            try begin(update, step == "register" ? adding([.widget]) : plan())
+            if step == "install" { try update.stage(at: now) { _ in } }
+            let before = update.attempt, saved = try backup(update.attempt?.backup.id)
+            try ledger.begin(.bootstrap, other, AcceptedRelease(sequence: 13, digest: "newer", publisher: newest.publisher), team: team, identifiers: [])
+            try rejects(UpdateJournalError.staleRelease, step + " with an older release") {
+                switch step {
+                case "register": try update.register(at: now, portal([], remaining: 9)) { _ in try never(step) }
+                case "stage": try update.stage(at: now) { _ in try never(step) }
+                default: try update.install(boot: "one", at: now, backup: saved) { _ in try never(step); return true }
+                }
+            }
+            try require(update.attempt == before, step + ": nothing written")
+            try update.abandon()
+        }
+        do {
+            let (place, ledger) = try world(), update = try journal(place, ledger)
+            try ledger.begin(.bootstrap, other, AcceptedRelease(sequence: 11, digest: "older", publisher: newest.publisher), team: team, identifiers: [widget])
+            try begin(update, plan())
+            try rejects(UpdateJournalError.staleRelease, "installation of an older release") { _ = try ask(ledger, widget, nil, portal([], remaining: 9), sent: never) }
+        }
+
         // Storage.
         do {
             let place = try folder(), file = place.appendingPathComponent("account.json")

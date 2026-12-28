@@ -184,6 +184,7 @@ final class UpdateJournal {
 
     private func checkPermission(at now: Date) throws {
         guard let attempt = record.attempt else { throw UpdateJournalError.wrongStep }
+        try ledger.checkIsNotOlder(attempt.plan.release)
         try checkPermission(attempt.plan, attempt.release, at: now)
     }
 
