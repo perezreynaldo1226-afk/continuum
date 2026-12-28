@@ -364,7 +364,7 @@ class Bytes:
         self.device, self.name, self.out = device, name, b""
         device.wire.append((name, None))
 
-    def write_all(self, data):
+    def write_all(self, data, timeout):
         d, q = self.device, plistlib.loads(data[4:])
         d.wire.append((self.name, q))
         if q.get("Request") == "RSDCheckin":
