@@ -379,6 +379,25 @@ extension UpdateContractTests {
             let restore = try open(root)
             try rejects(UpdateBackupError.emptied("Tweaks"), "emptied original") { try restore.finish() }
         }
+        // An administrator can read everything.
+        if geteuid() != 0 {
+            // What cannot be read does not count as there.
+            let (root, _, _) = try prepare(start) { _ in }, folder = root.appendingPathComponent("live/Groups/g")
+            let restore = try open(root)
+            chmod(folder.path, 0)
+            try rejects(UpdateBackupError.emptied("Groups"), "unreadable data") { try restore.finish() }
+            chmod(folder.path, 0o700)
+            try restore.finish()
+            // And what could not be read before does not count as empty.
+            let closed = root.appendingPathComponent("live/Groups/closed")
+            try manager.removeItem(at: folder)
+            try manager.createDirectory(at: closed, withIntermediateDirectories: false)
+            chmod(closed.path, 0)
+            try begin(restore, root)
+            try restore.undo { true }
+            try manager.removeItem(at: closed)
+            try rejects(UpdateBackupError.emptied("Groups"), "unreadable original is gone") { try restore.finish() }
+        }
         do {
             // A backup that never had more than folders is not an emptied one.
             let root = try ready()
