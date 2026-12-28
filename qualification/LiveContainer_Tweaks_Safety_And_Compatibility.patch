@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
 new file mode 100644
-index 0000000..ed1ca6a
+index 0000000..ec1d38a
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
-@@ -0,0 +1,845 @@
+@@ -0,0 +1,863 @@
 +//
 +//  LCTweakCompatibility.swift
 +//  LiveContainerSwiftUI
@@ -617,9 +617,27 @@ index 0000000..ed1ca6a
 +    }
 +
 +    static func normalizeTweakPath(_ url: URL) -> String {
-+        var path = url.resolvingSymlinksInPath().standardizedFileURL.path
-+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
-+        return path
++        var current = url.standardizedFileURL
++        guard !current.path.isEmpty else { return "" }
++        var missing: [String] = []
++        var st = stat()
++        while current.path != "/" && lstat(current.path, &st) != 0 {
++            missing.append(current.lastPathComponent)
++            current.deleteLastPathComponent()
++        }
++        let resolved: String
++        if let realC = realpath(current.path, nil) {
++            resolved = String(cString: realC)
++            free(realC)
++        } else {
++            resolved = current.resolvingSymlinksInPath().standardizedFileURL.path
++        }
++        var normalized = resolved
++        for component in missing.reversed() {
++            normalized = (normalized == "/" ? "" : normalized) + "/" + component
++        }
++        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
++        return normalized
 +    }
 +
 +    static func mutationKeys(for folderURL: URL, isSubtree: Bool) -> [String] {

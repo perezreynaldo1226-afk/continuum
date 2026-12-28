@@ -715,6 +715,21 @@ struct ReposTweaksTests {
         )
         try require(dylibKeys == ["tweak:\(normDest)"], "dylib mutation claims parent directory key")
 
+        // Path normalization stays identical across symlinked parents and before/after creation.
+        let realParent = root.appendingPathComponent("normReal", isDirectory: true)
+        let linkParent = root.appendingPathComponent("normLink", isDirectory: true)
+        try FileManager.default.createDirectory(at: realParent, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkParent, withDestinationURL: realParent)
+        let childReal = realParent.appendingPathComponent("CreatedLater", isDirectory: true)
+        let childLink = linkParent.appendingPathComponent("CreatedLater", isDirectory: true)
+        let beforeReal = LCTweakCompatibility.normalizeTweakPath(childReal)
+        let beforeLink = LCTweakCompatibility.normalizeTweakPath(childLink)
+        try require(beforeReal == beforeLink, "PR #16 nonexistent path normalizes symlinked ancestor identically")
+        try FileManager.default.createDirectory(at: childReal, withIntermediateDirectories: true)
+        let afterReal = LCTweakCompatibility.normalizeTweakPath(childReal)
+        let afterLink = LCTweakCompatibility.normalizeTweakPath(childLink)
+        try require(beforeReal == afterReal && afterReal == afterLink, "PR #16 normalized key matches before and after folder creation")
+
         // stageAndInstallTweak calls publish only after async signing, and cleans staging on publish denial.
         var events: [String] = []
         let deniedSrc = dir.appendingPathComponent("PublishDenied.dylib")
