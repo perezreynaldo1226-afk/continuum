@@ -8,6 +8,7 @@
     "LiveContainerSwiftUI/Models/LCRenewalSummary.swift": "9f2ddc18f864ed5131d930b19ad09842c6a96f121eebb7d59361f1a1ab3b4985",
     "LiveContainerSwiftUI/Models/LCRepositoryImport.swift": "a846e589ee98cf4307aadfae3cc9cd7cd4b9cbbc4154b5e7e3827ea99c38c5a0",
     "LiveContainerSwiftUI/Models/LCTab.swift": "5d36495d1a6ae5c66a5bf322e1c266069cac9fd56306fa9551caaca924a05478",
+    "LiveContainerSwiftUI/Models/LCTweakCompatibility.swift": "ccb57716a9d9ee977af7e61b2ceb35ad69252c4bd0537e876cda03da4af7ef46",
     "LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m": "66216786253b070f2cf7b16f7a81b76f9f01ed358ae7ba9451a395b594c3dce6",
     "LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m": "68f04655ba76a63f086089d57bf89eb4729b285eb22188024e41c234f0753b05",
     "LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift": "e58035d5d5a727f7f13c9cba753f7fe174461152e99437c0e5ebc69b8663a714",
@@ -20,14 +21,17 @@
     "LiveContainerSwiftUI/Views/AppList/LCAppListPrompts.swift": "9870e1dcd74db0cfd576465db2244da192fb8bed41d53d24570431f432ccc06d",
     "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift": "c13f90ddd48e0c95754c1d96a61de5ad436cf3cc78ea87ec40806fa0fef78381",
     "LiveContainerSwiftUI/Views/LCTabView.swift": "1ae344dc01ca32b7fdc10ed1aa4543b73155a9310822f2312f258942652aafe5",
+    "LiveContainerSwiftUI/Views/LCTweaksView.swift": "d6c2295ddff1675635b46540996d432664a9d6fa10d38af27a3fd7bf0684820f",
     "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift": "904798b0be95e3bd67aa5c6d7f11485fcb96554842eeb27384c0b8f1889fb49e",
+    "LiveContainerSwiftUI/Views/Repos/LCReposView.swift": "ed6b28c9fb329be5caa2b5f1bc18833b65071d5e602ff9e0c357141872b69002",
     "LiveContainerSwiftUI/Views/Settings/LCMultiLCManagementView.swift": "1dc31345fe19f50140d1934f4115322283c57928b65d7af66a011f3a23250ed6",
     "ShareExtension/ShareExtensionViewModel.swift": "e80d38a8223379bd5411654c2af1ff11b476acd223ae3aff73567285f2453d96",
     "SideStoreSupport/SideStore.swift": "14764f7226231a7401e1783ea583b5118a1bc7cd38eccffd9e46e8023d4177a8",
     "SideStoreSupport/SideStoreClient.swift": "c3e6c06691473f8d982b5f221166eb235e9d7cdefb09286881aff96804b128ca",
     "SideStoreSupport/SideStoreHooks.m": "60a988f533189a0f4e67cca017be05abdf6028de3d64cccee94149926ac67100",
     "SideStoreSupport/XPCServer.h": "fbec5ae1c4f6b78fdd8024326d4d7a1f6be8e2c3374618740e8ac96e33c81bac",
-    "SideStoreSupport/XPCServer.m": "7dd163779febfde5947aa25ac44f9bd9d2ddf7be0dfcf6749191f9e38b569315"
+    "SideStoreSupport/XPCServer.m": "7dd163779febfde5947aa25ac44f9bd9d2ddf7be0dfcf6749191f9e38b569315",
+    "TweakLoader/TweakLoader.m": "07ab05b3a5fca19cdef4cb8daf9fc2b2299f43f62b6130093f7e72e1d65f369d"
   },
   "sidestore": {
     "AltStore/AppDelegate.swift": "5a470aea380427781a9786e12e34f8af7e3738413087df0370d7830164bb33f8",

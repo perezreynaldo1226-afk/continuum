@@ -39,12 +39,15 @@
         "LiveContainerSwiftUI/Utilities/LCUITweakHelper.m": "638aa130f7ce5937580ccc7a0a4e02bda4a103c3",
         "LiveContainerSwiftUI/Views/LCTweaksView.swift": "a50f724451e3124eb224a49649f87e2cb0a7d79c",
         "LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift": "7f695382aa0194f62ab261a0fefc4166a3b4088b",
-        "LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift": "57a4fc71ba98de149c514ac449e58fa540d9494f"
+        "LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift": "57a4fc71ba98de149c514ac449e58fa540d9494f",
+        "TweakLoader/TweakLoader.m": "31e151075f36c336872b12ef59b8c685622dc5a1"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
         "LiveContainerSwiftUI/Models/LCRepositoryImport.swift",
-        "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift"
+        "LiveContainerSwiftUI/Models/LCTweakCompatibility.swift",
+        "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift",
+        "LiveContainerSwiftUI/Views/Repos/LCReposView.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
