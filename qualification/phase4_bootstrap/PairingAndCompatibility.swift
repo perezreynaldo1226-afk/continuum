@@ -366,13 +366,17 @@ struct InstallCompatibilityReport: Equatable {
     let warnings: [String]
 }
 
+struct TargetDerivationError: Error, Equatable {
+    let reasons: [String]
+}
+
 enum InstallCompatibilityEvaluator {
     /// Derives the canonical target `CopyIdentity` strictly from a verified `UpdateManifest`
     /// and explicit same-team `BootstrapIdentityMapping` (matching `UpdatePlan.make` suffix rules).
     static func deriveTargetIdentity(
         from manifest: UpdateManifest,
         mapping: BootstrapIdentityMapping
-    ) -> Result<CopyIdentity, [String]> {
+    ) -> Result<CopyIdentity, TargetDerivationError> {
         var errors: [String] = []
         let team = mapping.team.trimmingCharacters(in: .whitespacesAndNewlines)
         let hostID = mapping.hostIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -402,7 +406,7 @@ enum InstallCompatibilityEvaluator {
             errors.append("Secondary copies must contain only the host bundle.")
         }
 
-        guard errors.isEmpty else { return .failure(errors) }
+        guard errors.isEmpty else { return .failure(TargetDerivationError(reasons: errors)) }
 
         let otherLower = Set(mapping.otherCopyIdentifiers.map { $0.lowercased() })
         var seen = Set<String>()
@@ -424,7 +428,7 @@ enum InstallCompatibilityEvaluator {
             ))
         }
 
-        guard errors.isEmpty else { return .failure(errors) }
+        guard errors.isEmpty else { return .failure(TargetDerivationError(reasons: errors)) }
         return .success(CopyIdentity(
             sequence: manifest.sequence,
             version: manifest.version,
@@ -464,7 +468,7 @@ enum InstallCompatibilityEvaluator {
             derivedTarget = target
         case .failure(let targetErrors):
             derivedTarget = nil
-            reasons.append(contentsOf: targetErrors)
+            reasons.append(contentsOf: targetErrors.reasons)
         }
 
         // Signer certificate checks.

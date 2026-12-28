@@ -189,7 +189,7 @@ struct BootstrapTransferTests {
         // Strict mode rejects extra smuggled keys.
         var extraDict = makeRPPairingDict()
         extraDict["unexpected"] = "smuggled"
-        try expectThrows(.unexpectedKeys(protocolType: .rppairing, keys: ["unexpected"]), "strict mode rejects extra keys") {
+        try expectThrows(PairingValidationError.unexpectedKeys(protocolType: .rppairing, keys: ["unexpected"]), "strict mode rejects extra keys") {
             _ = try PairingRecordValidator.validate(data: try plistData(extraDict), os: ios27)
         }
         // Non-strict mode still reflects excluded key in rawDigest.
@@ -198,13 +198,13 @@ struct BootstrapTransferTests {
         let rpExtraMeta = try PairingRecordValidator.validate(data: try plistData(extraDict), os: ios27, strictKeys: false)
         try check(rpExtraMeta.rawDigest != rpMeta.rawDigest && rpExtraMeta.canonicalFingerprint == rpMeta.canonicalFingerprint, "rawDigest distinguishes extra bytes even when canonicalFingerprint matches")
 
-        try expectThrows(.unsupportedForOS(protocolType: .rppairing, osMajor: 16), "rppairing refused on iOS 16") {
+        try expectThrows(PairingValidationError.unsupportedForOS(protocolType: .rppairing, osMajor: 16), "rppairing refused on iOS 16") {
             _ = try PairingRecordValidator.validate(data: rpBytes, os: ios16)
         }
-        try expectThrows(.unsupportedForOS(protocolType: .lockdown, osMajor: 27), "lockdown refused on iOS 27") {
+        try expectThrows(PairingValidationError.unsupportedForOS(protocolType: .lockdown, osMajor: 27), "lockdown refused on iOS 27") {
             _ = try PairingRecordValidator.validate(data: lockdownBytes, os: ios27)
         }
-        try expectThrows(.udidMismatch, "lockdown UDID mismatch rejected") {
+        try expectThrows(PairingValidationError.udidMismatch, "lockdown UDID mismatch rejected") {
             _ = try PairingRecordValidator.validate(data: lockdownBytes, expectedUDID: "DIFFERENT-UDID", os: ios16)
         }
 
@@ -212,7 +212,7 @@ struct BootstrapTransferTests {
         var both = makeLockdownDict()
         for (k, v) in makeRPPairingDict() { both[k] = v }
         let bothBytes = try plistData(both)
-        try expectThrows(.ambiguousFormat, "dual-format pairing plist rejected without preferred protocol") {
+        try expectThrows(PairingValidationError.ambiguousFormat, "dual-format pairing plist rejected without preferred protocol") {
             _ = try PairingRecordValidator.validate(data: bothBytes)
         }
         let disambig = try PairingRecordValidator.validate(data: bothBytes, preferred: .rppairing, os: ios27, strictKeys: false)
@@ -225,7 +225,7 @@ struct BootstrapTransferTests {
         let linkFile = dir.appendingPathComponent("link.plist")
         try rpBytes.write(to: realFile)
         try FileManager.default.createSymbolicLink(at: linkFile, withDestinationURL: realFile)
-        try expectThrows(.unreadable, "symlink pairing file refused") {
+        try expectThrows(PairingValidationError.unreadable, "symlink pairing file refused") {
             _ = try PairingRecordValidator.validateFile(at: linkFile, os: ios27)
         }
     }
@@ -341,7 +341,7 @@ struct BootstrapTransferTests {
             try check(jA.next == .acquirePairing, "must acquire and verify pairing before any mutation")
 
             // Wrong-device pairing rejected pre-dispatch (0 registrations/installs).
-            try expectThrows(.pairingDeviceMismatch, "wrong-device pairing rejected pre-dispatch") {
+            try expectThrows(BootstrapError.pairingDeviceMismatch, "wrong-device pairing rejected pre-dispatch") {
                 _ = try jA.acquireAndVerifyPairing(data: rpBytes, verifier: wrongDeviceVerifier, at: now)
             }
             try check(regCalls == 0 && installCalls == 0, "no mutation occurs before pairing authenticates device")
@@ -352,7 +352,7 @@ struct BootstrapTransferTests {
             // Register, verify equal timestamp fails, then settle on strictly-newer snapshot.
             try jA.registerNext(at: now, signer: signer, portal: fourPortal, adapters: adaptersA)
             try check(regCalls == 1 && jA.next == .checkRegistration(widgetID), "registration stays .unknown until fresh portal confirms")
-            try expectThrows(.portalUnusable, "equal-timestamp portal cannot settle open request") {
+            try expectThrows(BootstrapError.portalUnusable, "equal-timestamp portal cannot settle open request") {
                 _ = try jA.checkRegistrations(portal: fourPortal, at: now)
             }
             _ = try jA.checkRegistrations(portal: fivePortal, at: later)
@@ -367,7 +367,7 @@ struct BootstrapTransferTests {
                 installPackage: { _ in nil },
                 currentBootID: { "BOOT-1" }
             )
-            try expectThrows(.stagedReceiptMismatch, "mismatched staged receipt refused") {
+            try expectThrows(BootstrapError.stagedReceiptMismatch, "mismatched staged receipt refused") {
                 _ = try jA.stage(packageURL: ipaURL, signer: signer, portal: fivePortal, at: later, adapters: badStageAdapters)
             }
 
@@ -376,37 +376,37 @@ struct BootstrapTransferTests {
 
             // Different signer cert refused at install!
             let otherSigner = UpdateSigner(team: team, certificateSerial: "CERT2", hasPrivateKey: true, expiresAt: now.addingTimeInterval(86_400))
-            try expectThrows(.signerMismatch, "mismatched signer certificate refused before install") {
+            try expectThrows(BootstrapError.signerMismatch, "mismatched signer certificate refused before install") {
                 try jA.install(signer: otherSigner, portal: fivePortal, at: later, adapters: adaptersA)
             }
 
             // Thrown installer preserves installDispatched = true & installBoot = "BOOT-1".
-            try expectThrows(.ambiguousResult, "thrown installer surfaces ambiguousResult") {
+            try expectThrows(BootstrapError.ambiguousResult, "thrown installer surfaces ambiguousResult") {
                 try jA.install(signer: signer, portal: fivePortal, at: later, adapters: adaptersA)
             }
             try check(installCalls == 1 && jA.attempt?.installDispatched == true && jA.attempt?.installBoot == "BOOT-1", "thrown installer preserves durable dispatch state and boot ID")
 
             // Relabeling as pre-dispatch / cert / wrong boot refused.
-            try expectThrows(.wrongPhase, "cannot relabel unknown install as preDispatchCancelled") {
+            try expectThrows(BootstrapError.wrongPhase, "cannot relabel unknown install as preDispatchCancelled") {
                 try jA.recordRecovery(.preDispatchCancelled)
             }
-            try expectThrows(.wrongPhase, "cannot relabel unknown install as certificateExpired") {
+            try expectThrows(BootstrapError.wrongPhase, "cannot relabel unknown install as certificateExpired") {
                 try jA.recordRecovery(.certificateExpired)
             }
-            try expectThrows(.wrongPhase, "cannot abandon after unknown install") {
+            try expectThrows(BootstrapError.wrongPhase, "cannot abandon after unknown install") {
                 try jA.abandon()
             }
-            try expectThrows(.activeAttempt, "cannot start new begin after unknown install") {
+            try expectThrows(BootstrapError.activeAttempt, "cannot start new begin after unknown install") {
                 _ = try jA.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fivePortal, capability: expCap, at: later)
             }
 
             // Successful new-boot identity + failed pairing records .pairingMismatch WITHOUT erasing installBoot or allowing abandon!
             let badHandoff = PairingHandoffEvidence(protocolType: .rppairing, rawDigest: "bad", canonicalFingerprint: "bad", deviceUDID: udid, minimuxerConnected: true)
-            try expectThrows(.evidenceDoesNotMatch, "failed pairing handoff refused") {
+            try expectThrows(BootstrapError.evidenceDoesNotMatch, "failed pairing handoff refused") {
                 try jA.confirmInstalled(launch: newBootLaunch, pairingHandoff: badHandoff)
             }
             try check(jA.attempt?.installBoot == "BOOT-1" && jA.attempt?.installDispatched == true && jA.next == .recover(.pairingMismatch), "pairing failure keeps original installBoot intact")
-            try expectThrows(.wrongPhase, "abandon STILL refused after pairing failure post-install") {
+            try expectThrows(BootstrapError.wrongPhase, "abandon STILL refused after pairing failure post-install") {
                 try jA.abandon()
             }
         }
@@ -432,7 +432,7 @@ struct BootstrapTransferTests {
         try ledgerB.recordPendingRequest(UpdateJournal.Request(team: team, identifier: widgetID, askedAt: now.addingTimeInterval(-30), state: .unknown))
         let jB = try BootstrapJournal(folder: dirB, ledger: ledgerB, root: root, channel: "beta", os: ios27)
         try jB.adopt(keys)
-        try expectThrows(.compatibilityRefused, "shared ledger cross-flow .unknown request blocks bootstrap begin") {
+        try expectThrows(BootstrapError.compatibilityRefused, "shared ledger cross-flow .unknown request blocks bootstrap begin") {
             _ = try jB.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, at: now)
         }
     }
@@ -442,29 +442,29 @@ struct BootstrapTransferTests {
     private static func testSecureDeviceTransfer() throws {
         let forbidden: [TransferPayloadKind] = [.appleCredentials, .anisetteData, .signingPrivateKey, .pairingSecret]
         for kind in forbidden {
-            try expectThrows(.forbiddenPayloadKind(kind), "forbidden transfer kind \(kind.rawValue) refused") {
+            try expectThrows(TransferError.forbiddenPayloadKind(kind), "forbidden transfer kind \(kind.rawValue) refused") {
                 _ = try TransferHeader(kind: kind, totalBytes: 10, payloadSHA256: String(repeating: "0", count: 64), createdAt: now, expiresAt: now.addingTimeInterval(60))
             }
         }
 
         // Out-of-range dates rejected without trapping.
-        try expectThrows(.invalidTimestamp, "distantFuture rejected without trapping") {
+        try expectThrows(TransferError.invalidTimestamp, "distantFuture rejected without trapping") {
             _ = try TransferHeader(kind: .nonSecretAppConfig, totalBytes: 10, payloadSHA256: String(repeating: "0", count: 64), createdAt: now, expiresAt: .distantFuture)
         }
-        try expectThrows(.invalidTimestamp, "distantPast rejected without trapping") {
+        try expectThrows(TransferError.invalidTimestamp, "distantPast rejected without trapping") {
             _ = try TransferHeader(kind: .nonSecretAppConfig, totalBytes: 10, payloadSHA256: String(repeating: "0", count: 64), createdAt: .distantPast, expiresAt: now)
         }
-        try expectThrows(.invalidTimestamp, "lifetime over 5 min rejected") {
+        try expectThrows(TransferError.invalidTimestamp, "lifetime over 5 min rejected") {
             _ = try TransferHeader(kind: .nonSecretAppConfig, totalBytes: 10, payloadSHA256: String(repeating: "0", count: 64), createdAt: now, expiresAt: now.addingTimeInterval(301))
         }
 
         // Secret-bearing content disguised as nonSecretAppConfig refused by validator.
         let disguisedSecret = Data("{\"hello\":\"ok\",\"extra\":\"Authorization: Bearer xyz\"}".utf8)
-        try expectThrows(.forbiddenPayloadContent, "disguised Bearer secret refused") {
+        try expectThrows(TransferError.forbiddenPayloadContent, "disguised Bearer secret refused") {
             try TransferPayloadValidator.validate(payload: disguisedSecret, kind: .nonSecretAppConfig)
         }
         let disguisedPairing = Data("{\"note\":\"RootPrivateKey\"}".utf8)
-        try expectThrows(.forbiddenPayloadContent, "disguised pairing key refused") {
+        try expectThrows(TransferError.forbiddenPayloadContent, "disguised pairing key refused") {
             try TransferPayloadValidator.validate(payload: disguisedPairing, kind: .nonSecretAppConfig)
         }
 
@@ -485,13 +485,13 @@ struct BootstrapTransferTests {
 
         // Local confirmation ALONE must NOT allow sealing or opening chunks.
         let sConfirm = try sender.confirmLocalSAS(sender.sasCode!, at: now)
-        try expectThrows(.peerNotConfirmed, "sender alone cannot seal before receiver confirms") {
+        try expectThrows(TransferError.peerNotConfirmed, "sender alone cannot seal before receiver confirms") {
             _ = try sender.sealChunks(for: payload, at: now)
         }
         let rConfirm = try receiver.confirmLocalSAS(receiver.sasCode!, at: now)
         try check(sender.state == .awaitingPeerConfirmation && receiver.state == .awaitingPeerConfirmation, "both wait for peer confirmation MAC")
         let dummyFrame = TransferFrame(sessionID: header.sessionID, chunkIndex: 0, totalChunks: 2, isFinal: false, ciphertextCombined: Data(repeating: 0, count: 32))
-        try expectThrows(.peerNotConfirmed, "receiver alone cannot open chunks before sender confirms") {
+        try expectThrows(TransferError.peerNotConfirmed, "receiver alone cannot open chunks before sender confirms") {
             try receiver.openChunk(dummyFrame, at: now)
         }
 
@@ -501,11 +501,11 @@ struct BootstrapTransferTests {
         try check(sender.state == .ready && receiver.state == .ready, "mutual confirmation unlocks ready state")
 
         let frames = try sender.sealChunks(for: payload, at: now)
-        try expectThrows(.outOfOrderChunk(expected: 0, received: 1), "out-of-order chunk rejected") {
+        try expectThrows(TransferError.outOfOrderChunk(expected: 0, received: 1), "out-of-order chunk rejected") {
             try receiver.openChunk(frames[1], at: now)
         }
         try receiver.openChunk(frames[0], at: now)
-        try expectThrows(.incompleteTransfer, "truncated finalize rejected") {
+        try expectThrows(TransferError.incompleteTransfer, "truncated finalize rejected") {
             _ = try receiver.finalize(at: now)
         }
         try receiver.openChunk(frames[1], at: now)
@@ -518,7 +518,7 @@ struct BootstrapTransferTests {
         let badResp = try rBad.acceptOffer(try sBad.makeOffer(at: now), at: now)
         let goodReveal = try sBad.acceptResponseAndReveal(badResp, at: now)
         let tamperedReveal = TransferReveal(sessionID: goodReveal.sessionID, senderPublicKey: goodReveal.senderPublicKey, senderNonce: Data(repeating: 0xEE, count: 32))
-        try expectThrows(.commitmentMismatch, "tampered reveal fails commitment check") {
+        try expectThrows(TransferError.commitmentMismatch, "tampered reveal fails commitment check") {
             try rBad.acceptReveal(tamperedReveal, at: now)
         }
         try check(rBad.state == .closed, "failed commitment closes receiver session")
@@ -532,11 +532,11 @@ struct BootstrapTransferTests {
             let rev = try sFail.acceptResponseAndReveal(resp, at: now)
             try rFail.acceptReveal(rev, at: now)
             let wrong = (rFail.sasCode == "000000") ? "111111" : "000000"
-            try expectThrows(.sasMismatch, "wrong SAS triggers failure counter") {
+            try expectThrows(TransferError.sasMismatch, "wrong SAS triggers failure counter") {
                 _ = try rFail.confirmLocalSAS(wrong, at: now)
             }
         }
-        try expectThrows(.rateLimited, "rate limiter blocks 4th attempt during cooldown") {
+        try expectThrows(TransferError.rateLimited, "rate limiter blocks 4th attempt during cooldown") {
             let sLock = try SecureTransferSession(role: .sender, header: header, rateLimiter: rl)
             _ = try sLock.makeOffer(at: now)
         }

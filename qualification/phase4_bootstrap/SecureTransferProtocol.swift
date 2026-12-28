@@ -728,11 +728,11 @@ final class SecureTransferSession {
         let digest = Data(SHA256.hash(data: transcript))
         self.transcriptDigest = digest
 
-        let s2rKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: sharedSecret, salt: digest, info: Data("continuum-v2-s2r".utf8), outputByteCount: 32)
-        let r2sKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: sharedSecret, salt: digest, info: Data("continuum-v2-r2s".utf8), outputByteCount: 32)
-        let cS2R = HKDF<SHA256>.deriveKey(inputKeyMaterial: sharedSecret, salt: digest, info: Data("continuum-v2-confirm-s2r".utf8), outputByteCount: 32)
-        let cR2S = HKDF<SHA256>.deriveKey(inputKeyMaterial: sharedSecret, salt: digest, info: Data("continuum-v2-confirm-r2s".utf8), outputByteCount: 32)
-        let sasKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: sharedSecret, salt: digest, info: Data("continuum-v2-sas".utf8), outputByteCount: 4)
+        let s2rKey = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: digest, sharedInfo: Data("continuum-v2-s2r".utf8), outputByteCount: 32)
+        let r2sKey = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: digest, sharedInfo: Data("continuum-v2-r2s".utf8), outputByteCount: 32)
+        let cS2R = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: digest, sharedInfo: Data("continuum-v2-confirm-s2r".utf8), outputByteCount: 32)
+        let cR2S = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: digest, sharedInfo: Data("continuum-v2-confirm-r2s".utf8), outputByteCount: 32)
+        let sasKey = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: digest, sharedInfo: Data("continuum-v2-sas".utf8), outputByteCount: 4)
 
         let sasBytes = sasKey.withUnsafeBytes { Array($0) }
         let sasValue = (UInt32(sasBytes[0]) << 24) | (UInt32(sasBytes[1]) << 16) | (UInt32(sasBytes[2]) << 8) | UInt32(sasBytes[3])
