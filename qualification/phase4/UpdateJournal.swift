@@ -13,11 +13,6 @@ struct LaunchEvidence {
     var certificate: CertificateIdentity? = nil
 }
 
-enum UpdateJournalError: Error, Equatable {
-    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable, notEnoughAppIDs
-    case certificateUnknown
-}
-
 // Remembers an update across crashes and restarts. A step that changes
 // something outside is written down before it is asked for, and an unclear
 // result is settled by looking, never by asking again. What belongs to the
