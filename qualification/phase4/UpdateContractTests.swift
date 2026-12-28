@@ -22,7 +22,7 @@ struct UpdateContractTests {
         throw Failure.assertion("\(name): accepted")
     }
     static func opened(_ place: URL, root: UpdateRoot = root) throws -> UpdateJournal {
-        try UpdateJournal(folder: place, root: root, channel: "beta", os: ios)
+        try UpdateJournal(folder: place, ledger: AccountLedger(folder: place), root: root, channel: "beta", os: ios)
     }
     static func folder() throws -> URL {
         let url = work.appendingPathComponent(UUID().uuidString)
@@ -651,7 +651,8 @@ struct UpdateContractTests {
         try require(opened(place).next == .restartAndOpen, "remembered")
         let saved = try Data(contentsOf: file)
         for (name, data) in [("empty", Data()), ("cut short", saved.dropLast(9)), ("too large", Data(repeating: 0x20, count: UpdateJournal.maxBytes + 1)),
-                             ("newer schema", Data(String(decoding: saved, as: UTF8.self).replacingOccurrences(of: "\"schema\":1", with: "\"schema\":2").utf8))] {
+                             ("newer schema", Data(String(decoding: saved, as: UTF8.self).replacingOccurrences(of: "\"schema\":2", with: "\"schema\":3").utf8)),
+                             ("with requests of its own", Data(String(decoding: saved, as: UTF8.self).replacingOccurrences(of: "\"schema\":2", with: "\"schema\":1").utf8))] {
             try data.write(to: file)
             try rejects(UpdateJournalError.unreadable, name) { _ = try opened(place) }
         }
@@ -761,9 +762,10 @@ struct UpdateContractTests {
                 try require(journal.openRequests.count == 1, "an update without new App IDs goes on")
                 try begin(journal, adding([.share]))
                 for (remaining, error) in [(nil, UpdateJournalError.notEnoughAppIDs), (1, .notEnoughAppIDs)] as [(Int?, UpdateJournalError)] {
-                    try rejects(error, "the open request may take the last place") { try journal.register(at: now, portal([], remaining: remaining)) { _ in } }
+                    try rejects(error, "the open request may take the last place") { try journal.register(at: now.addingTimeInterval(4), portal([], remaining: remaining, age: -4)) { _ in } }
                 }
-                try journal.register(at: now, portal([], remaining: 2)) { _ in }
+                for age in [-3, -2.5] { try rejects(UpdateJournalError.portalUnusable, "not newer than the last look") { try journal.register(at: now.addingTimeInterval(4), portal([], remaining: 9, age: age)) { _ in } } }
+                try journal.register(at: now.addingTimeInterval(4), portal([], remaining: 2, age: -4)) { _ in }
                 try require(Set(journal.openRequests.map(\.identifier)) == [widget, share], "other App ID requested")
                 try require(look(journal, portal([share], age: -5)) == [share] && journal.next == .stage, "each settles alone")
                 try journal.abandon()
@@ -937,6 +939,7 @@ struct UpdateContractTests {
         try plans()
         try journals()
         try registrations()
+        try ledgers()
         try delayed()
         try killed()
         try backups()
