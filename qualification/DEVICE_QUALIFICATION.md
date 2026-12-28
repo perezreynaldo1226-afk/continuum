@@ -24,6 +24,8 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | Cross-process contention | Simultaneous renewal, install, uninstall and launch cannot overlap incompatible operations; no second signing manager during active refresh. |
 | Shortcuts / share routes | Direct launches and share-extension signing-manager paths honor admission and do not overwrite unrelated pending launch information. |
 | Open apps in the library | An open app shows a badge and can be closed from its menu; the badge goes away once the app has ended. Uninstalling it, or replacing it with an IPA, is refused until then and deletes nothing. |
+| App replacement | Replacing an app keeps its settings and data. If the new version cannot be signed, or the app is stopped during the install, the installed version still opens. |
+| App changes and launches | While one LiveContainer copy installs over, moves or uninstalls a shared app, another copy refuses to open it, then opens it normally afterwards. |
 | Tab order | A fresh install shows Apps, Sources, Renewal, Tweaks and Settings. After an update, a saved order, hidden tabs and the startup tab are unchanged. |
 | Renewal list and history | Each signed app, its date, paused state and latest result match the signing manager. A renewal that was cut off shows no result, not success. A summary written by the previous version shows totals only until the signing manager opens. |
 | Bridge | Progress, terminal results and timeout correlate to request; lost reply, cancellation and peer exit do not become false success. |

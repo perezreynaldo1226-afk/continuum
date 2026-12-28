@@ -42,12 +42,15 @@
         "LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift": "57a4fc71ba98de149c514ac449e58fa540d9494f",
         "LiveContainerSwiftUI/Views/AppList/LCAppActions.swift": "7fe78655e7ad246a0650492c891ac50b787d9179",
         "LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift": "eeef79928036ee6bc1ebc53acf6d55d544229d4d",
-        "LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift": "6cf1aaeba91dcc255371fd0c61f31b6e50013c8b"
+        "LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift": "6cf1aaeba91dcc255371fd0c61f31b6e50013c8b",
+        "LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift": "2a06026e83f12d459d1dcf84b7bca2be6287c1cc",
+        "LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift": "50e8528468fd5454c9e507d9d47e25bec345e791"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
         "LiveContainerSwiftUI/Models/LCRepositoryImport.swift",
-        "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift"
+        "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift",
+        "LiveContainerSwiftUI/Models/LCAppFileChange.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"

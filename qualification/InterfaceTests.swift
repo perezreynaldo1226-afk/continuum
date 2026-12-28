@@ -93,18 +93,20 @@ struct InterfaceTests {
             }
             throw Failure.assertion(name)
         }
-        func leftovers() -> [String] { (try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("ContinuumImport").path)) ?? [] }
+        // Folders of claims that still exist. "folder.ipa" below is not one.
+        func claims() -> Int { (try? fm.contentsOfDirectory(atPath: root.path))?.filter { UUID(uuidString: $0) != nil }.count ?? 0 }
 
         let original = try file()
         let claimed = try LCRepositoryPackage(file: original, sha256: digest).claim(in: root)
         try require(try Data(contentsOf: claimed) == Data("abc".utf8) && claimed.pathExtension == "ipa", "verified bytes accepted")
         try require(!fm.fileExists(atPath: original.path), "sender no longer holds the file")
         try rejects(original, digest, .unreadable, "same package cannot be imported twice")
-        _ = try LCRepositoryPackage(file: file("App.TIPA"), sha256: digest.uppercased()).claim(in: root)
-        try require(leftovers().count == 1, "interrupted import removed by the next one")
+        let second = try LCRepositoryPackage(file: file("App.TIPA"), sha256: digest.uppercased()).claim(in: root)
+        try require(try claims() == 2 && Data(contentsOf: claimed) == Data("abc".utf8) && Data(contentsOf: second) == Data("abc".utf8),
+                    "claims do not remove each other's files")
 
         try rejects(file("app.ipa", "abd"), digest, .changed, "changed file rejected")
-        try require(leftovers().isEmpty, "rejected file deleted")
+        try require(claims() == 2 && fm.fileExists(atPath: claimed.path), "only the rejected file deleted")
         try rejects(URL(string: "https://example.com/app.ipa")!, digest, .notLocalPackage, "remote address rejected")
         try rejects(file("app.deb"), digest, .notLocalPackage, "other package type rejected")
         let unchecked = try file()
@@ -122,6 +124,8 @@ struct InterfaceTests {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         try rejects(folder, digest, .unreadable, "folder rejected")
 
+        try require(claims() == 2, "no rejected claim leaves files or deletes others")
+
         // Larger than one read.
         let large = root.appendingPathComponent("large.ipa")
         try Data(repeating: 0x61, count: 3 << 20).write(to: large)
@@ -130,10 +134,57 @@ struct InterfaceTests {
         print("PASS: large file")
     }
 
+    static func appFiles(_ root: URL) throws {
+        let fm = FileManager.default
+        func app(_ path: String, _ text: String) throws -> URL {
+            let url = root.appendingPathComponent(path, isDirectory: true)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url.appendingPathComponent("version"))
+            return url
+        }
+        func version(_ url: URL) -> String? { (try? Data(contentsOf: url.appendingPathComponent("version"))).map { String(decoding: $0, as: UTF8.self) } }
+        func fails(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
+
+        // One install at a time, each with its own files.
+        let first = try LCInstallAttempt.begin(in: root)
+        try Data("abc".utf8).write(to: first.folder.appendingPathComponent("package.ipa"))
+        try require(fails { _ = try LCInstallAttempt.begin(in: root) }, "second install refused")
+        try require(fm.fileExists(atPath: first.folder.appendingPathComponent("package.ipa").path), "active files kept")
+        let work = try LCAppFileChange.workFolder(in: root)
+        first.finish()
+        try require(!fm.fileExists(atPath: first.folder.path) && fm.fileExists(atPath: work.path), "only its own files removed")
+        let next = try LCInstallAttempt.begin(in: root)
+        first.finish()
+        try require(fails { _ = try LCInstallAttempt.begin(in: root) } && fm.fileExists(atPath: next.folder.path), "a late finish does not end the next install")
+        next.finish()
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -90_000)], ofItemAtPath: work.path)
+        let recent = try LCAppFileChange.workFolder(in: root)
+        _ = try LCAppFileChange.workFolder(in: root)
+        try require(!fm.fileExists(atPath: work.path) && fm.fileExists(atPath: recent.path), "only old leftovers removed")
+
+        // Replacing swaps the whole app or leaves the installed one.
+        let old = try app("Applications/a.app", "old"), new = try app("staged/a.app", "new")
+        try LCAppFileChange.replace(old, with: new)
+        try require(version(old) == "new" && version(new) == "old", "swapped")
+        try require(fails { try LCAppFileChange.replace(old, with: root.appendingPathComponent("missing")) } && version(old) == "new", "missing new version")
+        try fm.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: new)
+        try require(fails { try LCAppFileChange.replace(old, with: root.appendingPathComponent("link")) } && version(old) == "new", "link rejected")
+
+        // Removing takes everything or puts it all back.
+        let data = try app("Data/a", "data")
+        let folder = try LCAppFileChange.workFolder(in: root)
+        try require(fails { try LCAppFileChange.remove([old, data, root.appendingPathComponent("missing")], into: folder) }, "failure reported")
+        try require(try version(old) == "new" && version(data) == "data" && fm.contentsOfDirectory(atPath: folder.path).isEmpty, "all put back")
+        try LCAppFileChange.remove([old, data], into: folder)
+        try require(!fm.fileExists(atPath: old.path) && !fm.fileExists(atPath: data.path), "removed")
+        print("PASS: install ownership and app file changes")
+    }
+
     static func main() throws {
         try tabs()
         try renewal()
         try sources()
         try imports(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
+        try appFiles(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).appendingPathComponent("files", isDirectory: true))
     }
 }

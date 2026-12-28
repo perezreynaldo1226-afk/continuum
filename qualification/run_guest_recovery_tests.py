@@ -29,18 +29,37 @@ boot=text("LiveContainer/LCBootstrap.m")
 asked=boot.index("continuumOpensForRecovery:lcUserDefaults");used=boot.index("continuumRecoveryLaunchDenial")
 assert asked<boot.index('removeObjectForKey:@"ContinuumOpenForRecovery"')<used
 print("PASS: recovery opening is limited to the Renewal tab")
-# Replacing or removing an app checks that it is closed right before the change.
-actions=text(UI+"Views/AppList/LCAppActions.swift").split("private func uninstall(",1)[1].split("fileManager.removeItem(atPath: bundlePath)",1)[0]
-assert actions.count("changeDenial(model)")==2 and "await" not in actions.rsplit("changeDenial(model)",1)[1]
-replace=apps.split("if let appToReplace {",1)[1].split("fm.removeItem(at: outputFolder)",1)[0]
-assert "changeDenial(appToReplace)" in replace and "throw reason" in replace and "await" not in replace
-print("PASS: open apps are not replaced or removed")
+# Files of an installed app change only inside changeApp, and every way to open
+# an app registers it under the same lock.
+def body(source,name): return source.split(name,1)[1].split("\n    }\n",1)[0]
+actions=text(UI+"Views/AppList/LCAppActions.swift")
+assert "try changeApp(model) { try LCAppFileChange.remove(" in body(actions,"private func uninstall(")
+assert "removeItem(atPath: bundlePath)" not in actions
+install=body(apps,"private func installIpaFile(")
+assert install.count("LCAppFileChange.replace(")==1 and "LCAppFileChange.replace(" in install.split("try changeApp(appToReplace) {",1)[1].split("} else {",1)[0]
+assert install.index("patchExecAndSignIfNeed")<install.index("appToReplace != nil && !signSuccess")<install.index("try changeApp(appToReplace)")
+assert "removeItem(at: outputFolder)" not in install and "temporaryDirectory" not in install
+assert apps.count("installing = true")==1 and apps.count("= beginInstall()")==3
+settings=text(UI+"Views/AppList/AppSettings/LCAppSettingsView.swift")
+assert settings.count("moveFilesAtomicallyAfterPreflight(moves)")==settings.count("changeApp(containers: appInfo.containers.map(\\.folderName)) {\n                try LCUtils.moveFiles")==2
+wrapper=source.split("class func changeApp<T>",1)[1].split("\n    }\n",1)[0]
+assert "guard let coordinator else { throw" in wrapper and "mayBeOpenElsewhere(containers)" in wrapper
+locks=boot.index("continuumAppChangeLock = [LCSharedUtils continuumLockAppChanges]",boot.index("continuumDirectLaunchDenialForSigningManager:NO"))
+assert locks<boot.index("getContainerUsingLCSchemeWithFolderName:selectedContainer")<boot.index("= invokeAppMain(")
+register=boot.index("[LCSharedUtils setContainerUsingByLC:")
+assert boot.index("continuumLockAppChanges]")<register<boot.index("continuumReleaseAppChangeLock();",register)
+print("PASS: app files change only while the app is closed")
 if a.extract_only:
     print("Extraction only; no Swift tests run.")
     raise SystemExit(0)
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as tmp:
     tmp=pathlib.Path(tmp);(tmp/"Recovery.swift").write_text(core)
+    # The Objective-C launch path and Swift share this one lock.
+    lock=shared.split("// BEGIN CONTINUUM APP CHANGE LOCK",1)[1].split("// END CONTINUUM APP CHANGE LOCK",1)[0]
+    (tmp/"lock.c").write_text("#define _GNU_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <sys/file.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"+lock+"int TestLockAppChanges(const char *path) { return ContinuumLockAppChanges(path); }\n")
+    (tmp/"lock.h").write_text("int TestLockAppChanges(const char *path);\n")
+    subprocess.run(["cc","-Wall","-Werror","-c",str(tmp/"lock.c"),"-o",str(tmp/"lock.o")],check=True)
     binary=tmp/"recovery-tests"
-    subprocess.run(["swiftc","-parse-as-library",str(tmp/"Recovery.swift"),str(pathlib.Path(__file__).with_name("GuestRecoveryTests.swift")),"-o",str(binary)],check=True)
+    subprocess.run(["swiftc","-parse-as-library","-import-objc-header",str(tmp/"lock.h"),str(tmp/"lock.o"),str(tmp/"Recovery.swift"),str(pathlib.Path(__file__).with_name("GuestRecoveryTests.swift")),"-o",str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

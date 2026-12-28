@@ -20,7 +20,8 @@
     "LiveContainer_Window_Close_After_Exit.patch",
     "LiveContainer_Navigation_Renewal_Screen.patch",
     "LiveContainer_Repository_Import.patch",
-    "LiveContainer_Open_App_Management.patch"
+    "LiveContainer_Open_App_Management.patch",
+    "LiveContainer_App_Change_Admission.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
