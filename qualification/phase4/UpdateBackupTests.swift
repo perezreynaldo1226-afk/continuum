@@ -140,28 +140,28 @@ extension UpdateContractTests {
         try edited("\"schema\":1", "\"schema\":2")(newer)
         try refuses(.unsupportedSchema, "newer backup") { _ = try UpdateBackup.verify(newer) }
 
-        // A file that keeps growing is not saved as if it were complete.
+        // A file written while it is copied is not saved as if it were complete.
         let busy = data.appendingPathComponent("B/log")
-        try write("x", busy)
-        let writer = Thread { while !Thread.current.isCancelled {
-            if let file = FileHandle(forWritingAtPath: busy.path) { file.seekToEndOfFile(); file.write(Data("x".utf8)); file.closeFile() }
-        } }
-        writer.start()
-        Thread.sleep(forTimeInterval: 0.05)
-        try refuses(.changedWhileCopying("Data/B/log"), "file still written") { _ = try back(root, "b1") }
-        writer.cancel()
-        try gone("b1")
-        // The same length, but written again while it is copied.
-        try FileManager.default.removeItem(at: busy)
-        let again = data.appendingPathComponent("B/again")
-        try write(String(repeating: "x", count: 4_000_000), again)
-        let second = Thread { while !Thread.current.isCancelled {
-            if let file = FileHandle(forWritingAtPath: again.path) { file.write(Data("y".utf8)); file.closeFile() }
-        } }
-        second.start()
-        Thread.sleep(forTimeInterval: 0.05)
-        try refuses(.changedWhileCopying("Data/B/again"), "file written again") { _ = try back(root, "b1") }
-        second.cancel()
+        for (name, size, change) in [
+            ("longer", 1, { file in file.seekToEndOfFile(); file.write(Data("y".utf8)) }),
+            ("shorter", 1, { file in file.truncateFile(atOffset: 0) }),
+            ("as long as before", 4_000_000, { file in file.write(Data("y".utf8)) })
+        ] as [(String, Int, (FileHandle) -> Void)] {
+            try write(String(repeating: "x", count: size), busy)
+            var changed = false
+            // File times are only so exact.
+            Thread.sleep(forTimeInterval: 0.05)
+            try refuses(.changedWhileCopying("Data/B/log"), "written while copied, " + name) {
+                _ = try UpdateBackup.create(sources(root), in: root.appendingPathComponent("b1"), owner: identity(11), now: now, available: plenty, opened: { path in
+                    guard path == "Data/B/log", let file = FileHandle(forWritingAtPath: busy.path) else { return }
+                    change(file)
+                    file.closeFile()
+                    changed = true
+                }) { true }
+            }
+            try require(changed, "written")
+            try gone("b1")
+        }
 
         // A read-only source must stay movable.
         let sealed = root.appendingPathComponent("sealed")
@@ -207,6 +207,8 @@ extension UpdateContractTests {
         case "start": try begin(restore, root)
         case "undo": try restore.undo { true }
         case "resume": try restore.resume()
+        case "recover original": try restore.recover(.original) { true }
+        case "recover restored": try restore.recover(.restored) { true }
         default: try restore.finish()
         }
     }
@@ -220,6 +222,178 @@ extension UpdateContractTests {
         let killed = process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL
         try require(killed || (process.terminationReason == .exit && process.terminationStatus == 0), "\(action) \(killAt)")
         return killed
+    }
+
+    // Something is lost in the middle of a restore. The set that is still whole
+    // can be chosen, and nothing is deleted by choosing it.
+    static func recoveries() throws {
+        typealias Change = (URL) throws -> Void
+        let manager = FileManager.default
+        func open(_ root: URL) throws -> UpdateRestore { try UpdateRestore(folder: root.appendingPathComponent("restore"), live: live(root)) }
+        func left(_ root: URL) throws -> [String] { try manager.contentsOfDirectory(atPath: root.appendingPathComponent("restore").path).filter { $0 != "restore.lock" } }
+        func lose(_ path: String) -> Change { { try manager.moveItem(at: $0.appendingPathComponent(path), to: $0.appendingPathComponent("away")) } }
+        func swap(_ path: String) -> Change {
+            { root in
+                try lose(path)(root)
+                try write("stranger", root.appendingPathComponent(path + "/file"))
+            }
+        }
+        func prepare(_ steps: [(String, Int)], _ change: Change) throws -> (URL, [String: String], [String: String]) {
+            let (root, saved, current) = try changed()
+            for (action, killAt) in steps { try require(run(root, action, killAt: killAt) == (killAt >= 0), "\(action) \(killAt)") }
+            try change(root)
+            return (root, saved, undone(current))
+        }
+        let start = [("start", -1)], undo = start + [("undo", -1)]
+        for (name, steps, change, copy, strangers) in [
+            ("new copy lost", [("start", 1)], lose("restore/new/Data"), .original, 0),
+            ("new copy lost, one moved", [("start", 2)], lose("restore/new/Data"), .original, 0),
+            ("new copy replaced", [("start", 1)], swap("restore/new/Data"), .original, 1),
+            ("original lost", [("start", 2)], lose("restore/old/Data"), .restored, 0),
+            ("data in the gap", [("start", 2)], { try write("stranger", $0.appendingPathComponent("live/Data/file")) }, .original, 1),
+            ("data in the gap, going on", [("start", 2)], { try write("stranger", $0.appendingPathComponent("live/Data/file")) }, .restored, 1),
+            ("restored data lost", start, lose("live/Data"), .original, 0),
+            ("restored data replaced", start, swap("live/Data"), .original, 1),
+            ("original lost before the decision", start, lose("restore/old/Data"), .restored, 0),
+            ("undo without the original", start + [("undo", 1)], lose("restore/old/Data"), .restored, 0),
+            ("undo without the restored data", start + [("undo", 1)], lose("restore/discarded/Data"), .original, 0),
+            ("original lost after the undo", undo, lose("live/Data"), .restored, 0),
+            ("kept data lost while finishing", start + [("finish", 0)], swap("live/Data"), .original, 1),
+            ("kept original lost while finishing", undo + [("finish", 0)], lose("live/Data"), .restored, 0),
+            ("kept data emptied while finishing", start + [("finish", 0)], { root in
+                chmod(root.appendingPathComponent("live/Data/A/locked").path, 0o700)
+                for name in try manager.contentsOfDirectory(atPath: root.appendingPathComponent("live/Data").path) { try manager.removeItem(at: root.appendingPathComponent("live/Data/" + name)) }
+            }, .original, 0)
+        ] as [(String, [(String, Int)], Change, UpdateRestore.Copy, Int)] {
+            // Stopped at every point of the recovery, and once more while going on.
+            var killAt = -1, stopped = true
+            while stopped {
+                let (root, saved, current) = try prepare(steps, change)
+                do {
+                    let restore = try open(root)
+                    do {
+                        try restore.resume()
+                        throw Failure.assertion(name + ": accepted")
+                    } catch is UpdateBackupError {}
+                    try require(restore.recoverable().contains(copy), name + ": can be recovered")
+                    let other: UpdateRestore.Copy = copy == .original ? .restored : .original
+                    if !name.contains("gap") { try rejects(UpdateBackupError.wrongStep, name + ": the lost set") { try restore.recover(other) { true } } }
+                    try rejects(UpdateBackupError.inUse, name + ": open app") { try restore.recover(copy) { false } }
+                }
+                stopped = try run(root, copy == .original ? "recover original" : "recover restored", killAt: killAt)
+                if killAt < 0 { stopped = true } else if stopped { _ = try run(root, "resume", killAt: killAt % 3) }
+                killAt += 1
+                let restore = try open(root)
+                try restore.resume()
+                try require(restore.phase == .recovered && restore.recoverable().isEmpty, name + ": recovered")
+                try require(try picture(root) == (copy == .original ? current : saved), "\(name), stopped at \(killAt): data")
+                try require(restore.setAside.count == strangers, name + ": strangers kept")
+                try rejects(UpdateBackupError.wrongStep, "deleting too early") { try restore.deleteSetAside() }
+                try restore.finish()
+                let aside = restore.setAside
+                try require(try picture(root) == (copy == .original ? current : saved) && left(root) == ["aside"] && aside.count == strangers, name + ": finished")
+                for item in aside { try require(String(contentsOf: root.appendingPathComponent("restore/aside/\(item)/file"), encoding: .utf8) == "stranger", "stranger is whole") }
+                try restore.resume()
+                try require(restore.setAside == aside, "kept until asked")
+                try restore.deleteSetAside()
+                try require(left(root).isEmpty, "deleted when asked")
+            }
+            try require(killAt > 1, name + ": was stopped")
+        }
+
+        do {
+            // Nothing is wrong, or nothing is whole.
+            let (root, _, _) = try prepare(start) { _ in }
+            do {
+                let restore = try open(root)
+                try require(restore.recoverable().isEmpty, "nothing to recover")
+                try rejects(UpdateBackupError.wrongStep, "recovering for no reason") { try restore.recover(.original) { true } }
+            }
+            try manager.moveItem(at: root.appendingPathComponent("live/Data"), to: root.appendingPathComponent("away"))
+            try manager.moveItem(at: root.appendingPathComponent("restore/old/Groups"), to: root.appendingPathComponent("away2"))
+            let restore = try open(root)
+            try require(restore.recoverable().isEmpty, "parts of two sets are not one")
+            for copy in [UpdateRestore.Copy.original, .restored] { try rejects(UpdateBackupError.wrongStep, "mixed") { try restore.recover(copy) { true } } }
+            try require(manager.fileExists(atPath: root.appendingPathComponent("live/Groups/g/file").path) && restore.phase == .replaced, "nothing touched")
+        }
+        do {
+            // The unpacked copy was changed before any app could use it.
+            let (root, _, current) = try prepare([("start", 2)]) {
+                try write("stranger", $0.appendingPathComponent("live/Data/file"))
+                try write("bad", $0.appendingPathComponent("restore/new/Data/A/empty"))
+            }
+            let restore = try open(root)
+            try rejects(UpdateBackupError.damaged("Data/A/empty"), "damaged copy") { try restore.recover(.restored) { true } }
+            try require(restore.phase == .replacing && restore.setAside.isEmpty, "nothing changed")
+            try restore.recover(.original) { true }
+            try require(try picture(root) == current, "original instead")
+        }
+        for keepsRestored in [true, false] {
+            // Half deleted data must never be offered again.
+            let steps = (keepsRestored ? start : undo) + [("finish", 0)]
+            var killAt = 0
+            while true {
+                let (root, saved, current) = try prepare(steps) { _ in }
+                guard try run(root, "resume", killAt: killAt) else { break }
+                killAt += 1
+                let other = root.appendingPathComponent(keepsRestored ? "restore/old" : "restore/discarded")
+                let deleting = !manager.fileExists(atPath: other.path)
+                if manager.fileExists(atPath: root.appendingPathComponent("restore/restore.json").path) {
+                    try lose("live/Data")(root)
+                    let restore = try open(root)
+                    try rejects(UpdateBackupError.unexpected("Data"), "kept data lost") { try restore.resume() }
+                    try require(restore.recoverable() == (deleting ? [] : [keepsRestored ? .original : .restored]), "only whole data, \(killAt)")
+                    try manager.moveItem(at: root.appendingPathComponent("away"), to: root.appendingPathComponent("live/Data"))
+                }
+                try open(root).resume()
+                try require(try picture(root) == (keepsRestored ? saved : current) && left(root).isEmpty, "deleting goes on")
+            }
+            try require(killAt > 2, "stopped while deleting")
+        }
+        do {
+            // All files gone from the data that stays. Folders alone are not data.
+            let (root, _, current) = try prepare(start) { root in
+                try manager.removeItem(at: root.appendingPathComponent("live/Groups/g/file"))
+            }
+            let restore = try open(root)
+            try restore.resume()
+            try rejects(UpdateBackupError.emptied("Groups"), "emptied data") { try restore.finish() }
+            try rejects(UpdateBackupError.emptied("Groups"), "another folder confirmed") { try restore.finish(emptied: ["Data"]) }
+            try require(restore.phase == .replaced, "still open")
+            try restore.undo { true }
+            try require(try picture(root) == current, "original back")
+            // An original that was empty before may stay empty.
+            try restore.finish()
+            try require(left(root).isEmpty, "finished")
+        }
+        do {
+            let (root, _, _) = try prepare(start) { try manager.removeItem(at: $0.appendingPathComponent("live/Groups/g/file")) }
+            let restore = try open(root)
+            try restore.finish(emptied: ["Groups"])
+            try require(left(root).isEmpty, "emptied by the user")
+        }
+        for (steps, other, copy) in [(start, "restore/old/Data", .restored), (undo, "restore/discarded/Data", .original)] as [([(String, Int)], String, UpdateRestore.Copy)] {
+            // The other copy is missing. That has to be settled first, not skipped.
+            let (root, _, _) = try prepare(steps, lose(other)), restore = try open(root), phase = restore.phase
+            try rejects(UpdateBackupError.unexpected("Data"), "finishing without the other copy") { try restore.finish() }
+            try require(restore.phase == phase, "not decided")
+            // Lost after the recovery as well.
+            try restore.recover(copy) { true }
+            try manager.moveItem(at: root.appendingPathComponent("live/Data"), to: root.appendingPathComponent("away2"))
+            try rejects(UpdateBackupError.unexpected("Data"), "finishing without the kept copy") { try restore.finish() }
+            try require(restore.phase == .recovered && manager.fileExists(atPath: root.appendingPathComponent("away2").path), "still not decided")
+        }
+        do {
+            // One of the restore folders was replaced by a link.
+            let (root, _, _) = try prepare(start) { root in
+                try manager.moveItem(at: root.appendingPathComponent("restore/old"), to: root.appendingPathComponent("away"))
+                try manager.createSymbolicLink(at: root.appendingPathComponent("restore/old"), withDestinationURL: root.appendingPathComponent("away"))
+            }
+            let restore = try open(root)
+            try rejects(UpdateBackupError.unexpected("old"), "link") { try restore.resume() }
+            try rejects(UpdateBackupError.unexpected("old"), "link") { try restore.finish() }
+        }
+        print("PASS: recovery from lost copies")
     }
 
     static func restores() throws {
