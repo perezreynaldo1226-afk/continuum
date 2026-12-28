@@ -22,7 +22,7 @@ struct BackupReceipt: Codable, Equatable {
 }
 
 enum UpdateJournalError: Error, Equatable {
-    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, noBootSession, portalUnusable
+    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, noBootSession, portalUnusable
 }
 
 // Remembers an update across crashes and restarts. A step that changes
@@ -56,6 +56,7 @@ final class UpdateJournal {
 
     private struct Record: Codable {
         var schema = 1
+        var keys: AcceptedKeys?
         var accepted: AcceptedRelease?
         var attempt: Attempt?
     }
@@ -67,6 +68,7 @@ final class UpdateJournal {
 
     var attempt: Attempt? { record.attempt }
     var accepted: AcceptedRelease? { record.accepted }
+    var keys: AcceptedKeys? { record.keys }
 
     // One owner at a time, on this device, until it is released or ends.
     init(folder: URL) throws {
@@ -168,14 +170,34 @@ final class UpdateJournal {
     func begin(_ plan: UpdatePlan, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
         if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
         guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
+        try checkPublisher(plan)
         guard backup.verified else { throw UpdateJournalError.backupMissing }
         if let accepted = record.accepted {
-            guard plan.release.sequence > accepted.sequence || plan.release == accepted else { throw UpdateJournalError.staleRelease }
+            guard plan.release.sequence > accepted.sequence
+                    || (plan.release.sequence == accepted.sequence && plan.release.digest == accepted.digest) else { throw UpdateJournalError.staleRelease }
         }
         try save {
             $0.accepted = plan.release
             $0.attempt = Attempt(id: UUID(), plan: plan, backup: backup)
         }
+    }
+
+    // Remembers a verified key list. An older one is refused from then on.
+    func adopt(_ keys: PublisherKeys) throws {
+        try keys.accepted.follow(record.keys)
+        try save {
+            $0.keys = keys.accepted
+            // A stolen key could have used up the release numbers. Once that
+            // key is revoked, the floor set by the root counts instead.
+            if let release = $0.accepted, !keys.accepted.publishers.contains(release.publisher) { $0.accepted = nil }
+        }
+    }
+
+    // Also asked right before installing, because a key can be revoked while
+    // an update is being prepared.
+    private func checkPublisher(_ plan: UpdatePlan) throws {
+        guard let keys = record.keys, keys.publishers.contains(plan.release.publisher),
+              plan.release.sequence >= keys.releaseFloor else { throw UpdateJournalError.publisherNotAllowed }
     }
 
     // Nothing outside was changed yet, or only App IDs that stay usable.
@@ -215,6 +237,7 @@ final class UpdateJournal {
     func install(boot: String, _ ask: (UUID) throws -> Bool) throws {
         guard next == .install, let id = record.attempt?.id else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
+        if let plan = record.attempt?.plan { try checkPublisher(plan) }
         try save {
             $0.attempt?.installBoot = boot
             $0.attempt?.phase = .installing(boot: boot, answer: nil)

@@ -48,7 +48,132 @@ struct UpdateContractTests {
         return object
     }
     static let publisher = Curve25519.Signing.PrivateKey()
-    static let trust = UpdateTrust(keys: ["2027": publisher.publicKey.rawRepresentation], channel: "beta")
+    static let owner = Curve25519.Signing.PrivateKey()
+    static let root = UpdateRoot(keys: ["root": owner.publicKey.rawRepresentation])
+    static var keys: PublisherKeys!
+    static var trust: UpdateTrust { UpdateTrust(publishers: keys, channel: "beta") }
+
+    static func listed(_ id: String, _ key: Curve25519.Signing.PrivateKey, channels: [String] = ["beta"],
+                       from: TimeInterval = -60, until: TimeInterval = 60) -> [String: Any] {
+        ["id": id, "publicKey": key.publicKey.rawRepresentation.base64EncodedString(), "channels": channels,
+         "validFrom": now.addingTimeInterval(from).timeIntervalSinceReferenceDate,
+         "validUntil": now.addingTimeInterval(until).timeIntervalSinceReferenceDate]
+    }
+    static func list(_ keys: [[String: Any]], epoch: Int = 1, floor: Int = 0, expires: TimeInterval = 60, schema: Int = 1) throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "schema": schema, "epoch": epoch, "releaseFloor": floor, "keys": keys,
+            "expiresAt": now.addingTimeInterval(expires).timeIntervalSinceReferenceDate
+        ], options: .sortedKeys)
+    }
+    static func rooted(_ payload: Data, key: Curve25519.Signing.PrivateKey = owner, id: String = "root") throws -> Data {
+        try signed(payload, key: key, id: id, context: UpdateRoot.context)
+    }
+
+    static func keyLists() throws {
+        let next = Curve25519.Signing.PrivateKey(), payload = try JSONSerialization.data(withJSONObject: manifestObject())
+        func verify(_ data: Data, after: AcceptedKeys? = nil, at time: Date = now) throws -> PublisherKeys {
+            try root.verify(data, accepted: after, now: time)
+        }
+        func publish(_ keys: PublisherKeys, _ key: Curve25519.Signing.PrivateKey, _ id: String, at time: Date = now) throws -> VerifiedRelease {
+            try UpdateTrust(publishers: keys, channel: "beta").verify(signed(payload, key: key, id: id), accepted: nil, os: ios, now: time)
+        }
+
+        // Rotation: old key, both for a while, then only the new one.
+        let first = try verify(rooted(list([listed("a", publisher)])))
+        let both = try verify(rooted(list([listed("a", publisher, until: 10), listed("b", next)], epoch: 2)), after: first.accepted)
+        let last = try verify(rooted(list([listed("b", next)], epoch: 3)), after: both.accepted)
+        _ = try publish(first, publisher, "a")
+        _ = try publish(both, publisher, "a")
+        _ = try publish(both, next, "b")
+        _ = try publish(last, next, "b")
+        try rejects(UpdateReleaseError.unknownKey, "key not announced yet") { _ = try publish(first, next, "b") }
+        try rejects(UpdateReleaseError.unknownKey, "revoked key") { _ = try publish(last, publisher, "a") }
+        try rejects(UpdateReleaseError.badSignature, "revoked key under the new name") { _ = try publish(last, publisher, "b") }
+        try rejects(UpdateReleaseError.keyNotValid, "overlap is over") { _ = try publish(both, publisher, "a", at: now.addingTimeInterval(10)) }
+        try rejects(UpdateReleaseError.rollback, "older list brings a revoked key back") {
+            _ = try verify(rooted(list([listed("a", publisher)])), after: last.accepted)
+        }
+        try rejects(UpdateReleaseError.conflictingRelease, "same epoch, other keys") {
+            _ = try verify(rooted(list([listed("a", publisher)], epoch: 3)), after: last.accepted)
+        }
+        _ = try verify(rooted(list([listed("b", next)], epoch: 3)), after: last.accepted)
+        let stopped = try verify(rooted(list([], epoch: 4)), after: last.accepted)
+        try rejects(UpdateReleaseError.unknownKey, "all keys revoked") { _ = try publish(stopped, next, "b") }
+
+        // Only the root can change the list.
+        let mine = try list([listed("a", next)], epoch: 9)
+        try rejects(UpdateReleaseError.unknownKey, "list signed by a release key") { _ = try verify(rooted(mine, key: publisher, id: "a")) }
+        try rejects(UpdateReleaseError.badSignature, "release key posing as the root") { _ = try verify(rooted(mine, key: publisher)) }
+        try rejects(UpdateReleaseError.badSignature, "root signature made for a release") { _ = try verify(signed(mine, key: owner, id: "root")) }
+        try rejects(UpdateReleaseError.malformed, "unsigned list") { _ = try verify(mine) }
+        try rejects(UpdateReleaseError.unknownKey, "no root left") { _ = try UpdateRoot(keys: [:]).verify(rooted(mine), accepted: nil, now: now) }
+        try rejects(UpdateReleaseError.unknownKey, "root does not sign releases") { _ = try publish(first, owner, "root") }
+
+        try rejects(UpdateReleaseError.keysExpired, "expired list") { _ = try verify(rooted(list([listed("a", publisher)], expires: 0))) }
+        try rejects(UpdateReleaseError.keysExpired, "list expires later") { _ = try publish(first, publisher, "a", at: now.addingTimeInterval(60)) }
+        for (name, key) in [("other channel", listed("a", publisher, channels: ["stable"])), ("not valid yet", listed("a", publisher, from: 1))] {
+            try rejects(UpdateReleaseError.keyNotValid, name) { _ = try publish(verify(rooted(list([key]))), publisher, "a") }
+        }
+        try rejects(UpdateReleaseError.unsupportedSchema, "newer list") { _ = try verify(rooted(list([], schema: 2))) }
+        try rejects(UpdateReleaseError.tooLarge, "large list") { _ = try verify(Data(repeating: 0x20, count: UpdateRoot.maxBytes + 1)) }
+        let many = (0..<9).map { listed("\($0)", Curve25519.Signing.PrivateKey()) }
+        var short = listed("a", publisher)
+        short["publicKey"] = Data([1]).base64EncodedString()
+        let bad: [(String, Data)] = [
+            ("epoch", try list([], epoch: 0)), ("epoch", try list([], floor: -1)), ("too many keys", try list(many)),
+            ("repeated key name", try list([listed("a", publisher), listed("a", next)])),
+            ("repeated key", try list([listed("a", publisher), listed("b", publisher)])),
+            ("key", try list([short])), ("key", try list([listed("", publisher)])), ("key", try list([listed("a", publisher, channels: [])])),
+            ("key dates", try list([listed("a", publisher, from: 60)])), ("root used as a release key", try list([listed("a", owner)]))
+        ]
+        for (what, data) in bad { try rejects(UpdateReleaseError.invalid(what), what) { _ = try verify(rooted(data)) } }
+        let floor = try verify(rooted(list([listed("a", publisher)], floor: 13)))
+        try rejects(UpdateReleaseError.rollback, "below the floor") { _ = try publish(floor, publisher, "a") }
+
+        // The journal keeps the newest list across restarts.
+        let place = try folder(), value = try plan()
+        do {
+            let journal = try UpdateJournal(folder: place)
+            try rejects(UpdateJournalError.publisherNotAllowed, "no key list yet") { try journal.begin(value, confirmed: [], backup: backup) }
+            try journal.adopt(first)
+            try journal.begin(value, confirmed: [], backup: backup)
+            try journal.stage { _ in }
+            try journal.adopt(last)
+        }
+        let journal = try UpdateJournal(folder: place)
+        var asked = false
+        try rejects(UpdateJournalError.publisherNotAllowed, "revoked while preparing") { try journal.install(boot: "one") { _ in asked = true; return true } }
+        try require(!asked && journal.next == .install, "installer not asked")
+        try rejects(UpdateReleaseError.rollback, "older list after a restart") { try journal.adopt(first) }
+        try journal.abandon()
+        try rejects(UpdateJournalError.publisherNotAllowed, "revoked release") { try journal.begin(value, confirmed: [], backup: backup) }
+
+        // A stolen key used the highest number. Its revocation frees the numbers again.
+        let stolen = try UpdateJournal(folder: folder())
+        try stolen.adopt(first)
+        let huge = try plan(UpdateTrust(publishers: first, channel: "beta").verify(
+            signed(JSONSerialization.data(withJSONObject: manifestObject { $0["sequence"] = Int.max }), id: "a"), accepted: nil, os: ios, now: now))
+        try stolen.begin(huge, confirmed: [], backup: backup)
+        try stolen.abandon()
+        let fixed = try plan(publish(both, next, "b"))
+        try stolen.adopt(both)
+        try rejects(UpdateJournalError.staleRelease, "key still trusted") { try stolen.begin(fixed, confirmed: [], backup: backup) }
+        try stolen.adopt(last)
+        try stolen.begin(fixed, confirmed: [], backup: backup)
+        try require(stolen.accepted?.sequence == 12, "updates continue after a revocation")
+
+        // The same release signed again by the new key is still the same release.
+        let again = try UpdateJournal(folder: folder())
+        try again.adopt(both)
+        try again.begin(plan(publish(both, publisher, "a")), confirmed: [], backup: backup)
+        try again.abandon()
+        try again.begin(plan(publish(both, next, "b")), confirmed: [], backup: backup)
+        // A higher floor also stops a prepared update.
+        try again.stage { _ in }
+        try again.adopt(verify(rooted(list([listed("b", next)], epoch: 5, floor: 13))))
+        try rejects(UpdateJournalError.publisherNotAllowed, "floor raised while preparing") { try again.install(boot: "one") { _ in true } }
+        print("PASS: publisher keys")
+    }
 
     static func signed(_ payload: Data, key: Curve25519.Signing.PrivateKey = publisher, id: String = "2027",
                        context: Data = UpdateTrust.context) throws -> Data {
@@ -66,14 +191,13 @@ struct UpdateContractTests {
         let good = try release()
         try require(good.manifest.sequence == 12 && good.manifest.bundles.count == 5, "valid release")
         let payload = try JSONSerialization.data(withJSONObject: manifestObject(), options: .sortedKeys)
-        func verify(_ data: Data, accepted: AcceptedRelease? = nil, trust: UpdateTrust = trust) throws {
+        func verify(_ data: Data, accepted: AcceptedRelease? = nil) throws {
             _ = try trust.verify(data, accepted: accepted, os: ios, now: now)
         }
         let other = Curve25519.Signing.PrivateKey()
         try rejects(UpdateReleaseError.unknownKey, "unknown key") { try verify(signed(payload, key: other, id: "2028")) }
         try rejects(UpdateReleaseError.badSignature, "wrong key") { try verify(signed(payload, key: other)) }
         try rejects(UpdateReleaseError.badSignature, "signature for another purpose") { try verify(signed(payload, context: Data())) }
-        try rejects(UpdateReleaseError.unknownKey, "removed key") { try verify(signed(payload), trust: UpdateTrust(keys: [:], channel: "beta")) }
         var changed = payload
         changed[changed.count / 2] ^= 1
         let swapped = try JSONSerialization.data(withJSONObject: [
@@ -93,10 +217,10 @@ struct UpdateContractTests {
         try same(.expired, "expired") { $0["expiresAt"] = now.timeIntervalSinceReferenceDate }
         try same(.unsupportedOS, "newer iOS") { $0["minimumOS"] = "27.3.2" }
         _ = try release { $0["minimumOS"] = "27.3.1" }
-        try rejects(UpdateReleaseError.rollback, "older release") { _ = try release(accepted: .init(sequence: 13, digest: "x")) }
-        try rejects(UpdateReleaseError.conflictingRelease, "same number, other content") { _ = try release(accepted: .init(sequence: 12, digest: "x")) }
+        try rejects(UpdateReleaseError.rollback, "older release") { _ = try release(accepted: .init(sequence: 13, digest: "x", publisher: "x")) }
+        try rejects(UpdateReleaseError.conflictingRelease, "same number, other content") { _ = try release(accepted: .init(sequence: 12, digest: "x", publisher: "x")) }
         _ = try release(accepted: good.accepted)
-        _ = try release(accepted: .init(sequence: 11, digest: "x"))
+        _ = try release(accepted: .init(sequence: 11, digest: "x", publisher: "x"))
 
         func bundle(_ index: Int, _ key: String, _ value: String) -> (inout [String: Any]) -> Void {
             { object in
@@ -370,6 +494,7 @@ struct UpdateContractTests {
     }
     static func started(_ place: URL, _ value: UpdatePlan? = nil) throws -> UpdateJournal {
         let journal = try UpdateJournal(folder: place), value = try value ?? plan()
+        try journal.adopt(keys)
         try journal.begin(value, confirmed: value.confirmations, backup: backup)
         return journal
     }
@@ -386,6 +511,7 @@ struct UpdateContractTests {
         let adding = try plan(nil, copy(oldLayout), signer(), portal(oldLayout.map(\.identifier), remaining: 1))
         do {
             let journal = try UpdateJournal(folder: folder())
+            try journal.adopt(keys)
             try require(journal.next == .none && !journal.mayDeleteBackup, "nothing started")
             try rejects(UpdateJournalError.notConfirmed, "unconfirmed cost") { try journal.begin(adding, confirmed: [], backup: backup) }
             try rejects(UpdateJournalError.backupMissing, "unverified backup") {
@@ -566,7 +692,9 @@ struct UpdateContractTests {
         let arguments = CommandLine.arguments
         if arguments.count == 4, arguments[1] == "child" { return try child(URL(fileURLWithPath: arguments[2]), killAt: arguments[3]) }
         work = URL(fileURLWithPath: arguments[1], isDirectory: true)
+        keys = try root.verify(rooted(list([listed("2027", publisher)])), accepted: nil, now: now)
         try releases()
+        try keyLists()
         try packages(real: Array(arguments.dropFirst(2)))
         try plans()
         try journals()

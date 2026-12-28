@@ -49,7 +49,7 @@ struct UpdateManifest: Codable, Equatable {
 
 enum UpdateReleaseError: Error, Equatable {
     case tooLarge, malformed, unknownKey, badSignature, unsupportedSchema, invalid(String)
-    case wrongChannel, expired, rollback, conflictingRelease, unsupportedOS
+    case wrongChannel, expired, rollback, conflictingRelease, unsupportedOS, keysExpired, keyNotValid
 }
 
 // The newest release this installation has accepted. Kept so that an older,
@@ -57,59 +57,52 @@ enum UpdateReleaseError: Error, Equatable {
 struct AcceptedRelease: Codable, Equatable {
     let sequence: Int
     let digest: String
+    // Fingerprint of the key that signed it.
+    let publisher: String
 }
 
 struct VerifiedRelease: Equatable {
     let manifest: UpdateManifest
     let digest: String
-    var accepted: AcceptedRelease { .init(sequence: manifest.sequence, digest: digest) }
+    let publisher: String
+    var accepted: AcceptedRelease { .init(sequence: manifest.sequence, digest: digest, publisher: publisher) }
 
-    fileprivate init(manifest: UpdateManifest, digest: String) {
+    fileprivate init(manifest: UpdateManifest, digest: String, publisher: String) {
         self.manifest = manifest
         self.digest = digest
+        self.publisher = publisher
     }
 }
 
 struct UpdateTrust {
     static let maxBytes = 256 * 1024
     static let maxArtifactBytes = 1024 * 1024 * 1024
-    // Keeps a signature made for something else from being accepted here.
     static let context = Data("Continuum release manifest v1\n".utf8)
 
-    // Publisher keys built into the app. Never taken from the download.
-    let keys: [String: Data]
+    let publishers: PublisherKeys
     let channel: String
 
-    private struct Envelope: Codable {
-        let keyID: String
-        let payload: Data
-        let signature: Data
-    }
-
     func verify(_ data: Data, accepted: AcceptedRelease?, os: OperatingSystemVersion, now: Date) throws -> VerifiedRelease {
-        guard data.count <= Self.maxBytes else { throw UpdateReleaseError.tooLarge }
-        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else { throw UpdateReleaseError.malformed }
-        guard let raw = keys[envelope.keyID],
-              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw) else { throw UpdateReleaseError.unknownKey }
-        guard key.isValidSignature(envelope.signature, for: Self.context + envelope.payload) else { throw UpdateReleaseError.badSignature }
-
-        // Nothing in the payload is looked at before this point.
-        struct Version: Codable { let schema: Int }
-        guard let version = try? JSONDecoder().decode(Version.self, from: envelope.payload) else { throw UpdateReleaseError.malformed }
-        guard version.schema == 1 else { throw UpdateReleaseError.unsupportedSchema }
-        guard let manifest = try? JSONDecoder().decode(UpdateManifest.self, from: envelope.payload) else { throw UpdateReleaseError.malformed }
+        var publisher = ""
+        let payload = try SignedFile.open(data, maxBytes: Self.maxBytes, context: Self.context) {
+            let key = try publishers.key($0, channel: channel, now: now)
+            publisher = key?.fingerprint ?? ""
+            return key?.publicKey
+        }
+        guard let manifest = try? JSONDecoder().decode(UpdateManifest.self, from: payload) else { throw UpdateReleaseError.malformed }
         try Self.validate(manifest)
 
         guard manifest.channel == channel else { throw UpdateReleaseError.wrongChannel }
         guard manifest.expiresAt > now else { throw UpdateReleaseError.expired }
-        let digest = updateHex(SHA256.hash(data: envelope.payload))
+        guard manifest.sequence >= publishers.accepted.releaseFloor else { throw UpdateReleaseError.rollback }
+        let digest = updateHex(SHA256.hash(data: payload))
         if let accepted {
             guard manifest.sequence >= accepted.sequence else { throw UpdateReleaseError.rollback }
             guard manifest.sequence > accepted.sequence || digest == accepted.digest else { throw UpdateReleaseError.conflictingRelease }
         }
         let needed = manifest.minimumOS.split(separator: ".").map { Int($0)! } + [0, 0]
         guard (os.majorVersion, os.minorVersion, os.patchVersion) >= (needed[0], needed[1], needed[2]) else { throw UpdateReleaseError.unsupportedOS }
-        return VerifiedRelease(manifest: manifest, digest: digest)
+        return VerifiedRelease(manifest: manifest, digest: digest, publisher: publisher)
     }
 
     private static func validate(_ manifest: UpdateManifest) throws {
