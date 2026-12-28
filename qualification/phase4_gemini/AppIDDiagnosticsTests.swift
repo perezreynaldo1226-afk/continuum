@@ -1,0 +1,191 @@
+import Foundation
+
+private struct TestFailure: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
+}
+
+private func check(_ condition: @autoclosure () throws -> Bool, _ name: String) throws {
+    guard try condition() else { throw TestFailure(message: "FAIL: \(name)") }
+    print("PASS: \(name)")
+}
+
+@main
+struct AppIDDiagnosticsTests {
+    static func main() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try testExtensionInventory()
+        try testBudgetEstimator(now: now)
+        try testSigningDiagnostics()
+        print("All Phase 4 App ID, extension inventory, and signing diagnostic tests passed.")
+    }
+
+    private static func primaryBundles(team: String = "TEAM123456", prefix: String = "com.example.continuum") -> [InstalledBundle] {
+        let groups: Set<String> = ["group.com.SideStore.SideStore"]
+        return [
+            InstalledBundle(role: .host, identifier: prefix, appGroups: groups, usesHostProfile: false),
+            InstalledBundle(role: .liveProcess, identifier: prefix + ".LiveProcess", appGroups: groups, usesHostProfile: false),
+            InstalledBundle(role: .launchApp, identifier: prefix + ".LaunchAppExtension", appGroups: groups, usesHostProfile: false),
+            InstalledBundle(role: .share, identifier: prefix + ".ShareExtension", appGroups: groups, usesHostProfile: false),
+            InstalledBundle(role: .widget, identifier: prefix + ".LiveWidget", appGroups: groups, usesHostProfile: false),
+        ]
+    }
+
+    private static func testExtensionInventory() throws {
+        let combined = ExtensionInventory.continuumCombined
+        try check(combined.count == 5, "combined inventory has exactly 5 bundles")
+        let essential = combined.filter(\.isEssential).map(\.role)
+        try check(Set(essential) == Set([.host, .liveProcess]), "only host and LiveProcess are essential")
+        let optional = combined.filter { !$0.isEssential }
+        try check(optional.count == 3, "3 optional extensions identified")
+        try check(optional.allSatisfy { !$0.featureSacrificedIfOmitted.isEmpty }, "every optional extension documents sacrificed functionality")
+        let widget = ExtensionInventory.descriptor(for: .widget)
+        try check(widget.bundleName == "LiveWidgetExtension.appex" && widget.packagedPath.hasSuffix("PlugIns/LiveWidgetExtension.appex"), "combined widget is LiveWidgetExtension.appex")
+        try check(ExtensionInventory.standaloneSideStoreWidget.bundleName == "AltWidgetExtension.appex", "standalone SideStore widget distinguished as AltWidgetExtension.appex")
+        let launch = ExtensionInventory.descriptor(for: .launchApp)
+        try check(launch.packagedPath.hasSuffix("Extensions/LaunchAppExtension.appex"), "LaunchAppExtension uses Extensions/ ExtensionKit path")
+        try check(ExtensionInventory.secondaryCopyBundles.count == 1 && ExtensionInventory.secondaryCopyBundles[0].appIDCost == 1, "secondary copy costs 1 App ID")
+    }
+
+    private static func testBudgetEstimator(now: Date) throws {
+        let allBundles = primaryBundles()
+        let allIDs = allBundles.map(\.identifier)
+        let target = CopyIdentity(sequence: 2, version: "1.1", build: "2", team: "TEAM123456", bundles: allBundles)
+        let prev = CopyIdentity(sequence: 1, version: "1.0", build: "1", team: "TEAM123456", bundles: allBundles)
+
+        // 1. Quota exhausted (remaining == 0) with unchanged already-registered IDs -> readyNoRegistrationsNeeded.
+        let exhaustedPortal = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: allIDs, remaining: 0)
+        let renewEstimate = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prev, activeHostAppsOnDevice: 3, portal: exhaustedPortal, now: now
+        ))
+        try check(renewEstimate.status == .readyNoRegistrationsNeeded, "quota exhausted with unchanged registered IDs stays ready")
+        try check(renewEstimate.missingIDsToRegister.isEmpty && renewEstimate.alreadyRegisteredIDs.count == 5, "all 5 IDs recognized as already registered")
+
+        // 2. Added missing extension when remaining == 0 -> blockedInsufficientAppIDs with advisory savings (nothing stripped).
+        let fourBundles = allBundles.filter { $0.role != .widget }
+        let prevFour = CopyIdentity(sequence: 1, version: "1.0", build: "1", team: "TEAM123456", bundles: fourBundles)
+        let fourPortal = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: fourBundles.map(\.identifier), remaining: 0)
+        let addedExtEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal, now: now
+        ))
+        if case .blockedInsufficientAppIDs(let needed, let remaining, let optional) = addedExtEst.status {
+            try check(needed == 1 && remaining == 0 && optional.map(\.role) == [.widget], "missing widget counts 1 new ID and reports advisory cost")
+        } else {
+            throw TestFailure(message: "expected blockedInsufficientAppIDs, got \(addedExtEst.status)")
+        }
+        try check(addedExtEst.potentialAppIDSavingsIfOptionalOmitted == 1, "advisory savings counts only missing optional ID")
+
+        // 3. Brand-new install with 2 existing active apps and 5 remaining App IDs -> ready (consumes 1 active slot, 5 IDs).
+        let emptyPortal = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: [], remaining: 5)
+        let freshEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, activeHostAppsOnDevice: 2, portal: emptyPortal, now: now
+        ))
+        try check(freshEst.status == .ready(newRegistrations: 5, remainingAfter: 0), "fresh combined install needs 5 IDs and leaves 0")
+        try check(freshEst.activeAppSlotsNeeded == 3, "fresh install consumes 1 host slot (not 5)")
+
+        // 4. Active app slot limit (3/3 used on new install) is distinguished from App ID quota.
+        let slotBlocked = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, activeHostAppsOnDevice: 3, portal: emptyPortal, now: now
+        ))
+        try check(slotBlocked.status == .blockedActiveAppSlotLimit(neededSlots: 4, maxSlots: 3), "active app slot limit refused separately from App IDs")
+
+        // 5. Partial registration (4 registered, 1 missing) counts only the demonstrably missing ID.
+        let partialPortal = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: fourBundles.map(\.identifier), remaining: 2)
+        let partialEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal, now: now
+        ))
+        try check(partialEst.status == .ready(newRegistrations: 1, remainingAfter: 1), "only 1 demonstrably missing ID counted")
+
+        // 6. Unusable portal (incomplete / stale / wrong team / duplicates).
+        let incomplete = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: false, identifiers: allIDs, remaining: 5)
+        let stale = PortalSnapshot(team: "TEAM123456", takenAt: now.addingTimeInterval(-301), isComplete: true, identifiers: allIDs, remaining: 5)
+        let wrongTeam = PortalSnapshot(team: "OTHERTEAM1", takenAt: now, isComplete: true, identifiers: allIDs, remaining: 5)
+        let dupes = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: ["com.example.continuum", "COM.EXAMPLE.CONTINUUM"], remaining: 5)
+        for bad in [incomplete, stale, wrongTeam, dupes] {
+            let est = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: target, previous: prev, activeHostAppsOnDevice: 1, portal: bad, now: now))
+            try check(est.status == .blockedPortalUnusable, "unusable portal snapshot fails closed")
+        }
+
+        // 7. Unknown portal capacity (remaining == nil) blocks when registrations are needed.
+        let unknownCap = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: fourBundles.map(\.identifier), remaining: nil)
+        let unknownCapEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: unknownCap, now: now
+        ))
+        try check(unknownCapEst.status == .blockedCapacityUnknown, "nil remaining blocks when missing IDs must be registered")
+
+        // 8. #23 UpdateJournal.Request (.unknown) blocks ambiguous ID; (.notSent) still checks capacity.
+        let widgetID = "com.example.continuum.LiveWidget"
+        let unknownReq = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: now, state: .unknown)
+        let ambigEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal, pendingRequests: [unknownReq], now: now
+        ))
+        try check(ambigEst.status == .blockedAmbiguousRequests(identifiers: [widgetID]), "unknown #23 request blocks registration as ambiguous")
+
+        let notSentReq = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: now, state: .notSent)
+        let notSentEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal, pendingRequests: [notSentReq], now: now
+        ))
+        try check(notSentEst.status == .ready(newRegistrations: 1, remainingAfter: 1) && notSentEst.pendingNotSentIDs == [widgetID], "notSent #23 request still requires fresh capacity check")
+
+        // 9. Identity mismatch: different team, changed App Group, colliding copy ID, missing LiveProcess.
+        let otherTeamTarget = CopyIdentity(sequence: 2, version: "1.1", build: "2", team: "OTHERTEAM1", bundles: allBundles)
+        if case .blockedIdentityMismatch = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: otherTeamTarget, previous: prev, activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now)).status {
+            print("PASS: team mismatch refused")
+        } else { throw TestFailure(message: "expected team mismatch") }
+
+        let groupChangedBundles = allBundles.map {
+            $0.role == .share ? InstalledBundle(role: .share, identifier: $0.identifier, appGroups: ["group.other"], usesHostProfile: false) : $0
+        }
+        let groupChangedTarget = CopyIdentity(sequence: 2, version: "1.1", build: "2", team: "TEAM123456", bundles: groupChangedBundles)
+        if case .blockedIdentityMismatch = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: groupChangedTarget, previous: prev, activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now)).status {
+            print("PASS: app group policy mismatch refused")
+        } else { throw TestFailure(message: "expected app group mismatch") }
+
+        if case .blockedIdentityMismatch = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: target, previous: prev, otherCopyIdentifiers: ["COM.EXAMPLE.CONTINUUM"], activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now)).status {
+            print("PASS: colliding other copy identifier refused")
+        } else { throw TestFailure(message: "expected identifier collision") }
+
+        let noLiveProcess = CopyIdentity(sequence: 2, version: "1.1", build: "2", team: "TEAM123456", bundles: allBundles.filter { $0.role != .liveProcess })
+        if case .blockedIdentityMismatch = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: noLiveProcess, previous: prev, activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now)).status {
+            print("PASS: missing LiveProcess refused")
+        } else { throw TestFailure(message: "expected missing LiveProcess refusal") }
+    }
+
+    private static func testSigningDiagnostics() throws {
+        let cases: [(SigningErrorInput, SigningDiagnosticCategory, RetrySafety)] = [
+            (.init(source: "SideSign", code: "userCancelled", rawMessage: "cancelled"), .userCancelled, .afterUserAction),
+            (.init(source: "UpdateJournal", rawMessage: "unanswered App ID request remains unknown"), .ambiguousTransaction, .neverAutoRetry),
+            (.init(source: "SideSign", code: "accountRepairRequired", rawMessage: "accept terms"), .accountRepair, .neverAutoRetry),
+            (.init(source: "SideSign", code: "requiresTwoFactorAuthentication", rawMessage: "code 482913 failed"), .twoFactor, .afterUserAction),
+            (.init(source: "SideSign", code: "incorrectCredentials", rawMessage: "password=supersecretvalue"), .credentials, .neverAutoRetry),
+            (.init(source: "SideSign", code: "invalidAnisetteData", rawMessage: "adi.pb=AABBCCDD"), .anisette, .afterUserAction),
+            (.init(source: "SideSign", code: "maximumAppIDLimitReached", rawMessage: "10 app id limit"), .appIDQuota, .neverAutoRetry),
+            (.init(source: "SideSign", code: "bundleIdentifierUnavailable", rawMessage: "already registered"), .appIDConflict, .neverAutoRetry),
+            (.init(source: "SideStore", code: "certificateRevoked", rawMessage: "cert revoked"), .certificate, .neverAutoRetry),
+            (.init(source: "SideStore", code: "missingProvisioningProfile", rawMessage: "no matching mobileprovision"), .provisioning, .afterUserAction),
+            (.init(source: "Minimuxer", code: "invalidPairing", rawMessage: "pairing invalid"), .pairing, .afterUserAction),
+            (.init(source: "Minimuxer", code: "noVPN", rawMessage: "loopback vpn off"), .deviceConnection, .safeReadOnlyCheck),
+            (.init(source: "SideStore", code: "timedOut", rawMessage: "request timed out"), .network, .safeReadOnlyCheck),
+            (.init(source: "SideSign", code: "missingInfoPlist", rawMessage: "missing Info.plist"), .bundleValidation, .neverAutoRetry),
+            (.init(source: "Other", rawMessage: "unexpected boom"), .unknown, .neverAutoRetry),
+        ]
+
+        for (input, expectedCategory, expectedRetry) in cases {
+            let diag = SigningDiagnostics.classify(input)
+            try check(diag.category == expectedCategory && diag.retrySafety == expectedRetry, "classified \(expectedCategory.rawValue)")
+            try check(!diag.title.isEmpty && !diag.explanation.isEmpty && !diag.recommendedActions.isEmpty, "populated guidance for \(expectedCategory.rawValue)")
+        }
+
+        // Secret redaction: passwords, tokens, 6-digit 2FA codes, PEM blocks, and adi.pb never leak.
+        let leaky = """
+        password=MySecretPassword! token=abc123def X-Apple-GS-Token: GS_SECRET_999 adi.pb=DEAD00 code 918273
+        -----BEGIN PRIVATE KEY-----
+        MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK
+        -----END PRIVATE KEY-----
+        """
+        let redacted = SigningDiagnostics.redactSecrets(leaky) ?? ""
+        for secret in ["MySecretPassword!", "abc123def", "GS_SECRET_999", "DEAD00", "918273", "MIIEvgIBADAN"] {
+            try check(!redacted.contains(secret), "secret redacted: \(secret)")
+        }
+    }
+}
