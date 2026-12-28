@@ -53,6 +53,10 @@ def main():
         raise RuntimeError("LCTweaksView must preserve framework isFolder flag")
     if "newFolderInput.open()" not in tweak_view_text:
         raise RuntimeError("LCTweaksView createNewFolder must use newFolderInput")
+    if "LCTweakAdmission.prepare(" not in tweak_view_text or "LCTweakAdmission.change(" not in tweak_view_text:
+        raise RuntimeError("LCTweaksView must guard live-tree mutations with LCTweakAdmission")
+    if "minOrphanAgeSeconds" in tweak_core:
+        raise RuntimeError("sweepStaleStagingDirectories must not delete lockless dirs based on age")
 
     loader_text = loader_file.read_text()
     if "if (!tweakFolderC || tweakFolderC[0] == '\\0')" not in loader_text:

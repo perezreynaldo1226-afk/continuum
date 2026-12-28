@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
 new file mode 100644
-index 0000000..eabbc23
+index 0000000..ed1ca6a
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
-@@ -0,0 +1,767 @@
+@@ -0,0 +1,845 @@
 +//
 +//  LCTweakCompatibility.swift
 +//  LiveContainerSwiftUI
@@ -92,6 +92,7 @@ index 0000000..eabbc23
 +    case patchFailed(String)
 +    case signFailed(String)
 +    case ioFailure(String)
++    case admissionUnavailable
 +
 +    var errorDescription: String? {
 +        switch self {
@@ -109,7 +110,41 @@ index 0000000..eabbc23
 +        case .patchFailed(let reason): return "Failed to prepare tweak binary: \(reason)"
 +        case .signFailed(let reason): return "Failed to sign tweak binary: \(reason)"
 +        case .ioFailure(let reason): return "File error: \(reason)"
++        case .admissionUnavailable:
++            return "Shared tweak admission is unavailable. Reopen LiveContainer and try again."
 +        }
++    }
++}
++
++/// Fail-closed host admission hook for live-tree tweak mutations.
++/// Wired by the host coordinator (`MultitaskManager.preparing` / `MultitaskManager.changeApp`)
++/// on the integrated build; defaults to denying mutations rather than silently bypassing admission.
++enum LCTweakAdmission {
++    typealias AsyncGuard = (_ keys: [String], _ body: () async throws -> Void) async throws -> Void
++    typealias SyncGuard = (_ keys: [String], _ body: () throws -> Void) throws -> Void
++
++    private static let lock = NSLock()
++    private static var _prepare: AsyncGuard = { _, _ in throw LCTweakValidationError.admissionUnavailable }
++    private static var _change: SyncGuard = { _, _ in throw LCTweakValidationError.admissionUnavailable }
++
++    static func configure(prepare: @escaping AsyncGuard, change: @escaping SyncGuard) {
++        lock.lock(); defer { lock.unlock() }
++        _prepare = prepare
++        _change = change
++    }
++
++    static func prepare(keys: [String], _ body: () async throws -> Void) async throws {
++        lock.lock()
++        let fn = _prepare
++        lock.unlock()
++        try await fn(keys, body)
++    }
++
++    static func change(keys: [String], _ body: () throws -> Void) throws {
++        lock.lock()
++        let fn = _change
++        lock.unlock()
++        try fn(keys, body)
 +    }
 +}
 +
@@ -581,15 +616,52 @@ index 0000000..eabbc23
 +        }
 +    }
 +
-+    /// Removes only abandoned generated `.continuum-stage-<UUID>.disabled` directories.
-+    /// Active stages holding `.continuum-owner.lock` (same process or another copy),
-+    /// lockless dirs younger than `minOrphanAgeSeconds`, symlinks, and unrelated user
-+    /// folders sharing the prefix are always preserved.
-+    static func sweepStaleStagingDirectories(
-+        under destinationDir: URL,
-+        minOrphanAgeSeconds: TimeInterval = 3600,
-+        now: Date = Date()
-+    ) {
++    static func normalizeTweakPath(_ url: URL) -> String {
++        var path = url.resolvingSymlinksInPath().standardizedFileURL.path
++        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
++        return path
++    }
++
++    static func mutationKeys(for folderURL: URL, isSubtree: Bool) -> [String] {
++        let normalized = normalizeTweakPath(folderURL)
++        return [isSubtree ? "tweak-tree:\(normalized)" : "tweak:\(normalized)"]
++    }
++
++    /// Canonical preparation/change keys for toggling, renaming, or deleting a tweak item.
++    /// Folders claim their subtree (plus destination subtree on rename/toggle); files and
++    /// frameworks claim their parent directory (and destination/framework subtree).
++    static func mutationKeys(
++        forItem itemURL: URL,
++        in parentURL: URL,
++        isFolder: Bool,
++        isFramework: Bool,
++        destinationURL: URL? = nil
++    ) -> [String] {
++        var keys: [String] = []
++        if isFolder && !isFramework {
++            keys.append("tweak-tree:\(normalizeTweakPath(itemURL))")
++            if let destinationURL {
++                keys.append("tweak-tree:\(normalizeTweakPath(destinationURL))")
++            }
++        } else {
++            keys.append("tweak:\(normalizeTweakPath(parentURL))")
++            if isFramework {
++                keys.append("tweak-tree:\(normalizeTweakPath(itemURL))")
++                if let destinationURL {
++                    keys.append("tweak-tree:\(normalizeTweakPath(destinationURL))")
++                }
++            }
++        }
++        var seen = Set<String>()
++        return keys.filter { seen.insert($0).inserted }
++    }
++
++    /// Removes only abandoned generated `.continuum-stage-<UUID>.disabled` directories
++    /// that hold a readable, unlocked `.continuum-owner.lock` regular file.
++    /// Active stages holding `.continuum-owner.lock`, lockless directories (regardless of
++    /// age or wall clock, since a creator may be suspended between mkdir and lock creation),
++    /// symlinks, and unrelated user folders sharing the prefix are always preserved.
++    static func sweepStaleStagingDirectories(under destinationDir: URL) {
 +        let fm = FileManager.default
 +        guard let entries = try? fm.contentsOfDirectory(atPath: destinationDir.path) else { return }
 +        for name in entries where isStagingDirectoryName(name) {
@@ -600,12 +672,8 @@ index 0000000..eabbc23
 +            let lockURL = entryURL.appendingPathComponent(stagingLockFileName)
 +            let lockFD = open(lockURL.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK)
 +            if lockFD < 0 {
-+                if errno == ENOENT {
-+                    let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-+                    if now.timeIntervalSince(modified) >= minOrphanAgeSeconds {
-+                        try? fm.removeItem(at: entryURL)
-+                    }
-+                }
++                // Conservatively retain lockless dirs: age alone cannot prove abandonment
++                // (e.g., process suspended between mkdir and lock creation, or wall-clock jump).
 +                continue
 +            }
 +            var ownedFD = lockFD
@@ -633,12 +701,14 @@ index 0000000..eabbc23
 +    /// Copies, validates, patches (idempotently), and signs strictly inside a locked,
 +    /// loader-excluded `.continuum-stage-<UUID>.disabled` directory. Moves to
 +    /// `destinationDir/<name>` ONLY after every required step succeeds, preserving
-+    /// the original enabled/disabled intent.
++    /// the original enabled/disabled intent. `publish` wraps only the final live-tree
++    /// move so no admission lock is held during async signing.
 +    static func stageAndInstallTweak(
 +        from sourceURL: URL,
 +        into destinationDir: URL,
 +        patchBinary: ((URL) -> String?)? = nil,
-+        signBinary: ((URL, URL) async throws -> LCTweakSignOutcome)? = nil
++        signBinary: ((URL, URL) async throws -> LCTweakSignOutcome)? = nil,
++        publish: ((() throws -> Void) throws -> Void)? = nil
 +    ) async throws -> LCTweakInstallResult {
 +        guard sourceURL.isFileURL else { throw LCTweakValidationError.notFileURL }
 +        let safeName = try validateItemName(sourceURL.lastPathComponent)
@@ -720,9 +790,17 @@ index 0000000..eabbc23
 +            signOutcome = .intentionallyUnsigned
 +        }
 +
-+        var recheckStat = stat()
-+        if lstat(finalURL.path, &recheckStat) == 0 { throw LCTweakValidationError.destinationExists(safeName) }
-+        try fm.moveItem(at: stagedURL, to: finalURL)
++        let performMove: (URL, URL) throws -> Void = { src, dst in
++            var recheckStat = stat()
++            if lstat(dst.path, &recheckStat) == 0 { throw LCTweakValidationError.destinationExists(safeName) }
++            else if errno != ENOENT { throw LCTweakValidationError.ioFailure("Cannot inspect destination (errno \(errno)).") }
++            try fm.moveItem(at: src, to: dst)
++        }
++        if let publish {
++            try publish { try performMove(stagedURL, finalURL) }
++        } else {
++            try performMove(stagedURL, finalURL)
++        }
 +
 +        switch postStatus {
 +        case .supportedFramework:
@@ -772,7 +850,7 @@ index 0000000..eabbc23
 +
 +// END CONTINUUM TWEAK COMPAT CORE
 diff --git a/LiveContainerSwiftUI/Views/LCTweaksView.swift b/LiveContainerSwiftUI/Views/LCTweaksView.swift
-index a50f724..23f148f 100644
+index a50f724..e13179b 100644
 --- a/LiveContainerSwiftUI/Views/LCTweaksView.swift
 +++ b/LiveContainerSwiftUI/Views/LCTweaksView.swift
 @@ -15,48 +15,92 @@ struct LCTweakItem : Hashable {
@@ -1010,7 +1088,7 @@ index a50f724..23f148f 100644
                              Label("lc.tweakView.newFolder".loc, systemImage: "folder.badge.plus")
                          }
                      } label: {
-@@ -178,65 +215,89 @@ struct LCTweakFolderView : View {
+@@ -178,220 +215,273 @@ struct LCTweakFolderView : View {
                  } else {
                      ProgressView().progressViewStyle(.circular)
                  }
@@ -1066,7 +1144,8 @@ index a50f724..23f148f 100644
 +        if item.isFramework { return "shippingbox.fill" }
 +        if item.isTweak { return "building.columns.fill" }
 +        return "document.fill"
-+    }
+     }
+-    
 +
 +    private func iconColor(for item: LCTweakItem) -> Color {
 +        if item.isUnsupportedDeb { return .orange }
@@ -1087,8 +1166,7 @@ index a50f724..23f148f 100644
 +        case .invalidDylib, .invalidFramework, .unsafeItem: return .red
 +        default: return .secondary
 +        }
-     }
--    
++    }
 +
      func setTweakEnabled(tweakItem: LCTweakItem, enabled: Bool) {
 -        if tweakItem.isEnabled == enabled {
@@ -1104,10 +1182,20 @@ index a50f724..23f148f 100644
          let newName = enabled ? displayName : displayName + LCTweakItem.disabledSuffix
          let newUrl = baseUrl.appendingPathComponent(newName)
          let fm = FileManager()
++        let keys = LCTweakCompatibility.mutationKeys(
++            forItem: tweakItem.fileUrl,
++            in: baseUrl,
++            isFolder: tweakItem.isFolder,
++            isFramework: tweakItem.isFramework,
++            destinationURL: newUrl
++        )
          do {
+-            try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
 +            _ = try LCTweakCompatibility.validateItemName(newName)
-+            if fm.fileExists(atPath: newUrl.path) { throw LCTweakValidationError.destinationExists(newName) }
-             try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
++            try LCTweakAdmission.change(keys: keys) {
++                if fm.fileExists(atPath: newUrl.path) { throw LCTweakValidationError.destinationExists(newName) }
++                try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
++            }
          } catch {
 -            errorShow = true
 -            errorInfo = error.localizedDescription
@@ -1131,14 +1219,26 @@ index a50f724..23f148f 100644
      }
  
      func deleteTweakItem(indexSet: IndexSet) {
-@@ -244,154 +305,137 @@ struct LCTweakFolderView : View {
+         var indexToRemove : [Int] = []
          let fm = FileManager()
++        var allKeys: [String] = []
++        var seenKeys = Set<String>()
++        for i in indexSet {
++            let item = tweakItems[i]
++            for key in LCTweakCompatibility.mutationKeys(forItem: item.fileUrl, in: baseUrl, isFolder: item.isFolder, isFramework: item.isFramework) {
++                if seenKeys.insert(key).inserted { allKeys.append(key) }
++            }
++        }
          do {
-             for i in indexSet {
+-            for i in indexSet {
 -                let tweakItem = tweakItems[i]
 -                try fm.removeItem(at: tweakItem.fileUrl)
-+                try fm.removeItem(at: tweakItems[i].fileUrl)
-                 indexToRemove.append(i)
+-                indexToRemove.append(i)
++            try LCTweakAdmission.change(keys: allKeys) {
++                for i in indexSet {
++                    try fm.removeItem(at: tweakItems[i].fileUrl)
++                    indexToRemove.append(i)
++                }
              }
          } catch {
 -            errorShow = true
@@ -1162,13 +1262,24 @@ index a50f724..23f148f 100644
 -        var indexToRemove : Int?
          let fm = FileManager()
 +        let indexToRemove: Int?
++        let keys = LCTweakCompatibility.mutationKeys(
++            forItem: tweakItem.fileUrl,
++            in: baseUrl,
++            isFolder: tweakItem.isFolder,
++            isFramework: tweakItem.isFramework
++        )
          do {
 -
-             try fm.removeItem(at: tweakItem.fileUrl)
+-            try fm.removeItem(at: tweakItem.fileUrl)
 -            indexToRemove = tweakItems.firstIndex(where: { s in
 -                return s == tweakItem
 -            })
-+            indexToRemove = tweakItems.firstIndex(where: { $0 == tweakItem })
++            var found: Int?
++            try LCTweakAdmission.change(keys: keys) {
++                try fm.removeItem(at: tweakItem.fileUrl)
++                found = tweakItems.firstIndex(where: { $0 == tweakItem })
++            }
++            indexToRemove = found
          } catch {
 -            errorShow = true
 -            errorInfo = error.localizedDescription
@@ -1215,9 +1326,19 @@ index a50f724..23f148f 100644
          let newUrl = self.baseUrl.appendingPathComponent(newFileName)
 -
          let fm = FileManager()
++        let keys = LCTweakCompatibility.mutationKeys(
++            forItem: tweakItem.fileUrl,
++            in: self.baseUrl,
++            isFolder: tweakItem.isFolder,
++            isFramework: tweakItem.isFramework,
++            destinationURL: newUrl
++        )
          do {
-+            if fm.fileExists(atPath: newUrl.path) { throw LCTweakValidationError.destinationExists(newFileName) }
-             try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
+-            try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
++            try LCTweakAdmission.change(keys: keys) {
++                if fm.fileExists(atPath: newUrl.path) { throw LCTweakValidationError.destinationExists(newFileName) }
++                try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
++            }
          } catch {
 -            errorShow = true
 -            errorInfo = error.localizedDescription
@@ -1250,10 +1371,12 @@ index a50f724..23f148f 100644
 -            
 -            try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true) { p in
 -                isTweakSigning = true
--            }
--
 +            defer { isTweakSigning = false }
-+            try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true) { _ in isTweakSigning = true }
++            let keys = LCTweakCompatibility.mutationKeys(for: self.baseUrl, isSubtree: false)
++            try await LCTweakAdmission.prepare(keys: keys) {
++                try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true) { _ in isTweakSigning = true }
+             }
+-
          } catch {
 -            errorInfo = error.localizedDescription
 -            errorShow = true
@@ -1317,6 +1440,7 @@ index a50f724..23f148f 100644
 -                }
 -                isTweakSigning = false
 +                if !fileUrl.isFileURL { throw LCTweakValidationError.notFileURL }
++                let publishKeys = LCTweakCompatibility.mutationKeys(for: self.baseUrl, isSubtree: false)
 +                let result = try await LCTweakCompatibility.stageAndInstallTweak(
 +                    from: fileUrl,
 +                    into: self.baseUrl,
@@ -1345,6 +1469,10 @@ index a50f724..23f148f 100644
 +                            return .failed("Code signature verification failed after signing.")
 +                        }
 +                        return .signed
++                    },
++                    publish: { move in
++                        // Acquire live-tree admission only for the final atomic move (never during async signing).
++                        try LCTweakAdmission.change(keys: publishKeys, move)
 +                    }
 +                )
 +                let toPath = result.installedURL
@@ -1367,7 +1495,7 @@ index a50f724..23f148f 100644
          }
      }
  }
-@@ -402,6 +446,5 @@ struct LCTweaksView: View {
+@@ -402,6 +492,5 @@ struct LCTweaksView: View {
              LCTweakFolderView(baseUrl: LCPath.tweakPath, isRoot: true)
          }
          .navigationViewStyle(StackNavigationViewStyle())

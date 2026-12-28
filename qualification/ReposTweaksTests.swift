@@ -629,16 +629,16 @@ struct ReposTweaksTests {
         try require(fwRes.isFolder && fwRes.isFramework && !fwRes.isTweak && fwSignParentDisabled, "framework sets isFolder=true and signs via .disabled staging")
         try require(LCTweakCompatibility.inspectItem(at: fwRes.installedURL) == .supportedFramework(executableName: "Good"), "patched framework reloads validly")
 
-        // Active stage holding flock must survive sweep even with minOrphanAgeSeconds == 0.
+        // Active stage holding flock must survive sweep.
         let activeStage = dest.appendingPathComponent(LCTweakCompatibility.makeStagingDirectoryName(), isDirectory: true)
         try FileManager.default.createDirectory(at: activeStage, withIntermediateDirectories: true)
         var activeLockFD = try LCTweakCompatibility.acquireStagingLock(in: activeStage)
-        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
         try require(FileManager.default.fileExists(atPath: activeStage.path), "active locked stage preserved during sweep")
 
         // Once lock is released (abandoned stage), sweep removes it.
         LCTweakCompatibility.releaseStagingLock(&activeLockFD)
-        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 3600)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
         try require(!FileManager.default.fileExists(atPath: activeStage.path), "abandoned unlocked stage swept")
 
         // Unrelated user folders sharing the prefix must never match or be deleted.
@@ -648,19 +648,29 @@ struct ReposTweaksTests {
         try FileManager.default.createDirectory(at: userPrefixedDisabled, withIntermediateDirectories: true)
         try require(!LCTweakCompatibility.isStagingDirectoryName(userPrefixed.lastPathComponent), "user folder not treated as staging")
         try require(!LCTweakCompatibility.isStagingDirectoryName(userPrefixedDisabled.lastPathComponent), "non-UUID .disabled folder not treated as staging")
-        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
         try require(FileManager.default.fileExists(atPath: userPrefixed.path), "unrelated prefixed folder preserved")
         try require(FileManager.default.fileExists(atPath: userPrefixedDisabled.path), "unrelated non-UUID .disabled folder preserved")
         try? FileManager.default.removeItem(at: userPrefixed)
         try? FileManager.default.removeItem(at: userPrefixedDisabled)
 
-        // Fresh lockless stage (simulating mkdir->lock window) survives within grace window and is swept once expired.
+        // Old lockless stage (simulating process suspended between mkdir and lock, or wall-clock jump)
+        // must NOT be deleted just because its mtime is far in the past.
         let locklessStage = dest.appendingPathComponent(LCTweakCompatibility.makeStagingDirectoryName(), isDirectory: true)
         try FileManager.default.createDirectory(at: locklessStage, withIntermediateDirectories: true)
-        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 3600)
-        try require(FileManager.default.fileExists(atPath: locklessStage.path), "fresh lockless stage preserved during grace period")
-        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
-        try require(!FileManager.default.fileExists(atPath: locklessStage.path), "expired lockless stage swept")
+        let oldDate = Date(timeIntervalSince1970: 1_577_836_800) // 2020-01-01
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: locklessStage.path)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
+        try require(FileManager.default.fileExists(atPath: locklessStage.path), "old lockless stage retained regardless of age")
+
+        // Interleaving: creator suspends after mkdir, sweeper sees ENOENT and retains dir,
+        // creator then acquires lock and survives another sweep until it releases.
+        var lateLockFD = try LCTweakCompatibility.acquireStagingLock(in: locklessStage)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
+        try require(FileManager.default.fileExists(atPath: locklessStage.path), "stage locked after sweeper ENOENT survives")
+        LCTweakCompatibility.releaseStagingLock(&lateLockFD)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
+        try require(!FileManager.default.fileExists(atPath: locklessStage.path), "abandoned stage swept after lock release")
         try require(FileManager.default.fileExists(atPath: dylibRes.installedURL.path), "normal tweak untouched by sweep")
 
         // Active stage inside stageAndInstallTweak survives a concurrent sweep during signing.
@@ -672,12 +682,57 @@ struct ReposTweaksTests {
             into: dest,
             patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
             signBinary: { stagingDir, _ in
-                LCTweakCompatibility.sweepStaleStagingDirectories(under: dest, minOrphanAgeSeconds: 0)
+                LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
                 stageSurvivedSweep = FileManager.default.fileExists(atPath: stagingDir.path)
                 return .signed
             }
         )
         try require(stageSurvivedSweep, "stage inside stageAndInstallTweak survived concurrent sweep")
+
+        // Default LCTweakAdmission fails closed until host coordinator wires it.
+        var defaultChangeDenied = false
+        do { try LCTweakAdmission.change(keys: ["tweak:/tmp"]) {} }
+        catch LCTweakValidationError.admissionUnavailable { defaultChangeDenied = true }
+        try require(defaultChangeDenied, "unwired LCTweakAdmission.change fails closed")
+        var defaultPrepareDenied = false
+        do { try await LCTweakAdmission.prepare(keys: ["tweak:/tmp"]) {} }
+        catch LCTweakValidationError.admissionUnavailable { defaultPrepareDenied = true }
+        try require(defaultPrepareDenied, "unwired LCTweakAdmission.prepare fails closed")
+
+        // Canonical mutation keys match PR #21 protocol (tweak: / tweak-tree:).
+        let normDest = LCTweakCompatibility.normalizeTweakPath(dest)
+        let folderA = dest.appendingPathComponent("FolderA.disabled", isDirectory: true)
+        let folderAEnabled = dest.appendingPathComponent("FolderA", isDirectory: true)
+        let folderKeys = LCTweakCompatibility.mutationKeys(
+            forItem: folderA, in: dest, isFolder: true, isFramework: false, destinationURL: folderAEnabled
+        )
+        try require(folderKeys == [
+            "tweak-tree:\(LCTweakCompatibility.normalizeTweakPath(folderA))",
+            "tweak-tree:\(LCTweakCompatibility.normalizeTweakPath(folderAEnabled))"
+        ], "folder toggle claims both disabled and enabled subtrees")
+        let dylibKeys = LCTweakCompatibility.mutationKeys(
+            forItem: dest.appendingPathComponent("Foo.dylib"), in: dest, isFolder: false, isFramework: false
+        )
+        try require(dylibKeys == ["tweak:\(normDest)"], "dylib mutation claims parent directory key")
+
+        // stageAndInstallTweak calls publish only after async signing, and cleans staging on publish denial.
+        var events: [String] = []
+        let deniedSrc = dir.appendingPathComponent("PublishDenied.dylib")
+        try validMachO.write(to: deniedSrc)
+        var publishThrew = false
+        do {
+            _ = try await LCTweakCompatibility.stageAndInstallTweak(
+                from: deniedSrc,
+                into: dest,
+                patchBinary: { url in do { return try simulateInsertRPath(at: url) } catch { return "sim failed" } },
+                signBinary: { _, _ in events.append("sign"); return .signed },
+                publish: { _ in events.append("publish"); throw LCTweakValidationError.ioFailure("app is open") }
+            )
+        } catch {
+            publishThrew = true
+        }
+        try require(publishThrew && events == ["sign", "publish"], "publish runs after async sign without holding lock")
+        try require(!FileManager.default.fileExists(atPath: dest.appendingPathComponent("PublishDenied.dylib").path), "denied publish leaves live tree untouched")
 
         // Protected TweakLoader.dylib, invalid names, shared/private resolution.
         try require(LCTweakCompatibility.isProtectedLoader(name: "TweakLoader.dylib"), "loader protected")
