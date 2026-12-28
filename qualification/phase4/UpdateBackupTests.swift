@@ -209,6 +209,7 @@ extension UpdateContractTests {
         case "resume": try restore.resume()
         case "recover original": try restore.recover(.original) { true }
         case "recover restored": try restore.recover(.restored) { true }
+        case "start over": try restore.startOver(root.appendingPathComponent("backup"), current: identity(12), available: plenty) { true }
         default: try restore.finish()
         }
     }
@@ -441,6 +442,138 @@ extension UpdateContractTests {
             try rejects(UpdateBackupError.unexpected("old"), "link") { try restore.finish() }
         }
         print("PASS: recovery from lost copies")
+    }
+
+    // Neither set is whole. A backup goes in place, and nothing that is left is deleted.
+    static func restarts() throws {
+        let manager = FileManager.default
+        func open(_ root: URL) throws -> UpdateRestore { try UpdateRestore(folder: root.appendingPathComponent("restore"), live: live(root)) }
+        func left(_ root: URL) throws -> [String] { try manager.contentsOfDirectory(atPath: root.appendingPathComponent("restore").path).filter { $0 != "restore.lock" } }
+        func lose(_ root: URL, _ paths: [String]) throws {
+            for path in paths { try manager.moveItem(at: root.appendingPathComponent(path), to: root.appendingPathComponent("away" + UUID().uuidString)) }
+        }
+        // Every file there is, by its number and content.
+        func files(_ root: URL) throws -> Set<String> {
+            var found: Set<String> = []
+            for place in ["live", "restore"] {
+                let base = root.appendingPathComponent(place)
+                for path in try manager.subpathsOfDirectory(atPath: base.path) where !path.hasPrefix("restore.") {
+                    let url = base.appendingPathComponent(path)
+                    var info = stat()
+                    guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+                    found.insert("\(info.st_ino) \(try Data(contentsOf: url).base64EncodedString())")
+                }
+            }
+            return found
+        }
+        let backup = { (root: URL) in root.appendingPathComponent("backup") }
+        let start = [("start", -1)], undo = start + [("undo", -1)]
+        for (name, steps, lost) in [
+            ("before anything was moved", [("start", 1)], ["live/Data", "restore/new/Groups"]),
+            ("while replacing", [("start", 2)], ["restore/old/Data", "restore/new/Data"]),
+            ("before the decision", start, ["live/Data", "restore/old/Groups"]),
+            ("while undoing", start + [("undo", 1)], ["restore/old/Data", "restore/discarded/Data"]),
+            ("after the undo", undo, ["live/Groups", "restore/discarded/Data"]),
+            ("while finishing", start + [("finish", 0)], ["live/Data", "restore/old/Data"]),
+            ("while recovering", start, ["restore/old/Data"]),
+            ("after recovering", start, ["restore/old/Data"]),
+            ("new folder numbers", start, [])
+        ] as [(String, [(String, Int)], [String])] {
+            func broken() throws -> (URL, [String: String]) {
+                var (root, saved, _) = try changed()
+                for (action, killAt) in steps { try require(run(root, action, killAt: killAt) == (killAt >= 0), "\(name): \(action)") }
+                try lose(root, lost)
+                if name.contains("recovering") {
+                    try require(run(root, "recover restored", killAt: name.hasPrefix("while") ? 0 : -1) == name.hasPrefix("while"), name)
+                    try lose(root, ["live/Data"])
+                }
+                if name == "new folder numbers" {
+                    let copy = try folder().appendingPathComponent("copy")
+                    try manager.copyItem(at: root, to: copy)
+                    root = copy
+                }
+                return (root, saved)
+            }
+            var killAt = 0, stopped = true, sawEmpty = false
+            while stopped {
+                let (root, saved) = try broken(), before = try files(root)
+                do {
+                    let restore = try open(root), phase = restore.phase, tree = try picture(root)
+                    try rejects(UpdateBackupError.wrongStep, name + ": plain start") { try begin(restore, root) }
+                    do {
+                        try restore.resume()
+                        throw Failure.assertion(name + ": accepted")
+                    } catch is UpdateBackupError {}
+                    try require(restore.mustStartOver(), name + ": only a backup helps")
+                    // Nothing changes without a backup that can be used, or with an open app.
+                    try rejects(UpdateBackupError.inUse, name + ": open app") { try restore.startOver(backup(root), current: identity(12), available: plenty) { false } }
+                    try rejects(UpdateBackupError.notEnoughSpace, name + ": full") { try restore.startOver(backup(root), current: identity(12), available: 0) { true } }
+                    try rejects(UpdateBackupError.newerData, name + ": older app") { try restore.startOver(backup(root), current: identity(10), available: plenty) { true } }
+                    do {
+                        try restore.startOver(root.appendingPathComponent("nothing"), current: identity(12), available: plenty) { true }
+                        throw Failure.assertion(name + ": no backup")
+                    } catch is UpdateBackupError {}
+                    try require(restore.phase == phase && picture(root) == tree && files(root) == before && restore.setAside.isEmpty, name + ": untouched")
+                }
+                stopped = try run(root, "start over", killAt: killAt)
+                let restore = try open(root)
+                if stopped {
+                    // It stays closed until a backup is in place, at every start.
+                    for _ in 0..<2 {
+                        do {
+                            try restore.resume()
+                            try require(restore.phase == .replaced, "\(name): opened after step \(killAt)")
+                        } catch UpdateBackupError.needsBackup {
+                            try require(restore.phase == .abandoned && restore.mustStartOver() && restore.recoverable().isEmpty, name + ": waits")
+                            try rejects(UpdateBackupError.wrongStep, "deleting too early") { try restore.deleteSetAside() }
+                            try rejects(UpdateBackupError.wrongStep, "nothing to finish") { try restore.finish() }
+                            try require(!manager.fileExists(atPath: root.appendingPathComponent("restore/new").path), "a half unpacked copy takes no space")
+                            sawEmpty = true
+                        }
+                    }
+                    try require(files(root).isSuperset(of: before), "\(name): kept after step \(killAt)")
+                    if restore.phase == .abandoned { try restore.startOver(backup(root), current: identity(12), available: plenty) { true } }
+                }
+                try restore.resume()
+                try require(restore.phase == .replaced && picture(root) == saved, "\(name): restored after step \(killAt)")
+                try require(files(root).isSuperset(of: before), name + ": nothing deleted")
+                try require(!restore.mustStartOver(), name + ": in order")
+                try rejects(UpdateBackupError.wrongStep, name + ": again") { try restore.startOver(backup(root), current: identity(12), available: plenty) { true } }
+                try restore.finish()
+                try require(picture(root) == saved && left(root) == ["aside"], name + ": finished")
+                try restore.deleteSetAside()
+                try require(left(root).isEmpty, name + ": deleted when asked")
+                killAt += 1
+            }
+            try require(killAt > 8 && sawEmpty, name + ": was stopped")
+        }
+        do {
+            // One set is whole, or would be without the file in its way.
+            let (root, _, _) = try changed()
+            try require(!run(root, "start", killAt: -1), "prepared")
+            let restore = try open(root)
+            try require(!restore.mustStartOver(), "nothing is wrong")
+            try lose(root, ["live/Data"])
+            try require(!restore.mustStartOver(), "the original is whole")
+            try rejects(UpdateBackupError.wrongStep, "giving up a whole set") { try restore.startOver(backup(root), current: identity(12), available: plenty) { true } }
+            try write("file", root.appendingPathComponent("live/Data"))
+            try rejects(UpdateBackupError.unexpected("Data"), "file in the way") { _ = try restore.mustStartOver() }
+            try manager.removeItem(at: root.appendingPathComponent("live/Data"))
+            try restore.recover(.original) { true }
+            try require(!restore.mustStartOver() && restore.phase == .recovered, "recovered")
+        }
+        do {
+            // What the apps had is not lost with a new restore either.
+            let (root, _, _) = try changed()
+            try require(!run(root, "start", killAt: -1), "prepared")
+            try write("made later", root.appendingPathComponent("live/Tweaks/later"))
+            try lose(root, ["live/Data", "restore/old/Groups"])
+            let restore = try open(root)
+            try restore.startOver(backup(root), current: identity(12), available: plenty) { true }
+            try restore.undo { true }
+            try require(String(contentsOf: root.appendingPathComponent("live/Tweaks/later"), encoding: .utf8) == "made later" && restore.phase == .undone, "undone")
+        }
+        print("PASS: starting over from a backup")
     }
 
     static func restores() throws {

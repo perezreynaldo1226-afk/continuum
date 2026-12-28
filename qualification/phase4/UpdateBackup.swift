@@ -12,6 +12,8 @@ import Darwin
 enum UpdateBackupError: Error, Equatable {
     case inUse, notEnoughSpace, unreadable(String), changedWhileCopying(String), damaged(String)
     case unexpected(String), emptied(String), unsupportedSchema, differentIdentity, newerData, wrongStep, busy
+    // Data is missing. No app may open until `startOver` has put a backup in place.
+    case needsBackup
 }
 
 // Names one exact backup: the copy of the app it belongs to, and its content.
@@ -269,7 +271,7 @@ struct UpdateBackup: Codable, Equatable {
 // Puts a backup in place of the current data. The current data is moved aside
 // first and stays there until `finish`, so a restore can be undone.
 final class UpdateRestore {
-    enum Phase: String, Codable { case replacing, replaced, undoing, undone, recovering, recovered, finished }
+    enum Phase: String, Codable { case replacing, replaced, undoing, undone, recovering, recovered, finished, abandoning, abandoned }
     // The two sets of data there are during a restore.
     enum Copy: Equatable, Hashable { case original, restored }
 
@@ -451,13 +453,21 @@ final class UpdateRestore {
     // copy of the app that is installed now.
     func start(_ backupFolder: URL, current: CopyIdentity, available: Int, isClosed: () throws -> Bool) throws {
         guard record == nil else { throw UpdateBackupError.wrongStep }
+        try begin(backupFolder, usable(backupFolder, current, available), isClosed)
+    }
+
+    private func usable(_ backupFolder: URL, _ current: CopyIdentity, _ available: Int) throws -> (UpdateBackup, BackupReceipt) {
         let (backup, receipt) = try UpdateBackup.verify(backupFolder)
         guard backup.owner.team == current.team, let host = current.hostIdentifier, backup.owner.hostIdentifier == host else { throw UpdateBackupError.differentIdentity }
         // An older app may not understand data written by a newer one.
         guard backup.owner.sequence <= current.sequence else { throw UpdateBackupError.newerData }
         guard Set(backup.sources).isSubset(of: live.keys) else { throw UpdateBackupError.wrongStep }
         guard backup.items.reduce(0, { $0 + $1.size }) <= available - UpdateBackup.spareBytes else { throw UpdateBackupError.notEnoughSpace }
+        return (backup, receipt)
+    }
 
+    private func begin(_ backupFolder: URL, _ usable: (UpdateBackup, BackupReceipt), _ isClosed: () throws -> Bool) throws {
+        let (backup, receipt) = usable
         try clearUnused()
         try backup.unpack(from: backupFolder, to: place("new"))
         step("unpacked")
@@ -504,6 +514,14 @@ final class UpdateRestore {
             try change(.recovered)
         case .recovered: try requireKept()
         case .finished: try clear()
+        case .abandoning:
+            try putWorkAside()
+            try change(.abandoned)
+            throw UpdateBackupError.needsBackup
+        case .abandoned:
+            // From a new start that was stopped before it replaced anything.
+            try clearUnused()
+            throw UpdateBackupError.needsBackup
         }
     }
 
@@ -555,6 +573,57 @@ final class UpdateRestore {
         try resume()
     }
 
+    // True when neither set is whole, so that only a backup can help.
+    func mustStartOver() throws -> Bool {
+        guard let record else { return false }
+        if [.abandoning, .abandoned].contains(record.phase) { return true }
+        // A file or a link in place of a folder is refused here. Once it is
+        // gone, one of the sets may still be whole.
+        for source in record.sources {
+            for url in [live[source.name]!, place("old"), place("new"), place("discarded"), place("old", source.name), place("new", source.name),
+                        place("discarded", source.name)] { _ = try Self.number(url) }
+        }
+        do {
+            guard record.phase == .recovering, let kept = record.kept else { return try !isInOrder(record) && recoverable().isEmpty }
+            return try record.sources.contains { source in
+                guard let wanted = source.states[kept].live else { return true }
+                return try place(of: wanted, source, now(source)) == nil
+            }
+        } catch UpdateBackupError.unexpected {
+            // Other folder numbers, for example on a new phone. Nothing can be told apart.
+            return true
+        }
+    }
+
+    // Gives up on both sets and restores a backup, which can be another one than
+    // before. Nothing is deleted: what is left of them is put aside. What the
+    // apps have now is the original of the new restore, so it can be undone.
+    func startOver(_ backupFolder: URL, current: CopyIdentity, available: Int, isClosed: () throws -> Bool) throws {
+        guard try mustStartOver(), var next = record else { throw UpdateBackupError.wrongStep }
+        // Looked at first. Without a usable backup nothing changes.
+        let usable = try usable(backupFolder, current, available)
+        guard try isClosed() else { throw UpdateBackupError.inUse }
+        if next.phase != .abandoned {
+            next.phase = .abandoning
+            next.kept = nil
+            try save(next)
+            try putWorkAside()
+            try change(.abandoned)
+        }
+        // The record stays until the new one takes its place.
+        try begin(backupFolder, usable, isClosed)
+    }
+
+    private func putWorkAside() throws {
+        if try Self.number(place("aside")) == nil {
+            guard mkdir(place("aside").path, 0o700) == 0 else { throw UpdateBackupError.unreadable("aside") }
+            try UpdateFile.flushFolder(folder)
+        }
+        for kind in ["old", "new", "discarded"] where try Self.number(place(kind)) != nil {
+            try move(place(kind), place("aside", kind + "." + UUID().uuidString))
+        }
+    }
+
     var setAside: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: place("aside").path)) ?? []).sorted() }
 
     // Only when the user asks for it, and only once nothing is open anymore.
@@ -571,7 +640,7 @@ final class UpdateRestore {
             case .replaced: try require(Self.replaced)
             case .undoing: for source in record.sources { _ = try state(source, Self.replaced...Self.undone) }
             case .undone: try require(Self.undone)
-            case .recovering: break
+            case .recovering, .abandoning, .abandoned: break
             case .recovered: try requireKept()
             case .finished:
                 try requireKept()
