@@ -943,6 +943,7 @@ struct UpdateContractTests {
         try restores()
         try recoveries()
         try restarts()
+        try losses()
     }
 }
 
