@@ -35,6 +35,7 @@ private func runChild(_ step: String, _ root: URL) {
     do {
         switch step {
         case "launch": _ = try host.reserve("a")
+        case "prepare": _ = try host.beginPreparing(["a"]); say("holding"); sleep(60)
         case "hold": try host.changeApp(["a"]) { say("holding"); sleep(60) }
         default: try host.changeApp(["a"]) {}
         }
@@ -112,7 +113,8 @@ struct GuestRecoveryTests {
         try pendingRecoveryAdmission()
         try appFileChanges()
         try changeAdmission()
-        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, window close, pending recovery admission, app file changes, change admission")
+        try preparation()
+        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, window close, pending recovery admission, app file changes, change admission, preparation")
     }
 
     static func hostDeath() throws {
@@ -668,6 +670,72 @@ struct GuestRecoveryTests {
         _ = blind.denial("a")
         try Data("broken".utf8).write(to: broken.root.appendingPathComponent("ContinuumFence-v1.json"))
         check(denied { try blind.changeApp(["a"]) { ran += 1 } } == .storage && ran == 10, "unreadable state")
+    }
+
+    // Signing changes an app's files before it counts as open.
+    static func preparation() throws {
+        func denied(_ body: () throws -> Void) -> WarmSessionCoordinator.Denial? {
+            do { try body(); return nil } catch { return error as? WarmSessionCoordinator.Denial }
+        }
+        let w = World(), host = w.host(10), other = w.host(20)
+        func change(_ apps: [String]) -> WarmSessionCoordinator.Denial? { denied { try host.changeApp(apps) {} } }
+
+        // Signing first: the app cannot change or be signed twice; others can.
+        let token = try other.beginPreparing(["a", "/Shared/A.app"])
+        check(change(["a"]) == .changing && change(["x", "/Shared/A.app"]) == .changing, "being signed by another copy")
+        check(denied { try other.changeApp(["a"]) {} } == .changing, "being signed by this copy")
+        check(denied { _ = try host.beginPreparing(["a"]) } == .changing, "one signer at a time")
+        check(change(["b"]) == nil, "other apps can change")
+        check(!host.endPreparing(token) && change(["a"]) == .changing, "only the owner can end it")
+        check(denied { _ = try host.reserve("a") } == .changing, "no launch while another copy signs")
+        check(try denied { _ = try other.reserve("a") } == .changing && w.guests().isEmpty, "no launch before signing ends")
+        check(other.endPreparing(token), "signed")
+        let session = try other.reserve("a")
+        check(change(["a"]) == .inUse, "opened after signing")
+        check(other.release("a", token: session) && change(["a"]) == nil, "free after closing")
+        check(!other.endPreparing(token), "ended once")
+
+        // Change first: signing waits for it, also in another process.
+        try host.changeApp(["a"]) {
+            check(denied { _ = try other.beginPreparing(["a"]) } == .changing, "no signing during a change")
+            check(try outcome("prepare", w.root) == "changing", "no signing in another process")
+        }
+
+        // Signing again needs a closed app; opening a second container does not.
+        let open = try host.reserve("a")
+        check(denied { _ = try other.beginPreparing(["a"], onlyIfClosed: true) } == .inUse, "open app not signed again")
+        let second = try other.beginPreparing(["a"])
+        check(other.endPreparing(second) && host.release("a", token: open), "closed")
+        check(denied { _ = try other.beginPreparing(["a"], onlyIfClosed: true, alsoInUse: { true }) } == .inUse, "open without a session")
+
+        // Only an owner that has ended is cleared.
+        let lost = try other.beginPreparing(["a"])
+        check(change(["a"]) == .changing, "live owner")
+        w.lock.withLock { _ = w.gone.insert(20) }
+        check(change(["a"]) == nil, "ended owner")
+        check(!other.endPreparing(lost), "lost ownership is reported")
+        _ = try host.beginPreparing(["a"])
+        check(denied { try w.host(10).changeApp(["a"]) {} } == nil, "earlier process with this identifier")
+        _ = try host.beginPreparing(["a"])
+        w.lock.withLock { w.uptime = 1 }
+        check(denied { try w.host(30).changeApp(["a"]) {} } == nil, "owner from before a restart")
+
+        // A real process, killed while it signs.
+        let r = World(), (holder, output) = try child("prepare", r.root)
+        check(output.readData(ofLength: 7) == Data("holding".utf8), "child signs")
+        check(try outcome("change", r.root) == "changing", "live process")
+        kill(holder.processIdentifier, SIGKILL)
+        holder.waitUntilExit()
+        check(try outcome("change", r.root) == "done", "killed process")
+
+        let bad = World(), reader = bad.host(10), folder = bad.root.appendingPathComponent("ContinuumPreparing-v1")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("broken".utf8).write(to: folder.appendingPathComponent(UUID().uuidString + ".json"))
+        check(denied { try reader.changeApp(["a"]) {} } == .storage, "unreadable owner")
+        check(denied { _ = try reader.beginPreparing(["a"]) } == .storage, "unreadable owner stops signing")
+        try FileManager.default.removeItem(at: folder)
+        try Data().write(to: folder)
+        check(denied { try reader.changeApp(["a"]) {} } == .storage, "unreadable folder")
     }
 
     static func closePollUnavailableStatus() throws {
