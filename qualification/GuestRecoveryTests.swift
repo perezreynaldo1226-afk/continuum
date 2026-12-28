@@ -109,6 +109,8 @@ struct GuestRecoveryTests {
         try centralizedLaunchAdmission()
         try dispatchBootStampFirstReboot()
         try windowCloseAfterExit()
+        try preparationAdmissionAndTweakKeys()
+        try sharedTweakAdmission()
         try restartEvidencePreserved()
         try pendingRecoveryAdmission()
         try appFileChanges()
@@ -1042,5 +1044,249 @@ struct GuestRecoveryTests {
             "window can close after exit callback"
         )
         check(try w.guests()["a"] == token, "window dismissal does not release uncertain reservation")
+    }
+
+    static func preparationAdmissionAndTweakKeys() throws {
+        // Order 1: sibling container c1 is open -> mutating preparation for c2/shared bundle is refused.
+        let w1 = World()
+        let hostA1 = w1.host(10)
+        let hostB1 = w1.host(20)
+        let appAKeys = ContinuumPreparationPlan.keys(
+            containers: ["c1", "c2"],
+            bundlePath: "/Apps/Shared.app",
+            appTweakPath: "/Tweaks/Shared",
+            globalTweakPath: "/Tweaks",
+            needs: .init(app: true, appTweaks: false, globalTweaks: false)
+        )
+        let resToken = try hostA1.reserve("c1")
+        check(hostA1.markRequested("c1", token: resToken), "c1 requested")
+        var deniedInUse = false
+        do {
+            _ = try hostB1.beginPreparing(appAKeys, onlyIfClosed: true)
+        } catch let d as WarmSessionCoordinator.Denial {
+            deniedInUse = (d == .inUse)
+        }
+        check(deniedInUse, "mutating preparation refused while sibling container c1 is open")
+        hostA1.release("c1", token: resToken)
+
+        // Order 2: preparation held -> read-only assertNotPreparing and sibling reserve are refused until endPreparing.
+        let prepToken = try hostA1.beginPreparing(appAKeys, onlyIfClosed: true)
+        var assertDenied = false
+        do { try hostB1.assertNotPreparing(["c2"]) } catch let d as WarmSessionCoordinator.Denial { assertDenied = (d == .changing) }
+        check(assertDenied, "assertNotPreparing refuses launch while another copy prepares app")
+        var reserveDenied = false
+        do { _ = try hostB1.reserve("c2") } catch let d as WarmSessionCoordinator.Denial { reserveDenied = (d == .changing) }
+        check(reserveDenied, "sibling container reserve refused while app is preparing")
+        check(hostA1.endPreparing(prepToken), "endPreparing succeeds")
+        try hostB1.assertNotPreparing(["c2"])
+        let c2Token = try hostB1.reserve("c2")
+        hostB1.release("c2", token: c2Token)
+
+        // Two different apps signing the same global tweak folder serialize via tweak:<path> key.
+        let w2 = World()
+        let h1 = w2.host(10)
+        let h2 = w2.host(20)
+        let aGlobal = ContinuumPreparationPlan.keys(
+            containers: ["a1"], bundlePath: "/Apps/A.app",
+            appTweakPath: "/Tweaks/A", globalTweakPath: "/Tweaks",
+            needs: .init(app: false, appTweaks: false, globalTweaks: true)
+        )
+        let bGlobal = ContinuumPreparationPlan.keys(
+            containers: ["b1"], bundlePath: "/Apps/B.app",
+            appTweakPath: "/Tweaks/B", globalTweakPath: "/Tweaks",
+            needs: .init(app: false, appTweaks: false, globalTweaks: true)
+        )
+        let bOwnOnly = ContinuumPreparationPlan.keys(
+            containers: ["b1"], bundlePath: "/Apps/B.app",
+            appTweakPath: "/Tweaks/B", globalTweakPath: "/Tweaks",
+            needs: .init(app: false, appTweaks: true, globalTweaks: false)
+        )
+        let gTok = try h1.beginPreparing(aGlobal, onlyIfClosed: true)
+        var globalConflict = false
+        do { _ = try h2.beginPreparing(bGlobal, onlyIfClosed: true) } catch let d as WarmSessionCoordinator.Denial { globalConflict = (d == .changing) }
+        check(globalConflict, "two apps cannot sign global tweaks simultaneously")
+        let bOwnTok = try h2.beginPreparing(bOwnOnly, onlyIfClosed: true)
+        check(h2.endPreparing(bOwnTok), "app B signs its own unrelated tweak folder cleanly")
+        check(h1.endPreparing(gTok), "global tweak preparation ended")
+
+        // Post-claim re-check helper detects newly needed tweak folder outside claimed keys.
+        check(!ContinuumPreparationPlan.claimedCovers(
+            claimed: .init(app: true, appTweaks: false, globalTweaks: false),
+            current: .init(app: true, appTweaks: true, globalTweaks: false)
+        ), "unclaimed app tweak folder rejected")
+        check(ContinuumPreparationPlan.claimedCovers(
+            claimed: .init(app: true, appTweaks: true, globalTweaks: true),
+            current: .init(app: false, appTweaks: true, globalTweaks: false)
+        ), "subset of claimed tweak folders allowed")
+    }
+
+    static func sharedTweakAdmission() throws {
+        // Key matching boundaries: prefix, nested subtree, wildcard, opt-out, traversal.
+        check(!ContinuumTweakKeys.conflicts("tweak-tree:/Tweaks/Foo", "tweak-tree:/Tweaks/FooBar"), "sibling prefix does not falsely conflict")
+        check(ContinuumTweakKeys.conflicts("tweak-tree:/Tweaks/Foo", "tweak:/Tweaks/Foo/Sub"), "nested folder conflicts with subtree")
+        check(ContinuumTweakKeys.conflicts("tweak:*", "tweak:/Tweaks/Global"), "wildcard conflicts with any tweak key")
+        check(!ContinuumTweakKeys.conflicts("tweak:/Tweaks/Global", "container-a"), "tweak key never matches container key")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: true).isEmpty, "opt-out guest loads no tweaks")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "../escape", dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "traversal fails closed")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: nil, tweakFolder: "Shared", dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "missing tweak root fails closed")
+
+        let appATweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: false)
+        let appBTweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: false)
+        let appOtherTweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Other", dontInjectTweakLoader: false)
+        let optOutTweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: true)
+
+        // Order 1: App A open with Shared -> App B cannot sign/change Shared, can change Other.
+        let w1 = World()
+        let h1 = w1.host(10)
+        let h2 = w1.host(20)
+        let aTok = try h1.reserve("a1", tweakKeys: appATweaks)
+        check(h1.markRequested("a1", token: aTok), "app A requested with shared tweaks")
+        var prepDeniedInUse = false
+        do { _ = try h2.beginPreparing(["tweak-tree:/Tweaks/Shared"], onlyIfClosed: true) }
+        catch let d as WarmSessionCoordinator.Denial { prepDeniedInUse = (d == .inUse) }
+        check(prepDeniedInUse, "writer refused on shared tweak folder while app A is open")
+        var changeDeniedInUse = false
+        do { try h2.changeApp(["tweak-tree:/Tweaks/Shared"]) { } }
+        catch let d as WarmSessionCoordinator.Denial { changeDeniedInUse = (d == .inUse) }
+        check(changeDeniedInUse, "management change refused on shared tweak folder while app A is open")
+        var globalDeniedInUse = false
+        do { _ = try h2.beginPreparing(["tweak:/Tweaks/global"], onlyIfClosed: true) }
+        catch let d as WarmSessionCoordinator.Denial { globalDeniedInUse = (d == .inUse) }
+        check(globalDeniedInUse, "global tweak write refused while non-opt-out app A is open")
+        let otherTok = try h2.beginPreparing(["tweak-tree:/Tweaks/Other"], onlyIfClosed: true)
+        check(h2.endPreparing(otherTok), "unrelated Other folder allowed while app A is open")
+        h1.release("a1", token: aTok)
+
+        // Order 2: Writer claims Shared -> App B warm reserve and read-only check refused; Other & opt-out allowed.
+        let wTok = try h1.beginPreparing(["tweak-tree:/Tweaks/Shared"], onlyIfClosed: true)
+        var bReserveDenied = false
+        do { _ = try h2.reserve("b1", tweakKeys: appBTweaks) }
+        catch let d as WarmSessionCoordinator.Denial { bReserveDenied = (d == .changing) }
+        check(bReserveDenied, "app B launch refused while Shared tweak folder is being written")
+        var bReadOnlyDenied = false
+        do { try h2.assertNotPreparing(["b1"] + appBTweaks) }
+        catch let d as WarmSessionCoordinator.Denial { bReadOnlyDenied = (d == .changing) }
+        check(bReadOnlyDenied, "read-only check refused while Shared tweak folder is being written")
+        let oTok = try h2.reserve("other1", tweakKeys: appOtherTweaks)
+        h2.release("other1", token: oTok)
+        let optTok = try h2.reserve("opt1", tweakKeys: optOutTweaks)
+        h2.release("opt1", token: optTok)
+        check(h1.endPreparing(wTok), "shared tweak write finished")
+
+        // Global write vs opt-out: opt-out app open does NOT block global write; global write blocks non-opt-out only.
+        let optLive = try h1.reserve("opt2", tweakKeys: optOutTweaks)
+        check(h1.markRequested("opt2", token: optLive), "opt-out app open")
+        let gTok = try h2.beginPreparing(["tweak:/Tweaks/global"], onlyIfClosed: true)
+        var nonOptDenied = false
+        do { _ = try h1.reserve("a2", tweakKeys: appATweaks) }
+        catch let d as WarmSessionCoordinator.Denial { nonOptDenied = (d == .changing) }
+        check(nonOptDenied, "global write blocks non-opt-out app")
+        let optLaunch2 = try h1.reserve("opt3", tweakKeys: optOutTweaks)
+        h1.release("opt3", token: optLaunch2)
+        check(h2.endPreparing(gTok), "global write allowed with only opt-out open")
+        h1.release("opt2", token: optLive)
+
+        // Legacy/unknown open record (tweakKeys == nil) conservatively blocks any tweak write.
+        let wLegacy = World()
+        let lh1 = wLegacy.host(10)
+        let lh2 = wLegacy.host(20)
+        let legacyTok = try lh1.reserve("legacy1", tweakKeys: nil)
+        var legacyDenied = false
+        do { _ = try lh2.beginPreparing(["tweak-tree:/Tweaks/Other"], onlyIfClosed: true) }
+        catch let d as WarmSessionCoordinator.Denial { legacyDenied = (d == .inUse) }
+        check(legacyDenied, "legacy record with unknown tweakKeys blocks tweak writes")
+        lh1.release("legacy1", token: legacyTok)
+
+        // Recovery: abandoned preparation from dead host clears and unblocks affected tweak launch.
+        let wRec = World()
+        let deadHost = wRec.host(10)
+        let liveHost = wRec.host(20)
+        _ = try deadHost.beginPreparing(["tweak:/Tweaks/global"], onlyIfClosed: true)
+        wRec.lock.lock(); wRec.gone.insert(10); wRec.lock.unlock()
+        let recTok = try liveHost.reserve("rec1", tweakKeys: appATweaks)
+        liveHost.release("rec1", token: recTok)
+
+        // Move between private and shared: open app B using Shared blocks app A's moveToAppGroup and movePrivateDoc.
+        let wMove = World()
+        let mh1 = wMove.host(10)
+        let mh2 = wMove.host(20)
+        let sharedBase = wMove.root.appendingPathComponent("sharedTweaks", isDirectory: true)
+        let privBase = wMove.root.appendingPathComponent("privTweaks", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedBase, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: privBase, withIntermediateDirectories: true)
+        let sharedFolderURL = sharedBase.appendingPathComponent("Shared", isDirectory: true)
+        let privFolderURL = privBase.appendingPathComponent("Shared", isDirectory: true)
+        let appBSharedKeys = ContinuumTweakKeys.guestKeys(tweakRoot: sharedBase.path, tweakFolder: "Shared", dontInjectTweakLoader: false)
+        let bOpenTok = try mh1.reserve("appB", tweakKeys: appBSharedKeys)
+        check(mh1.markRequested("appB", token: bOpenTok), "app B open using shared folder")
+
+        let toSharedMoveKeys = ["appA"] + ContinuumTweakKeys.moveKeys(from: privFolderURL.path, to: sharedFolderURL.path)
+        var moveToSharedDenied = false
+        do { try mh2.changeApp(toSharedMoveKeys) { } }
+        catch let d as WarmSessionCoordinator.Denial { moveToSharedDenied = (d == .inUse) }
+        check(moveToSharedDenied, "moveToAppGroup refused while open app B uses destination shared tweak folder")
+
+        let toPrivMoveKeys = ["appA"] + ContinuumTweakKeys.moveKeys(from: sharedFolderURL.path, to: privFolderURL.path)
+        var moveToPrivDenied = false
+        do { try mh2.changeApp(toPrivMoveKeys) { } }
+        catch let d as WarmSessionCoordinator.Denial { moveToPrivDenied = (d == .inUse) }
+        check(moveToPrivDenied, "movePrivateDoc refused while open app B uses source shared tweak folder")
+
+        // Dangling folder cleanup skips global, global.disabled, TweakLoader.dylib, and known in-use folders.
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("global", inUse: []), "global skipped by dangling cleanup")
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("global.disabled", inUse: []), "global.disabled skipped by dangling cleanup")
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("TweakLoader.dylib", inUse: []), "TweakLoader.dylib skipped by dangling cleanup")
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("Shared", inUse: ["Shared"]), "in-use folder skipped")
+        check(!ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("Dangling", inUse: ["Shared"]), "unused folder eligible")
+
+        // Open shared app blocks moving its tweak folder and moving global, while allowing genuinely dangling folder.
+        var danglingInUseDenied = false
+        do { try mh2.changeApp(ContinuumTweakKeys.moveKeys(from: sharedFolderURL.path, to: privFolderURL.path)) { } }
+        catch let d as WarmSessionCoordinator.Denial { danglingInUseDenied = (d == .inUse) }
+        check(danglingInUseDenied, "dangling cleanup cannot move folder used by open shared app")
+        var danglingGlobalDenied = false
+        let globalSrc = sharedBase.appendingPathComponent("global").path
+        let globalDst = privBase.appendingPathComponent("global").path
+        do { try mh2.changeApp(ContinuumTweakKeys.moveKeys(from: globalSrc, to: globalDst)) { } }
+        catch let d as WarmSessionCoordinator.Denial { danglingGlobalDenied = (d == .inUse) }
+        check(danglingGlobalDenied, "dangling cleanup cannot move global while shared app is open")
+        let danglingSrc = sharedBase.appendingPathComponent("Dangling").path
+        let danglingDst = privBase.appendingPathComponent("Dangling").path
+        var danglingAllowed = false
+        try mh2.changeApp(ContinuumTweakKeys.moveKeys(from: danglingSrc, to: danglingDst)) { danglingAllowed = true }
+        check(danglingAllowed, "unused dangling folder can move when no open app uses it")
+        mh1.release("appB", token: bOpenTok)
+
+        // Once app B closes, moving Shared between shared and private succeeds.
+        var moveAllowedAfterClose = false
+        try mh2.changeApp(toPrivMoveKeys) { moveAllowedAfterClose = true }
+        check(moveAllowedAfterClose, "movePrivateDoc succeeds after app B closes")
+
+        // Nonexistent destination path resolves symlinks on deepest existing ancestor
+        // and stays identical before and after creation (avoiding Apple URL /private drift).
+        let linkParent = wMove.root.appendingPathComponent("sharedLink", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkParent, withDestinationURL: sharedBase)
+        let missingViaLink = linkParent.appendingPathComponent("CreatedLater", isDirectory: true)
+        let missingViaReal = sharedBase.appendingPathComponent("CreatedLater", isDirectory: true)
+        let beforeViaLink = ContinuumTweakKeys.normalizePath(missingViaLink.path)
+        let beforeViaReal = ContinuumTweakKeys.normalizePath(missingViaReal.path)
+        check(beforeViaLink == beforeViaReal, "nonexistent path normalizes symlinked ancestor identically")
+        try FileManager.default.createDirectory(at: missingViaReal, withIntermediateDirectories: true)
+        let afterViaLink = ContinuumTweakKeys.normalizePath(missingViaLink.path)
+        let afterViaReal = ContinuumTweakKeys.normalizePath(missingViaReal.path)
+        check(beforeViaLink == afterViaLink && afterViaLink == afterViaReal, "normalized key matches before and after folder creation")
+
+        // Creating/changing a missing `global` folder is refused while an app with tweaks is open.
+        let missingGlobalBase = wMove.root.appendingPathComponent("noGlobalYet", isDirectory: true)
+        try FileManager.default.createDirectory(at: missingGlobalBase, withIntermediateDirectories: true)
+        let missingGlobalKeys = ContinuumTweakKeys.guestKeys(tweakRoot: missingGlobalBase.path, tweakFolder: nil, dontInjectTweakLoader: false)
+        let gAppTok = try mh1.reserve("globalApp", tweakKeys: missingGlobalKeys)
+        check(mh1.markRequested("globalApp", token: gAppTok), "app open before global exists")
+        let missingGlobalPath = missingGlobalBase.appendingPathComponent("global").path
+        var missingGlobalDenied = false
+        do { try mh2.changeApp(["tweak:" + ContinuumTweakKeys.normalizePath(missingGlobalPath)]) { } }
+        catch let d as WarmSessionCoordinator.Denial { missingGlobalDenied = (d == .inUse) }
+        check(missingGlobalDenied, "changing missing global folder refused while app with tweaks is open")
+        mh1.release("globalApp", token: gAppTok)
     }
 }
