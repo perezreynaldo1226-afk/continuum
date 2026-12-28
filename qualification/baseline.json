@@ -41,6 +41,10 @@
         "LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift": "7f695382aa0194f62ab261a0fefc4166a3b4088b",
         "LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift": "57a4fc71ba98de149c514ac449e58fa540d9494f"
       },
+      "absent_files": [
+        "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
+        "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift"
+      ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
       }

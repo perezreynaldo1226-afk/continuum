@@ -1,0 +1,912 @@
+diff --git a/LiveContainerSwiftUI/Models/LCRenewalSummary.swift b/LiveContainerSwiftUI/Models/LCRenewalSummary.swift
+new file mode 100644
+index 0000000..6159829
+--- /dev/null
++++ b/LiveContainerSwiftUI/Models/LCRenewalSummary.swift
+@@ -0,0 +1,225 @@
++import Foundation
++
++// BEGIN CONTINUUM DASHBOARD SNAPSHOT
++// Advisory copy of the signing store's own records. App names, bundle
++// identifiers and dates only: no accounts, credentials, errors or commands.
++struct ContinuumDashboardSnapshot: Codable, Sendable {
++    enum Renewal: String, Codable, Sendable { case automatic, paused, required, unreadable }
++
++    // `noResult` means no report was saved. It is neither success nor failure.
++    enum Outcome: String, Codable, Sendable { case reportedSuccess, reportedFailure, noResult }
++
++    struct Attempt: Codable, Equatable, Sendable {
++        let startedAt: Date
++        let outcome: Outcome
++    }
++
++    struct App: Codable, Identifiable, Sendable {
++        let id: String
++        let name: String
++        let active: Bool
++        let reportedExpiry: Date?
++        let renewal: Renewal
++        var lastAttempt: Attempt? = nil
++    }
++
++    struct HistoryEntry: Codable, Identifiable, Sendable {
++        let id: UUID
++        let startedAt: Date
++        let succeeded: Int
++        let failed: Int
++        let noResult: Int
++    }
++
++    struct History: Codable, Sendable {
++        let entries: [HistoryEntry]
++        let unreadable: Int
++    }
++
++    // One recorded renewal, before it is reduced to a history entry.
++    struct Record: Sendable {
++        let id: UUID
++        let startedAt: Date
++        let outcomes: [String: Outcome]
++    }
++
++    let schema: Int
++    let generatedAt: Date
++    let activeNativeRecords: Int
++    let inactiveNativeRecords: Int
++    let pausedNativeRecords: Int
++    let unreadablePreferences: Int
++    let earliestReportedExpiry: Date?
++    // Schema 2. Both are nil in a schema 1 file from an older store. In schema
++    // 2 a nil history means that it could not be read, not that it is empty.
++    var apps: [App]? = nil
++    var history: History? = nil
++
++    // The name stays the same, so a file always comes from the latest writer.
++    // An older host rejects schema 2 and shows no summary.
++    static let filename = "ContinuumDashboard-v1.json"
++    static let maxBytes = 262_144
++    static let maxApps = 64
++    static let maxEntries = 20
++    private static let maxNameScalars = 80
++    private static let maxIdentifierBytes = 256
++    private static let counts = 0...10000
++
++    var omittedApps: Int { activeNativeRecords + inactiveNativeRecords - (apps?.count ?? 0) }
++
++    // Counts cover every record. The list keeps the active apps that expire
++    // first, and leaves the rest to `omittedApps`.
++    static func make(apps all: [App], records: [Record]?, unreadableRecords: Int = 0, now: Date) -> Self {
++        let recorded = records?.filter { !$0.outcomes.isEmpty && $0.startedAt <= now }
++            .sorted { $0.startedAt > $1.startedAt }
++        var seen = Set<String>()
++        let listed = all.sorted {
++            ($0.active ? 0 : 1, $0.reportedExpiry ?? .distantFuture, $0.id) < ($1.active ? 0 : 1, $1.reportedExpiry ?? .distantFuture, $1.id)
++        }.filter {
++            !$0.id.isEmpty && $0.id.utf8.count <= maxIdentifierBytes && seen.insert($0.id).inserted
++        }.prefix(maxApps).map { app -> App in
++            let last = recorded?.first { $0.outcomes[app.id] != nil }
++            return App(id: app.id, name: displayName(app.name), active: app.active,
++                       reportedExpiry: app.reportedExpiry, renewal: app.renewal,
++                       lastAttempt: last.map { Attempt(startedAt: $0.startedAt, outcome: $0.outcomes[app.id] ?? .noResult) })
++        }
++        let history = recorded.map { recorded in
++            History(entries: recorded.prefix(maxEntries).map { record in
++                func count(_ outcome: Outcome) -> Int { record.outcomes.values.filter { $0 == outcome }.count }
++                return HistoryEntry(id: record.id, startedAt: record.startedAt, succeeded: count(.reportedSuccess),
++                                    failed: count(.reportedFailure), noResult: count(.noResult))
++            }, unreadable: unreadableRecords + (records?.count ?? 0) - recorded.count)
++        }
++        let active = all.filter(\.active)
++        return Self(schema: 2, generatedAt: now, activeNativeRecords: active.count,
++                    inactiveNativeRecords: all.count - active.count,
++                    pausedNativeRecords: all.filter { $0.renewal == .paused }.count,
++                    unreadablePreferences: all.filter { $0.renewal == .unreadable }.count,
++                    earliestReportedExpiry: active.compactMap(\.reportedExpiry).min(),
++                    apps: Array(listed), history: history)
++    }
++
++    private static func displayName(_ name: String) -> String {
++        let clean = name.components(separatedBy: .controlCharacters).joined(separator: " ")
++            .trimmingCharacters(in: .whitespaces)
++        var short = String.UnicodeScalarView()
++        short.append(contentsOf: clean.unicodeScalars.prefix(maxNameScalars))
++        return short.isEmpty ? "App" : String(short)
++    }
++
++    func write(root: URL) throws {
++        let data = try JSONEncoder().encode(self)
++        guard data.count <= Self.maxBytes else { throw CocoaError(.fileWriteUnknown) }
++        try data.write(to: root.appendingPathComponent(Self.filename), options: .atomic)
++    }
++
++    static func read(root: URL, now: Date = Date()) throws -> Self {
++        let url = root.appendingPathComponent(filename)
++        let file = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
++        guard file.isSymbolicLink != true, file.isRegularFile == true,
++              let size = file.fileSize, size <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++        let data = try Data(contentsOf: url)
++        guard data.count <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++        let value = try JSONDecoder().decode(Self.self, from: data)
++        let latest = now.addingTimeInterval(60)
++        guard value.generatedAt <= latest,
++              counts.contains(value.activeNativeRecords),
++              counts.contains(value.inactiveNativeRecords),
++              counts.contains(value.pausedNativeRecords),
++              counts.contains(value.unreadablePreferences),
++              value.pausedNativeRecords + value.unreadablePreferences <= value.activeNativeRecords + value.inactiveNativeRecords
++        else { throw CocoaError(.fileReadCorruptFile) }
++        switch value.schema {
++        case 1:
++            guard data.count <= 8192, value.apps == nil, value.history == nil else { throw CocoaError(.fileReadCorruptFile) }
++        case 2:
++            guard let apps = value.apps, value.accepts(apps, latest: latest),
++                  value.history.map({ accepts($0, latest: latest) }) ?? true else { throw CocoaError(.fileReadCorruptFile) }
++        default: throw CocoaError(.fileReadCorruptFile)
++        }
++        return value
++    }
++
++    private func accepts(_ apps: [App], latest: Date) -> Bool {
++        apps.count <= Self.maxApps && Set(apps.map(\.id)).count == apps.count
++            && apps.filter(\.active).count <= activeNativeRecords
++            && apps.filter { !$0.active }.count <= inactiveNativeRecords
++            && apps.filter { $0.renewal == .paused }.count <= pausedNativeRecords
++            && apps.filter { $0.renewal == .unreadable }.count <= unreadablePreferences
++            && apps.allSatisfy { app in
++                !app.id.isEmpty && app.id.utf8.count <= Self.maxIdentifierBytes
++                    && !app.name.isEmpty && app.name.unicodeScalars.count <= Self.maxNameScalars
++                    && app.lastAttempt.map { $0.startedAt <= latest } ?? true
++            }
++    }
++
++    private static func accepts(_ history: History, latest: Date) -> Bool {
++        history.entries.count <= maxEntries && counts.contains(history.unreadable)
++            && Set(history.entries.map(\.id)).count == history.entries.count
++            && history.entries.allSatisfy { entry in
++                [entry.succeeded, entry.failed, entry.noResult].allSatisfy { counts.contains($0) }
++                    && entry.succeeded + entry.failed + entry.noResult > 0 && entry.startedAt <= latest
++            }
++    }
++}
++// END CONTINUUM DASHBOARD SNAPSHOT
++
++// BEGIN CONTINUUM RENEWAL PRESENTATION
++// How a reported expiry is described. The dates are the store's records and
++// are not read back from the installed app.
++enum LCExpiryState: Equatable {
++    case unknown, expired, soon, later
++
++    static let soonInterval: TimeInterval = 2 * 86_400
++
++    init(expiry: Date?, now: Date) {
++        guard let expiry else { self = .unknown; return }
++        let left = expiry.timeIntervalSince(now)
++        self = left <= 0 ? .expired : (left <= Self.soonInterval ? .soon : .later)
++    }
++
++    static func describe(expiry: Date?, now: Date) -> String {
++        guard let expiry else { return "No expiry reported" }
++        let left = expiry.timeIntervalSince(now)
++        // Round down: never promise more time than the record shows.
++        switch left {
++        case ...0: return "Reported expired"
++        case ..<3_600: return "Expires in less than an hour"
++        case ..<7_200: return "Expires in 1 hour"
++        case ..<172_800: return "Expires in \(Int(left / 3_600)) hours"
++        default: return "Expires in \(Int(min(left / 86_400, 100_000))) days"
++        }
++    }
++}
++
++extension ContinuumDashboardSnapshot {
++    static let staleInterval: TimeInterval = 86_400
++
++    func isStale(now: Date) -> Bool { now.timeIntervalSince(generatedAt) > Self.staleInterval }
++
++    // Active apps only. An inactive app is not installed, so it cannot expire.
++    func expiringApps(now: Date) -> [App] {
++        (apps ?? []).filter { $0.active && [.expired, .soon].contains(LCExpiryState(expiry: $0.reportedExpiry, now: now)) }
++    }
++}
++
++extension ContinuumDashboardSnapshot.HistoryEntry {
++    var summary: String {
++        var parts: [String] = []
++        if succeeded > 0 { parts.append("\(succeeded) reported renewed") }
++        if failed > 0 { parts.append("\(failed) failed") }
++        if noResult > 0 { parts.append("\(noResult) with no result") }
++        return parts.joined(separator: ", ")
++    }
++}
++
++extension ContinuumDashboardSnapshot.Outcome {
++    var summary: String {
++        switch self {
++        case .reportedSuccess: return "Reported renewed"
++        case .reportedFailure: return "Failed"
++        case .noResult: return "No result recorded"
++        }
++    }
++}
++// END CONTINUUM RENEWAL PRESENTATION
+diff --git a/LiveContainerSwiftUI/Models/LCTab.swift b/LiveContainerSwiftUI/Models/LCTab.swift
+index 1adc3db..2525df9 100644
+--- a/LiveContainerSwiftUI/Models/LCTab.swift
++++ b/LiveContainerSwiftUI/Models/LCTab.swift
+@@ -7,6 +7,31 @@ struct LCTab: Identifiable {
+     var addOnItem: LCUITweakTabBarItem?
+ }
+ 
++// BEGIN CONTINUUM TAB ORDER
++enum LCTabOrdering {
++    // LCUITweakHelper reserves the same tags, so an AddOn cannot replace one.
++    static let builtIn = ["apps", "repos", "renewal", "tweaks", "settings"]
++
++    // AddOn tabs, such as Sources, follow Apps and Repos.
++    static func standard(addOns: [String]) -> [String] {
++        ["apps", "repos"] + addOns.filter { !builtIn.contains($0) } + ["renewal", "tweaks", "settings"]
++    }
++
++    // Keep the saved order. A tab it does not mention goes after the tab that
++    // it normally follows, instead of behind Settings.
++    static func arrange(_ available: [String], saved: [String]) -> [String] {
++        var result: [String] = []
++        for id in saved where available.contains(id) && !result.contains(id) { result.append(id) }
++        for (index, id) in available.enumerated() where !result.contains(id) {
++            let previous = available[..<index].last { result.contains($0) }
++            let slot = previous.flatMap { result.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
++            result.insert(id, at: slot)
++        }
++        return result
++    }
++}
++// END CONTINUUM TAB ORDER
++
+ struct LCTabLayout {
+     private static let orderKey = "LCTabOrder"
+     private static let hiddenKey = "LCHiddenTabs"
+@@ -21,9 +46,9 @@ struct LCTabLayout {
+     }
+ 
+     func sorted(_ tabs: [LCTab]) -> [LCTab] {
+-        tabs.sorted {
+-            (order.firstIndex(of: $0.id) ?? Int.max) < (order.firstIndex(of: $1.id) ?? Int.max)
+-        }
++        let standard = LCTabOrdering.standard(addOns: tabs.map(\.id))
++        let ids = LCTabOrdering.arrange(standard.filter { id in tabs.contains { $0.id == id } }, saved: order)
++        return ids.compactMap { id in tabs.first { $0.id == id } }
+     }
+ 
+     func isVisible(_ id: String) -> Bool {
+diff --git a/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m b/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
+index 638aa13..2e9fa25 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
++++ b/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
+@@ -51,7 +51,7 @@ static NSMutableArray<LCUITweakTabBarItem*>* tabBarItems;
+ }
+ 
+ + (void)registerTabBarItem:(UIViewController* (^)(void))vcBuilder tag:(NSString*)tag tabBarText:(NSString*)tabBarText tabBarSystemImage:(NSString*)tabBarSystemImage {
+-    if (!tag.length || !vcBuilder || [@[@"apps", @"tweaks", @"settings"] containsObject:tag]) {
++    if (!tag.length || !vcBuilder || [@[@"apps", @"repos", @"renewal", @"tweaks", @"settings"] containsObject:tag]) {
+         return;
+     }
+     for (LCUITweakTabBarItem *existing in tabBarItems) {
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 8e17ce5..3e6691c 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -118,7 +118,7 @@ struct LCTabView: View {
+             LCAppListView()
+                 .ignoresSafeArea(.container)
+         case "renewal":
+-            ContinuumRenewalDashboard {
++            LCRenewalView {
+                 openAppsPage(.manageSigning)
+             }
+         case "tweaks":
+@@ -285,244 +285,3 @@ struct LCTabView: View {
+         LCUtils.appGroupUserDefault.set(bookmark, forKey: "LCLaunchExtensionPrivateDocBookmark")
+     }
+ }
+-
+-// BEGIN CONTINUUM DASHBOARD SNAPSHOT
+-// Advisory metadata only; no app names, identifiers, credentials, or commands.
+-struct ContinuumDashboardSnapshot: Codable, Sendable {
+-    let schema: Int
+-    let generatedAt: Date
+-    let activeNativeRecords: Int
+-    let inactiveNativeRecords: Int
+-    let pausedNativeRecords: Int
+-    let unreadablePreferences: Int
+-    let earliestReportedExpiry: Date?
+-
+-    static let filename = "ContinuumDashboard-v1.json"
+-
+-    static func read(root: URL, now: Date = Date()) throws -> Self {
+-        let data = try Data(contentsOf: root.appendingPathComponent(filename))
+-        guard data.count <= 8192 else { throw CocoaError(.fileReadCorruptFile) }
+-        let value = try JSONDecoder().decode(Self.self, from: data)
+-        guard value.schema == 1, value.generatedAt <= now.addingTimeInterval(60),
+-              (0...10000).contains(value.activeNativeRecords),
+-              (0...10000).contains(value.inactiveNativeRecords),
+-              (0...10000).contains(value.pausedNativeRecords),
+-              (0...10000).contains(value.unreadablePreferences),
+-              value.pausedNativeRecords + value.unreadablePreferences <= value.activeNativeRecords + value.inactiveNativeRecords
+-        else { throw CocoaError(.fileReadCorruptFile) }
+-        return value
+-    }
+-}
+-// END CONTINUUM DASHBOARD SNAPSHOT
+-
+-private struct ContinuumDashboardReadout: Sendable {
+-    let snapshot: ContinuumDashboardSnapshot?
+-    let status: WarmSessionCoordinator.Status?
+-}
+-
+-@MainActor
+-private struct ContinuumRenewalDashboard: View {
+-    let openManager: () -> Void
+-    @EnvironmentObject private var sharedModel: SharedModel
+-    @State private var readout: ContinuumDashboardReadout?
+-    @State private var updating = false
+-    @State private var closing = false
+-    @State private var confirmClear = false
+-    @State private var actionError: String?
+-    @Environment(\.scenePhase) private var scenePhase
+-
+-    private var sessions: [WarmSessionCoordinator.Session] { readout?.status?.sessions ?? [] }
+-
+-    var body: some View {
+-        NavigationView {
+-            List {
+-                Section(header: Text("Renewal")) {
+-                    VStack(alignment: .leading, spacing: 6) {
+-                        Text(summary.title).font(.title2.bold())
+-                        Text(summary.detail).font(.subheadline).foregroundColor(.secondary)
+-                    }.padding(.vertical, 4)
+-                    if case .unresolved(restartObserved: true)? = readout?.status?.maintenance {
+-                        Button("Clear pending status…") { confirmClear = true }
+-                    }
+-                    Button(action: { Task { await reload() } }) {
+-                        Label(updating ? "Checking…" : "Check status", systemImage: "arrow.clockwise")
+-                    }.disabled(updating)
+-                }
+-                Section(header: Text("Open apps")) {
+-                    if readout?.status == nil {
+-                        Text("Open apps unavailable").foregroundColor(.secondary)
+-                    } else if sessions.isEmpty {
+-                        Text("No open apps").foregroundColor(.secondary)
+-                    } else {
+-                        ForEach(sessions) { session in sessionRow(session) }
+-                        if sessions.contains(where: canClose) {
+-                            Button(role: .destructive, action: { close(sessions.filter(canClose)) }) {
+-                                Label(closing ? "Closing…" : "Close open apps", systemImage: "xmark.circle")
+-                            }.disabled(closing)
+-                        }
+-                    }
+-                    Text("Up to three apps can stay open. iOS may still close them at any time.")
+-                        .font(.caption).foregroundColor(.secondary)
+-                }
+-                Section(header: Text("Signed apps")) {
+-                    if let snapshot = readout?.snapshot {
+-                        valueRow("Active records", String(snapshot.activeNativeRecords))
+-                        valueRow("Inactive records", String(snapshot.inactiveNativeRecords))
+-                        valueRow("Renewal paused", String(snapshot.pausedNativeRecords))
+-                        if snapshot.unreadablePreferences > 0 {
+-                            valueRow("Unreadable preferences", String(snapshot.unreadablePreferences))
+-                        }
+-                        if let expiry = snapshot.earliestReportedExpiry {
+-                            HStack {
+-                                Text("Earliest reported expiry")
+-                                Spacer()
+-                                Text(expiry, style: .date).foregroundColor(.secondary)
+-                            }
+-                        }
+-                        HStack {
+-                            Text("Last reported")
+-                            Spacer()
+-                            Text(snapshot.generatedAt, style: .relative).foregroundColor(.secondary)
+-                        }
+-                    } else {
+-                        Text("No signed-app summary received. Open the signing manager to load it.")
+-                            .foregroundColor(.secondary)
+-                    }
+-                    Button(action: openManager) {
+-                        Label("Manage signed apps", systemImage: "arrow.right.circle")
+-                    }.disabled(readout?.status == nil || !sessions.isEmpty || readout?.status?.maintenance == .reserved)
+-                    Text("Reported records are not verified device capacity or expiry. Pausing an app does not free a slot.")
+-                        .font(.caption).foregroundColor(.secondary)
+-                }
+-                Section(header: Text("About this build")) {
+-                    Text("Review build. Installation reports are advisory; verified device readback and signer isolation are not yet available.")
+-                        .font(.caption).foregroundColor(.secondary)
+-                }
+-            }
+-            .navigationTitle("Renewal")
+-        }
+-        .navigationViewStyle(StackNavigationViewStyle())
+-        .task { await reload() }
+-        .onChange(of: scenePhase) { phase in
+-            if phase == .active { Task { await reload() } }
+-        }
+-        .alert("Clear pending status?", isPresented: $confirmClear) {
+-            Button("Clear", role: .destructive) { clearPending() }
+-            Button("Cancel", role: .cancel) { }
+-        } message: {
+-            Text("The interrupted renewal or installation stopped when this device restarted. It may not have finished. Check each app's expiry in the signing manager afterwards.")
+-        }
+-        .alert("Action failed", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+-            Button("OK", role: .cancel) { }
+-        } message: {
+-            Text(actionError ?? "")
+-        }
+-    }
+-
+-    private var summary: (title: String, detail: String) {
+-        guard let readout else { return ("Not checked", "Checking the latest recorded state.") }
+-        guard let status = readout.status else {
+-            return ("Status unavailable", "Shared app storage could not be read. Do not assume renewal is safe.")
+-        }
+-        switch status.maintenance {
+-        case .reserved:
+-            return ("Renewal starting", "Wait for the renewal or installation to finish.")
+-        case .unresolved(restartObserved: false):
+-            return ("Renewal pending", "A renewal or installation is running or was interrupted. Once it stops, open Manage signed apps to check it. If it stays pending, restart this device.")
+-        case .unresolved(restartObserved: true):
+-            return ("Interrupted renewal", "This device restarted before completion was recorded. Clear the pending status to open apps and renew again.")
+-        case .idle where !status.sessions.isEmpty, .recoveredBeforeDispatch where !status.sessions.isEmpty:
+-            return ("Close apps to renew", "Renewal can start once every open app has closed.")
+-        case .recoveredBeforeDispatch:
+-            return ("Nothing pending", "An earlier renewal stopped before it began and was cleared. Nothing was renewed.")
+-        case .idle:
+-            return ("Nothing pending", "Device state and renewal validity are unverified.")
+-        }
+-    }
+-
+-    private func sessionRow(_ session: WarmSessionCoordinator.Session) -> some View {
+-        HStack {
+-            VStack(alignment: .leading, spacing: 2) {
+-                Text(name(of: session.id))
+-                Text(description(of: session)).font(.caption).foregroundColor(.secondary)
+-            }
+-            Spacer()
+-            if canClose(session) {
+-                Button("Close") { close([session]) }
+-                    .buttonStyle(.borderless)
+-                    .disabled(closing)
+-            }
+-        }
+-    }
+-
+-    // Never reveal a hidden app's name here.
+-    private func name(of container: String) -> String {
+-        func match(_ apps: [LCAppModel]) -> LCAppModel? {
+-            apps.first { app in app.appInfo.containers.contains { $0.folderName == container } }
+-        }
+-        if let app = match(sharedModel.apps) { return app.appInfo.displayName() ?? "App" }
+-        if sharedModel.isHiddenAppUnlocked, let app = match(sharedModel.hiddenApps) { return app.appInfo.displayName() ?? "App" }
+-        return "Other app"
+-    }
+-
+-    private func description(of session: WarmSessionCoordinator.Session) -> String {
+-        switch session.phase {
+-        case .starting: return "Starting"
+-        case .running: return "Open"
+-        case .closing: return "Closing"
+-        case .elsewhere: return "Still running from another or earlier session"
+-        case .needsRestart: return "Could not confirm that it ended. Restart this device to free its slot."
+-        }
+-    }
+-
+-    private func canClose(_ session: WarmSessionCoordinator.Session) -> Bool {
+-        session.ownedHere && (session.phase == .running || session.phase == .starting)
+-    }
+-
+-    // A close request is not proof of termination; wait for the reservations.
+-    private func close(_ targets: [WarmSessionCoordinator.Session]) {
+-        let targetIDs = targets.map(\.id)
+-        closing = true
+-        targetIDs.forEach { MultitaskManager.requestClose(container: $0) }
+-        Task {
+-            defer { closing = false }
+-            for _ in 0..<10 {
+-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+-                let latest = await reload()
+-                // Never treat unavailable status or a skipped poll as closed.
+-                if WarmClosePoll.allTargetsClosed(targets: targetIDs, status: latest) { return }
+-            }
+-            actionError = "Some apps have not closed yet. Wait a moment, then check status again."
+-        }
+-    }
+-
+-    private func clearPending() {
+-        Task {
+-            do {
+-                try await Task.detached {
+-                    try MultitaskManager.clearMaintenanceAfterRestart()
+-                }.value
+-            } catch {
+-                actionError = error.localizedDescription
+-            }
+-            await reload()
+-        }
+-    }
+-
+-    private func valueRow(_ name: String, _ value: String) -> some View {
+-        HStack { Text(name); Spacer(); Text(value).foregroundColor(.secondary).monospacedDigit() }
+-    }
+-
+-    @discardableResult
+-    private func reload() async -> WarmSessionCoordinator.Status? {
+-        guard !updating else { return nil }
+-        updating = true
+-        defer { updating = false }
+-        let next = await Task.detached { () -> ContinuumDashboardReadout in
+-            let inventory = LCSharedUtils.appGroupPath().flatMap { try? ContinuumDashboardSnapshot.read(root: $0) }
+-            return ContinuumDashboardReadout(snapshot: inventory, status: try? MultitaskManager.status())
+-        }.value
+-        readout = next
+-        return next.status
+-    }
+-}
+diff --git a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+new file mode 100644
+index 0000000..8c97c4f
+--- /dev/null
++++ b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+@@ -0,0 +1,355 @@
++import SwiftUI
++
++private struct ContinuumDashboardReadout: Sendable {
++    let snapshot: ContinuumDashboardSnapshot?
++    let status: WarmSessionCoordinator.Status?
++}
++
++@MainActor
++struct LCRenewalView: View {
++    let openManager: () -> Void
++    @EnvironmentObject private var sharedModel: SharedModel
++    @State private var readout: ContinuumDashboardReadout?
++    @State private var updating = false
++    @State private var closing = false
++    @State private var confirmClear = false
++    @State private var actionError: String?
++    @Environment(\.scenePhase) private var scenePhase
++
++    private var sessions: [WarmSessionCoordinator.Session] { readout?.status?.sessions ?? [] }
++
++    var body: some View {
++        NavigationView {
++            List {
++                Section(header: Text("Renewal")) {
++                    VStack(alignment: .leading, spacing: 6) {
++                        Text(summary.title).font(.title2.bold())
++                        Text(summary.detail).font(.subheadline).foregroundColor(.secondary)
++                    }.padding(.vertical, 4)
++                    if case .unresolved(restartObserved: true)? = readout?.status?.maintenance {
++                        Button("Clear pending status…") { confirmClear = true }
++                    }
++                    Button(action: { Task { await reload() } }) {
++                        Label(updating ? "Checking…" : "Check status", systemImage: "arrow.clockwise")
++                    }.disabled(updating)
++                }
++                Section(header: Text("Open apps")) {
++                    if readout?.status == nil {
++                        Text("Open apps unavailable").foregroundColor(.secondary)
++                    } else if sessions.isEmpty {
++                        Text("No open apps").foregroundColor(.secondary)
++                    } else {
++                        ForEach(sessions) { session in sessionRow(session) }
++                        if sessions.contains(where: canClose) {
++                            Button(role: .destructive, action: { close(sessions.filter(canClose)) }) {
++                                Label(closing ? "Closing…" : "Close open apps", systemImage: "xmark.circle")
++                            }.disabled(closing)
++                        }
++                    }
++                    Text("Up to three apps can stay open. iOS may still close them at any time.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++                signedAppsSection
++                historySection
++                Section(header: Text("About this build")) {
++                    Text("Review build. Installation reports are advisory; verified device readback and signer isolation are not yet available.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++            }
++            .navigationTitle("Renewal")
++        }
++        .navigationViewStyle(StackNavigationViewStyle())
++        .task { await reload() }
++        .onChange(of: scenePhase) { phase in
++            if phase == .active { Task { await reload() } }
++        }
++        .alert("Clear pending status?", isPresented: $confirmClear) {
++            Button("Clear", role: .destructive) { clearPending() }
++            Button("Cancel", role: .cancel) { }
++        } message: {
++            Text("The interrupted renewal or installation stopped when this device restarted. It may not have finished. Check each app's expiry in the signing manager afterwards.")
++        }
++        .alert("Action failed", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
++            Button("OK", role: .cancel) { }
++        } message: {
++            Text(actionError ?? "")
++        }
++    }
++
++    @ViewBuilder
++    private var signedAppsSection: some View {
++        let now = Date()
++        Section(header: Text("Signed apps")) {
++            if let snapshot = readout?.snapshot {
++                let expiring = snapshot.expiringApps(now: now).count
++                if expiring > 0 {
++                    Label("\(expiring) app\(expiring == 1 ? "" : "s") expired or expiring soon", systemImage: "exclamationmark.triangle.fill")
++                        .foregroundColor(.orange)
++                }
++                if let apps = snapshot.apps {
++                    if apps.isEmpty {
++                        Text("No signed apps recorded").foregroundColor(.secondary)
++                    }
++                    ForEach(apps) { app in
++                        NavigationLink {
++                            LCRenewalAppView(app: app, reportedAt: snapshot.generatedAt)
++                        } label: {
++                            LCRenewalAppRow(app: app, now: now)
++                        }
++                    }
++                    if snapshot.omittedApps > 0 {
++                        Text("\(snapshot.omittedApps) more in the signing manager").foregroundColor(.secondary)
++                    }
++                } else {
++                    // Written by an older store. Do not guess per-app dates.
++                    valueRow("Active records", String(snapshot.activeNativeRecords))
++                    valueRow("Inactive records", String(snapshot.inactiveNativeRecords))
++                    valueRow("Renewal paused", String(snapshot.pausedNativeRecords))
++                    if let expiry = snapshot.earliestReportedExpiry {
++                        HStack {
++                            Text("Earliest reported expiry")
++                            Spacer()
++                            Text(expiry, style: .date).foregroundColor(.secondary)
++                        }
++                    }
++                    Text("Open the signing manager once to list each app here.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++                if snapshot.unreadablePreferences > 0 {
++                    valueRow("Unreadable preferences", String(snapshot.unreadablePreferences))
++                }
++                HStack {
++                    Text("Last reported")
++                    Spacer()
++                    Text(snapshot.generatedAt, style: .relative).foregroundColor(.secondary)
++                }
++                if snapshot.isStale(now: now) {
++                    Text("This list is more than a day old. Open the signing manager to update it.")
++                        .font(.caption).foregroundColor(.orange)
++                }
++            } else {
++                Text("No signed-app summary received. Open the signing manager to load it.")
++                    .foregroundColor(.secondary)
++            }
++            Button(action: openManager) {
++                Label("Manage signed apps", systemImage: "arrow.right.circle")
++            }.disabled(readout?.status == nil || !sessions.isEmpty || readout?.status?.maintenance == .reserved)
++            Text("Renew, pause or remove apps in the signing manager. Dates are what it recorded, not a check of the installed app. Pausing an app does not free a slot.")
++                .font(.caption).foregroundColor(.secondary)
++        }
++    }
++
++    @ViewBuilder
++    private var historySection: some View {
++        // Older stores do not report history.
++        if let snapshot = readout?.snapshot, snapshot.apps != nil {
++            Section(header: Text("Recent renewals")) {
++                if let history = snapshot.history {
++                    if history.entries.isEmpty {
++                        Text("No renewals recorded").foregroundColor(.secondary)
++                    }
++                    ForEach(history.entries) { entry in
++                        VStack(alignment: .leading, spacing: 2) {
++                            Text(entry.startedAt, format: .dateTime.month().day().hour().minute())
++                            Text(entry.summary).font(.caption).foregroundColor(.secondary)
++                        }
++                    }
++                    if history.unreadable > 0 {
++                        valueRow("Unreadable records", String(history.unreadable))
++                    }
++                    if history.entries.contains(where: { $0.noResult > 0 }) {
++                        Text("No result means that a renewal was still running or was interrupted. Check that app's expiry before renewing it again.")
++                            .font(.caption).foregroundColor(.secondary)
++                    }
++                } else {
++                    Text("Renewal history could not be read").foregroundColor(.secondary)
++                }
++            }
++        }
++    }
++
++    private var summary: (title: String, detail: String) {
++        guard let readout else { return ("Not checked", "Checking the latest recorded state.") }
++        guard let status = readout.status else {
++            return ("Status unavailable", "Shared app storage could not be read. Do not assume renewal is safe.")
++        }
++        switch status.maintenance {
++        case .reserved:
++            return ("Renewal starting", "Wait for the renewal or installation to finish.")
++        case .unresolved(restartObserved: false):
++            return ("Renewal pending", "A renewal or installation is running or was interrupted. Once it stops, open Manage signed apps to check it. If it stays pending, restart this device.")
++        case .unresolved(restartObserved: true):
++            return ("Interrupted renewal", "This device restarted before completion was recorded. Clear the pending status to open apps and renew again.")
++        case .idle where !status.sessions.isEmpty, .recoveredBeforeDispatch where !status.sessions.isEmpty:
++            return ("Close apps to renew", "Renewal can start once every open app has closed.")
++        case .recoveredBeforeDispatch:
++            return ("Nothing pending", "An earlier renewal stopped before it began and was cleared. Nothing was renewed.")
++        case .idle:
++            return ("Nothing pending", "Device state and renewal validity are unverified.")
++        }
++    }
++
++    private func sessionRow(_ session: WarmSessionCoordinator.Session) -> some View {
++        HStack {
++            VStack(alignment: .leading, spacing: 2) {
++                Text(name(of: session.id))
++                Text(description(of: session)).font(.caption).foregroundColor(.secondary)
++            }
++            Spacer()
++            if canClose(session) {
++                Button("Close") { close([session]) }
++                    .buttonStyle(.borderless)
++                    .disabled(closing)
++            }
++        }
++    }
++
++    // Never reveal a hidden app's name here.
++    private func name(of container: String) -> String {
++        func match(_ apps: [LCAppModel]) -> LCAppModel? {
++            apps.first { app in app.appInfo.containers.contains { $0.folderName == container } }
++        }
++        if let app = match(sharedModel.apps) { return app.appInfo.displayName() ?? "App" }
++        if sharedModel.isHiddenAppUnlocked, let app = match(sharedModel.hiddenApps) { return app.appInfo.displayName() ?? "App" }
++        return "Other app"
++    }
++
++    private func description(of session: WarmSessionCoordinator.Session) -> String {
++        switch session.phase {
++        case .starting: return "Starting"
++        case .running: return "Open"
++        case .closing: return "Closing"
++        case .elsewhere: return "Still running from another or earlier session"
++        case .needsRestart: return "Could not confirm that it ended. Restart this device to free its slot."
++        }
++    }
++
++    private func canClose(_ session: WarmSessionCoordinator.Session) -> Bool {
++        session.ownedHere && (session.phase == .running || session.phase == .starting)
++    }
++
++    // A close request is not proof of termination; wait for the reservations.
++    private func close(_ targets: [WarmSessionCoordinator.Session]) {
++        let targetIDs = targets.map(\.id)
++        closing = true
++        targetIDs.forEach { MultitaskManager.requestClose(container: $0) }
++        Task {
++            defer { closing = false }
++            for _ in 0..<10 {
++                try? await Task.sleep(nanoseconds: 1_000_000_000)
++                let latest = await reload()
++                // Never treat unavailable status or a skipped poll as closed.
++                if WarmClosePoll.allTargetsClosed(targets: targetIDs, status: latest) { return }
++            }
++            actionError = "Some apps have not closed yet. Wait a moment, then check status again."
++        }
++    }
++
++    private func clearPending() {
++        Task {
++            do {
++                try await Task.detached {
++                    try MultitaskManager.clearMaintenanceAfterRestart()
++                }.value
++            } catch {
++                actionError = error.localizedDescription
++            }
++            await reload()
++        }
++    }
++
++    private func valueRow(_ name: String, _ value: String) -> some View {
++        HStack { Text(name); Spacer(); Text(value).foregroundColor(.secondary).monospacedDigit() }
++    }
++
++    @discardableResult
++    private func reload() async -> WarmSessionCoordinator.Status? {
++        guard !updating else { return nil }
++        updating = true
++        defer { updating = false }
++        let next = await Task.detached { () -> ContinuumDashboardReadout in
++            let inventory = LCSharedUtils.appGroupPath().flatMap { try? ContinuumDashboardSnapshot.read(root: $0) }
++            return ContinuumDashboardReadout(snapshot: inventory, status: try? MultitaskManager.status())
++        }.value
++        readout = next
++        return next.status
++    }
++}
++
++private struct LCRenewalAppRow: View {
++    let app: ContinuumDashboardSnapshot.App
++    let now: Date
++
++    private var color: Color {
++        guard app.active else { return .secondary }
++        switch LCExpiryState(expiry: app.reportedExpiry, now: now) {
++        case .expired: return .red
++        case .soon: return .orange
++        case .unknown, .later: return .secondary
++        }
++    }
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 2) {
++            Text(app.name)
++            Text(app.active ? LCExpiryState.describe(expiry: app.reportedExpiry, now: now) : "Inactive")
++                .font(.caption).foregroundColor(color)
++            switch app.renewal {
++            case .paused:
++                Label("Renewal paused", systemImage: "pause.circle").font(.caption).foregroundColor(.orange)
++            case .unreadable:
++                Label("Renewal preference unreadable", systemImage: "questionmark.circle").font(.caption).foregroundColor(.orange)
++            case .automatic, .required:
++                EmptyView()
++            }
++        }
++    }
++}
++
++private struct LCRenewalAppView: View {
++    let app: ContinuumDashboardSnapshot.App
++    let reportedAt: Date
++
++    private var renewal: String {
++        switch app.renewal {
++        case .automatic: return "On"
++        case .paused: return "Paused"
++        case .required: return "Always on"
++        case .unreadable: return "Unreadable"
++        }
++    }
++
++    var body: some View {
++        List {
++            Section {
++                row("Status", app.active ? "Active" : "Inactive")
++                row("Renewal", renewal)
++                if let expiry = app.reportedExpiry {
++                    row(app.active ? "Reported expiry" : "Last reported expiry", expiry.formatted(date: .abbreviated, time: .shortened))
++                }
++            } footer: {
++                Text("Reported by the signing manager on \(reportedAt.formatted(date: .abbreviated, time: .shortened)). Not a check of the installed app.")
++            }
++            Section(header: Text("Latest recorded renewal")) {
++                if let attempt = app.lastAttempt {
++                    row("Started", attempt.startedAt.formatted(date: .abbreviated, time: .shortened))
++                    row("Result", attempt.outcome.summary)
++                } else {
++                    Text("None in the recent history").foregroundColor(.secondary)
++                }
++            }
++            if app.renewal == .paused {
++                Section {
++                    Text("This app stops opening once it expires. To resume, open Manage signed apps and choose Resume Renewals for it.")
++                        .font(.caption).foregroundColor(.secondary)
++                }
++            }
++        }
++        .navigationTitle(app.name)
++        .navigationBarTitleDisplayMode(.inline)
++    }
++
++    private func row(_ name: String, _ value: String) -> some View {
++        HStack { Text(name); Spacer(); Text(value).foregroundColor(.secondary).multilineTextAlignment(.trailing) }
++    }
++}

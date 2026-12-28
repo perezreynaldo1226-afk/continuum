@@ -17,7 +17,8 @@
     "LiveContainer_Integrated_Admission_Corrections.patch",
     "LiveContainer_Dispatch_Boot_Stamp_Recovery.patch",
     "LiveContainer_Pending_Recovery_Corrections.patch",
-    "LiveContainer_Window_Close_After_Exit.patch"
+    "LiveContainer_Window_Close_After_Exit.patch",
+    "LiveContainer_Navigation_Renewal_Screen.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
@@ -35,6 +36,7 @@
     "SideStore_Integrated_Intent_Recovery.patch",
     "SideStore_Isolated_Upload_Corrections.patch",
     "SideStore_Dispatch_Boot_Stamp_Recovery.patch",
-    "SideStore_Pending_Recovery_Corrections.patch"
+    "SideStore_Pending_Recovery_Corrections.patch",
+    "SideStore_Renewal_Summary_History.patch"
   ]
 }

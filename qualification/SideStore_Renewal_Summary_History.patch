@@ -1,0 +1,293 @@
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 803fe09..55e75ce 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -157,6 +157,32 @@ struct ContinuumRefreshJournal: Sendable {
+         }
+     }
+ 
++    private func load(_ url: URL) throws -> Attempt {
++        let record = try JSONDecoder().decode(Attempt.self, from: readVerifiedData(at: url))
++        let keys = Set(record.targets.map { $0.originalID })
++        guard record.schema == 1,
++              record.id.uuidString + ".json" == url.lastPathComponent,
++              !keys.isEmpty, keys.count == record.targets.count,
++              record.targets.allSatisfy({ !$0.originalID.isEmpty && !$0.installedID.isEmpty }),
++              record.reports.map({ Set($0.keys) == keys }) ?? true else {
++            throw JournalError.invalidAttempt
++        }
++        return record
++    }
++
++    // The most recently written records, newest attempt first. Older records
++    // are not opened. `unreadable` covers only the records that were.
++    func recent(limit: Int) throws -> (attempts: [Attempt], unreadable: Int) {
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
++            .filter { $0.pathExtension == "json" }
++            .map { url in (url, (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantFuture) }
++            .sorted { $0.1 > $1.1 }
++            .prefix(max(limit, 0))
++        let attempts = files.compactMap { try? load($0.0) }
++        return (attempts.sorted { $0.startedAt > $1.startedAt }, files.count - attempts.count)
++    }
++
+     func scan() throws -> Scan {
+         var summary = Scan()
+         // Do not mistake an inaccessible directory for an empty journal.
+@@ -164,16 +190,7 @@ struct ContinuumRefreshJournal: Sendable {
+         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+             where url.pathExtension == "json" {
+             do {
+-                let data = try readVerifiedData(at: url)
+-                let record = try JSONDecoder().decode(Attempt.self, from: data)
+-                let keys = Set(record.targets.map { $0.originalID })
+-                guard record.schema == 1,
+-                      record.id.uuidString + ".json" == url.lastPathComponent,
+-                      !keys.isEmpty, keys.count == record.targets.count,
+-                      record.targets.allSatisfy({ !$0.originalID.isEmpty && !$0.installedID.isEmpty }),
+-                      record.reports.map({ Set($0.keys) == keys }) ?? true else {
+-                    throw JournalError.invalidAttempt
+-                }
++                let record = try load(url)
+                 if record.reports == nil { summary.unfinished += 1 }
+                 else { summary.reportedUnverified += 1 }
+             } catch {
+@@ -1080,8 +1097,48 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
+ }
+ 
+ // BEGIN CONTINUUM DASHBOARD SNAPSHOT
+-// Advisory metadata only; no app names, identifiers, credentials, or commands.
++// Advisory copy of the signing store's own records. App names, bundle
++// identifiers and dates only: no accounts, credentials, errors or commands.
+ struct ContinuumDashboardSnapshot: Codable, Sendable {
++    enum Renewal: String, Codable, Sendable { case automatic, paused, required, unreadable }
++
++    // `noResult` means no report was saved. It is neither success nor failure.
++    enum Outcome: String, Codable, Sendable { case reportedSuccess, reportedFailure, noResult }
++
++    struct Attempt: Codable, Equatable, Sendable {
++        let startedAt: Date
++        let outcome: Outcome
++    }
++
++    struct App: Codable, Identifiable, Sendable {
++        let id: String
++        let name: String
++        let active: Bool
++        let reportedExpiry: Date?
++        let renewal: Renewal
++        var lastAttempt: Attempt? = nil
++    }
++
++    struct HistoryEntry: Codable, Identifiable, Sendable {
++        let id: UUID
++        let startedAt: Date
++        let succeeded: Int
++        let failed: Int
++        let noResult: Int
++    }
++
++    struct History: Codable, Sendable {
++        let entries: [HistoryEntry]
++        let unreadable: Int
++    }
++
++    // One recorded renewal, before it is reduced to a history entry.
++    struct Record: Sendable {
++        let id: UUID
++        let startedAt: Date
++        let outcomes: [String: Outcome]
++    }
++
+     let schema: Int
+     let generatedAt: Date
+     let activeNativeRecords: Int
+@@ -1089,22 +1146,117 @@ struct ContinuumDashboardSnapshot: Codable, Sendable {
+     let pausedNativeRecords: Int
+     let unreadablePreferences: Int
+     let earliestReportedExpiry: Date?
++    // Schema 2. Both are nil in a schema 1 file from an older store. In schema
++    // 2 a nil history means that it could not be read, not that it is empty.
++    var apps: [App]? = nil
++    var history: History? = nil
+ 
++    // The name stays the same, so a file always comes from the latest writer.
++    // An older host rejects schema 2 and shows no summary.
+     static let filename = "ContinuumDashboard-v1.json"
++    static let maxBytes = 262_144
++    static let maxApps = 64
++    static let maxEntries = 20
++    private static let maxNameScalars = 80
++    private static let maxIdentifierBytes = 256
++    private static let counts = 0...10000
++
++    var omittedApps: Int { activeNativeRecords + inactiveNativeRecords - (apps?.count ?? 0) }
++
++    // Counts cover every record. The list keeps the active apps that expire
++    // first, and leaves the rest to `omittedApps`.
++    static func make(apps all: [App], records: [Record]?, unreadableRecords: Int = 0, now: Date) -> Self {
++        let recorded = records?.filter { !$0.outcomes.isEmpty && $0.startedAt <= now }
++            .sorted { $0.startedAt > $1.startedAt }
++        var seen = Set<String>()
++        let listed = all.sorted {
++            ($0.active ? 0 : 1, $0.reportedExpiry ?? .distantFuture, $0.id) < ($1.active ? 0 : 1, $1.reportedExpiry ?? .distantFuture, $1.id)
++        }.filter {
++            !$0.id.isEmpty && $0.id.utf8.count <= maxIdentifierBytes && seen.insert($0.id).inserted
++        }.prefix(maxApps).map { app -> App in
++            let last = recorded?.first { $0.outcomes[app.id] != nil }
++            return App(id: app.id, name: displayName(app.name), active: app.active,
++                       reportedExpiry: app.reportedExpiry, renewal: app.renewal,
++                       lastAttempt: last.map { Attempt(startedAt: $0.startedAt, outcome: $0.outcomes[app.id] ?? .noResult) })
++        }
++        let history = recorded.map { recorded in
++            History(entries: recorded.prefix(maxEntries).map { record in
++                func count(_ outcome: Outcome) -> Int { record.outcomes.values.filter { $0 == outcome }.count }
++                return HistoryEntry(id: record.id, startedAt: record.startedAt, succeeded: count(.reportedSuccess),
++                                    failed: count(.reportedFailure), noResult: count(.noResult))
++            }, unreadable: unreadableRecords + (records?.count ?? 0) - recorded.count)
++        }
++        let active = all.filter(\.active)
++        return Self(schema: 2, generatedAt: now, activeNativeRecords: active.count,
++                    inactiveNativeRecords: all.count - active.count,
++                    pausedNativeRecords: all.filter { $0.renewal == .paused }.count,
++                    unreadablePreferences: all.filter { $0.renewal == .unreadable }.count,
++                    earliestReportedExpiry: active.compactMap(\.reportedExpiry).min(),
++                    apps: Array(listed), history: history)
++    }
++
++    private static func displayName(_ name: String) -> String {
++        let clean = name.components(separatedBy: .controlCharacters).joined(separator: " ")
++            .trimmingCharacters(in: .whitespaces)
++        var short = String.UnicodeScalarView()
++        short.append(contentsOf: clean.unicodeScalars.prefix(maxNameScalars))
++        return short.isEmpty ? "App" : String(short)
++    }
++
++    func write(root: URL) throws {
++        let data = try JSONEncoder().encode(self)
++        guard data.count <= Self.maxBytes else { throw CocoaError(.fileWriteUnknown) }
++        try data.write(to: root.appendingPathComponent(Self.filename), options: .atomic)
++    }
+ 
+     static func read(root: URL, now: Date = Date()) throws -> Self {
+-        let data = try Data(contentsOf: root.appendingPathComponent(filename))
+-        guard data.count <= 8192 else { throw CocoaError(.fileReadCorruptFile) }
++        let url = root.appendingPathComponent(filename)
++        let file = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
++        guard file.isSymbolicLink != true, file.isRegularFile == true,
++              let size = file.fileSize, size <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
++        let data = try Data(contentsOf: url)
++        guard data.count <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
+         let value = try JSONDecoder().decode(Self.self, from: data)
+-        guard value.schema == 1, value.generatedAt <= now.addingTimeInterval(60),
+-              (0...10000).contains(value.activeNativeRecords),
+-              (0...10000).contains(value.inactiveNativeRecords),
+-              (0...10000).contains(value.pausedNativeRecords),
+-              (0...10000).contains(value.unreadablePreferences),
++        let latest = now.addingTimeInterval(60)
++        guard value.generatedAt <= latest,
++              counts.contains(value.activeNativeRecords),
++              counts.contains(value.inactiveNativeRecords),
++              counts.contains(value.pausedNativeRecords),
++              counts.contains(value.unreadablePreferences),
+               value.pausedNativeRecords + value.unreadablePreferences <= value.activeNativeRecords + value.inactiveNativeRecords
+         else { throw CocoaError(.fileReadCorruptFile) }
++        switch value.schema {
++        case 1:
++            guard data.count <= 8192, value.apps == nil, value.history == nil else { throw CocoaError(.fileReadCorruptFile) }
++        case 2:
++            guard let apps = value.apps, value.accepts(apps, latest: latest),
++                  value.history.map({ accepts($0, latest: latest) }) ?? true else { throw CocoaError(.fileReadCorruptFile) }
++        default: throw CocoaError(.fileReadCorruptFile)
++        }
+         return value
+     }
++
++    private func accepts(_ apps: [App], latest: Date) -> Bool {
++        apps.count <= Self.maxApps && Set(apps.map(\.id)).count == apps.count
++            && apps.filter(\.active).count <= activeNativeRecords
++            && apps.filter { !$0.active }.count <= inactiveNativeRecords
++            && apps.filter { $0.renewal == .paused }.count <= pausedNativeRecords
++            && apps.filter { $0.renewal == .unreadable }.count <= unreadablePreferences
++            && apps.allSatisfy { app in
++                !app.id.isEmpty && app.id.utf8.count <= Self.maxIdentifierBytes
++                    && !app.name.isEmpty && app.name.unicodeScalars.count <= Self.maxNameScalars
++                    && app.lastAttempt.map { $0.startedAt <= latest } ?? true
++            }
++    }
++
++    private static func accepts(_ history: History, latest: Date) -> Bool {
++        history.entries.count <= maxEntries && counts.contains(history.unreadable)
++            && Set(history.entries.map(\.id)).count == history.entries.count
++            && history.entries.allSatisfy { entry in
++                [entry.succeeded, entry.failed, entry.noResult].allSatisfy { counts.contains($0) }
++                    && entry.succeeded + entry.failed + entry.noResult > 0 && entry.startedAt <= latest
++            }
++    }
+ }
+ // END CONTINUUM DASHBOARD SNAPSHOT
+ 
+@@ -1113,34 +1265,41 @@ enum ContinuumDashboardPublisher {
+         do {
+             let root = try ContinuumFence.integratedLocation().root
+             let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++            let journal = try? ContinuumRefreshJournal.sharedLocation().recent(limit: ContinuumDashboardSnapshot.maxEntries)
++            let records = journal?.attempts.map(ContinuumDashboardSnapshot.Record.init(attempt:))
+             let summary = try await context.perform {
+                 let request = InstalledApp.fetchRequest() as NSFetchRequest<InstalledApp>
+-                let apps = try context.fetch(request)
+                 let policy = try? ContinuumRenewalPolicy.sharedLocation()
+-                var active = 0, inactive = 0, paused = 0, unknown = 0
+-                var expiry: Date?
+-                for app in apps {
+-                    if app.isActive {
+-                        active += 1
+-                        expiry = expiry.map { min($0, app.expirationDate) } ?? app.expirationDate
+-                    } else { inactive += 1 }
+-                    let identity = ContinuumRenewalPolicy.identity(for: app)
+-                    guard let policy else {
+-                        if !identity.protected { unknown += 1 }
+-                        continue
+-                    }
+-                    do {
+-                        if try policy.isPaused(identity) { paused += 1 }
+-                    } catch { unknown += 1 }
++                let apps = try context.fetch(request).map { app in
++                    ContinuumDashboardSnapshot.App(id: app.bundleIdentifier, name: app.name, active: app.isActive,
++                                                   reportedExpiry: app.expirationDate,
++                                                   renewal: renewal(ContinuumRenewalPolicy.identity(for: app), policy: policy))
+                 }
+-                return ContinuumDashboardSnapshot(schema: 1, generatedAt: Date(),
+-                    activeNativeRecords: active, inactiveNativeRecords: inactive,
+-                    pausedNativeRecords: paused, unreadablePreferences: unknown,
+-                    earliestReportedExpiry: expiry)
++                return ContinuumDashboardSnapshot.make(apps: apps, records: records,
++                                                       unreadableRecords: journal?.unreadable ?? 0, now: Date())
+             }
+-            try JSONEncoder().encode(summary).write(to: root.appendingPathComponent(ContinuumDashboardSnapshot.filename), options: .atomic)
++            try summary.write(root: root)
+         } catch {
+             debugLog("[Continuum] Dashboard summary publication failed.")
+         }
+     }
++
++    private static func renewal(_ identity: ContinuumRenewalPolicy.Identity, policy: ContinuumRenewalPolicy?) -> ContinuumDashboardSnapshot.Renewal {
++        if identity.protected { return .required }
++        guard let paused = try? policy?.isPaused(identity) else { return .unreadable }
++        return paused ? .paused : .automatic
++    }
++}
++
++private extension ContinuumDashboardSnapshot.Record {
++    init(attempt: ContinuumRefreshJournal.Attempt) {
++        let outcomes = attempt.targets.map { target -> (String, ContinuumDashboardSnapshot.Outcome) in
++            switch attempt.reports?[target.originalID] {
++            case .reportedSuccess?: return (target.originalID, .reportedSuccess)
++            case .reportedFailure?: return (target.originalID, .reportedFailure)
++            case .missingResult?, nil: return (target.originalID, .noResult)
++            }
++        }
++        self.init(id: attempt.id, startedAt: attempt.startedAt, outcomes: Dictionary(outcomes, uniquingKeysWith: { _, last in last }))
++    }
+ }
