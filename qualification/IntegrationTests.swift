@@ -126,5 +126,20 @@ struct IntegrationTests {
         }
         let token = try open(mine, "app", folder: "Used", root)
         try require(mine.release("app", token: token), "opens again after the signer has gone")
+
+        // Symlinked global alias fails closed across processes; generated staging dir is skipped by dangling cleanup.
+        let symRoot = work.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let symTarget = symRoot.appendingPathComponent("Target", isDirectory: true)
+        let symOther = tweaks(symRoot).appendingPathComponent("Other", isDirectory: true)
+        try FileManager.default.createDirectory(at: symTarget, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symOther, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: tweaks(symRoot).appendingPathComponent("global"), withDestinationURL: symTarget)
+        let symHost = host(symRoot)
+        connect(symHost)
+        let symTok = try open(symHost, "symApp", folder: nil, symRoot)
+        try require(denial { try LCTweakAdmission.change(keys: item("Other", symRoot), nothing) } == .inUse, "symlinked global alias fails closed across tweak mutations")
+        _ = symHost.release("symApp", token: symTok)
+        try require(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(".continuum-stage-12345678-1234-1234-1234-1234567890AB.disabled", inUse: []), "generated staging dir excluded from dangling moves")
+        try require(!ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(".continuum-stage-my-notes", inUse: []), "unrelated prefixed folder remains eligible")
     }
 }

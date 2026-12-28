@@ -185,6 +185,22 @@ int main(int argc, const char *argv[]) {
         NSString *afterViaReal = [LCSharedUtils continuumNormalizeTweakPath:createdViaReal.path];
         check([beforeViaLink isEqualToString:afterViaLink] && [afterViaLink isEqualToString:afterViaReal], "normalized key matches before and after folder creation");
 
+        NSURL *symRoot = [base URLByAppendingPathComponent:@"symGlobalRoot" isDirectory:YES];
+        NSURL *symTarget = [base URLByAppendingPathComponent:@"symTarget" isDirectory:YES];
+        [fm createDirectoryAtURL:symRoot withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtURL:symTarget withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *globalLink = [symRoot URLByAppendingPathComponent:@"global"];
+        check(symlink(symTarget.fileSystemRepresentation, globalLink.fileSystemRepresentation) == 0, "create global symlink");
+        check([[LCSharedUtils continuumGuestTweakKeysForRoot:symRoot.path tweakFolder:nil dontInjectTweakLoader:NO] isEqualToArray:@[@"tweak:*"]], "symlinked global alias fails closed");
+        check(unlink(globalLink.fileSystemRepresentation) == 0, "unlink global");
+        check(symlink([base URLByAppendingPathComponent:@"missingTarget"].fileSystemRepresentation, globalLink.fileSystemRepresentation) == 0, "create dangling global symlink");
+        check([[LCSharedUtils continuumGuestTweakKeysForRoot:symRoot.path tweakFolder:nil dontInjectTweakLoader:NO] isEqualToArray:@[@"tweak:*"]], "dangling global symlink fails closed");
+        check(unlink(globalLink.fileSystemRepresentation) == 0, "unlink dangling global");
+        NSURL *appLink = [symRoot URLByAppendingPathComponent:@"AppLink"];
+        check(symlink(symTarget.fileSystemRepresentation, appLink.fileSystemRepresentation) == 0, "create app folder symlink");
+        check([[LCSharedUtils continuumGuestTweakKeysForRoot:symRoot.path tweakFolder:@"AppLink" dontInjectTweakLoader:NO] isEqualToArray:@[@"tweak:*"]], "symlinked tweakFolder fails closed");
+        check([[LCSharedUtils continuumGuestTweakKeysForRoot:symRoot.path tweakFolder:@"AppLink/nested" dontInjectTweakLoader:NO] isEqualToArray:@[@"tweak:*"]], "nested symlink segment fails closed");
+
         printf("PrepReaderTests passed (12 suites).\n");
     }
     return 0;

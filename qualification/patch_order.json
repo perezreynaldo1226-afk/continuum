@@ -28,7 +28,8 @@
     "LiveContainer_Preparation_Admission_Fixes.patch",
     "LiveContainer_Repos_View.patch",
     "LiveContainer_Tweaks_Safety_And_Compatibility.patch",
-    "LiveContainer_Phase3_Integration.patch"
+    "LiveContainer_Phase3_Integration.patch",
+    "LiveContainer_Phase3_Integration_Edges.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",

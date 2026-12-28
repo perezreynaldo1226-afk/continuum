@@ -1,0 +1,120 @@
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index a883f41..7d46ed9 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -573,6 +573,27 @@ static int ContinuumLockAppChanges(const char *path) {
+     return NO;
+ }
+ 
+++ (BOOL)continuumHasSymlinkSegmentUnderRoot:(NSString *)root relative:(NSString *)relative {
++    NSString *cursor = root;
++    struct stat st;
++    for (NSString *segment in [relative componentsSeparatedByString:@"/"]) {
++        if (segment.length == 0 || [segment isEqualToString:@"."]) continue;
++        if ([segment isEqualToString:@".."]) return YES;
++        cursor = [cursor isEqualToString:@"/"]
++            ? [@"/" stringByAppendingString:segment]
++            : [cursor stringByAppendingFormat:@"/%@", segment];
++        errno = 0;
++        if (lstat(cursor.fileSystemRepresentation, &st) == 0) {
++            if ((st.st_mode & S_IFMT) == S_IFLNK) return YES;
++        } else if (errno == ENOENT) {
++            return NO;
++        } else {
++            return YES;
++        }
++    }
++    return NO;
++}
++
+ + (NSArray<NSString *> *)continuumGuestTweakKeysForRoot:(nullable NSString *)tweakRoot
+                                             tweakFolder:(nullable NSString *)tweakFolder
+                                   dontInjectTweakLoader:(BOOL)dontInject {
+@@ -580,12 +601,18 @@ static int ContinuumLockAppChanges(const char *path) {
+     if (tweakRoot.length == 0) return @[@"tweak:*"];
+     NSString *root = [self continuumNormalizeTweakPath:tweakRoot];
+     if (root.length == 0) return @[@"tweak:*"];
++    if ([self continuumHasSymlinkSegmentUnderRoot:root relative:@"global"]) {
++        return @[@"tweak:*"];
++    }
+     NSString *globalDir = [root isEqualToString:@"/"] ? @"/global" : [root stringByAppendingString:@"/global"];
+     NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithObjects:
+         [@"tweak:" stringByAppendingString:root],
+         [@"tweak:" stringByAppendingString:globalDir],
+         nil];
+     if (tweakFolder.length > 0) {
++        if ([self continuumHasSymlinkSegmentUnderRoot:root relative:tweakFolder]) {
++            return @[@"tweak:*"];
++        }
+         NSString *candidate = [self continuumNormalizeTweakPath:[root stringByAppendingPathComponent:tweakFolder]];
+         if (candidate.length == 0 || ![self continuumPath:candidate isSameOrInside:root]) {
+             return @[@"tweak:*"];
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 8ba5743..bcc11b6 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -1267,8 +1267,23 @@ enum ContinuumTweakKeys {
+         return srcKey == dstKey ? [srcKey] : [srcKey, dstKey]
+     }
+ 
++    static func isStagingDirectoryName(_ name: String) -> Bool {
++        let stagePrefix = ".continuum-stage-"
++        let stageSuffix = ".disabled"
++        guard name.hasPrefix(stagePrefix), name.hasSuffix(stageSuffix) else { return false }
++        let start = name.index(name.startIndex, offsetBy: stagePrefix.count)
++        let end = name.index(name.endIndex, offsetBy: -stageSuffix.count)
++        guard start < end else { return false }
++        let token = String(name[start..<end])
++        return token.count == 36 && UUID(uuidString: token) != nil
++    }
++
+     static func shouldSkipDanglingSharedTweakItem(_ name: String, inUse: Set<String>) -> Bool {
+-        name == "TweakLoader.dylib" || name == "global" || name == "global.disabled" || inUse.contains(name)
++        name == "TweakLoader.dylib"
++            || name == "global"
++            || name == "global.disabled"
++            || isStagingDirectoryName(name)
++            || inUse.contains(name)
+     }
+ 
+     static func isTweakKey(_ key: String) -> Bool {
+@@ -1309,15 +1324,38 @@ enum ContinuumTweakKeys {
+         return false
+     }
+ 
++    static func hasSymlinkSegment(under root: String, relative: String) -> Bool {
++        var cursor = root
++        var st = stat()
++        for segment in relative.split(separator: "/", omittingEmptySubsequences: true) {
++            if segment == "." { continue }
++            if segment == ".." { return true }
++            cursor = cursor == "/" ? "/" + segment : cursor + "/" + segment
++            errno = 0
++            if lstat(cursor, &st) == 0 {
++                if (st.st_mode & S_IFMT) == S_IFLNK { return true }
++            } else if errno == ENOENT {
++                return false
++            } else {
++                return true
++            }
++        }
++        return false
++    }
++
+     /// Exact parity with TweakLoader.m: opt-out apps load nothing; otherwise they load
+     /// `<root>` (TweakLoader.dylib/root tweaks), `<root>/global`, and optional `<root>/<folder>` recursively.
++    /// Existing or dangling symlink aliases at `global` or inside `tweakFolder` fail closed to `tweak:*`.
+     static func guestKeys(tweakRoot: String?, tweakFolder: String?, dontInjectTweakLoader: Bool) -> [String] {
+         if dontInjectTweakLoader { return [] }
+         guard let tweakRoot, !tweakRoot.isEmpty else { return [any] }
+         let root = normalizePath(tweakRoot)
+         guard !root.isEmpty else { return [any] }
+-        var keys = [prefix + root, prefix + (root == "/" ? "/global" : root + "/global")]
++        if hasSymlinkSegment(under: root, relative: "global") { return [any] }
++        let globalDir = root == "/" ? "/global" : root + "/global"
++        var keys = [prefix + root, prefix + globalDir]
+         if let tweakFolder, !tweakFolder.isEmpty {
++            if hasSymlinkSegment(under: root, relative: tweakFolder) { return [any] }
+             let candidate = normalizePath((root as NSString).appendingPathComponent(tweakFolder))
+             guard !candidate.isEmpty, isSameOrInside(candidate, of: root) else { return [any] }
+             keys.append(treePrefix + candidate)

@@ -1288,5 +1288,26 @@ struct GuestRecoveryTests {
         catch let d as WarmSessionCoordinator.Denial { missingGlobalDenied = (d == .inUse) }
         check(missingGlobalDenied, "changing missing global folder refused while app with tweaks is open")
         mh1.release("globalApp", token: gAppTok)
+
+        // Symlinked global alias (live or dangling) and symlinked tweakFolder fail closed to tweak:*.
+        let symRoot = wMove.root.appendingPathComponent("symGlobalRoot", isDirectory: true)
+        let symTarget = wMove.root.appendingPathComponent("symTarget", isDirectory: true)
+        try FileManager.default.createDirectory(at: symRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symTarget, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symRoot.appendingPathComponent("global"), withDestinationURL: symTarget)
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: symRoot.path, tweakFolder: nil, dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "symlinked global alias fails closed")
+        try FileManager.default.removeItem(at: symRoot.appendingPathComponent("global"))
+        try FileManager.default.createSymbolicLink(at: symRoot.appendingPathComponent("global"), withDestinationURL: wMove.root.appendingPathComponent("doesNotExist"))
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: symRoot.path, tweakFolder: nil, dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "dangling global symlink fails closed")
+        try FileManager.default.removeItem(at: symRoot.appendingPathComponent("global"))
+        try FileManager.default.createSymbolicLink(at: symRoot.appendingPathComponent("AppLink"), withDestinationURL: symTarget)
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: symRoot.path, tweakFolder: "AppLink", dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "symlinked tweakFolder fails closed")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: symRoot.path, tweakFolder: "AppLink/nested", dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "nested symlink segment fails closed")
+
+        // Dangling cleanup excludes generated .continuum-stage-<UUID>.disabled dirs, not unrelated user folders.
+        let stageDir = ".continuum-stage-12345678-1234-1234-1234-1234567890AB.disabled"
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(stageDir, inUse: []), "generated staging dir excluded from dangling moves")
+        check(!ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(".continuum-stage-my-notes", inUse: []), "unrelated prefixed folder not treated as staging")
+        check(!ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(".continuum-stage-stale.disabled", inUse: []), "non-UUID .disabled folder not treated as staging")
     }
 }
