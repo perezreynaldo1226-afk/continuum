@@ -1,0 +1,111 @@
+diff --git a/LiveContainerSwiftUI/Models/LCSetup.swift b/LiveContainerSwiftUI/Models/LCSetup.swift
+index 23ac2b3..d540870 100644
+--- a/LiveContainerSwiftUI/Models/LCSetup.swift
++++ b/LiveContainerSwiftUI/Models/LCSetup.swift
+@@ -2,7 +2,9 @@ import Foundation
+ 
+ // BEGIN CONTINUUM SETUP STEPS
+ // What a new user still has to do. A step is done only when that can be seen
+-// on this device; nothing is ticked off for having been read.
++// on this device; nothing is ticked off for having been read. What can be seen
++// is that a certificate was imported and that an app was asked to open, not
++// that either of them worked.
+ struct LCSetup: Equatable {
+     enum Step: CaseIterable { case storage, signing, addApp, openApp }
+     enum State: Equatable { case done, next, later }
+@@ -12,14 +14,14 @@ struct LCSetup: Equatable {
+     // Apps are left unsigned on purpose, for use with JIT.
+     var skipsSigning: Bool
+     var hasApps: Bool
+-    var hasOpenedApp: Bool
++    var hasTriedOpeningApp: Bool
+ 
+     private func isDone(_ step: Step) -> Bool {
+         switch step {
+         case .storage: return hasSharedStorage
+         case .signing: return hasCertificate || skipsSigning
+         case .addApp: return hasApps
+-        case .openApp: return hasOpenedApp
++        case .openApp: return hasTriedOpeningApp
+         }
+     }
+ 
+@@ -53,6 +55,6 @@ extension LCSetup {
+                   hasCertificate: LCSharedUtils.certificatePassword() != nil,
+                   skipsSigning: LCUtils.appGroupUserDefault.bool(forKey: "LCDontSignApp"),
+                   hasApps: !apps.isEmpty,
+-                  hasOpenedApp: apps.contains { $0.appInfo.lastLaunched != nil })
++                  hasTriedOpeningApp: apps.contains { $0.appInfo.lastLaunched != nil })
+     }
+ }
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index d5ec267..0f0bddd 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -13,6 +13,9 @@ struct LCTabView: View {
+     @State var errorShow = false
+     @State var crashReportShow = false
+     @State private var welcomeShow = false
++    // A link comes first. The welcome sheet waits for the next start.
++    @State private var openedByLink = false
++    @State private var linkBehindWelcome: URL?
+     @State var errorInfo = ""
+     
+     @EnvironmentObject var sharedModel : SharedModel
+@@ -84,7 +87,12 @@ struct LCTabView: View {
+                 .navigationBarTitleDisplayMode(.inline)
+             }
+         }
+-        .sheet(isPresented: $welcomeShow) {
++        .sheet(isPresented: $welcomeShow, onDismiss: {
++            // Only now can the link show something of its own.
++            guard let link = linkBehindWelcome else { return }
++            linkBehindWelcome = nil
++            dispatchURL(url: link)
++        }) {
+             NavigationView { LCSetupView(isWelcome: true) }
+                 .navigationViewStyle(StackNavigationViewStyle())
+                 .environmentObject(sharedModel)
+@@ -115,7 +123,10 @@ struct LCTabView: View {
+             openAppsPage(.importPackage(package))
+         }
+         .onOpenURL { url in
+-            dispatchURL(url: url)
++            if welcomeShow {
++                linkBehindWelcome = url
++                welcomeShow = false
++            } else { dispatchURL(url: url) }
+         }
+     }
+     
+@@ -144,6 +155,7 @@ struct LCTabView: View {
+     }
+ 
+     func dispatchURL(url: URL) {
++        openedByLink = true
+         if url.isFileURL || url.scheme?.lowercased() == "sidestore" {
+             openAppsPage(.open(url))
+             return
+@@ -188,7 +200,8 @@ struct LCTabView: View {
+     }
+ 
+     private func showWelcomeIfNew() {
+-        let isBusy = errorShow || crashReportShow || showHiddenAppsPage || !sharedModel.appRequests.isEmpty
++        let isBusy = openedByLink || sharedModel.pendingRepositoryAddress != nil || sharedModel.repositoryImport != nil
++            || errorShow || crashReportShow || showHiddenAppsPage || !sharedModel.appRequests.isEmpty
+             || sharedModel.settingsDeepLink != nil || UserDefaults.standard.string(forKey: "webPageToOpen") != nil
+         guard LCSetup.showsWelcome(alreadyShown: UserDefaults.standard.bool(forKey: LCSetup.welcomeKey),
+                                    isPrimary: sharedModel.multiLCStatus == 0,
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCSetupView.swift b/LiveContainerSwiftUI/Views/Settings/LCSetupView.swift
+index 80382a1..9360a16 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCSetupView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCSetupView.swift
+@@ -79,7 +79,7 @@ struct LCSetupView: View {
+         case .storage: return "Shared storage is missing"
+         case .signing: return "Import your certificate"
+         case .addApp: return "Add an app"
+-        case .openApp: return "Open it"
++        case .openApp: return "Try opening it"
+         }
+     }
+ 
