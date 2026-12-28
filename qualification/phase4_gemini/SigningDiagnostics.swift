@@ -1,8 +1,14 @@
 import Foundation
 
-// Pure offline classifier mapping pinned SideSign, SideStore OperationError,
-// and Minimuxer/DeviceGateway failures to plain-language guidance with strict
-// secret redaction and conservative retry rules.
+// Pure offline classifier mapping typed SideSign, SideStore OperationError,
+// and Minimuxer/DeviceGateway codes to static plain-language guidance.
+//
+// SECURITY: Never echoes arbitrary raw error strings (which can contain Bearer tokens,
+// quoted passwords, JSON secrets, or multi-value Cookie headers). Only allowlisted
+// typed error codes and static messages are ever emitted.
+//
+// SAFETY: Explicit `transactionState` overrides all retry guidance (including
+// cancellation) when a write request may already have been dispatched.
 
 enum SigningDiagnosticCategory: String, Equatable, CaseIterable {
     case credentials
@@ -28,284 +34,329 @@ enum RetrySafety: String, Equatable {
     case safeReadOnlyCheck
 }
 
+enum TransactionDispatchState: String, Equatable {
+    case notDispatched
+    case dispatchedOrUncertain
+}
+
 struct SigningDiagnostic: Equatable {
     let category: SigningDiagnosticCategory
     let title: String
     let explanation: String
     let recommendedActions: [String]
     let retrySafety: RetrySafety
-    let sanitizedDetail: String?
+    /// Allowlisted typed error code identifier only; never arbitrary raw message text.
+    let typedCode: String?
 }
 
 struct SigningErrorInput: Equatable {
     let source: String
     let code: String?
-    let rawMessage: String
+    let transactionState: TransactionDispatchState
 
-    init(source: String, code: String? = nil, rawMessage: String) {
+    init(source: String, code: String? = nil, transactionState: TransactionDispatchState) {
         self.source = source
         self.code = code
-        self.rawMessage = rawMessage
+        self.transactionState = transactionState
     }
 }
 
 enum SigningDiagnostics {
-    private static let maxDetailLength = 240
+    private static let allowlistedCodes: [String: SigningDiagnosticCategory] = [
+        // Cancellation
+        "usercancelled": .userCancelled,
 
-    private static let redactionPatterns: [(pattern: String, replacement: String)] = [
-        (#"(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----"#, "[REDACTED_KEY_MATERIAL]"),
-        (#"(?i)(authorization|x-apple-gs-token|x-apple-i-md|x-apple-i-md-m|cookie|set-cookie|password|app-specific[-_ ]?password|passcode|token|secret|adi\.pb)\s*[:=]\s*[^\s,;\n"']+"#, "$1=[REDACTED]"),
-        (#"\b\d{6}\b"#, "[REDACTED_CODE]"),
+        // Ambiguous / recovery
+        "unknownresult": .ambiguousTransaction,
+        "needsrecovery": .ambiguousTransaction,
+        "unansweredappidrequest": .ambiguousTransaction,
+
+        // Account repair / auth / 2FA / Anisette
+        "accountrepairrequired": .accountRepair,
+        "requirestwofactorauthentication": .twoFactor,
+        "incorrectverificationcode": .twoFactor,
+        "invalid2faresponse": .twoFactor,
+        "incorrectcredentials": .credentials,
+        "appspecificpasswordrequired": .credentials,
+        "notauthenticated": .credentials,
+        "noteams": .credentials,
+        "invalidanisettedata": .anisette,
+        "authenticationhandshakefailed": .anisette,
+
+        // App IDs
+        "maximumappidlimitreached": .appIDQuota,
+        "notenoughappids": .appIDQuota,
+        "bundleidentifierunavailable": .appIDConflict,
+        "identifiertaken": .appIDConflict,
+        "appiddoesnotexist": .appIDConflict,
+        "invalidbundleidentifier": .appIDConflict,
+        "invalidappidname": .appIDConflict,
+
+        // Certificates
+        "certificateexpired": .certificate,
+        "certificaterevoked": .certificate,
+        "customcertificateexpired": .certificate,
+        "customcertificaterevoked": .certificate,
+        "certificatedoesnotexist": .certificate,
+        "toomanycertificates": .certificate,
+        "invalidcertificaterequest": .certificate,
+        "pkcs12importfailed": .certificate,
+        "pkcs12exportfailed": .certificate,
+        "csrgenerationfailed": .certificate,
+        "decryptionfailed": .certificate,
+        "missingprivatekey": .certificate,
+
+        // Provisioning
+        "missingprovisioningprofile": .provisioning,
+        "provisioningprofiledoesnotexist": .provisioning,
+        "invalidprovisioningprofileidentifier": .provisioning,
+        "missingappgroup": .provisioning,
+        "invalidappgroup": .provisioning,
+        "appgroupdoesnotexist": .provisioning,
+
+        // Pairing
+        "invalidpairing": .pairing,
+        "invalidpairingfile": .pairing,
+        "pairingnotloaded": .pairing,
+        "pairingnotcomplete": .pairing,
+        "unknownudid": .pairing,
+        "invaliddeviceid": .pairing,
+        "devicealreadyregistered": .pairing,
+
+        // Local device connection / VPN / minimuxer
+        "novpn": .deviceConnection,
+        "invalidvpn": .deviceConnection,
+        "minimuxernotstarted": .deviceConnection,
+        "notstarted": .deviceConnection,
+        "muxernotlistening": .deviceConnection,
+        "nodevice": .deviceConnection,
+        "createdebug": .deviceConnection,
+        "createinstproxy": .deviceConnection,
+        "createlockdown": .deviceConnection,
+        "createcoredevice": .deviceConnection,
+        "createsoftwaretunnel": .deviceConnection,
+        "xpchandshake": .deviceConnection,
+        "unabletoconnectsidejit": .deviceConnection,
+
+        // Network / rate limits
+        "noconnection": .network,
+        "notreachable": .network,
+        "timedout": .network,
+        "toomanyattempts": .network,
+
+        // Bundle validation
+        "missingappbundle": .bundleValidation,
+        "missinginfoplist": .bundleValidation,
+        "invalidapp": .bundleValidation,
     ]
 
-    static func redactSecrets(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        var output = trimmed
-        for entry in redactionPatterns {
-            if let regex = try? NSRegularExpression(pattern: entry.pattern, options: []) {
-                let range = NSRange(output.startIndex..<output.endIndex, in: output)
-                output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: entry.replacement)
-            }
-        }
-        if output.count > maxDetailLength {
-            let idx = output.index(output.startIndex, offsetBy: maxDetailLength)
-            output = String(output[..<idx]) + "…"
-        }
-        return output
-    }
+    private static let allowlistedSources: Set<String> = [
+        "sidesign", "sidestore", "minimuxer", "devicegateway", "updatejournal", "updateplan",
+    ]
 
     static func classify(_ input: SigningErrorInput) -> SigningDiagnostic {
-        let haystack = "\(input.source) \(input.code ?? "") \(input.rawMessage)".lowercased()
-        let detail = redactSecrets(input.rawMessage)
+        let normalizedSource = input.source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedCode = input.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matchedCode = normalizedCode.flatMap { allowlistedCodes[$0] != nil ? $0 : nil }
+        let safeCode: String? = (allowlistedSources.contains(normalizedSource) || matchedCode != nil)
+            ? matchedCode
+            : nil
 
-        func make(
-            _ category: SigningDiagnosticCategory,
-            title: String,
-            explanation: String,
-            actions: [String],
-            retry: RetrySafety
-        ) -> SigningDiagnostic {
-            SigningDiagnostic(
-                category: category,
-                title: title,
-                explanation: explanation,
-                recommendedActions: actions,
-                retrySafety: retry,
-                sanitizedDetail: detail
-            )
+        // Explicit dispatch uncertainty overrides ALL other categories (including cancellation).
+        if input.transactionState == .dispatchedOrUncertain {
+            return diagnostic(for: .ambiguousTransaction, typedCode: safeCode)
         }
 
-        if containsAny(haystack, ["usercancelled", "user cancelled", "operation was cancelled"]) {
-            return make(
-                .userCancelled,
+        if let matchedCode, let category = allowlistedCodes[matchedCode] {
+            return diagnostic(for: category, typedCode: safeCode)
+        }
+
+        return diagnostic(for: .unknown, typedCode: nil)
+    }
+
+    private static func diagnostic(for category: SigningDiagnosticCategory, typedCode: String?) -> SigningDiagnostic {
+        switch category {
+        case .userCancelled:
+            return SigningDiagnostic(
+                category: .userCancelled,
                 title: "Action cancelled",
-                explanation: "You cancelled this step before it finished.",
-                actions: ["Start the action again when you are ready."],
-                retry: .afterUserAction
+                explanation: "You cancelled this step before any write request was sent.",
+                recommendedActions: ["Start the action again when you are ready."],
+                retrySafety: .afterUserAction,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["ambiguous", "unanswered app id", "unknown request", "unknownresult", "needsrecovery"]) {
-            return make(
-                .ambiguousTransaction,
+        case .ambiguousTransaction:
+            return SigningDiagnostic(
+                category: .ambiguousTransaction,
                 title: "Result is unconfirmed",
-                explanation: "Apple or the installer may have already processed the previous request, so Continuum stopped instead of sending it again.",
-                actions: [
+                explanation: "A previous write request may already have been processed by Apple or the installer, so Continuum stopped instead of sending it again.",
+                recommendedActions: [
                     "Do not retry the same write automatically.",
                     "Refresh the account's App ID list or inspect recovery status first.",
                     "Only continue after confirming the real current state.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["accountrepairrequired", "account repair", "terms and conditions", "locked"]) {
-            return make(
-                .accountRepair,
+        case .accountRepair:
+            return SigningDiagnostic(
+                category: .accountRepair,
                 title: "Apple Account needs attention",
                 explanation: "Apple asked you to review or repair this account before signing can continue.",
-                actions: [
+                recommendedActions: [
                     "Sign in on Apple's official account page to complete the requested step.",
                     "Return and sign in again after Apple confirms the account is clear.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["requiresTwoFactor".lowercased(), "incorrectverificationcode", "invalid2fa", "two-factor", "verification code"]) {
-            return make(
-                .twoFactor,
+        case .twoFactor:
+            return SigningDiagnostic(
+                category: .twoFactor,
                 title: "Two-factor verification needed",
                 explanation: "Apple requires a fresh six-digit verification code or rejected the previous code.",
-                actions: [
+                recommendedActions: [
                     "Request a new code on a trusted Apple device.",
                     "Enter the code carefully and avoid repeated rapid attempts.",
                 ],
-                retry: .afterUserAction
+                retrySafety: .afterUserAction,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["incorrectcredentials", "appspecificpassword", "app-specific password", "notauthenticated", "noteams", "no development teams"]) {
-            return make(
-                .credentials,
+        case .credentials:
+            return SigningDiagnostic(
+                category: .credentials,
                 title: "Sign-in problem",
                 explanation: "The Apple Account credentials were rejected, missing, or not associated with a signing team.",
-                actions: [
+                recommendedActions: [
                     "Verify your Apple Account email and password (or app-specific password if requested).",
                     "Make sure you are signed in to the intended account.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["invalidanisette", "anisette", "adi.pb", "authenticationhandshakefailed"]) {
-            return make(
-                .anisette,
+        case .anisette:
+            return SigningDiagnostic(
+                category: .anisette,
                 title: "Device verification data rejected",
                 explanation: "Apple rejected the Anisette sign-in verification data used for this session.",
-                actions: [
+                recommendedActions: [
                     "Check your device date and time are set automatically.",
                     "If using remote Anisette, confirm the configured server is reachable and trusted.",
                     "Reset provisioned Anisette data only if prompted, then sign in again.",
                 ],
-                retry: .afterUserAction
+                retrySafety: .afterUserAction,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["maximumappidlimit", "maximum app id", "notenoughappids", "app id limit", "10 app id"]) {
-            return make(
-                .appIDQuota,
+        case .appIDQuota:
+            return SigningDiagnostic(
+                category: .appIDQuota,
                 title: "Weekly App ID limit reached",
                 explanation: "This free Apple Account cannot register more new App IDs until existing ones expire from Apple's 7-day rolling window.",
-                actions: [
+                recommendedActions: [
                     "Already-registered apps and extensions can still renew without creating new App IDs.",
                     "Wait for unused App IDs to expire or review optional extensions in the App ID budget estimator.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["bundleidentifierunavailable", "identifiertaken", "appiddoesnotexist", "invalidbundleidentifier", "invalidappidname"]) {
-            return make(
-                .appIDConflict,
+        case .appIDConflict:
+            return SigningDiagnostic(
+                category: .appIDConflict,
                 title: "App ID conflict or mismatch",
                 explanation: "The requested bundle identifier is invalid, missing from this team, or already reserved elsewhere.",
-                actions: [
+                recommendedActions: [
                     "Check that you are signed into the same Apple team that originally installed the app.",
                     "Do not rename an installed app's identifier automatically; verify the team's App ID list first.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, [
-            "certificateexpired", "certificaterevoked", "customcertificateexpired", "customcertificaterevoked",
-            "certificatedoesnotexist", "toomanycertificates", "invalidcertificaterequest",
-            "pkcs12importfailed", "decryptionfailed", "missingprivatekey", "certificateerror",
-        ]) {
-            return make(
-                .certificate,
+        case .certificate:
+            return SigningDiagnostic(
+                category: .certificate,
                 title: "Signing certificate problem",
                 explanation: "The signing certificate is expired, revoked, missing its private key, does not match this team, or hit Apple's certificate limit.",
-                actions: [
+                recommendedActions: [
                     "Verify the certificate password and confirm the matching .p12 private key is imported.",
                     "Avoid revoking an active certificate until you confirm another app does not depend on it.",
                     "Renew or replace the certificate deliberately after backing up app data.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, [
-            "missingprovisioningprofile", "provisioningprofiledoesnotexist", "invalidprovisioningprofile",
-            "mobileprovision", "missingappgroup", "invalidappgroup", "appgroupdoesnotexist",
-        ]) {
-            return make(
-                .provisioning,
+        case .provisioning:
+            return SigningDiagnostic(
+                category: .provisioning,
                 title: "Provisioning profile problem",
                 explanation: "No valid provisioning profile matched this app's bundle identifier, device UDID, signing certificate, or App Group entitlements.",
-                actions: [
+                recommendedActions: [
                     "Refresh provisioning profiles for the exact team and bundle identifier.",
                     "Confirm the profile is unexpired and includes this device and matching certificate.",
                     "Verify App Group entitlements match the installed copy.",
                 ],
-                retry: .afterUserAction
+                retrySafety: .afterUserAction,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, [
-            "invalidpairing", "pairingnotloaded", "pairingnotcomplete", "unknownudid",
-            "invaliddeviceid", "devicealreadyregistered",
-        ]) {
-            return make(
-                .pairing,
+        case .pairing:
+            return SigningDiagnostic(
+                category: .pairing,
                 title: "Device pairing problem",
                 explanation: "Continuum could not verify a valid pairing file or UDID for this device.",
-                actions: [
+                recommendedActions: [
                     "Confirm the pairing file belongs to this exact device and has not been invalidated by an iOS update or trust reset.",
                     "Re-import a trusted pairing file or use computer-assisted pairing as fallback.",
                 ],
-                retry: .afterUserAction
+                retrySafety: .afterUserAction,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, [
-            "novpn", "invalidvpn", "minimuxernotstarted", "muxernotlistening", "nodevice",
-            "createdebug", "createinstproxy", "createlockdown", "createcoredevice",
-            "createsoftwaretunnel", "xpchandshake", "devicegatewayerror", "unabletoconnectsidejit",
-        ]) {
-            return make(
-                .deviceConnection,
+        case .deviceConnection:
+            return SigningDiagnostic(
+                category: .deviceConnection,
                 title: "Local device connection unavailable",
                 explanation: "The loopback VPN or on-device communication service needed for renewal/installation is not ready.",
-                actions: [
+                recommendedActions: [
                     "Enable the local loopback VPN and keep the device unlocked on Wi-Fi.",
                     "Confirm the pairing helper service is running, then run a read-only connection check.",
                 ],
-                retry: .safeReadOnlyCheck
+                retrySafety: .safeReadOnlyCheck,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["noconnection", "notreachable", "timedout", "timed out", "toomanyattempts"]) {
-            return make(
-                .network,
+        case .network:
+            return SigningDiagnostic(
+                category: .network,
                 title: "Network or rate-limit interruption",
                 explanation: "The connection timed out or Apple temporarily limited requests.",
-                actions: [
+                recommendedActions: [
                     "Check Wi-Fi/internet connectivity before trying a read-only status refresh.",
                     "If a write request was already sent, inspect portal state instead of retrying immediately.",
                 ],
-                retry: .safeReadOnlyCheck
+                retrySafety: .safeReadOnlyCheck,
+                typedCode: typedCode
             )
-        }
-
-        if containsAny(haystack, ["missingappbundle", "missinginfoplist", "invalidapp"]) {
-            return make(
-                .bundleValidation,
+        case .bundleValidation:
+            return SigningDiagnostic(
+                category: .bundleValidation,
                 title: "App package validation failed",
                 explanation: "The app bundle is missing required files (such as Info.plist) or failed structural checks.",
-                actions: [
+                recommendedActions: [
                     "Re-download or re-import the IPA from a trusted source.",
                     "Do not install incomplete or modified packages that fail verification.",
                 ],
-                retry: .neverAutoRetry
+                retrySafety: .neverAutoRetry,
+                typedCode: typedCode
+            )
+        case .unknown:
+            return SigningDiagnostic(
+                category: .unknown,
+                title: "Unexpected signing error",
+                explanation: "The error did not match a known typed signing or connection code. Raw error text is omitted to protect account and certificate secrets.",
+                recommendedActions: [
+                    "Inspect account and portal status with a read-only refresh.",
+                    "Do not repeatedly retry write operations until the cause is understood.",
+                ],
+                retrySafety: .neverAutoRetry,
+                typedCode: nil
             )
         }
-
-        return make(
-            .unknown,
-            title: "Unexpected signing error",
-            explanation: "The error did not match a known signing or connection issue. Sensitive fields have been redacted.",
-            actions: [
-                "Inspect the redacted detail below and check account/portal status with a read-only refresh.",
-                "Do not repeatedly retry write operations until the cause is understood.",
-            ],
-            retry: .neverAutoRetry
-        )
-    }
-
-    private static func containsAny(_ haystack: String, _ needles: [String]) -> Bool {
-        needles.contains { haystack.contains($0) }
     }
 }

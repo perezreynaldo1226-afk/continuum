@@ -16,21 +16,21 @@ From pinned `LiveContainer` (`9f1b58f4`) and `SideStore` (`6c257acf`):
   - `PlugIns/ShareExtension.appex` (optional Share Sheet import, 1 App ID)
   - `PlugIns/LiveWidgetExtension.appex` (optional, repackaged from SideStore's `AltWidgetExtension.appex`, 1 App ID)
   - `Frameworks/SideStoreApp.framework` (dylibified in-process — 0 extra App IDs / active slots)
-- **App ID implications:** A full combined initial install requires **5 App IDs** (and **1 active app slot**) on a free personal Apple Account (10 App IDs / 7-day rolling window, 3 active apps).
+- **App ID implications:** Under distinct profiles (no host-profile reuse), a full combined initial install is predicted to require **5 App IDs** (and **1 active app slot**) on a free personal Apple Account (10 App IDs / 7-day rolling window, 3 active apps); host-profile reuse may change that count.
 - **Pairing handoff:** Renewal relies on `Minimuxer` / `DeviceGateway` reading a valid pairing file matching the device's exact UDID (`invalidPairing`, `pairingNotLoaded`, `unknownUDID`). An invalid or stale pairing file blocks renewal until replaced.
 - **Certificate ownership:** The bootstrapper must leave the user's signing certificate (with private key) and App Group entitlements consistent with what embedded SideStore expects for renewal; certificate replacement is always a deliberate user action (`UpdatePlan.swift`).
 
-## Comparison of Initial Installation Paths
+## Comparison of Initial Installation Paths *(Experimental — No Live Device Verification)*
 
 | Path | OS / Requirement | Computer Needed? | Pairing Trust Boundary | Current Status / Risk |
 |---|---|---|---|---|
-| **A. App Store-hosted terminal + loopback + user-consented pairing** *(Issue #12 reference: BariStore [MIT], StikDebug `PAIRING.md`)* | Reported for iOS 27+ on-device pairing workflows; **unverified on live devices here** | No (one-time App Store terminal app) | User initiates pairing on-device; pairing secret stays local on device | **Feasible candidate for research prototype**, pending exact version verification, upstream release/license pin audit, and device qualification |
+| **A. App Store-hosted terminal + loopback + user-consented pairing** *(Issue #12 reference: BariStore [MIT], StikDebug `PAIRING.md`)* | Reported for iOS 27+ on-device pairing workflows; **unverified on live devices here** | No (one-time App Store terminal app) | User initiates pairing on-device; pairing secret stays local on device | **Experimental research candidate only**, pending exact version verification, upstream release/license pin audit, and device qualification |
 | **B. Existing trusted pairing record import** | Older iOS versions (where a valid pairing file was previously exported by a trusted tool) | No *at install time* (created earlier) | Pairing file still must match exact UDID and remain unrevoked after iOS updates | **Conditional fallback only** — cannot bootstrap a brand-new unpaired device on older iOS |
 | **C. Computer-assisted initial install** *(SideStore official docs)* | Supported broadly across current iOS versions | Yes (one-time setup) | Standard local USB/Wi-Fi pairing on user's own computer | **Required baseline fallback** — must remain documented and supported |
 
 ## Security & Trust Audit Checklist (Before Any Prototype Implementation)
 1. **Upstream license & pin verification:** Pin exact commits/releases and verify licenses (e.g., BariStore MIT, siboot license & credential flow still to be audited before reusing any code). Do not copy unverified binaries or opaque scripts.
-2. **Credential & 2FA boundary:** Apple Account credentials, app-specific passwords, and 6-digit 2FA codes stay strictly between the user and Apple endpoints (or the user-chosen local terminal session). Never pass through Continuum servers or logs (`SigningDiagnostics.redactSecrets`).
+2. **Credential & 2FA boundary:** Apple Account credentials, app-specific passwords, and 6-digit 2FA codes stay strictly between the user and Apple endpoints (or the user-chosen local terminal session). Never pass through Continuum servers or logs (`SigningDiagnostics` omits arbitrary raw error strings and emits only allowlisted typed codes and static messages).
 3. **Remote Anisette boundary:** Document clearly whether remote Anisette is used; treat `adi.pb` and GS tokens as sensitive secrets. Offer explicit user consent before selecting a third-party Anisette server.
 4. **Release authenticity:** Verify SHA-256, sequence rollback, expiry, and detached signature using `UpdateRelease.swift` + `UpdateKeys.swift` before invoking any installer.
 5. **Ambiguous App ID / install handling:** Persist every external registration/install intent using `UpdateJournal.swift` rules; never auto-retry an unanswered App ID creation or install call.

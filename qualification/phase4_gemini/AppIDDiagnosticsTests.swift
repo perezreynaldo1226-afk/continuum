@@ -20,7 +20,7 @@ struct AppIDDiagnosticsTests {
         print("All Phase 4 App ID, extension inventory, and signing diagnostic tests passed.")
     }
 
-    private static func primaryBundles(team: String = "TEAM123456", prefix: String = "com.example.continuum") -> [InstalledBundle] {
+    private static func primaryBundles(prefix: String = "com.example.continuum") -> [InstalledBundle] {
         let groups: Set<String> = ["group.com.SideStore.SideStore"]
         return [
             InstalledBundle(role: .host, identifier: prefix, appGroups: groups, usesHostProfile: false),
@@ -80,23 +80,82 @@ struct AppIDDiagnosticsTests {
         let freshEst = AppIDBudgetEstimator.estimate(.init(
             variant: .primary, target: target, activeHostAppsOnDevice: 2, portal: emptyPortal, now: now
         ))
-        try check(freshEst.status == .ready(newRegistrations: 5, remainingAfter: 0), "fresh combined install needs 5 IDs and leaves 0")
+        try check(freshEst.status == .ready(newRegistrations: 5, reservedTotal: 5, remainingAfter: 0), "fresh combined install needs 5 IDs and leaves 0")
         try check(freshEst.activeAppSlotsNeeded == 3, "fresh install consumes 1 host slot (not 5)")
 
-        // 4. Active app slot limit (3/3 used on new install) is distinguished from App ID quota.
+        // 4. Active app slot limit (3/3 used) and Int.max overflow safety.
         let slotBlocked = AppIDBudgetEstimator.estimate(.init(
             variant: .primary, target: target, activeHostAppsOnDevice: 3, portal: emptyPortal, now: now
         ))
         try check(slotBlocked.status == .blockedActiveAppSlotLimit(neededSlots: 4, maxSlots: 3), "active app slot limit refused separately from App IDs")
+
+        let overflowBlocked = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, activeHostAppsOnDevice: Int.max, portal: emptyPortal, now: now
+        ))
+        try check(overflowBlocked.status == .blockedActiveAppSlotLimit(neededSlots: Int.max, maxSlots: 3), "Int.max active app count handled without trap")
 
         // 5. Partial registration (4 registered, 1 missing) counts only the demonstrably missing ID.
         let partialPortal = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: fourBundles.map(\.identifier), remaining: 2)
         let partialEst = AppIDBudgetEstimator.estimate(.init(
             variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal, now: now
         ))
-        try check(partialEst.status == .ready(newRegistrations: 1, remainingAfter: 1), "only 1 demonstrably missing ID counted")
+        try check(partialEst.status == .ready(newRegistrations: 1, reservedTotal: 1, remainingAfter: 1), "only 1 demonstrably missing ID counted")
 
-        // 6. Unusable portal (incomplete / stale / wrong team / duplicates).
+        // 6. Unrelated same-team .unknown ID absent from portal reserves a slot (matches #23 UpdateJournal.register).
+        let askedEarlier = now.addingTimeInterval(-60)
+        let unrelatedUnknown = UpdateJournal.Request(team: "TEAM123456", identifier: "com.other.unrelated", askedAt: askedEarlier, state: .unknown)
+        let oneRemainingPortal = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: fourBundles.map(\.identifier), remaining: 1)
+        let unrelatedBlocked = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: oneRemainingPortal,
+            pendingRequests: [unrelatedUnknown], now: now
+        ))
+        if case .blockedInsufficientAppIDs(let needed, let remaining, _) = unrelatedBlocked.status {
+            try check(needed == 2 && remaining == 1, "unrelated absent .unknown ID reserves a slot (needs 2, remaining 1)")
+        } else {
+            throw TestFailure(message: "expected blockedInsufficientAppIDs for unrelated unknown request, got \(unrelatedBlocked.status)")
+        }
+        try check(unrelatedBlocked.unrelatedPendingReservedIDs == ["com.other.unrelated"] && unrelatedBlocked.totalReservedIDs == 2, "unrelated reserved ID reported and counted")
+
+        // Deduplication: same unrelated ID twice (different casing) only reserves 1 extra slot.
+        let unrelatedDup = UpdateJournal.Request(team: "TEAM123456", identifier: "COM.OTHER.UNRELATED", askedAt: askedEarlier, state: .unknown)
+        let dedupEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal,
+            pendingRequests: [unrelatedUnknown, unrelatedDup], now: now
+        ))
+        try check(dedupEst.status == .ready(newRegistrations: 1, reservedTotal: 2, remainingAfter: 0), "duplicate pending IDs deduplicated case-insensitively")
+
+        // 7. Strictly-newer portal snapshot rule: snapshots predating or equal to askedAt / checkedAt are unusable.
+        let widgetID = "com.example.continuum.LiveWidget"
+        let unknownAtNow = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: now, state: .unknown)
+        let staleForUnknown = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: exhaustedPortal,
+            pendingRequests: [unknownAtNow], now: now
+        ))
+        try check(staleForUnknown.status == .blockedPortalUnusable, "snapshot equal to askedAt cannot settle .unknown request")
+
+        let checkedLater = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: askedEarlier, state: .notSent, checks: 1, checkedAt: now)
+        let staleForChecked = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal,
+            pendingRequests: [checkedLater], now: now
+        ))
+        try check(staleForChecked.status == .blockedPortalUnusable, "snapshot predating/equal to checkedAt cannot clear .notSent request")
+
+        // 8. Strictly newer snapshot with .unknown missing target ID -> blockedAmbiguousRequests; .notSent -> checks capacity.
+        let unknownReq = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: askedEarlier, state: .unknown)
+        let ambigEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal,
+            pendingRequests: [unknownReq], now: now
+        ))
+        try check(ambigEst.status == .blockedAmbiguousRequests(identifiers: [widgetID]), "unknown #23 request blocks registration as ambiguous")
+
+        let notSentReq = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: askedEarlier, state: .notSent)
+        let notSentEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal,
+            pendingRequests: [notSentReq], now: now
+        ))
+        try check(notSentEst.status == .ready(newRegistrations: 1, reservedTotal: 1, remainingAfter: 1) && notSentEst.pendingNotSentIDs == [widgetID], "notSent #23 request still requires fresh capacity check")
+
+        // 9. Unusable portal (incomplete / stale / wrong team / duplicates) and nil remaining.
         let incomplete = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: false, identifiers: allIDs, remaining: 5)
         let stale = PortalSnapshot(team: "TEAM123456", takenAt: now.addingTimeInterval(-301), isComplete: true, identifiers: allIDs, remaining: 5)
         let wrongTeam = PortalSnapshot(team: "OTHERTEAM1", takenAt: now, isComplete: true, identifiers: allIDs, remaining: 5)
@@ -106,28 +165,22 @@ struct AppIDDiagnosticsTests {
             try check(est.status == .blockedPortalUnusable, "unusable portal snapshot fails closed")
         }
 
-        // 7. Unknown portal capacity (remaining == nil) blocks when registrations are needed.
         let unknownCap = PortalSnapshot(team: "TEAM123456", takenAt: now, isComplete: true, identifiers: fourBundles.map(\.identifier), remaining: nil)
         let unknownCapEst = AppIDBudgetEstimator.estimate(.init(
             variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: unknownCap, now: now
         ))
         try check(unknownCapEst.status == .blockedCapacityUnknown, "nil remaining blocks when missing IDs must be registered")
 
-        // 8. #23 UpdateJournal.Request (.unknown) blocks ambiguous ID; (.notSent) still checks capacity.
-        let widgetID = "com.example.continuum.LiveWidget"
-        let unknownReq = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: now, state: .unknown)
-        let ambigEst = AppIDBudgetEstimator.estimate(.init(
-            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: fourPortal, pendingRequests: [unknownReq], now: now
+        // 10. Duplicate roles in previous CopyIdentity do NOT trap Dictionary(uniqueKeysWithValues:).
+        let dupPrev = CopyIdentity(sequence: 1, version: "1.0", build: "1", team: "TEAM123456", bundles: allBundles + [allBundles[0]])
+        let dupPrevEst = AppIDBudgetEstimator.estimate(.init(
+            variant: .primary, target: target, previous: dupPrev, activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now
         ))
-        try check(ambigEst.status == .blockedAmbiguousRequests(identifiers: [widgetID]), "unknown #23 request blocks registration as ambiguous")
+        if case .blockedIdentityMismatch = dupPrevEst.status {
+            print("PASS: duplicate role in previous CopyIdentity refused without trapping")
+        } else { throw TestFailure(message: "expected blockedIdentityMismatch for duplicate previous role") }
 
-        let notSentReq = UpdateJournal.Request(team: "TEAM123456", identifier: widgetID, askedAt: now, state: .notSent)
-        let notSentEst = AppIDBudgetEstimator.estimate(.init(
-            variant: .primary, target: target, previous: prevFour, activeHostAppsOnDevice: 1, portal: partialPortal, pendingRequests: [notSentReq], now: now
-        ))
-        try check(notSentEst.status == .ready(newRegistrations: 1, remainingAfter: 1) && notSentEst.pendingNotSentIDs == [widgetID], "notSent #23 request still requires fresh capacity check")
-
-        // 9. Identity mismatch: different team, changed App Group, colliding copy ID, missing LiveProcess.
+        // 11. Identity mismatch: different team, changed App Group, colliding copy ID, missing LiveProcess.
         let otherTeamTarget = CopyIdentity(sequence: 2, version: "1.1", build: "2", team: "OTHERTEAM1", bundles: allBundles)
         if case .blockedIdentityMismatch = AppIDBudgetEstimator.estimate(.init(variant: .primary, target: otherTeamTarget, previous: prev, activeHostAppsOnDevice: 1, portal: exhaustedPortal, now: now)).status {
             print("PASS: team mismatch refused")
@@ -153,21 +206,21 @@ struct AppIDDiagnosticsTests {
 
     private static func testSigningDiagnostics() throws {
         let cases: [(SigningErrorInput, SigningDiagnosticCategory, RetrySafety)] = [
-            (.init(source: "SideSign", code: "userCancelled", rawMessage: "cancelled"), .userCancelled, .afterUserAction),
-            (.init(source: "UpdateJournal", rawMessage: "unanswered App ID request remains unknown"), .ambiguousTransaction, .neverAutoRetry),
-            (.init(source: "SideSign", code: "accountRepairRequired", rawMessage: "accept terms"), .accountRepair, .neverAutoRetry),
-            (.init(source: "SideSign", code: "requiresTwoFactorAuthentication", rawMessage: "code 482913 failed"), .twoFactor, .afterUserAction),
-            (.init(source: "SideSign", code: "incorrectCredentials", rawMessage: "password=supersecretvalue"), .credentials, .neverAutoRetry),
-            (.init(source: "SideSign", code: "invalidAnisetteData", rawMessage: "adi.pb=AABBCCDD"), .anisette, .afterUserAction),
-            (.init(source: "SideSign", code: "maximumAppIDLimitReached", rawMessage: "10 app id limit"), .appIDQuota, .neverAutoRetry),
-            (.init(source: "SideSign", code: "bundleIdentifierUnavailable", rawMessage: "already registered"), .appIDConflict, .neverAutoRetry),
-            (.init(source: "SideStore", code: "certificateRevoked", rawMessage: "cert revoked"), .certificate, .neverAutoRetry),
-            (.init(source: "SideStore", code: "missingProvisioningProfile", rawMessage: "no matching mobileprovision"), .provisioning, .afterUserAction),
-            (.init(source: "Minimuxer", code: "invalidPairing", rawMessage: "pairing invalid"), .pairing, .afterUserAction),
-            (.init(source: "Minimuxer", code: "noVPN", rawMessage: "loopback vpn off"), .deviceConnection, .safeReadOnlyCheck),
-            (.init(source: "SideStore", code: "timedOut", rawMessage: "request timed out"), .network, .safeReadOnlyCheck),
-            (.init(source: "SideSign", code: "missingInfoPlist", rawMessage: "missing Info.plist"), .bundleValidation, .neverAutoRetry),
-            (.init(source: "Other", rawMessage: "unexpected boom"), .unknown, .neverAutoRetry),
+            (.init(source: "SideSign", code: "userCancelled", transactionState: .notDispatched), .userCancelled, .afterUserAction),
+            (.init(source: "UpdateJournal", code: "unansweredAppIDRequest", transactionState: .notDispatched), .ambiguousTransaction, .neverAutoRetry),
+            (.init(source: "SideSign", code: "accountRepairRequired", transactionState: .notDispatched), .accountRepair, .neverAutoRetry),
+            (.init(source: "SideSign", code: "requiresTwoFactorAuthentication", transactionState: .notDispatched), .twoFactor, .afterUserAction),
+            (.init(source: "SideSign", code: "incorrectCredentials", transactionState: .notDispatched), .credentials, .neverAutoRetry),
+            (.init(source: "SideSign", code: "invalidAnisetteData", transactionState: .notDispatched), .anisette, .afterUserAction),
+            (.init(source: "SideSign", code: "maximumAppIDLimitReached", transactionState: .notDispatched), .appIDQuota, .neverAutoRetry),
+            (.init(source: "SideSign", code: "bundleIdentifierUnavailable", transactionState: .notDispatched), .appIDConflict, .neverAutoRetry),
+            (.init(source: "SideStore", code: "certificateRevoked", transactionState: .notDispatched), .certificate, .neverAutoRetry),
+            (.init(source: "SideStore", code: "missingProvisioningProfile", transactionState: .notDispatched), .provisioning, .afterUserAction),
+            (.init(source: "Minimuxer", code: "invalidPairing", transactionState: .notDispatched), .pairing, .afterUserAction),
+            (.init(source: "Minimuxer", code: "noVPN", transactionState: .notDispatched), .deviceConnection, .safeReadOnlyCheck),
+            (.init(source: "SideStore", code: "timedOut", transactionState: .notDispatched), .network, .safeReadOnlyCheck),
+            (.init(source: "SideSign", code: "missingInfoPlist", transactionState: .notDispatched), .bundleValidation, .neverAutoRetry),
+            (.init(source: "Other", code: "Authorization: Bearer abc123secret", transactionState: .notDispatched), .unknown, .neverAutoRetry),
         ]
 
         for (input, expectedCategory, expectedRetry) in cases {
@@ -176,16 +229,24 @@ struct AppIDDiagnosticsTests {
             try check(!diag.title.isEmpty && !diag.explanation.isEmpty && !diag.recommendedActions.isEmpty, "populated guidance for \(expectedCategory.rawValue)")
         }
 
-        // Secret redaction: passwords, tokens, 6-digit 2FA codes, PEM blocks, and adi.pb never leak.
-        let leaky = """
-        password=MySecretPassword! token=abc123def X-Apple-GS-Token: GS_SECRET_999 adi.pb=DEAD00 code 918273
-        -----BEGIN PRIVATE KEY-----
-        MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK
-        -----END PRIVATE KEY-----
-        """
-        let redacted = SigningDiagnostics.redactSecrets(leaky) ?? ""
-        for secret in ["MySecretPassword!", "abc123def", "GS_SECRET_999", "DEAD00", "918273", "MIIEvgIBADAN"] {
-            try check(!redacted.contains(secret), "secret redacted: \(secret)")
+        // Dispatch uncertainty overrides ALL categories including userCancelled and network.
+        let cancelledAfterSend = SigningDiagnostics.classify(.init(source: "SideSign", code: "userCancelled", transactionState: .dispatchedOrUncertain))
+        try check(cancelledAfterSend.category == .ambiguousTransaction && cancelledAfterSend.retrySafety == .neverAutoRetry, "dispatched/uncertain overrides userCancelled")
+
+        let timedOutAfterSend = SigningDiagnostics.classify(.init(source: "SideStore", code: "timedOut", transactionState: .dispatchedOrUncertain))
+        try check(timedOutAfterSend.category == .ambiguousTransaction && timedOutAfterSend.retrySafety == .neverAutoRetry, "dispatched/uncertain overrides timedOut")
+
+        // Unallowlisted codes containing secrets (Bearer, quoted password, JSON token, Cookie, "unlocked") are never echoed or misclassified.
+        let secretCodes = [
+            "Authorization: Bearer abc123secret",
+            "password=\"quoted secret\"",
+            "{\"token\":\"secret\"}",
+            "Cookie: session=a; token=b",
+            "device is unlocked",
+        ]
+        for raw in secretCodes {
+            let diag = SigningDiagnostics.classify(.init(source: "SideStore", code: raw, transactionState: .notDispatched))
+            try check(diag.category == .unknown && diag.typedCode == nil, "raw/unallowlisted code never misclassified or echoed")
         }
     }
 }

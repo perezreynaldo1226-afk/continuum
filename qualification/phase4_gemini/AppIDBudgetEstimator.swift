@@ -1,9 +1,13 @@
 import Foundation
 
-// Pure offline extension/entitlement inventory and App ID budget estimator for Phase 4.
+// Pure offline extension/entitlement inventory and advisory App ID budget estimator for Phase 4.
 // Reuses UpdateRole, UpdateVariant, InstalledBundle, CopyIdentity, PortalSnapshot,
 // UpdateJournal.Request, and isUpdateIdentifier from Claude's Phase 4 contracts.
-// Nothing here strips extensions, changes signing policy, registers IDs, or contacts Apple.
+//
+// IMPORTANT: Estimates are advisory only, never an authorization. Adding/removing extensions
+// and registering App IDs must still flow through UpdatePlan confirmations and
+// UpdateJournal.register. Nothing here strips extensions, changes signing policy,
+// registers IDs, or contacts Apple.
 
 struct ExtensionDescriptor: Equatable, Codable {
     let role: UpdateRole
@@ -12,6 +16,7 @@ struct ExtensionDescriptor: Equatable, Codable {
     let isEssential: Bool
     let extensionPoints: [String]
     let entitlementKeys: [String]
+    /// Distinct-profile prediction when this bundle does not reuse the host profile.
     let appIDCost: Int
     let featureSacrificedIfOmitted: String
     let notes: String
@@ -23,6 +28,8 @@ enum ExtensionInventory {
     static let freeAccountAppIDWindowLimit = 10
 
     /// Exact inventory verified against pinned LiveContainer (9f1b58f4) and SideStore (6c257acf).
+    /// Total of 5 App IDs is the distinct-profile prediction when host and all 4 extensions
+    /// carry separate App IDs (not a universal initial cost; host-profile reuse may reduce it).
     /// Note: SideStoreApp.framework is dylibified in-process by LiveContainer/.github/build_github.sh
     /// and consumes 0 extra App IDs and 0 extra active app slots.
     static let continuumCombined: [ExtensionDescriptor] = [
@@ -75,7 +82,7 @@ enum ExtensionInventory {
             entitlementKeys: ["com.apple.security.application-groups"],
             appIDCost: 1,
             featureSacrificedIfOmitted: "Removes quick-launch App Intents / Shortcuts extension and its share-services entry.",
-            notes: "ExtensionKit extension (explicitFileType = wrapper.extensionkit-extension); optional advisory savings: 1 App ID."
+            notes: "ExtensionKit extension (explicitFileType = wrapper.extensionkit-extension); optional advisory savings: 1 App ID if distinct profile."
         ),
         ExtensionDescriptor(
             role: .share,
@@ -86,7 +93,7 @@ enum ExtensionInventory {
             entitlementKeys: ["com.apple.security.application-groups"],
             appIDCost: 1,
             featureSacrificedIfOmitted: "Removes system Share Sheet import of IPAs, tweaks, and links into LiveContainer.",
-            notes: "Users can still import files via in-app pickers and Repos; optional advisory savings: 1 App ID."
+            notes: "Users can still import files via in-app pickers and Repos; optional advisory savings: 1 App ID if distinct profile."
         ),
         ExtensionDescriptor(
             role: .widget,
@@ -167,7 +174,7 @@ struct AppIDBudgetRequest {
 }
 
 enum AppIDBudgetStatus: Equatable {
-    case ready(newRegistrations: Int, remainingAfter: Int)
+    case ready(newRegistrations: Int, reservedTotal: Int, remainingAfter: Int)
     case readyNoRegistrationsNeeded
     case blockedActiveAppSlotLimit(neededSlots: Int, maxSlots: Int)
     case blockedIdentityMismatch(reasons: [String])
@@ -178,6 +185,7 @@ enum AppIDBudgetStatus: Equatable {
 }
 
 struct AppIDBudgetEstimate: Equatable {
+    /// Advisory estimate only; never authorizes registration or extension removal.
     let status: AppIDBudgetStatus
     /// Host app slots are separate from App ID registrations (extensions consume 0 active app slots).
     let activeAppSlotsUsed: Int
@@ -185,6 +193,11 @@ struct AppIDBudgetEstimate: Equatable {
     let totalDistinctIDs: Int
     let alreadyRegisteredIDs: [String]
     let missingIDsToRegister: [String]
+    /// Unsettled same-team pending IDs outside the target that are absent from the portal
+    /// and still reserve capacity (matching UpdateJournal.register).
+    let unrelatedPendingReservedIDs: [String]
+    /// Deduplicated count of missing target IDs + unrelated absent same-team pending IDs.
+    let totalReservedIDs: Int
     let pendingUnknownIDs: [String]
     let pendingNotSentIDs: [String]
     /// Advisory only — never automatically stripped.
@@ -198,17 +211,33 @@ enum AppIDBudgetEstimator {
         let bundles = req.target.bundles.sorted { $0.role < $1.role }
         let distinctRoles = Set(bundles.map(\.role))
         let optionalPresent = ExtensionInventory.optionalExtensions(in: bundles.map(\.role))
-        let slotsNeeded = req.previous == nil ? req.activeHostAppsOnDevice + 1 : max(req.activeHostAppsOnDevice, 1)
 
-        // Check identity & policy invariants before counting against the portal.
+        // Overflow-proof slot calculation (never traps on Int.max or negative counts).
+        let slotsNeeded: Int
+        let slotOverflow: Bool
+        if req.previous == nil {
+            if req.activeHostAppsOnDevice < 0 {
+                slotsNeeded = 0
+                slotOverflow = true
+            } else {
+                let added = req.activeHostAppsOnDevice.addingReportingOverflow(1)
+                slotsNeeded = added.overflow ? Int.max : added.partialValue
+                slotOverflow = added.overflow
+            }
+        } else {
+            slotsNeeded = max(req.activeHostAppsOnDevice, 1)
+            slotOverflow = req.activeHostAppsOnDevice < 0
+        }
+
+        // Validate target and prior identities before building role dictionaries or counting.
         var identityErrors: [String] = []
         guard let host = bundles.first(where: { $0.role == .host }), !host.usesHostProfile,
               !req.target.team.isEmpty, distinctRoles.count == bundles.count else {
             return makeEstimate(
                 status: .blockedIdentityMismatch(reasons: ["Target identity is incomplete or contains duplicate roles."]),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: 0,
-                registered: [], missing: [], unknown: [], notSent: [],
-                optionalPresent: optionalPresent, optionalMissing: []
+                registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
             )
         }
         if req.variant == .secondary && bundles.count != 1 {
@@ -229,29 +258,52 @@ enum AppIDBudgetEstimator {
                 identityErrors.append("Identifier collides with another bundle or installed copy: \(bundle.identifier)")
             }
         }
+
         if let prev = req.previous {
-            if prev.team != req.target.team {
-                identityErrors.append("Team mismatch between installed copy (\(prev.team)) and target (\(req.target.team)).")
-            }
-            if prev.hostIdentifier?.lowercased() != host.identifier.lowercased() {
-                identityErrors.append("Host bundle identifier mismatch.")
-            }
-            let prevByRole = Dictionary(uniqueKeysWithValues: prev.bundles.map { ($0.role, $0) })
-            for bundle in bundles {
-                if let existing = prevByRole[bundle.role] {
-                    if existing.identifier.lowercased() != bundle.identifier.lowercased() {
-                        identityErrors.append("Extension identifier mismatch for \(bundle.role.rawValue).")
-                    }
-                    if existing.appGroups != bundle.appGroups {
-                        identityErrors.append("App Group policy changed for \(bundle.role.rawValue).")
-                    }
-                    if existing.usesHostProfile != bundle.usesHostProfile {
-                        identityErrors.append("Profile policy changed for \(bundle.role.rawValue).")
-                    }
+            var prevByRole: [UpdateRole: InstalledBundle] = [:]
+            var prevSeenNames = Set<String>()
+            var prevValid = true
+            for bundle in prev.bundles {
+                if prevByRole.updateValue(bundle, forKey: bundle.role) != nil {
+                    identityErrors.append("Installed copy contains duplicate role: \(bundle.role.rawValue).")
+                    prevValid = false
+                }
+                if !prevSeenNames.insert(bundle.identifier.lowercased()).inserted {
+                    identityErrors.append("Installed copy contains duplicate identifier: \(bundle.identifier).")
+                    prevValid = false
+                }
+                if !isUpdateIdentifier(bundle.identifier) {
+                    identityErrors.append("Installed copy contains invalid identifier: \(bundle.identifier).")
+                    prevValid = false
                 }
             }
-            if prevByRole[.liveProcess] != nil && !distinctRoles.contains(.liveProcess) {
-                identityErrors.append("Cannot remove LiveProcess.appex from an existing installation.")
+            if prev.team.isEmpty || prevByRole[.host] == nil || prevByRole[.host]?.usesHostProfile == true {
+                identityErrors.append("Installed copy identity is incomplete.")
+                prevValid = false
+            }
+            if prevValid {
+                if prev.team != req.target.team {
+                    identityErrors.append("Team mismatch between installed copy (\(prev.team)) and target (\(req.target.team)).")
+                }
+                if prev.hostIdentifier?.lowercased() != host.identifier.lowercased() {
+                    identityErrors.append("Host bundle identifier mismatch.")
+                }
+                for bundle in bundles {
+                    if let existing = prevByRole[bundle.role] {
+                        if existing.identifier.lowercased() != bundle.identifier.lowercased() {
+                            identityErrors.append("Extension identifier mismatch for \(bundle.role.rawValue).")
+                        }
+                        if existing.appGroups != bundle.appGroups {
+                            identityErrors.append("App Group policy changed for \(bundle.role.rawValue).")
+                        }
+                        if existing.usesHostProfile != bundle.usesHostProfile {
+                            identityErrors.append("Profile policy changed for \(bundle.role.rawValue).")
+                        }
+                    }
+                }
+                if prevByRole[.liveProcess] != nil && !distinctRoles.contains(.liveProcess) {
+                    identityErrors.append("Cannot remove LiveProcess.appex from an existing installation.")
+                }
             }
         }
 
@@ -261,17 +313,17 @@ enum AppIDBudgetEstimator {
             return makeEstimate(
                 status: .blockedIdentityMismatch(reasons: identityErrors),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: [], missing: [], unknown: [], notSent: [],
-                optionalPresent: optionalPresent, optionalMissing: []
+                registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
             )
         }
 
-        if req.activeHostAppsOnDevice < 0 || req.maxActiveAppSlots < 0 || slotsNeeded > req.maxActiveAppSlots {
+        if slotOverflow || req.activeHostAppsOnDevice < 0 || req.maxActiveAppSlots < 0 || slotsNeeded > req.maxActiveAppSlots {
             return makeEstimate(
                 status: .blockedActiveAppSlotLimit(neededSlots: max(slotsNeeded, 0), maxSlots: max(req.maxActiveAppSlots, 0)),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: [], missing: [], unknown: [], notSent: [],
-                optionalPresent: optionalPresent, optionalMissing: []
+                registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
             )
         }
 
@@ -280,9 +332,25 @@ enum AppIDBudgetEstimator {
             return makeEstimate(
                 status: .blockedPortalUnusable,
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: [], missing: [], unknown: [], notSent: [],
-                optionalPresent: optionalPresent, optionalMissing: []
+                registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
+                unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
             )
+        }
+
+        // Match #23 UpdateJournal.register / checkRegistrations strictly-newer evidence rule:
+        // a portal snapshot predating or equal to askedAt / checkedAt can never prove an
+        // open request is settled or safe to register.
+        let sameTeamPending = req.pendingRequests.filter { $0.team == req.target.team }
+        for request in sameTeamPending {
+            let newestRequired = max(request.askedAt, request.checkedAt ?? request.askedAt)
+            if !(req.portal.takenAt > newestRequired) {
+                return makeEstimate(
+                    status: .blockedPortalUnusable,
+                    req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
+                    registered: [], missing: [], unrelatedReserved: [], reservedTotal: 0,
+                    unknown: [], notSent: [], optionalPresent: optionalPresent, optionalMissing: []
+                )
+            }
         }
 
         var registered: [String] = []
@@ -302,30 +370,40 @@ enum AppIDBudgetEstimator {
         }
 
         // Reconcile against #23 UpdateJournal.Request entries for the same team.
-        // An `.unknown` request is never treated as free or safe to repeat.
+        // Any absent same-team pending request reserves an App ID slot (deduplicated
+        // case-insensitively with missing target IDs), matching UpdateJournal.register.
         let relevantMissingLower = Set(missing.map { $0.lowercased() })
+        var reservedLower = relevantMissingLower
+        var unrelatedReserved: [String] = []
         var unknownIDs: [String] = []
         var notSentIDs: [String] = []
-        for request in req.pendingRequests where request.team == req.target.team {
+        for request in sameTeamPending where !req.portal.contains(request.identifier) {
             let lower = request.identifier.lowercased()
-            guard relevantMissingLower.contains(lower) else { continue }
-            switch request.state {
-            case .unknown:
-                if !unknownIDs.contains(where: { $0.lowercased() == lower }) {
-                    unknownIDs.append(request.identifier)
-                }
-            case .notSent:
-                if !notSentIDs.contains(where: { $0.lowercased() == lower }) {
-                    notSentIDs.append(request.identifier)
+            if !relevantMissingLower.contains(lower) && reservedLower.insert(lower).inserted {
+                unrelatedReserved.append(request.identifier)
+            }
+            if relevantMissingLower.contains(lower) {
+                switch request.state {
+                case .unknown:
+                    if !unknownIDs.contains(where: { $0.lowercased() == lower }) {
+                        unknownIDs.append(request.identifier)
+                    }
+                case .notSent:
+                    if !notSentIDs.contains(where: { $0.lowercased() == lower }) {
+                        notSentIDs.append(request.identifier)
+                    }
                 }
             }
         }
+
+        let reservedTotal = reservedLower.count
 
         if !unknownIDs.isEmpty {
             return makeEstimate(
                 status: .blockedAmbiguousRequests(identifiers: unknownIDs),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: registered, missing: missing, unknown: unknownIDs, notSent: notSentIDs,
+                registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
+                reservedTotal: reservedTotal, unknown: unknownIDs, notSent: notSentIDs,
                 optionalPresent: optionalPresent, optionalMissing: optionalMissing
             )
         }
@@ -334,7 +412,8 @@ enum AppIDBudgetEstimator {
             return makeEstimate(
                 status: .readyNoRegistrationsNeeded,
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: registered, missing: [], unknown: [], notSent: notSentIDs,
+                registered: registered, missing: [], unrelatedReserved: unrelatedReserved,
+                reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
                 optionalPresent: optionalPresent, optionalMissing: []
             )
         }
@@ -343,26 +422,29 @@ enum AppIDBudgetEstimator {
             return makeEstimate(
                 status: .blockedCapacityUnknown,
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: registered, missing: missing, unknown: [], notSent: notSentIDs,
+                registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
+                reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
                 optionalPresent: optionalPresent, optionalMissing: optionalMissing
             )
         }
 
-        if remaining < missing.count {
+        if remaining < reservedTotal {
             let optionalMissingBundles = bundles.filter { optionalRoles.contains($0.role) && !req.portal.contains($0.identifier) }
             let advisory = optionalMissingBundles.map { ExtensionInventory.descriptor(for: $0.role) }
             return makeEstimate(
-                status: .blockedInsufficientAppIDs(needed: missing.count, remaining: remaining, optionalExtensions: advisory),
+                status: .blockedInsufficientAppIDs(needed: reservedTotal, remaining: remaining, optionalExtensions: advisory),
                 req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-                registered: registered, missing: missing, unknown: [], notSent: notSentIDs,
+                registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
+                reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
                 optionalPresent: optionalPresent, optionalMissing: optionalMissing
             )
         }
 
         return makeEstimate(
-            status: .ready(newRegistrations: missing.count, remainingAfter: remaining - missing.count),
+            status: .ready(newRegistrations: missing.count, reservedTotal: reservedTotal, remainingAfter: remaining - reservedTotal),
             req: req, slotsNeeded: slotsNeeded, totalDistinctIDs: totalDistinct,
-            registered: registered, missing: missing, unknown: [], notSent: notSentIDs,
+            registered: registered, missing: missing, unrelatedReserved: unrelatedReserved,
+            reservedTotal: reservedTotal, unknown: [], notSent: notSentIDs,
             optionalPresent: optionalPresent, optionalMissing: optionalMissing
         )
     }
@@ -374,6 +456,8 @@ enum AppIDBudgetEstimator {
         totalDistinctIDs: Int,
         registered: [String],
         missing: [String],
+        unrelatedReserved: [String],
+        reservedTotal: Int,
         unknown: [String],
         notSent: [String],
         optionalPresent: [ExtensionDescriptor],
@@ -386,6 +470,8 @@ enum AppIDBudgetEstimator {
             totalDistinctIDs: totalDistinctIDs,
             alreadyRegisteredIDs: registered,
             missingIDsToRegister: missing,
+            unrelatedPendingReservedIDs: unrelatedReserved,
+            totalReservedIDs: reservedTotal,
             pendingUnknownIDs: unknown,
             pendingNotSentIDs: notSent,
             optionalExtensionsPresent: optionalPresent,
