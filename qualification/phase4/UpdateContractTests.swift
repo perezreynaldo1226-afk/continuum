@@ -762,9 +762,10 @@ struct UpdateContractTests {
                 try require(journal.openRequests.count == 1, "an update without new App IDs goes on")
                 try begin(journal, adding([.share]))
                 for (remaining, error) in [(nil, UpdateJournalError.notEnoughAppIDs), (1, .notEnoughAppIDs)] as [(Int?, UpdateJournalError)] {
-                    try rejects(error, "the open request may take the last place") { try journal.register(at: now, portal([], remaining: remaining)) { _ in } }
+                    try rejects(error, "the open request may take the last place") { try journal.register(at: now.addingTimeInterval(4), portal([], remaining: remaining, age: -4)) { _ in } }
                 }
-                try journal.register(at: now, portal([], remaining: 2)) { _ in }
+                for age in [-3, -2.5] { try rejects(UpdateJournalError.portalUnusable, "not newer than the last look") { try journal.register(at: now.addingTimeInterval(4), portal([], remaining: 9, age: age)) { _ in } } }
+                try journal.register(at: now.addingTimeInterval(4), portal([], remaining: 2, age: -4)) { _ in }
                 try require(Set(journal.openRequests.map(\.identifier)) == [widget, share], "other App ID requested")
                 try require(look(journal, portal([share], age: -5)) == [share] && journal.next == .stage, "each settles alone")
                 try journal.abandon()
