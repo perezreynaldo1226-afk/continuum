@@ -6,19 +6,27 @@ import json
 import pathlib
 import shutil
 import subprocess
-import tempfile
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 
 
-def git(*args):
-    return subprocess.run(["git", *map(str, args)], check=True, capture_output=True).stdout
+def fetch(source, lock, name):
+    """From a local repository that has the pinned commit, or from GitHub: a-Shell has no git."""
+    if source:
+        return subprocess.run(["git", "-C", str(source), "show", "%s:%s" % (lock["commit"], name)], check=True, capture_output=True).stdout
+    with urllib.request.urlopen("https://raw.githubusercontent.com/%s/%s/%s" % (lock["repo"], lock["commit"], name), timeout=60) as r:
+        return r.read(4 << 20)
 
 
 def baristore(source, target, lock, tests=False):
-    """`source`: a repository that has the pinned commit. Nothing from it is run."""
-    for name, digest in {**lock["files"], **(lock["testFiles"] if tests else {})}.items():
-        data = git("-C", source, "show", "%s:%s" % (lock["commit"], name))
+    """Nothing is run, and nothing is kept that is not the pinned file."""
+    wanted = {**lock["files"], **(lock["testFiles"] if tests else {})}
+    with ThreadPoolExecutor(8) as pool:
+        found = dict(zip(wanted, pool.map(lambda name: fetch(source, lock, name), wanted)))
+    for name, digest in wanted.items():
+        data = found[name]
         if hashlib.sha256(data).hexdigest() != digest:
             raise RuntimeError("not the pinned file: " + name)
         to = target / ("BariStore-LICENSE" if name == "LICENSE" else name)
@@ -29,12 +37,7 @@ def baristore(source, target, lock, tests=False):
 def materialize(target, source=None, tests=False):
     lock = json.loads((HERE / "baristore.json").read_text())
     target.mkdir(parents=True)          # Never into a folder that is there.
-    with tempfile.TemporaryDirectory() as t:
-        if source is None:
-            source = t
-            git("init", "-q", t)
-            git("-C", t, "fetch", "-q", "--depth=1", "https://github.com/%s.git" % lock["repo"], lock["commit"])
-        baristore(source, target, lock, tests)
+    baristore(source, target, lock, tests)
     shutil.copytree(HERE / "continuum_setup", target / "continuum_setup", ignore=shutil.ignore_patterns("__pycache__"))
 
 

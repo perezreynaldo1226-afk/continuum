@@ -19,6 +19,9 @@ The same program works in two places:
 | `continuum cancel` | Only before the iPhone was asked to install. |
 | `continuum forget` | Deletes the signing key and the pairing here, once nothing is waiting. |
 
+`python3 -m continuum_setup.probe` only looks at a paired iPhone, and has a switch of its own (`PROBE`, off). See
+[IPHONE_PROBE.md](../IPHONE_PROBE.md).
+
 `continuum` stands for `python3 -m continuum_setup` in the folder that `materialize.py` makes. That folder gets only the BariStore files listed in
 `baristore.json`, from one commit, each checked against its SHA-256.
 
@@ -35,14 +38,16 @@ The same program works in two places:
 - What the app says about itself is only a hint. Its parts, team, signer, storage and permissions have to be what iOS says about each of them, and no
   other app may use its storage. Otherwise it stops and changes nothing.
 - `continuum repair` changes nothing in the Apple account. Each permission is written down before it is sent. If the iPhone doesn't list that very
-  one afterwards, it is not sent again before a restart.
+  one afterwards, it is not sent again. That it is still missing after a restart proves nothing.
 - Only uploads of this program are removed from the iPhone, and only once no installation can use them.
 - The pairing goes into Continuum's Documents as a new file. The user chooses it in Continuum, which checks it. None of Continuum's files are changed.
 
 ## What stays closed
 
-- **Repairing** (`REPAIR_IS_DESIGNED`), until Continuum's own record of App ID requests and this one can't both ask. iOS keeps the two files apart, and
-  a fresh list from Apple doesn't show what the other one is about to do.
+- **Repairing** (`REPAIR_IS_DESIGNED`), until Continuum's own record of App ID requests and this one can't both ask. The rules for that are in
+  [AccountHandoff.swift](../phase4/AccountHandoff.swift), tested offline and not connected: the record has one owner. Setup can only take what
+  Continuum had put down itself, so a copy that stopped in the middle of something stays closed. Open points: whether Continuum's file lock holds
+  against a lock that Setup asks for from outside, and what happens if Setup is lost while it is the owner.
 - **Installing** needs the user's word that nothing else asks for App IDs meanwhile. An open request or unfinished update stops it.
 - **Without a computer**, on every iOS version and build that is not in `QUALIFIED`. None is.
 

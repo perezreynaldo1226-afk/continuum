@@ -7,6 +7,8 @@ phase4_bootstrap/BootstrapCoordinator.swift."""
 
 # Off until the owner allows a test with a real account and a real phone.
 LIVE = False
+# Off until the owner allows the look of probe.py at a real phone. It opens nothing else.
+PROBE = False
 
 
 class Stop(Exception):

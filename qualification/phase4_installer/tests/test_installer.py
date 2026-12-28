@@ -19,7 +19,8 @@ from baristore.apple import anisette, gsa, portal
 from baristore.device import services
 from baristore.sign import bundle, p12
 from continuum_setup import __main__ as program
-from continuum_setup import Stop, apple, files, link, journal, ledger, package, phone, setup, trust, verify
+import continuum_setup
+from continuum_setup import Stop, apple, files, link, journal, ledger, package, phone, probe, setup, trust, verify
 
 HOST = "%s.%s" % (BASE, TEAM)
 NAMES = [HOST + s for _, s in w.PARTS.values()]
@@ -614,9 +615,12 @@ class Repair(Case):
                     self.assertIn("permission %d of 4" % (n + 1), self.w.run())
                 self.assertEqual(len(times), n + 1)
                 self.stops("can't be cancelled", self.w.setup.cancel)
-                self.d.restart()
+                self.d.restart()                # That it is missing afterwards proves nothing either.
+                self.assertIn("permission %d of 4" % (n + 1), self.w.run())
+                self.assertEqual(len(times), n + 1)
+                self.d.profiles.append(times[n])
                 self.assertIn(".mobiledevicepairing", self.w.run())
-                self.assertEqual((len(times), len(set(times)), times[n]), (5, 4, times[n + 1]))
+                self.assertEqual((len(times), len(set(times))), (4, 4))
                 self.assertEqual(self.s.count("downloadTeamProvisioningProfile"), downloads)
 
     def test_a_permission_that_arrived_without_an_answer(self):
@@ -973,6 +977,11 @@ class Borders(Case):
         with self.assertRaises(portal.PortalError):
             a.ask_app_id(team, "com.a")
 
+    def test_the_phone_has_to_name_itself(self):
+        good = self.w.device.properties()
+        self.w.device.properties = lambda: {k: v for k, v in good.items() if k != "UniqueDeviceID"}
+        self.stops("doesn't say", self.w.phone.read)
+
     def test_switched_off(self):
         import continuum_setup
         continuum_setup.LIVE = False
@@ -981,6 +990,109 @@ class Borders(Case):
             self.stops("test build", apple.sign_in, "a", "b", None, None)
             for command in ("install", "repair", "continue", "check", "cancel", "forget", "pair"):
                 self.stops("test build", program.main, [command])
+        finally:
+            continuum_setup.LIVE = True
+
+
+class Probe(Case):
+    """A look that changes nothing, on the phone of `installed`."""
+
+    def setUp(self):
+        super().setUp()
+        self.w.installed()
+        self.w.setup.close()
+        self.said, self.answers, d = [], [], self.w.device
+        for where, name, value in ((continuum_setup, "PROBE", True), (program, "folder", lambda: self.w.home), (program, "say", self.said.append),
+                                   (link, "on_wifi", lambda status, connect: connect(self.w.record, d, True)),
+                                   (link, "here", lambda status, connect: connect(self.w.record, d, False)),
+                                   (builtins, "input", lambda text: self.answers.pop(0)), (builtins, "print", lambda *a, **k: None)):
+            self.addCleanup(setattr, where, name, getattr(where, name))
+            setattr(where, name, value)
+        umask = os.umask(0)
+        os.umask(umask)
+        self.addCleanup(os.umask, umask)
+
+    def report(self, *words):
+        probe.main(list(words))
+        return json.loads(self.said[-2])
+
+    def test_what_it_tells(self):
+        d = self.w.device
+        before = json.dumps([sorted(d.apps), len(d.profiles), sorted(d.files), d.installs, d.sent])
+        d.apps["b.c"] = {"CFBundleIdentifier": "b.c"}
+        r = self.report("wifi")
+        self.assertEqual((r["os"], r["build"], r["tellsDevice"], r["tellsStart"], r["sameStartAsBefore"], r["way"]), ("27.2", w.BUILD, True, True, None, "wifi"))
+        self.assertEqual((r["apps"]["count"], r["apps"]["signer"], r["extensions"]["count"]), (2, 1, 3))
+        self.assertEqual({r["extensions"][k] for k in ("path", "signer", "entitlements", "name", "team", "groups", "groupContainers")}, {3})
+        self.assertEqual(r["profiles"], {"count": 5, "readable": 4, "expired": 0, "sameBytesTwice": True})
+        self.assertEqual(set(r["ownApps"].values()), {1})
+        for secret in (TEAM, BASE, w.UDID, "Test", "boot-1", "boot-2"):
+            self.assertNotIn(secret, "".join(self.said) + files.read(os.path.join(self.w.home, probe.REPORT)).decode())
+        self.assertFalse({"salt", "start"} & set(r))
+        self.assertTrue(self.report("here")["sameStartAsBefore"])
+        d.restart()
+        self.assertFalse(self.report()["sameStartAsBefore"])
+        del d.apps["b.c"]
+        self.assertEqual(json.dumps([sorted(d.apps), len(d.profiles), sorted(d.files), d.installs, d.sent]), before)
+
+    def test_an_iphone_that_tells_little(self):
+        d = self.w.device
+        d.extensions, d.properties = [], lambda: {"OSVersion": "27.2"}
+        kept, services.installed_profiles = services.installed_profiles, lambda s: (_ for _ in ()).throw(services.ServiceError("private text"))
+        try:
+            r = self.report()
+        finally:
+            services.installed_profiles = kept
+        self.assertEqual((r["build"], r["tellsDevice"], r["tellsStart"], r["extensions"]["count"]), (None, False, False, 0))
+        self.assertEqual(r["profiles"], {"failed": "ServiceError"})
+        self.assertEqual((r["ownApps"]["withProfile"], r["ownApps"]["extensionsHaveSameSigner"]), (0, 0))
+
+    def test_only_questions_get_through(self):
+        class Wire:
+            sent = []
+
+            def write_all(self, data):
+                self.sent.append(data)
+        conn = services.ServiceConn(Wire())
+        if True:
+            with probe.Guard():
+                for value in ({"Command": "Install", "PackagePath": "x"}, {"Command": "Uninstall"}, {"MessageType": "Install", "Profile": b""},
+                              {"MessageType": "Remove"}, {"Command": "VendDocuments"}, {"Request": "SetValue"}, {}):
+                    self.stops("not a question", conn.send, value)
+                self.assertEqual(Wire.sent, [])
+                for value in probe.READS:
+                    conn.send(value)
+            self.assertEqual(len(Wire.sent), 3)
+            conn.send({"Command": "Install"})       # Only while it looks.
+
+        kept, seen = services.ServiceConn.send, []
+        link.on_wifi = lambda status, connect: seen.append(services.ServiceConn.send) or connect(self.w.record, self.w.device, True)
+        self.report("wifi")
+        self.assertIsNot(seen[0], kept)
+        self.assertIs(services.ServiceConn.send, kept)
+
+    def test_pairing_is_asked_for_by_itself(self):
+        made = []
+        self.addCleanup(setattr, link, "pair", link.pair)
+        link.pair = lambda *a: made.append(a)
+        self.answers = ["no", "yes"]
+        self.stops("Nothing was changed", probe.main, ["pair"])
+        self.assertEqual(made, [])
+        probe.main(["pair"])
+        self.assertEqual(len(made), 1)
+        for words in (["install"], ["here", "x"], ["pair", "a", "b"]):
+            self.stops("probe", probe.main, words)
+
+    def test_off(self):
+        continuum_setup.PROBE = False
+        for words in ([], ["here"], ["wifi"], ["pair"]):
+            self.stops("test build", probe.main, words)
+        self.stops("test build", probe.Look, self.w.record, self.w.device, True)
+        # And it opens nothing else.
+        continuum_setup.PROBE, continuum_setup.LIVE = True, False
+        try:
+            self.stops("test build", lambda: self.w.phone)
+            self.stops("test build", program.main, ["install"])
         finally:
             continuum_setup.LIVE = True
 
