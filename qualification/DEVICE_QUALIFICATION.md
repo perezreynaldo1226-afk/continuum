@@ -1,5 +1,7 @@
 # Physical-device qualification (not executed)
 
+For the step by step version, see [IPHONE_CHECKLIST.md](IPHONE_CHECKLIST.md).
+
 Prerequisites: exact integrated commit, full clean pinned-source replay, native
 tests and both unsigned Xcode builds passing, independent review, separate
 owner authorization for any signed installation. Record iOS/build/device and
