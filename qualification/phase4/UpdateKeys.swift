@@ -34,6 +34,8 @@ struct AcceptedKeys: Codable, Equatable {
     let digest: String
     let publishers: Set<String>
     let releaseFloor: Int
+    // The signed list itself, so that it can be checked again at any time.
+    let file: Data
 }
 
 struct PublisherKeys: Equatable {
@@ -99,7 +101,7 @@ struct UpdateRoot {
         }
         guard list.expiresAt > now else { throw UpdateReleaseError.keysExpired }
         let result = AcceptedKeys(epoch: list.epoch, digest: updateHex(SHA256.hash(data: payload)),
-                                  publishers: Set(list.keys.map(\.fingerprint)), releaseFloor: list.releaseFloor)
+                                  publishers: Set(list.keys.map(\.fingerprint)), releaseFloor: list.releaseFloor, file: data)
         try result.follow(accepted)
         return PublisherKeys(accepted: result, expiresAt: list.expiresAt, keys: list.keys)
     }
