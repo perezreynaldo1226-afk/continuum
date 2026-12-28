@@ -72,7 +72,8 @@ struct GuestRecoveryTests {
         try windowCloseAfterExit()
         try restartEvidencePreserved()
         try pendingRecoveryAdmission()
-        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, window close, pending recovery admission")
+        try appFileChanges()
+        print("PASS: guest recovery, launch stages, restart evidence, dispatch boot stamps, contention, maintenance, registries, close poll, launch admission, window close, pending recovery admission, app file changes")
     }
 
     static func hostDeath() throws {
@@ -517,6 +518,45 @@ struct GuestRecoveryTests {
         check(callbacks.complete(dataUUID: "uuid-a", pid: 0, error: err), "complete a with error")
         check(events == ["b:202:false", "a:0:true"], "a receives its own error")
         check(!callbacks.complete(dataUUID: "uuid-a", pid: 101, error: nil), "no double completion")
+    }
+
+    // An app's files must not be replaced or deleted while it is open.
+    static func appFileChanges() throws {
+        let w = World(), host = w.host(10), other = w.host(20)
+        check(host.changeDenial(["a"]) == nil && host.changeDenial([]) == nil, "nothing open")
+        let token = try host.reserve("a")
+        check(host.changeDenial(["a"]) == .inUse, "starting app")
+        check(host.markRequested("a", token: token) && host.markRunning("a", token: token, pid: 100), "running")
+        check(host.changeDenial(["x", "a"]) == .inUse, "any of the app's containers")
+        check(host.changeDenial(["b"]) == nil, "another app is not blocked")
+        check(other.changeDenial(["a"]) == .inUse, "opened by another host")
+        check(try other.sessions() == other.status().sessions && other.sessions().first?.phase == .elsewhere, "same sessions as status")
+        host.markUnknown("a", token: token)
+        check(host.changeDenial(["a"]) == .inUse, "closing is not closed")
+        w.lock.withLock { _ = w.gone.insert(100) }
+        check(host.changeDenial(["a"]) == nil, "confirmed exit")
+        let lost = try host.reserve("a")
+        check(host.markRequested("a", token: lost), "requested")
+        host.markUnknown("a", token: lost)
+        check(host.changeDenial(["a"]) == .inUse, "unidentified app may still run")
+
+        // Listing open apps must not use up the Renewal tab's one-time note.
+        let u = World(), app = u.host(10)
+        _ = app.denial("a")
+        do { let lease = try u.fence.beginMaintenance(); withExtendedLifetime(lease) {} }
+        check(app.denial("a") == nil, "unsent work cleared")
+        check(try app.sessions().isEmpty && app.changeDenial(["a"]) == nil, "listed")
+        check(try app.status().maintenance == .recoveredBeforeDispatch, "note kept for the Renewal tab")
+
+        let bad = World(), reader = bad.host(10)
+        _ = reader.denial("a")
+        let state = try FileManager.default.contentsOfDirectory(at: bad.root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("ContinuumFence-v1") && $0.pathExtension == "json" }
+        check(!state.isEmpty, "state file found")
+        for file in state { try Data("broken".utf8).write(to: file) }
+        check(reader.changeDenial(["a"]) == .storage, "unreadable state is not proof that nothing is open")
+        check(!WarmClosePoll.allTargetsClosed(targets: ["a"], sessions: nil), "unreadable sessions are not closed")
+        check(WarmClosePoll.allTargetsClosed(targets: ["a"], sessions: []), "no sessions left")
     }
 
     static func closePollUnavailableStatus() throws {

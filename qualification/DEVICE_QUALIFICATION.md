@@ -23,6 +23,7 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | Guest death and close | Closing stays pending until exit evidence; force termination and late PID callback do not remove a new session. |
 | Cross-process contention | Simultaneous renewal, install, uninstall and launch cannot overlap incompatible operations; no second signing manager during active refresh. |
 | Shortcuts / share routes | Direct launches and share-extension signing-manager paths honor admission and do not overwrite unrelated pending launch information. |
+| Open apps in the library | An open app shows a badge and can be closed from its menu; the badge goes away once the app has ended. Uninstalling it, or replacing it with an IPA, is refused until then and deletes nothing. |
 | Tab order | A fresh install shows Apps, Sources, Renewal, Tweaks and Settings. After an update, a saved order, hidden tabs and the startup tab are unchanged. |
 | Renewal list and history | Each signed app, its date, paused state and latest result match the signing manager. A renewal that was cut off shows no result, not success. A summary written by the previous version shows totals only until the signing manager opens. |
 | Bridge | Progress, terminal results and timeout correlate to request; lost reply, cancellation and peer exit do not become false success. |

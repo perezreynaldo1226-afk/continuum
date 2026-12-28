@@ -29,6 +29,12 @@ boot=text("LiveContainer/LCBootstrap.m")
 asked=boot.index("continuumOpensForRecovery:lcUserDefaults");used=boot.index("continuumRecoveryLaunchDenial")
 assert asked<boot.index('removeObjectForKey:@"ContinuumOpenForRecovery"')<used
 print("PASS: recovery opening is limited to the Renewal tab")
+# Replacing or removing an app checks that it is closed right before the change.
+actions=text(UI+"Views/AppList/LCAppActions.swift").split("private func uninstall(",1)[1].split("fileManager.removeItem(atPath: bundlePath)",1)[0]
+assert actions.count("changeDenial(model)")==2 and "await" not in actions.rsplit("changeDenial(model)",1)[1]
+replace=apps.split("if let appToReplace {",1)[1].split("fm.removeItem(at: outputFolder)",1)[0]
+assert "changeDenial(appToReplace)" in replace and "throw reason" in replace and "await" not in replace
+print("PASS: open apps are not replaced or removed")
 if a.extract_only:
     print("Extraction only; no Swift tests run.")
     raise SystemExit(0)
