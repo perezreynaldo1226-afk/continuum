@@ -14,7 +14,8 @@
     "LiveContainer_Owner_Recovery_Corrections.patch",
     "LiveContainer_Bridge_Lifecycle_Corrections.patch",
     "LiveContainer_Warm_Session_UI_Corrections.patch",
-    "LiveContainer_Integrated_Admission_Corrections.patch"
+    "LiveContainer_Integrated_Admission_Corrections.patch",
+    "LiveContainer_Dispatch_Boot_Stamp_Recovery.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
@@ -29,6 +30,7 @@
     "SideStore_Device_Transaction_Corrections.patch",
     "SideStore_Owner_Transaction_Corrections.patch",
     "SideStore_Integrated_Replacement_Corrections.patch",
-    "SideStore_Integrated_Intent_Recovery.patch"
+    "SideStore_Integrated_Intent_Recovery.patch",
+    "SideStore_Dispatch_Boot_Stamp_Recovery.patch"
   ]
 }

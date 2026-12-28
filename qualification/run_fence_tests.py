@@ -45,6 +45,12 @@ with tempfile.TemporaryDirectory() as tmp:
     missing=storage("missing");child=hold("holdReserved",missing);stop(child)
     run("missingOwner",missing)
     legacy=storage("legacy");run("legacyFixture",legacy);run("unknown",legacy)
+    invalid=storage("invalidBoot");run("invalidBootStamp",invalid)
+    corrupt=storage("corruptBoot");run("corruptBootStamp",corrupt)
+    complete=storage("completeBoot");child=hold("holdDispatched",complete);stop(child)
+    run("completeClearsBoot",complete)
+    sym=storage("symlinkState");run("symlinkState",sym)
+    big=storage("oversizedState");run("oversizedState",big)
     run("missingState",fresh)
     for i in range(20):
         r=storage(f"race-{i}")
