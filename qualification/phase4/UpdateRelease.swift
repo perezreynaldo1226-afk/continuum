@@ -65,12 +65,15 @@ struct VerifiedRelease: Equatable {
     let manifest: UpdateManifest
     let digest: String
     let publisher: String
+    // As it was signed, so that it can be checked again right before installing.
+    let file: Data
     var accepted: AcceptedRelease { .init(sequence: manifest.sequence, digest: digest, publisher: publisher) }
 
-    fileprivate init(manifest: UpdateManifest, digest: String, publisher: String) {
+    fileprivate init(manifest: UpdateManifest, digest: String, publisher: String, file: Data) {
         self.manifest = manifest
         self.digest = digest
         self.publisher = publisher
+        self.file = file
     }
 }
 
@@ -102,7 +105,7 @@ struct UpdateTrust {
         }
         let needed = manifest.minimumOS.split(separator: ".").map { Int($0)! } + [0, 0]
         guard (os.majorVersion, os.minorVersion, os.patchVersion) >= (needed[0], needed[1], needed[2]) else { throw UpdateReleaseError.unsupportedOS }
-        return VerifiedRelease(manifest: manifest, digest: digest, publisher: publisher)
+        return VerifiedRelease(manifest: manifest, digest: digest, publisher: publisher, file: data)
     }
 
     private static func validate(_ manifest: UpdateManifest) throws {

@@ -21,6 +21,9 @@ struct UpdateContractTests {
         }
         throw Failure.assertion("\(name): accepted")
     }
+    static func opened(_ place: URL, root: UpdateRoot = root) throws -> UpdateJournal {
+        try UpdateJournal(folder: place, root: root, channel: "beta", os: ios)
+    }
     static func folder() throws -> URL {
         let url = work.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
@@ -131,47 +134,47 @@ struct UpdateContractTests {
         try rejects(UpdateReleaseError.rollback, "below the floor") { _ = try publish(floor, publisher, "a") }
 
         // The journal keeps the newest list across restarts.
-        let place = try folder(), value = try plan()
+        let place = try folder(), release = try publish(first, publisher, "a"), value = try plan(release)
         do {
-            let journal = try UpdateJournal(folder: place)
-            try rejects(UpdateJournalError.publisherNotAllowed, "no key list yet") { try journal.begin(value, confirmed: [], backup: backup) }
+            let journal = try opened(place)
+            try rejects(UpdateJournalError.publisherNotAllowed, "no key list yet") { try journal.begin(value, release, confirmed: [], backup: backup) }
             try journal.adopt(first)
-            try journal.begin(value, confirmed: [], backup: backup)
-            try journal.stage { _ in }
+            try journal.begin(value, release, confirmed: [], backup: backup)
+            try journal.stage(at: now) { _ in }
             try journal.adopt(last)
         }
-        let journal = try UpdateJournal(folder: place)
+        let journal = try opened(place)
         var asked = false
-        try rejects(UpdateJournalError.publisherNotAllowed, "revoked while preparing") { try journal.install(boot: "one") { _ in asked = true; return true } }
+        try rejects(UpdateReleaseError.unknownKey, "revoked while preparing") { try journal.install(boot: "one", at: now) { _ in asked = true; return true } }
         try require(!asked && journal.next == .install, "installer not asked")
         try rejects(UpdateReleaseError.rollback, "older list after a restart") { try journal.adopt(first) }
         try journal.abandon()
-        try rejects(UpdateJournalError.publisherNotAllowed, "revoked release") { try journal.begin(value, confirmed: [], backup: backup) }
+        try rejects(UpdateReleaseError.unknownKey, "revoked release") { try journal.begin(value, release, confirmed: [], backup: backup) }
 
         // A stolen key used the highest number. Its revocation frees the numbers again.
-        let stolen = try UpdateJournal(folder: folder())
+        let stolen = try opened(folder())
         try stolen.adopt(first)
-        let huge = try plan(UpdateTrust(publishers: first, channel: "beta").verify(
-            signed(JSONSerialization.data(withJSONObject: manifestObject { $0["sequence"] = Int.max }), id: "a"), accepted: nil, os: ios, now: now))
-        try stolen.begin(huge, confirmed: [], backup: backup)
+        let taken = try UpdateTrust(publishers: first, channel: "beta").verify(
+            signed(JSONSerialization.data(withJSONObject: manifestObject { $0["sequence"] = Int.max }), id: "a"), accepted: nil, os: ios, now: now)
+        try stolen.begin(plan(taken), taken, confirmed: [], backup: backup)
         try stolen.abandon()
-        let fixed = try plan(publish(both, next, "b"))
+        let replacement = try publish(both, next, "b"), fixed = try plan(replacement)
         try stolen.adopt(both)
-        try rejects(UpdateJournalError.staleRelease, "key still trusted") { try stolen.begin(fixed, confirmed: [], backup: backup) }
+        try rejects(UpdateJournalError.staleRelease, "key still trusted") { try stolen.begin(fixed, replacement, confirmed: [], backup: backup) }
         try stolen.adopt(last)
-        try stolen.begin(fixed, confirmed: [], backup: backup)
+        try stolen.begin(fixed, replacement, confirmed: [], backup: backup)
         try require(stolen.accepted?.sequence == 12, "updates continue after a revocation")
 
         // The same release signed again by the new key is still the same release.
-        let again = try UpdateJournal(folder: folder())
+        let again = try opened(folder())
         try again.adopt(both)
-        try again.begin(plan(publish(both, publisher, "a")), confirmed: [], backup: backup)
+        try again.begin(value, release, confirmed: [], backup: backup)
         try again.abandon()
-        try again.begin(plan(publish(both, next, "b")), confirmed: [], backup: backup)
+        try again.begin(fixed, replacement, confirmed: [], backup: backup)
         // A higher floor also stops a prepared update.
-        try again.stage { _ in }
+        try again.stage(at: now) { _ in }
         try again.adopt(verify(rooted(list([listed("b", next)], epoch: 5, floor: 13))))
-        try rejects(UpdateJournalError.publisherNotAllowed, "floor raised while preparing") { try again.install(boot: "one") { _ in true } }
+        try rejects(UpdateReleaseError.rollback, "floor raised while preparing") { try again.install(boot: "one", at: now) { _ in true } }
         print("PASS: publisher keys")
     }
 
@@ -421,8 +424,11 @@ struct UpdateContractTests {
             InstalledBundle(role: role, identifier: host + name, appGroups: ["group.one"], usesHostProfile: shared && role != .host)
         }
     }
+    static func identity(_ sequence: Int, _ bundles: [InstalledBundle] = bundles(), team: String = "TEAM123456", version: String? = nil, build: String? = nil) -> CopyIdentity {
+        .init(sequence: sequence, version: version ?? (sequence == 12 ? "1.2.0" : "1.1.0"), build: build ?? (sequence == 12 ? "120" : "110"), team: team, bundles: bundles)
+    }
     static func copy(_ bundles: [InstalledBundle] = bundles(), variant: UpdateVariant = .primary, sequence: Int = 11, others: Set<String> = []) -> InstalledCopy {
-        .init(variant: variant, team: "TEAM123456", certificateSerial: "0A", sequence: sequence, bundles: bundles, otherCopies: others)
+        .init(variant: variant, identity: identity(sequence, bundles), certificateSerial: "0A", otherCopies: others)
     }
     static func signer(team: String = "TEAM123456", serial: String = "0A", key: Bool = true, expires: TimeInterval = 60) -> UpdateSigner {
         .init(team: team, certificateSerial: serial, hasPrivateKey: key, expiresAt: now.addingTimeInterval(expires))
@@ -438,16 +444,16 @@ struct UpdateContractTests {
 
     static func plans() throws {
         let ordinary = try plan()
-        try require(ordinary.bundles == bundles() && ordinary.registrations.isEmpty && ordinary.confirmations.isEmpty, "same identity with no App IDs left")
+        try require(ordinary.target.bundles == bundles() && ordinary.registrations.isEmpty && ordinary.confirmations.isEmpty, "same identity with no App IDs left")
         try require(plan(nil, copy(), signer(), portal(bundles().map { $0.identifier.uppercased() }, remaining: nil)).registrations.isEmpty, "identifiers ignore case")
 
         let shared = try plan(nil, copy(bundles(shared: true)), signer(), portal([mine]))
-        try require(shared.bundles == bundles(shared: true) && shared.registrations.isEmpty, "shared profile stays shared")
+        try require(shared.target.bundles == bundles(shared: true) && shared.registrations.isEmpty, "shared profile stays shared")
 
         let oldLayout = bundles().filter { $0.role != .widget }
         let added = try plan(nil, copy(oldLayout), signer(), portal(oldLayout.map(\.identifier), remaining: 1))
         try require(added.registrations == [mine + ".LiveWidget"] && added.confirmations == [.adds(.widget), .registers(mine + ".LiveWidget")], "new extension asks first")
-        try require(added.bundles.last?.appGroups == ["group.one"] && added.bundles.last?.usesHostProfile == false, "new extension joins the installed identity")
+        try require(added.target.bundles.last?.appGroups == ["group.one"] && added.target.bundles.last?.usesHostProfile == false, "new extension joins the installed identity")
 
         func withoutWidget(_ object: inout [String: Any]) { object["bundles"] = Array((object["bundles"] as! [[String: Any]]).dropLast()) }
         try require(plan(release(withoutWidget)).confirmations == [.removes(.widget)], "removed extension asks first")
@@ -478,7 +484,7 @@ struct UpdateContractTests {
             $0["variant"] = "secondary"
             $0["bundles"] = Array(($0["bundles"] as! [[String: Any]]).prefix(1))
         }
-        try require(plan(small, copy(secondBundle, variant: .secondary, others: [mine]), signer(), portal([mine, second])).bundles == secondBundle, "extra copy keeps its own identity")
+        try require(plan(small, copy(secondBundle, variant: .secondary, others: [mine]), signer(), portal([mine, second])).target.bundles == secondBundle, "extra copy keeps its own identity")
         try refuses([.wrongVariant], "main release on an extra copy", nil, copy(variant: .secondary))
         try refuses([.identifierTaken(mine)], "extra copy over the main app", small, copy(Array(bundles().prefix(1)), variant: .secondary, others: [mine.uppercased()]))
         try refuses([.wrongVariant, .removesLiveProcess], "extra copy release on the main app", small)
@@ -488,20 +494,20 @@ struct UpdateContractTests {
     // MARK: Journal
 
     static let backup = BackupReceipt(id: UUID(), verified: true)
-    static func evidence(_ sequence: Int, boot: String, team: String = "TEAM123456", _ bundles: [InstalledBundle] = bundles(), ready: Bool = true) -> LaunchEvidence {
-        .init(boot: boot, sequence: sequence, version: sequence == 12 ? "1.2.0" : "1.1.0", build: sequence == 12 ? "120" : "110",
-              team: team, bundles: bundles, dataReady: ready)
+    static func evidence(_ sequence: Int, boot: String, team: String = "TEAM123456", _ bundles: [InstalledBundle] = bundles(), version: String? = nil,
+                         build: String? = nil, ready: Bool = true) -> LaunchEvidence {
+        .init(boot: boot, identity: identity(sequence, bundles, team: team, version: version, build: build), dataReady: ready)
     }
     static func started(_ place: URL, _ value: UpdatePlan? = nil) throws -> UpdateJournal {
-        let journal = try UpdateJournal(folder: place), value = try value ?? plan()
+        let journal = try opened(place), value = try value ?? plan()
         try journal.adopt(keys)
         try journal.begin(value, confirmed: value.confirmations, backup: backup)
         return journal
     }
     static func installing(_ place: URL) throws -> UpdateJournal {
         let journal = try started(place)
-        try journal.stage { _ in }
-        try journal.install(boot: "one") { _ in true }
+        try journal.stage(at: now) { _ in }
+        try journal.install(boot: "one", at: now) { _ in true }
         return journal
     }
 
@@ -510,53 +516,74 @@ struct UpdateContractTests {
         let oldLayout = bundles().filter { $0.role != .widget }
         let adding = try plan(nil, copy(oldLayout), signer(), portal(oldLayout.map(\.identifier), remaining: 1))
         do {
-            let journal = try UpdateJournal(folder: folder())
+            let journal = try opened(folder())
             try journal.adopt(keys)
             try require(journal.next == .none && !journal.mayDeleteBackup, "nothing started")
             try rejects(UpdateJournalError.notConfirmed, "unconfirmed cost") { try journal.begin(adding, confirmed: [], backup: backup) }
             try rejects(UpdateJournalError.backupMissing, "unverified backup") {
                 try journal.begin(adding, confirmed: adding.confirmations, backup: .init(id: UUID(), verified: false))
             }
-            try rejects(UpdateJournalError.wrongStep, "install before staging") { try journal.install(boot: "one") { _ in true } }
+            try rejects(UpdateJournalError.wrongStep, "install before staging") { try journal.install(boot: "one", at: now) { _ in true } }
         }
 
         // App ID: a lost answer is looked up, not asked again.
         do {
             let journal = try started(folder(), adding), widget = mine + ".LiveWidget"
             try rejects(UpdateJournalError.active, "second update") { try journal.begin(adding, confirmed: adding.confirmations, backup: backup) }
-            try rejects(UpdateJournalError.wrongStep, "staging without the App ID") { try journal.stage { _ in } }
+            try rejects(UpdateJournalError.wrongStep, "staging without the App ID") { try journal.stage(at: now) { _ in } }
             var asked = 0
             do { try journal.register(at: now) { _ in asked += 1; throw Lost() } } catch is Lost {}
             try require(journal.next == .checkRegistration(widget), "answer unknown")
             try rejects(UpdateJournalError.wrongStep, "asking again") { try journal.register(at: now) { _ in asked += 1 } }
             try rejects(UpdateJournalError.wrongStep, "leaving it open") { try journal.abandon() }
             for account in [portal([widget], age: 0), portal([widget], team: "OTHER", age: -5), portal([widget], age: -5, complete: false)] {
-                try rejects(UpdateJournalError.portalUnusable, "old, foreign or partial list") { try journal.checkRegistration(account) }
+                try rejects(UpdateJournalError.portalUnusable, "old, foreign or partial list") { _ = try journal.checkRegistration(account) }
             }
-            try journal.checkRegistration(portal([widget], age: -5))
+            for age in [-5.0, -5_000] {
+                try require(!journal.checkRegistration(portal([], age: age)) && journal.next == .checkRegistration(widget), "missing is not settled")
+                try rejects(UpdateJournalError.wrongStep, "asking again while missing") { try journal.register(at: now) { _ in asked += 1 } }
+                try rejects(UpdateJournalError.wrongStep, "leaving while missing") { try journal.abandon() }
+            }
+            try require(journal.checkRegistration(portal([widget], age: -5)), "arrived late")
             try require(journal.next == .stage && asked == 1, "found in the account")
+        }
+        do {
+            let journal = try started(folder(), adding), widget = mine + ".LiveWidget"
+            do { try journal.register(at: now) { _ in throw UpdateJournal.NotSent() } } catch is UpdateJournal.NotSent {}
+            try require(journal.next == .register(widget), "a request that was never sent can be sent")
         }
 
         // Staging fails: try again at once, no restart.
         do {
             let journal = try started(folder())
-            var folders = Set<UUID>()
-            do { try journal.stage { folders.insert($0); throw Lost() } } catch is Lost {}
-            try require(journal.next == .stage, "failed upload can be repeated")
-            try journal.stage { folders.insert($0) }
-            try require(journal.next == .install && folders.count == 1, "same private folder")
-            try rejects(UpdateJournalError.noBootSession, "unknown boot session") { try journal.install(boot: "") { _ in true } }
+            var names: [UUID] = [], used: UUID?
+            for _ in 0..<2 {
+                do { try journal.stage(at: now) { names.append($0); throw Lost() } } catch is Lost {}
+                try require(journal.next == .stage, "failed upload can be repeated")
+                try rejects(UpdateJournalError.wrongStep, "installing a failed upload") { try journal.install(boot: "one", at: now) { _ in true } }
+            }
+            try journal.stage(at: now) {
+                names.append($0)
+                try require(journal.attempt?.phase == .staging($0), "name written down before the upload")
+            }
+            try require(journal.next == .install && Set(names).count == 3, "every upload has its own folder")
+            try rejects(UpdateJournalError.noBootSession, "unknown boot session") { try journal.install(boot: "", at: now) { _ in true } }
             try journal.abandon()
             try require(journal.next == .none && !journal.mayDeleteBackup, "abandoned before installing")
+            try journal.begin(plan(), confirmed: [], backup: backup)
+            try journal.stage(at: now) { names.append($0) }
+            // A failed upload that still arrives lands in a folder nobody installs from.
+            try journal.install(boot: "one", at: now) { used = $0; return true }
+            try require(used == names.last && Set(names).count == 4, "installs the finished upload only")
         }
 
         // Install: neither answer proves anything.
         for answer in [true, false, nil] {
             let journal = try started(folder())
-            try journal.stage { _ in }
+            try journal.stage(at: now) { _ in }
             var asked = 0
             do {
-                try journal.install(boot: "one") { _ in
+                try journal.install(boot: "one", at: now) { _ in
                     asked += 1
                     guard let answer else { throw Lost() }
                     return answer
@@ -564,7 +591,7 @@ struct UpdateContractTests {
             } catch is Lost {}
             let name = "answer \(String(describing: answer))"
             try require(journal.next == .restartAndOpen && !journal.mayDeleteBackup, name)
-            try rejects(UpdateJournalError.wrongStep, name + " again") { try journal.install(boot: "one") { _ in asked += 1; return true } }
+            try rejects(UpdateJournalError.wrongStep, name + " again") { try journal.install(boot: "one", at: now) { _ in asked += 1; return true } }
             try rejects(UpdateJournalError.wrongStep, name + " abandoned") { try journal.abandon() }
             try journal.resolve(evidence(11, boot: "one"))
             try require(journal.next == .restartAndOpen && asked == 1, "old version before a restart proves nothing")
@@ -586,7 +613,11 @@ struct UpdateContractTests {
         for (name, wrong) in [("other team", evidence(12, boot: "two", team: "OTHER")), ("other identifiers", evidence(12, boot: "two", renamed)),
                               ("other app group", evidence(12, boot: "two", separate)), ("missing extension", evidence(12, boot: "two", bundles().dropLast())),
                               ("data not ready", evidence(12, boot: "two", ready: false)), ("old version, data not ready", evidence(11, boot: "two", ready: false)),
-                              ("unexpected version", evidence(10, boot: "two"))] {
+                              ("unexpected version", evidence(10, boot: "two")),
+                              ("new number, other version", evidence(12, boot: "two", version: "1.1.0")), ("new number, other build", evidence(12, boot: "two", build: "119")),
+                              ("old version, other team", evidence(11, boot: "two", team: "OTHER")), ("old version, other identifiers", evidence(11, boot: "two", renamed)),
+                              ("old version, missing extension", evidence(11, boot: "two", bundles().dropLast())),
+                              ("old number, other version", evidence(11, boot: "two", version: "1.0.9")), ("old number, other build", evidence(11, boot: "two", build: "109"))] {
             let journal = try installing(folder())
             try journal.resolve(wrong)
             try require(journal.next == .recover && !journal.mayDeleteBackup, name)
@@ -602,38 +633,39 @@ struct UpdateContractTests {
             let journal = try installing(folder())
             try journal.resolve(evidence(12, boot: "two"))
             try require(journal.accepted?.sequence == 12, "newest release remembered")
-            let older = try plan(release { $0["sequence"] = 11 }, copy(sequence: 10))
-            try rejects(UpdateJournalError.staleRelease, "older release") { try journal.begin(older, confirmed: [], backup: backup) }
+            let old = try release { $0["sequence"] = 11 }, older = try plan(old, copy(sequence: 10))
+            try rejects(UpdateJournalError.staleRelease, "plan for another release") { try journal.begin(older, confirmed: [], backup: backup) }
+            try rejects(UpdateJournalError.staleRelease, "older release") { try journal.begin(older, old, confirmed: [], backup: backup) }
         }
 
         // Storage.
         let place = try folder(), file = place.appendingPathComponent("update.json")
         do {
             let journal = try installing(place)
-            try rejects(UpdateJournalError.busy, "second owner") { _ = try UpdateJournal(folder: place) }
+            try rejects(UpdateJournalError.busy, "second owner") { _ = try opened(place) }
             _ = journal
         }
-        try require(UpdateJournal(folder: place).next == .restartAndOpen, "remembered")
+        try require(opened(place).next == .restartAndOpen, "remembered")
         let saved = try Data(contentsOf: file)
         for (name, data) in [("empty", Data()), ("cut short", saved.dropLast(9)), ("too large", Data(repeating: 0x20, count: UpdateJournal.maxBytes + 1)),
                              ("newer schema", Data(String(decoding: saved, as: UTF8.self).replacingOccurrences(of: "\"schema\":1", with: "\"schema\":2").utf8))] {
             try data.write(to: file)
-            try rejects(UpdateJournalError.unreadable, name) { _ = try UpdateJournal(folder: place) }
+            try rejects(UpdateJournalError.unreadable, name) { _ = try opened(place) }
         }
         try FileManager.default.removeItem(at: file)
         try require(mkfifo(file.path, 0o600) == 0, "pipe created")
-        try rejects(UpdateJournalError.unreadable, "pipe") { _ = try UpdateJournal(folder: place) }
+        try rejects(UpdateJournalError.unreadable, "pipe") { _ = try opened(place) }
 
         try FileManager.default.removeItem(at: file)
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: place.appendingPathComponent("elsewhere"))
-        try rejects(UpdateJournalError.unreadable, "link") { _ = try UpdateJournal(folder: place) }
+        try rejects(UpdateJournalError.unreadable, "link") { _ = try opened(place) }
 
         // Not written down, not done.
         let gone = try folder(), journal = try started(gone)
-        try journal.stage { _ in }
+        try journal.stage(at: now) { _ in }
         try FileManager.default.removeItem(at: gone)
         var asked = false
-        try rejects(UpdateJournalError.unreadable, "journal cannot be saved") { try journal.install(boot: "one") { _ in asked = true; return true } }
+        try rejects(UpdateJournalError.unreadable, "journal cannot be saved") { try journal.install(boot: "one", at: now) { _ in asked = true; return true } }
         try require(!asked && journal.next == .install, "installer not asked")
         print("PASS: update journal")
     }
@@ -650,13 +682,15 @@ struct UpdateContractTests {
             try (happened() + [line]).joined(separator: "\n").write(to: effects, atomically: true, encoding: .utf8)
             if point == name + "-after" { kill(getpid(), SIGKILL) }
         }
-        let journal = try UpdateJournal(folder: place)
+        // The keys are new in every process, so the parent leaves its root here.
+        let journal = try opened(place, root: .init(keys: ["root": Data(contentsOf: place.appendingPathComponent("root"))]))
         while true {
             switch journal.next {
             case .register: try journal.register(at: now) { try act("register", $0) }
-            case .checkRegistration: try journal.checkRegistration(portal(happened(), age: -5))
-            case .stage: try journal.stage { _ in try act("stage", "stage") }
-            case .install: try journal.install(boot: "one") { _ in try act("install", "install"); return true }
+            case .checkRegistration:
+                guard try journal.checkRegistration(portal(happened(), age: -5)) else { return }
+            case .stage: try journal.stage(at: now) { try act("stage", "stage \($0)") }
+            case .install: try journal.install(boot: "one", at: now) { try act("install", "install \($0)"); return true }
             case .restartAndOpen, .recover, .none: return
             }
         }
@@ -668,24 +702,89 @@ struct UpdateContractTests {
         for point in ["register", "stage", "install"].flatMap({ [$0 + "-before", $0 + "-after"] }) {
             let place = try folder()
             _ = try started(place, adding)
-            for (index, killAt) in [point, "never"].enumerated() {
+            try owner.publicKey.rawRepresentation.write(to: place.appendingPathComponent("root"))
+            func run(_ killAt: String) throws {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
                 process.arguments = ["child", place.path, killAt]
                 try process.run()
                 process.waitUntilExit()
-                try require(index == 0 ? process.terminationReason == .uncaughtSignal : process.terminationStatus == 0, "\(point) \(killAt)")
+                try require(killAt == "never" ? process.terminationReason == .exit && process.terminationStatus == 0
+                                : process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL, "\(point) \(killAt)")
             }
-            let effects = try String(contentsOf: place.appendingPathComponent("effects"), encoding: .utf8).split(separator: "\n").map(String.init)
-            let installs = effects.filter { $0 == "install" }.count
+            let file = place.appendingPathComponent("effects")
+            try run(point)
+            try run("never")
+            if point == "register-before" {
+                // It may or may not have been sent, so it is never sent again.
+                do {
+                    let journal = try opened(place)
+                    try require(journal.next == .checkRegistration(mine + ".LiveWidget") && !FileManager.default.fileExists(atPath: file.path), "waits for the App ID")
+                }
+                try Data((mine + ".LiveWidget").utf8).write(to: file)
+                try run("never")
+            }
+            let effects = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map(String.init)
+            let installs = effects.filter { $0.hasPrefix("install ") }, uploads = effects.filter { $0.hasPrefix("stage ") }
             try require(effects.filter { $0 == mine + ".LiveWidget" }.count == 1, "\(point): one App ID")
-            try require(installs == (point == "install-before" ? 0 : 1), "\(point): installer asked at most once")
-            let journal = try UpdateJournal(folder: place)
+            try require(installs.count == (point == "install-before" ? 0 : 1), "\(point): installer asked at most once")
+            try require(uploads.count == (point == "stage-after" ? 2 : 1) && Set(uploads).count == uploads.count, "\(point): separate uploads")
+            if let install = installs.first { try require(install.dropFirst(8) == uploads.last!.dropFirst(6), "\(point): installs the finished upload") }
+            let journal = try opened(place)
             try require(journal.next == .restartAndOpen, "\(point): waits for proof")
-            try journal.resolve(evidence(installs == 1 ? 12 : 11, boot: "two"))
-            try require(journal.attempt?.phase == (installs == 1 ? .updated : .notInstalled), "\(point): settled by the next launch")
+            try journal.resolve(installs.isEmpty ? evidence(11, boot: "two", oldLayout) : evidence(12, boot: "two"))
+            try require(journal.attempt?.phase == (installs.isEmpty ? .notInstalled : .updated), "\(point): settled by the next launch")
             print("PASS: killed at \(point)")
         }
+    }
+
+    // MARK: Delay
+
+    // Everything was valid when the update was prepared, and no longer is when
+    // the next outside step is due. That step must not happen.
+    static func delayed() throws {
+        let oldLayout = bundles().filter { $0.role != .widget }
+        func newer(_ keys: [[String: Any]], expires: TimeInterval = 1_000_000) throws -> PublisherKeys {
+            try root.verify(rooted(list(keys, epoch: 2, expires: expires)), accepted: nil, now: now)
+        }
+        let long = try newer([listed("2027", publisher, until: 1_000_000)])
+        let cases: [(name: String, error: any Error & Equatable, keys: PublisherKeys?, delay: TimeInterval, certificate: TimeInterval)] = [
+            ("key list expired", UpdateReleaseError.keysExpired, nil, 60, 1_000_000),
+            ("key expired", UpdateReleaseError.keyNotValid, try newer([listed("2027", publisher, until: 10)]), 10, 1_000_000),
+            ("key limited to another channel", UpdateReleaseError.keyNotValid, try newer([listed("2027", publisher, channels: ["stable"])]), 0, 1_000_000),
+            ("release expired", UpdateReleaseError.expired, long, 86_400, 1_000_000),
+            ("certificate expired", UpdateJournalError.certificateExpired, long, 100, 100)
+        ]
+        for value in cases {
+            for step in ["register", "stage", "install"] {
+                let place = try folder(), name = "\(value.name) before \(step)"
+                let adding = try plan(nil, copy(oldLayout), signer(expires: value.certificate), portal(oldLayout.map(\.identifier), remaining: 1))
+                do {
+                    let journal = try started(place, adding)
+                    if step != "register" { try journal.register(at: now) { _ in }; _ = try journal.checkRegistration(portal([mine + ".LiveWidget"], age: -5)) }
+                    if step == "install" { try journal.stage(at: now) { _ in } }
+                    if let keys = value.keys { try journal.adopt(keys) }
+                }
+                let journal = try opened(place), before = journal.attempt
+                var asked = false
+                func act(_ time: Date) throws {
+                    switch step {
+                    case "register": try journal.register(at: time) { _ in asked = true }
+                    case "stage": try journal.stage(at: time) { _ in asked = true }
+                    default: try journal.install(boot: "one", at: time) { _ in asked = true; return true }
+                    }
+                }
+                func refused<E: Error & Equatable>(_ error: E) throws { try rejects(error, name) { try act(now.addingTimeInterval(value.delay)) } }
+                try refused(value.error)
+                try require(!asked && journal.attempt == before, name + ": nothing happened")
+                // One second earlier it was still allowed.
+                if value.delay > 0 {
+                    try act(now.addingTimeInterval(value.delay - 1))
+                    try require(asked, name + ": allowed just before")
+                }
+            }
+        }
+        print("PASS: delayed steps")
     }
 
     static func main() throws {
@@ -701,8 +800,16 @@ struct UpdateContractTests {
         try packages(real: Array(arguments.dropFirst(2)))
         try plans()
         try journals()
+        try delayed()
         try killed()
         try backups()
         try restores()
+    }
+}
+
+private extension UpdateJournal {
+    // Most tests use the ordinary release, at the ordinary time.
+    func begin(_ plan: UpdatePlan, _ release: VerifiedRelease? = nil, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
+        try begin(plan, release: release ?? UpdateContractTests.release(), at: UpdateContractTests.now, confirmed: confirmed, backup: backup)
     }
 }

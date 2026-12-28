@@ -6,11 +6,7 @@ import Darwin
 // What a running copy says about itself.
 struct LaunchEvidence {
     let boot: String
-    let sequence: Int
-    let version: String
-    let build: String
-    let team: String
-    let bundles: [InstalledBundle]
+    let identity: CopyIdentity
     // The database opened, migrated if needed, and lists the same guest apps.
     let dataReady: Bool
 }
@@ -22,17 +18,23 @@ struct BackupReceipt: Codable, Equatable {
 }
 
 enum UpdateJournalError: Error, Equatable {
-    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, noBootSession, portalUnusable
+    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable
 }
 
 // Remembers an update across crashes and restarts. A step that changes
 // something outside is written down before it is asked for, and an unclear
 // result is settled by looking, never by asking again.
 final class UpdateJournal {
+    // Thrown when a request certainly never left this device.
+    struct NotSent: Error {}
+
     enum Phase: Codable, Equatable {
         case preparing
         case registering(String, askedAt: Date)
-        case staged
+        // Every upload gets a name of its own, so one that failed or arrives
+        // late can never become part of the next.
+        case staging(UUID)
+        case staged(UUID)
         // The answer is kept for the log. It proves nothing either way.
         case installing(boot: String, answer: Bool?)
         case updated
@@ -45,6 +47,8 @@ final class UpdateJournal {
     struct Attempt: Codable, Equatable {
         let id: UUID
         let plan: UpdatePlan
+        // The signed release, checked again before every outside step.
+        let release: Data
         let backup: BackupReceipt
         var registered: [String] = []
         // Set when the installer is asked, and kept for the whole attempt.
@@ -61,8 +65,11 @@ final class UpdateJournal {
         var attempt: Attempt?
     }
 
-    static let maxBytes = 256 * 1024
+    static let maxBytes = 1024 * 1024
     private let folder: URL
+    private let root: UpdateRoot
+    private let channel: String
+    private let os: OperatingSystemVersion
     private let lock: Int32
     private var record: Record
 
@@ -71,7 +78,7 @@ final class UpdateJournal {
     var keys: AcceptedKeys? { record.keys }
 
     // One owner at a time, on this device, until it is released or ends.
-    init(folder: URL) throws {
+    init(folder: URL, root: UpdateRoot, channel: String, os: OperatingSystemVersion) throws {
         let fd = open(folder.appendingPathComponent("update.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw UpdateJournalError.unreadable }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -84,6 +91,9 @@ final class UpdateJournal {
         }
         lock = fd
         self.folder = folder
+        self.root = root
+        self.channel = channel
+        self.os = os
     }
 
     deinit { close(lock) }
@@ -116,6 +126,7 @@ final class UpdateJournal {
         case .preparing:
             return attempt.plan.registrations.first { !attempt.registered.contains($0) }.map { .register($0) } ?? .stage
         case .registering(let identifier, _): return .checkRegistration(identifier)
+        case .staging: return .stage
         case .staged: return .install
         case .installing: return .restartAndOpen
         case .needsRecovery: return .recover
@@ -126,10 +137,11 @@ final class UpdateJournal {
     // The copy made before an update is kept until the new version has proved itself.
     var mayDeleteBackup: Bool { record.attempt?.phase == .updated }
 
-    func begin(_ plan: UpdatePlan, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
+    func begin(_ plan: UpdatePlan, release: VerifiedRelease, at now: Date, confirmed: Set<UpdatePlan.Confirmation>, backup: BackupReceipt) throws {
         if let attempt = record.attempt, !attempt.isFinished { throw UpdateJournalError.active }
         guard confirmed == plan.confirmations else { throw UpdateJournalError.notConfirmed }
-        try checkPublisher(plan)
+        guard plan.release == release.accepted else { throw UpdateJournalError.staleRelease }
+        try checkPermission(plan, release.file, at: now)
         guard backup.verified else { throw UpdateJournalError.backupMissing }
         if let accepted = record.accepted {
             guard plan.release.sequence > accepted.sequence
@@ -137,7 +149,7 @@ final class UpdateJournal {
         }
         try save {
             $0.accepted = plan.release
-            $0.attempt = Attempt(id: UUID(), plan: plan, backup: backup)
+            $0.attempt = Attempt(id: UUID(), plan: plan, release: release.file, backup: backup)
         }
     }
 
@@ -152,56 +164,79 @@ final class UpdateJournal {
         }
     }
 
-    // Also asked right before installing, because a key can be revoked while
-    // an update is being prepared.
-    private func checkPublisher(_ plan: UpdatePlan) throws {
-        guard let keys = record.keys, keys.publishers.contains(plan.release.publisher),
-              plan.release.sequence >= keys.releaseFloor else { throw UpdateJournalError.publisherNotAllowed }
+    // Asked before every outside step. A key can be revoked or limited, and a
+    // key, list, release or certificate can expire, while an update waits. The
+    // signed files are checked again from the root, not remembered as valid.
+    private func checkPermission(_ plan: UpdatePlan, _ release: Data, at now: Date) throws {
+        guard let list = record.keys?.file else { throw UpdateJournalError.publisherNotAllowed }
+        let keys = try root.verify(list, accepted: record.keys, now: now)
+        let current = try UpdateTrust(publishers: keys, channel: channel).verify(release, accepted: nil, os: os, now: now)
+        guard current.accepted == plan.release else { throw UpdateJournalError.publisherNotAllowed }
+        guard plan.certificateExpiresAt > now else { throw UpdateJournalError.certificateExpired }
+    }
+
+    private func checkPermission(at now: Date) throws {
+        guard let attempt = record.attempt else { throw UpdateJournalError.wrongStep }
+        try checkPermission(attempt.plan, attempt.release, at: now)
     }
 
     // Nothing outside was changed yet, or only App IDs that stay usable.
     func abandon() throws {
-        guard let phase = record.attempt?.phase, phase == .preparing || phase == .staged else { throw UpdateJournalError.wrongStep }
-        try save { $0.attempt = nil }
-    }
-
-    // `ask` throws when the answer is missing or is an error. Either way the
-    // account may have changed, so the next step is to look at it.
-    func register(at now: Date, _ ask: (String) throws -> Void) throws {
-        guard case .register(let identifier) = next else { throw UpdateJournalError.wrongStep }
-        try setPhase(.registering(identifier, askedAt: now))
-        try ask(identifier)
-    }
-
-    func checkRegistration(_ portal: PortalSnapshot) throws {
-        guard let attempt = record.attempt, case .registering(let identifier, let askedAt) = attempt.phase else { throw UpdateJournalError.wrongStep }
-        guard portal.isComplete, portal.team == attempt.plan.team, portal.takenAt > askedAt else { throw UpdateJournalError.portalUnusable }
-        let exists = portal.contains(identifier)
-        try save {
-            if exists { $0.attempt?.registered.append(identifier) }
-            $0.attempt?.phase = .preparing
+        switch record.attempt?.phase {
+        case .preparing, .staging, .staged: try save { $0.attempt = nil }
+        default: throw UpdateJournalError.wrongStep
         }
     }
 
-    // Signs and uploads into a folder that belongs to this attempt only. The
-    // installed app is not touched, so this can fail and be repeated freely.
-    func stage(_ work: (UUID) throws -> Void) throws {
-        guard next == .stage, let id = record.attempt?.id else { throw UpdateJournalError.wrongStep }
-        try work(id)
-        try setPhase(.staged)
+    // `ask` throws when the answer is missing or is an error. Either way the
+    // account may have changed, so the next step is to look at it. Only
+    // `NotSent` means that nothing can still arrive.
+    func register(at now: Date, _ ask: (String) throws -> Void) throws {
+        guard case .register(let identifier) = next else { throw UpdateJournalError.wrongStep }
+        try checkPermission(at: now)
+        try setPhase(.registering(identifier, askedAt: now))
+        do { try ask(identifier) } catch let error as NotSent {
+            try setPhase(.preparing)
+            throw error
+        }
+    }
+
+    // Finding the App ID settles the request. Not finding it proves nothing: the
+    // request may still arrive, so it stays open and is not sent again.
+    // Returns whether it was found.
+    func checkRegistration(_ portal: PortalSnapshot) throws -> Bool {
+        guard let attempt = record.attempt, case .registering(let identifier, let askedAt) = attempt.phase else { throw UpdateJournalError.wrongStep }
+        guard portal.isComplete, portal.team == attempt.plan.target.team, portal.takenAt > askedAt else { throw UpdateJournalError.portalUnusable }
+        guard portal.contains(identifier) else { return false }
+        try save {
+            $0.attempt?.registered.append(identifier)
+            $0.attempt?.phase = .preparing
+        }
+        return true
+    }
+
+    // Signs and uploads into a folder with this name only. The installed app is
+    // not touched, so this can fail and be repeated at once, under a new name.
+    func stage(at now: Date, _ work: (UUID) throws -> Void) throws {
+        guard next == .stage else { throw UpdateJournalError.wrongStep }
+        try checkPermission(at: now)
+        let upload = UUID()
+        try setPhase(.staging(upload))
+        try work(upload)
+        try setPhase(.staged(upload))
     }
 
     // Asked for once per attempt. Whatever the answer, only the next launch
-    // can tell what happened.
-    func install(boot: String, _ ask: (UUID) throws -> Bool) throws {
-        guard next == .install, let id = record.attempt?.id else { throw UpdateJournalError.wrongStep }
+    // can tell what happened. `ask` gets the name of the finished upload.
+    func install(boot: String, at now: Date, _ ask: (UUID) throws -> Bool) throws {
+        guard case .staged(let upload) = record.attempt?.phase else { throw UpdateJournalError.wrongStep }
         guard !boot.isEmpty else { throw UpdateJournalError.noBootSession }
-        if let plan = record.attempt?.plan { try checkPublisher(plan) }
+        try checkPermission(at: now)
         try save {
             $0.attempt?.installBoot = boot
             $0.attempt?.phase = .installing(boot: boot, answer: nil)
         }
-        let answer = try ask(id)
+        let answer = try ask(upload)
         try setPhase(.installing(boot: boot, answer: answer))
     }
 
@@ -209,16 +244,14 @@ final class UpdateJournal {
         guard let attempt = record.attempt, let boot = attempt.installBoot, !attempt.isFinished else { throw UpdateJournalError.wrongStep }
         guard !evidence.boot.isEmpty else { throw UpdateJournalError.noBootSession }
         let plan = attempt.plan
-        let isNew = evidence.sequence == plan.release.sequence && evidence.version == plan.version && evidence.build == plan.build
-        if isNew {
-            let sameIdentity = evidence.team == plan.team
-                && evidence.bundles.sorted { $0.role < $1.role } == plan.bundles
-            try setPhase(sameIdentity && evidence.dataReady ? .updated : .needsRecovery)
-        } else if evidence.sequence == plan.previousSequence {
+        if evidence.identity == plan.target {
+            try setPhase(evidence.dataReady ? .updated : .needsRecovery)
+        } else if evidence.identity == plan.previous {
             // The installer may still be working until the device restarts.
             guard evidence.boot != boot else { return }
             try setPhase(evidence.dataReady ? .notInstalled : .needsRecovery)
         } else {
+            // Neither copy exactly, so it proves nothing about either.
             try setPhase(.needsRecovery)
         }
     }

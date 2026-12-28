@@ -12,12 +12,27 @@ struct InstalledBundle: Codable, Equatable {
     let usesHostProfile: Bool
 }
 
+// Everything that tells one installed copy from another.
+struct CopyIdentity: Codable, Equatable {
+    let sequence: Int
+    let version: String
+    let build: String
+    let team: String
+    let bundles: [InstalledBundle]
+
+    init(sequence: Int, version: String, build: String, team: String, bundles: [InstalledBundle]) {
+        self.sequence = sequence
+        self.version = version
+        self.build = build
+        self.team = team
+        self.bundles = bundles.sorted { $0.role < $1.role }
+    }
+}
+
 struct InstalledCopy {
     let variant: UpdateVariant
-    let team: String
+    let identity: CopyIdentity
     let certificateSerial: String
-    let sequence: Int
-    let bundles: [InstalledBundle]
     // Identifiers of the other copies on this device.
     let otherCopies: Set<String>
 }
@@ -59,12 +74,11 @@ struct UpdatePlan: Codable, Equatable {
     }
 
     let release: AcceptedRelease
-    let version: String
-    let build: String
-    let previousSequence: Int
-    let team: String
+    // The copy that is installed now, and what it must be afterwards.
+    let previous: CopyIdentity
+    let target: CopyIdentity
     let certificateSerial: String
-    let bundles: [InstalledBundle]
+    let certificateExpiresAt: Date
     let registrations: [String]
     let confirmations: Set<Confirmation>
 
@@ -73,18 +87,19 @@ struct UpdatePlan: Codable, Equatable {
                      portal: PortalSnapshot, now: Date) throws -> UpdatePlan {
         let manifest = release.manifest
         var refusals = Set<UpdateRefusal>()
-        let roles = Set(installed.bundles.map(\.role))
-        guard let host = installed.bundles.first(where: { $0.role == .host }), roles.count == installed.bundles.count,
-              !host.usesHostProfile, !installed.team.isEmpty, !installed.certificateSerial.isEmpty else {
+        let old = installed.identity
+        let roles = Set(old.bundles.map(\.role))
+        guard let host = old.bundles.first(where: { $0.role == .host }), roles.count == old.bundles.count,
+              !host.usesHostProfile, !old.team.isEmpty, !old.version.isEmpty, !old.build.isEmpty, !installed.certificateSerial.isEmpty else {
             throw UpdateRefusals(reasons: [.incompleteRecord])
         }
 
-        if manifest.sequence == installed.sequence { refusals.insert(.alreadyInstalled) }
-        if manifest.sequence < installed.sequence { refusals.insert(.downgrade) }
+        if manifest.sequence == old.sequence { refusals.insert(.alreadyInstalled) }
+        if manifest.sequence < old.sequence { refusals.insert(.downgrade) }
         if manifest.variant != installed.variant { refusals.insert(.wrongVariant) }
         // A renewed or replaced certificate is a separate decision, never a
         // side effect of an update.
-        if signer.team != installed.team { refusals.insert(.differentTeam) }
+        if signer.team != old.team { refusals.insert(.differentTeam) }
         if signer.certificateSerial != installed.certificateSerial { refusals.insert(.differentCertificate) }
         if !signer.hasPrivateKey { refusals.insert(.missingPrivateKey) }
         if signer.expiresAt <= now { refusals.insert(.certificateExpired) }
@@ -92,8 +107,8 @@ struct UpdatePlan: Codable, Equatable {
         var bundles: [InstalledBundle] = []
         var confirmations = Set<Confirmation>()
         for bundle in manifest.bundles.sorted(by: { $0.role < $1.role }) {
-            if let old = installed.bundles.first(where: { $0.role == bundle.role }) {
-                bundles.append(old)
+            if let kept = old.bundles.first(where: { $0.role == bundle.role }) {
+                bundles.append(kept)
             } else {
                 // Follows the installed name, and gets an App ID of its own only after asking.
                 bundles.append(.init(role: bundle.role, identifier: host.identifier + manifest.suffix(of: bundle),
@@ -116,7 +131,7 @@ struct UpdatePlan: Codable, Equatable {
         // Counted from the account itself, not from what the device remembers.
         var registrations: [String] = []
         let age = now.timeIntervalSince(portal.takenAt)
-        if !portal.isComplete || portal.team != installed.team || age < 0 || age > PortalSnapshot.maxAge {
+        if !portal.isComplete || portal.team != old.team || age < 0 || age > PortalSnapshot.maxAge {
             refusals.insert(.portalUnusable)
         } else if Set(portal.identifiers.map { $0.lowercased() }).count != portal.identifiers.count {
             refusals.insert(.ambiguousPortal)
@@ -130,9 +145,9 @@ struct UpdatePlan: Codable, Equatable {
         }
         confirmations.formUnion(registrations.map { .registers($0) })
         guard refusals.isEmpty else { throw UpdateRefusals(reasons: refusals) }
-        return UpdatePlan(release: release.accepted, version: manifest.version, build: manifest.build,
-                          previousSequence: installed.sequence, team: installed.team,
-                          certificateSerial: installed.certificateSerial, bundles: bundles,
+        return UpdatePlan(release: release.accepted, previous: old,
+                          target: .init(sequence: manifest.sequence, version: manifest.version, build: manifest.build, team: old.team, bundles: bundles),
+                          certificateSerial: installed.certificateSerial, certificateExpiresAt: signer.expiresAt,
                           registrations: registrations, confirmations: confirmations)
     }
 }
