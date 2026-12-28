@@ -955,6 +955,7 @@ struct UpdateContractTests {
         try certificates()
         try exports()
         try cleanups()
+        try schedules()
         #endif
     }
 }
