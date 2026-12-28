@@ -108,6 +108,8 @@ struct CertificatePlan: Codable, Equatable {
         case signsAppsAgain
         // Another copy on this device keeps the old certificate.
         case leaves(String)
+        // Only for a repair, see `makeRepair`.
+        case registers(String)
     }
 
     // Same identifiers and team, and no new App IDs. The release is the one that
@@ -122,15 +124,32 @@ struct CertificatePlan: Codable, Equatable {
 
     static func make(release: VerifiedRelease, installed: InstalledCopy, installedCertificate: InstalledCertificate?, entitlements: [String: Set<String>],
                      certificate: SigningCertificate, account: CertificateSnapshot, portal: PortalSnapshot, now: Date) throws -> CertificatePlan {
+        try make(release: release, installed: installed, installedCertificate: installedCertificate, entitlements: entitlements,
+                 certificate: certificate, account: account, portal: portal, isRepair: false, now: now)
+    }
+
+    // For an app that no longer opens. It can keep its certificate, or replace
+    // one that is still valid but whose private key is out of reach. App IDs of
+    // a free account expire after a week, so the same ones may have to be
+    // registered again. Everything else has to stay the same here as well.
+    static func makeRepair(release: VerifiedRelease, installed: InstalledCopy, installedCertificate: InstalledCertificate?, entitlements: [String: Set<String>],
+                           certificate: SigningCertificate, account: CertificateSnapshot, portal: PortalSnapshot, now: Date) throws -> CertificatePlan {
+        try make(release: release, installed: installed, installedCertificate: installedCertificate, entitlements: entitlements,
+                 certificate: certificate, account: account, portal: portal, isRepair: true, now: now)
+    }
+
+    private static func make(release: VerifiedRelease, installed: InstalledCopy, installedCertificate: InstalledCertificate?, entitlements: [String: Set<String>],
+                             certificate: SigningCertificate, account: CertificateSnapshot, portal: PortalSnapshot, isRepair: Bool, now: Date) throws -> CertificatePlan {
         var refusals = refusals(of: certificate, account, team: installed.identity.team, now: now)
         let current = installedCertificate, isValid = current.map { $0.expiresAt > now } ?? false
+        let isKept = isRepair && current?.identity == certificate.identity && certificate.serial == installed.certificateSerial
         if let current, current.identity.isComplete {
             if current.identity.serial != installed.certificateSerial || current.identity.team != installed.identity.team { refusals.insert(.incompleteRecord) }
-            if current.expiresAt.timeIntervalSince(now) > window { refusals.insert(.tooEarly) }
-            if isValid, certificate.expiresAt <= current.expiresAt { refusals.insert(.expiresSooner) }
-            if certificate.fingerprint == current.identity.fingerprint { refusals.insert(.sameCertificate) }
+            if !isRepair, current.expiresAt.timeIntervalSince(now) > window { refusals.insert(.tooEarly) }
+            if !isRepair, isValid, certificate.expiresAt <= current.expiresAt { refusals.insert(.expiresSooner) }
+            if !isKept, certificate.fingerprint == current.identity.fingerprint { refusals.insert(.sameCertificate) }
         } else { refusals.insert(.installedUnknown) }
-        if certificate.serial == installed.certificateSerial { refusals.insert(.sameCertificate) }
+        if !isKept, certificate.serial == installed.certificateSerial { refusals.insert(.sameCertificate) }
 
         // The ordinary plan decides everything else. For the release that is
         // installed already, it is asked as if the previous one was.
@@ -148,19 +167,20 @@ struct CertificatePlan: Codable, Equatable {
             refusals.insert(.noVerifiedEntitlements(bundle.identifier))
         }
         if let plan {
-            plan.registrations.forEach { refusals.insert(.needsAppID($0)) }
+            if !isRepair { plan.registrations.forEach { refusals.insert(.needsAppID($0)) } }
             if plan.target.bundles != old.bundles { refusals.insert(.changesBundles) }
             if isSame, (plan.target.version, plan.target.build) != (old.version, old.build) { refusals.insert(.incompleteRecord) }
         }
         guard refusals.isEmpty, let plan, let current else { throw CertificateRefusals(reasons: refusals) }
+        let changes = isKept ? [] : [.replaces(old: installed.certificateSerial, new: certificate.serial), .signsAppsAgain] + (isValid ? [.beforeExpiry] : []) + installed.otherCopies.map { Confirmation.leaves($0) }
         return CertificatePlan(
             update: UpdatePlan(release: plan.release, previous: old, target: plan.target, certificateSerial: certificate.serial,
-                               certificateExpiresAt: certificate.expiresAt, registrations: [], confirmations: []),
+                               certificateExpiresAt: certificate.expiresAt, registrations: plan.registrations, confirmations: []),
             old: current, new: certificate.identity, entitlements: entitlements,
-            confirmations: Set([.replaces(old: installed.certificateSerial, new: certificate.serial), .signsAppsAgain] + (isValid ? [.beforeExpiry] : []) + installed.otherCopies.map { .leaves($0) }))
+            confirmations: Set(changes + plan.registrations.map { .registers($0) }))
     }
 
-    private static func refusals(of certificate: SigningCertificate, _ account: CertificateSnapshot, team: String, now: Date) -> Set<CertificateRefusal> {
+    static func refusals(of certificate: SigningCertificate, _ account: CertificateSnapshot, team: String, now: Date) -> Set<CertificateRefusal> {
         var result = Set<CertificateRefusal>()
         if certificate.team != team { result.insert(.differentTeam) }
         if certificate.serial.isEmpty || certificate.fingerprint.isEmpty || certificate.publicKey.isEmpty { result.insert(.incompleteRecord) }
@@ -174,9 +194,17 @@ struct CertificatePlan: Codable, Equatable {
     // changed, and only now the profiles for the new certificate exist. Before
     // installing, the finished upload is looked at as well.
     func check(_ evidence: CertificateEvidence, at now: Date, isSigned: Bool) throws {
-        let team = update.target.team, bundles = update.target.bundles
-        var refusals = Self.refusals(of: evidence.certificate, evidence.account, team: team, now: now)
+        var refusals = Self.refusals(update.target, new, entitlements, evidence, now: now, isSigned: isSigned)
         if evidence.installed != old { refusals.insert(.installedUnknown) }
+        guard refusals.isEmpty else { throw CertificateRefusals(reasons: refusals) }
+    }
+
+    // Whether these bundles can be, or really are, signed with this certificate.
+    // A first installation asks the same, without anything installed before.
+    static func refusals(_ target: CopyIdentity, _ new: CertificateIdentity, _ entitlements: [String: Set<String>], _ evidence: CertificateEvidence,
+                         now: Date, isSigned: Bool) -> Set<CertificateRefusal> {
+        let team = target.team, bundles = target.bundles
+        var refusals = Self.refusals(of: evidence.certificate, evidence.account, team: team, now: now)
         if evidence.certificate.identity != new { refusals.insert(.differentCertificate) }
         let host = bundles.first { $0.role == .host }?.identifier
         for bundle in bundles {
@@ -212,6 +240,6 @@ struct CertificatePlan: Codable, Equatable {
         if isSigned {
             for name in Set(evidence.signed.map(\.identifier)).subtracting(bundles.map(\.identifier)) { refusals.insert(.signed(name, .unexpected)) }
         }
-        guard refusals.isEmpty else { throw CertificateRefusals(reasons: refusals) }
+        return refusals
     }
 }
