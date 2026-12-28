@@ -12,6 +12,9 @@
 + (nullable NSURL *)appGroupPath;
 + (BOOL)continuumMayBePreparingContainer:(NSString *)folderName;
 + (BOOL)continuumMayBePreparingContainer:(NSString *)folderName inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime;
++ (BOOL)continuumKey:(NSString *)lhs conflictsWithKey:(NSString *)rhs;
++ (NSArray<NSString *> *)continuumGuestTweakKeysForRoot:(nullable NSString *)tweakRoot tweakFolder:(nullable NSString *)tweakFolder dontInjectTweakLoader:(BOOL)dontInject;
++ (BOOL)continuumMayBePreparingKeys:(NSArray<NSString *> *)keys inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime;
 @end
 
 @implementation LCSharedUtils
@@ -149,7 +152,25 @@ int main(int argc, const char *argv[]) {
         writeFile([pCorrupt URLByAppendingPathComponent:tokName], [@"{not json" dataUsingEncoding:NSUTF8StringEncoding]);
         check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rCorrupt bootID:bootA uptime:100], "corrupt JSON refuses");
 
-        printf("PrepReaderTests passed (11 suites).\n");
+        // 12. Shared tweak-key conflict matching, opt-out, traversal fail-closed, and multi-key prep reader.
+        check([LCSharedUtils continuumKey:@"tweak-tree:/Tweaks/Shared" conflictsWithKey:@"tweak:/Tweaks/Shared/Sub"], "subtree conflicts with nested folder");
+        check(![LCSharedUtils continuumKey:@"tweak-tree:/Tweaks/Foo" conflictsWithKey:@"tweak-tree:/Tweaks/FooBar"], "sibling prefix does not falsely conflict");
+        check([LCSharedUtils continuumKey:@"tweak:*" conflictsWithKey:@"tweak:/Tweaks/Any"], "wildcard conflicts with any tweak key");
+        check(![LCSharedUtils continuumKey:@"tweak:/Tweaks/Any" conflictsWithKey:@"container-1"], "tweak key never conflicts with container key");
+        NSArray<NSString *> *optOutKeys = [LCSharedUtils continuumGuestTweakKeysForRoot:@"/Tweaks" tweakFolder:@"Shared" dontInjectTweakLoader:YES];
+        check(optOutKeys.count == 0, "opt-out guest loads no tweaks");
+        NSArray<NSString *> *traversalKeys = [LCSharedUtils continuumGuestTweakKeysForRoot:@"/Tweaks" tweakFolder:@"../escape" dontInjectTweakLoader:NO];
+        check([traversalKeys isEqualToArray:@[@"tweak:*"]], "traversal tweak folder fails closed to wildcard");
+
+        NSURL *rTweak = [base URLByAppendingPathComponent:@"tweakprep" isDirectory:YES];
+        NSURL *pTweak = [rTweak URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pTweak withIntermediateDirectories:YES attributes:nil error:nil];
+        writeJSON(pTweak, tokName, @{@"schema": @1, @"token": tok, @"apps": @[@"tweak-tree:/Tweaks/Shared"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @50}});
+        check([LCSharedUtils continuumMayBePreparingKeys:@[@"c2", @"tweak-tree:/Tweaks/Shared/Sub"] inRoot:rTweak bootID:bootA uptime:100], "prep on shared tweak tree blocks guest loading nested folder");
+        check(![LCSharedUtils continuumMayBePreparingKeys:@[@"c2", @"tweak-tree:/Tweaks/Other"] inRoot:rTweak bootID:bootA uptime:100], "prep on shared tweak tree allows unrelated folder");
+        check(![LCSharedUtils continuumMayBePreparingKeys:@[@"c2"] inRoot:rTweak bootID:bootA uptime:100], "prep on shared tweak tree allows opt-out guest with no tweak keys");
+
+        printf("PrepReaderTests passed (12 suites).\n");
     }
     return 0;
 }

@@ -1,17 +1,84 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index 79b84fc..eb22b97 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -330,6 +330,7 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
+ }
+ 
+ static int continuumAppChangeLock = -1;
++static NSArray<NSString *> *continuumLaunchTweakKeys = nil;
+ static void continuumReleaseAppChangeLock(void) {
+     if(continuumAppChangeLock >= 0) {
+         close(continuumAppChangeLock);
+@@ -578,7 +579,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
+     if(continuumAppChangeLock < 0) {
+         continuumAppChangeLock = [LCSharedUtils continuumLockAppChanges];
+     }
+-    [LCSharedUtils setContainerUsingByLC:lcAppUrlScheme folderName:dataUUID auditToken:0];
++    NSArray<NSString *> *launchTweakKeys = continuumLaunchTweakKeys ?: [LCSharedUtils continuumGuestTweakKeysForRoot:tweakFolder tweakFolder:guestAppInfo[@"LCTweakFolder"] dontInjectTweakLoader:[guestAppInfo[@"dontInjectTweakLoader"] boolValue]];
++    [LCSharedUtils setContainerUsingByLC:lcAppUrlScheme folderName:dataUUID auditToken:0 tweakKeys:launchTweakKeys];
+     BOOL registered = isLiveProcess || isSideStore || [LCSharedUtils getContainerUsingLCSchemeWithFolderName:dataUUID];
+     continuumReleaseAppChangeLock();
+     if(!registered) {
+@@ -951,15 +953,20 @@ int LiveContainerMain(int argc, char *argv[]) {
+         });
+ 
+     }
+-    if(continuumAppChangeLock >= 0 && selectedApp && selectedContainer &&
+-       [LCSharedUtils continuumMayBePreparingContainer:selectedContainer]) {
+-        [lcUserDefaults removeObjectForKey:@"selected"];
+-        [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+-        [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
+-        [lcUserDefaults setObject:@"Another LiveContainer is preparing this app. Try again in a moment." forKey:@"error"];
+-        selectedApp = nil;
+-        selectedContainer = nil;
+-        launchUrl = nil;
++    if(continuumAppChangeLock >= 0 && selectedApp && selectedContainer) {
++        continuumLaunchTweakKeys = [LCSharedUtils continuumTweakKeysForBundleId:selectedApp];
++        NSMutableArray<NSString *> *launchKeys = [NSMutableArray arrayWithObject:selectedContainer];
++        [launchKeys addObjectsFromArray:continuumLaunchTweakKeys];
++        if ([LCSharedUtils continuumMayBePreparingKeys:launchKeys]) {
++            [lcUserDefaults removeObjectForKey:@"selected"];
++            [lcUserDefaults removeObjectForKey:@"selectedContainer"];
++            [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
++            [lcUserDefaults setObject:@"Another LiveContainer is preparing this app. Try again in a moment." forKey:@"error"];
++            selectedApp = nil;
++            selectedContainer = nil;
++            launchUrl = nil;
++            continuumLaunchTweakKeys = nil;
++        }
+     }
+     if(!selectedApp) {
+         continuumReleaseAppChangeLock();
 diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
-index ff9ef36..17e7a5d 100644
+index ff9ef36..1cb96e2 100644
 --- a/LiveContainer/LCSharedUtils.h
 +++ b/LiveContainer/LCSharedUtils.h
-@@ -20,6 +20,7 @@
+@@ -15,11 +15,22 @@
+ + (BOOL)isLCSchemeInUse:(NSString*)lc;
+ + (NSString*)getContainerUsingLCSchemeWithFolderName:(NSString*)folderName;
+ + (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57;
+++ (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57 tweakKeys:(nullable NSArray<NSString *> *)tweakKeys;
+ // Held only while an app is registered as open or while its files change.
+ // Returns a descriptor to close, -1 if it is busy or -2 if it is unavailable.
  + (int)continuumLockAppChanges;
  + (BOOL)continuumMayUseContainer:(NSString *)folderName;
+++ (BOOL)continuumMayUseTweakKeys:(NSArray<NSString *> *)keys;
+++ (NSString *)continuumNormalizeTweakPath:(NSString *)path;
+++ (BOOL)continuumIsTweakKey:(NSString *)key;
+++ (BOOL)continuumKey:(NSString *)lhs conflictsWithKey:(NSString *)rhs;
+++ (BOOL)continuumAnyKey:(NSArray<NSString *> *)lhs conflictsWithAnyKey:(NSArray<NSString *> *)rhs;
+++ (NSArray<NSString *> *)continuumGuestTweakKeysForRoot:(nullable NSString *)tweakRoot tweakFolder:(nullable NSString *)tweakFolder dontInjectTweakLoader:(BOOL)dontInject;
+++ (NSArray<NSString *> *)continuumTweakKeysForBundleId:(nullable NSString *)bundleId;
  + (BOOL)continuumMayBePreparingContainer:(NSString *)folderName;
 ++ (BOOL)continuumMayBePreparingContainer:(NSString *)folderName inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime;
+++ (BOOL)continuumMayBePreparingKeys:(NSArray<NSString *> *)keys;
+++ (BOOL)continuumMayBePreparingKeys:(NSArray<NSString *> *)keys inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime;
  + (void)moveSharedAppFolderBack;
  + (NSBundle*)findBundleWithBundleId:(NSString*)bundleId isSharedAppOut:(bool*)isSharedAppOut;
  + (void)dumpPreferenceToPath:(NSString*)plistLocationTo dataUUID:(NSString*)dataUUID;
 diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
-index d67bb7c..08f0ecd 100644
+index d67bb7c..4b6abe8 100644
 --- a/LiveContainer/LCSharedUtils.m
 +++ b/LiveContainer/LCSharedUtils.m
 @@ -6,6 +6,9 @@
@@ -24,7 +91,7 @@ index d67bb7c..08f0ecd 100644
  #import <unistd.h>
  @import MachO;
  
-@@ -476,30 +479,152 @@ static int ContinuumLockAppChanges(const char *path) {
+@@ -476,30 +479,262 @@ static int ContinuumLockAppChanges(const char *path) {
  
  // Reads the owners that MultitaskManager.beginPreparing saves. The caller holds
  // the app change lock and owns none itself. Anything unreadable counts as YES.
@@ -54,18 +121,103 @@ index d67bb7c..08f0ecd 100644
 +    return YES;
 +}
 +
+++ (NSString *)continuumNormalizeTweakPath:(NSString *)path {
++    if (path.length == 0) return @"";
++    NSString *normalized = [[[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath] URLByStandardizingPath].path;
++    while (normalized.length > 1 && [normalized hasSuffix:@"/"]) {
++        normalized = [normalized substringToIndex:normalized.length - 1];
++    }
++    return normalized ?: @"";
++}
++
+++ (BOOL)continuumIsTweakKey:(NSString *)key {
++    return [key hasPrefix:@"tweak:"] || [key hasPrefix:@"tweak-tree:"];
++}
++
+++ (BOOL)continuumPath:(NSString *)child isSameOrInside:(NSString *)parent {
++    if ([child isEqualToString:parent]) return YES;
++    if ([parent isEqualToString:@"/"]) return [child hasPrefix:@"/"];
++    return [child hasPrefix:[parent stringByAppendingString:@"/"]];
++}
++
+++ (BOOL)continuumKey:(NSString *)lhs conflictsWithKey:(NSString *)rhs {
++    if (![lhs isKindOfClass:NSString.class] || ![rhs isKindOfClass:NSString.class]) return YES;
++    BOOL lhsTweak = [self continuumIsTweakKey:lhs];
++    BOOL rhsTweak = [self continuumIsTweakKey:rhs];
++    if (!lhsTweak && !rhsTweak) return [lhs isEqualToString:rhs];
++    if (lhsTweak != rhsTweak) return NO;
++    if ([lhs isEqualToString:@"tweak:*"] || [rhs isEqualToString:@"tweak:*"]) return YES;
++    BOOL lhsTree = [lhs hasPrefix:@"tweak-tree:"];
++    BOOL rhsTree = [rhs hasPrefix:@"tweak-tree:"];
++    NSString *lhsPath = [lhs substringFromIndex:(lhsTree ? 11 : 6)];
++    NSString *rhsPath = [rhs substringFromIndex:(rhsTree ? 11 : 6)];
++    if (lhsPath.length == 0 || rhsPath.length == 0) return YES;
++    if (lhsTree && rhsTree) {
++        return [self continuumPath:lhsPath isSameOrInside:rhsPath] || [self continuumPath:rhsPath isSameOrInside:lhsPath];
++    }
++    if (lhsTree) return [self continuumPath:rhsPath isSameOrInside:lhsPath];
++    if (rhsTree) return [self continuumPath:lhsPath isSameOrInside:rhsPath];
++    return [lhsPath isEqualToString:rhsPath];
++}
++
+++ (BOOL)continuumAnyKey:(NSArray<NSString *> *)lhs conflictsWithAnyKey:(NSArray<NSString *> *)rhs {
++    for (id a in lhs) {
++        if (![a isKindOfClass:NSString.class]) return YES;
++        for (id b in rhs) {
++            if (![b isKindOfClass:NSString.class]) return YES;
++            if ([self continuumKey:a conflictsWithKey:b]) return YES;
++        }
++    }
++    return NO;
++}
++
+++ (NSArray<NSString *> *)continuumGuestTweakKeysForRoot:(nullable NSString *)tweakRoot
++                                            tweakFolder:(nullable NSString *)tweakFolder
++                                  dontInjectTweakLoader:(BOOL)dontInject {
++    if (dontInject) return @[];
++    if (tweakRoot.length == 0) return @[@"tweak:*"];
++    NSString *root = [self continuumNormalizeTweakPath:tweakRoot];
++    if (root.length == 0) return @[@"tweak:*"];
++    NSString *globalDir = [root isEqualToString:@"/"] ? @"/global" : [root stringByAppendingString:@"/global"];
++    NSMutableArray<NSString *> *keys = [NSMutableArray arrayWithObjects:
++        [@"tweak:" stringByAppendingString:root],
++        [@"tweak:" stringByAppendingString:globalDir],
++        nil];
++    if (tweakFolder.length > 0) {
++        NSString *candidate = [self continuumNormalizeTweakPath:[root stringByAppendingPathComponent:tweakFolder]];
++        if (candidate.length == 0 || ![self continuumPath:candidate isSameOrInside:root]) {
++            return @[@"tweak:*"];
++        }
++        [keys addObject:[@"tweak-tree:" stringByAppendingString:candidate]];
++    }
++    return keys;
++}
++
  + (BOOL)continuumMayBePreparingContainer:(NSString *)folderName {
 -    NSURL *folder = [[self appGroupPath] URLByAppendingPathComponent:@"ContinuumPreparing-v1"];
++    if (folderName.length == 0) return YES;
++    return [self continuumMayBePreparingKeys:@[folderName]];
++}
++
+++ (BOOL)continuumMayBePreparingKeys:(NSArray<NSString *> *)keys {
 +    NSURL *root = [self appGroupPath];
 +    if (!root) return YES;
 +    NSString *bootID = [self continuumCurrentBootID];
 +    double uptime = (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000.0;
-+    return [self continuumMayBePreparingContainer:folderName inRoot:root bootID:bootID uptime:uptime];
++    return [self continuumMayBePreparingKeys:keys inRoot:root bootID:bootID uptime:uptime];
 +}
 +
 ++ (BOOL)continuumMayBePreparingContainer:(NSString *)folderName inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime {
++    if (folderName.length == 0) return YES;
++    return [self continuumMayBePreparingKeys:@[folderName] inRoot:rootURL bootID:currentBootID uptime:currentUptime];
++}
++
+++ (BOOL)continuumMayBePreparingKeys:(NSArray<NSString *> *)keys inRoot:(NSURL *)rootURL bootID:(nullable NSString *)currentBootID uptime:(double)currentUptime {
 +    static const size_t kMaxRecordBytes = 65536;
-+    if (folderName.length == 0 || !rootURL) return YES;
++    if (keys.count == 0 || !rootURL) return keys.count == 0 ? NO : YES;
++    for (id k in keys) {
++        if (![k isKindOfClass:NSString.class] || ((NSString *)k).length == 0) return YES;
++    }
 +    NSURL *folder = [rootURL URLByAppendingPathComponent:@"ContinuumPreparing-v1"];
      if (!folder) return YES;
 -    struct stat status;
@@ -180,21 +332,113 @@ index d67bb7c..08f0ecd 100644
 +        }
 +        if (predatesRestart) continue;
 +
-+        if (![(NSArray *)apps containsObject:folderName] || pid == getpid()) continue;
++        if (![self continuumAnyKey:(NSArray<NSString *> *)apps conflictsWithAnyKey:keys] || pid == getpid()) continue;
          errno = 0;
          if (getpgid(pid) != -1 || errno != ESRCH) return YES;
      }
      return NO;
  }
 +// END CONTINUUM PREP READER
++
+++ (NSArray<NSString *> *)continuumTweakKeysForBundleId:(nullable NSString *)bundleId {
++    if (bundleId.length == 0) return @[@"tweak:*"];
++    const char *lcHome = getenv("LC_HOME_PATH");
++    if (!lcHome || lcHome[0] == '\0') return @[@"tweak:*"];
++    bool isShared = false;
++    NSBundle *appBundle = [self findBundleWithBundleId:bundleId isSharedAppOut:&isShared];
++    if (!appBundle) return @[@"tweak:*"];
++    NSString *infoPath = [appBundle.bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"];
++    NSDictionary *appInfo = [NSDictionary dictionaryWithContentsOfFile:infoPath];
++    if (![appInfo isKindOfClass:NSDictionary.class]) return @[@"tweak:*"];
++    NSString *tweakRoot = nil;
++    if (isShared) {
++        NSURL *group = [self appGroupPath];
++        if (!group) return @[@"tweak:*"];
++        tweakRoot = [[group URLByAppendingPathComponent:@"LiveContainer/Tweaks"] path];
++    } else {
++        tweakRoot = [[NSString stringWithUTF8String:lcHome] stringByAppendingPathComponent:@"Documents/Tweaks"];
++    }
++    id folderObj = appInfo[@"LCTweakFolder"];
++    NSString *folder = [folderObj isKindOfClass:NSString.class] ? (NSString *)folderObj : nil;
++    if (folderObj && ![folderObj isKindOfClass:NSString.class]) return @[@"tweak:*"];
++    BOOL dontInject = [appInfo[@"dontInjectTweakLoader"] boolValue];
++    return [self continuumGuestTweakKeysForRoot:tweakRoot tweakFolder:folder dontInjectTweakLoader:dontInject];
++}
  
  // Only a missing or readable record can show that an app is not open.
  + (BOOL)continuumMayUseContainer:(NSString *)folderName {
+@@ -517,8 +752,49 @@ static int ContinuumLockAppChanges(const char *path) {
+     return [self getContainerUsingLCSchemeWithFolderName:folderName] != nil;
+ }
+ 
++// Checks whether any live classic/LiveProcess guest may have loaded any tweak root overlapping `keys`.
+++ (BOOL)continuumMayUseTweakKeys:(NSArray<NSString *> *)keys {
++    if (keys.count == 0) return NO;
++    NSString *path = [self containerLockPath].path;
++    if (!path) return YES;
++    struct stat status;
++    errno = 0;
++    if (lstat(path.fileSystemRepresentation, &status) != 0) return errno != ENOENT;
++    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:path];
++    if (![info isKindOfClass:NSDictionary.class]) return YES;
++    for (id key in info) {
++        id entry = info[key];
++        // Top-level info[lc] entries are NSNumber audit tokens.
++        if ([entry isKindOfClass:NSNumber.class]) continue;
++        if (![entry isKindOfClass:NSDictionary.class]) return YES;
++        id auditObj = entry[@"auditToken57"];
++        id runningLCObj = entry[@"runningLC"];
++        if (![auditObj isKindOfClass:NSNumber.class] || ![runningLCObj isKindOfClass:NSString.class]) return YES;
++        uint64_t val57 = [(NSNumber *)auditObj unsignedLongLongValue];
++        audit_token_t token;
++        token.val[5] = (uint32_t)(val57 >> 32);
++        token.val[7] = (uint32_t)(val57 & 0xffffffff);
++        errno = 0;
++        csops_audittoken(token.val[5], 0, NULL, 0, &token);
++        if (errno == ESRCH) continue;
++        id recordedTweakKeys = entry[@"tweakKeys"];
++        if (![recordedTweakKeys isKindOfClass:NSArray.class]) return YES;
++        for (id tk in (NSArray *)recordedTweakKeys) {
++            if (![tk isKindOfClass:NSString.class]) return YES;
++        }
++        if ([self continuumAnyKey:(NSArray<NSString *> *)recordedTweakKeys conflictsWithAnyKey:keys]) {
++            return YES;
++        }
++    }
++    return NO;
++}
++
+ // lc can be something like livecontainer or livecontainer2.liveprocess, such that one LC can jump to another LC hosting the multitask app when user presses run while it's running
+ + (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57 {
++    [self setContainerUsingByLC:lc folderName:folderName auditToken:val57 tweakKeys:nil];
++}
++
+++ (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57 tweakKeys:(nullable NSArray<NSString *> *)tweakKeys {
+     NSURL* infoPath = [self containerLockPath];
+     
+     NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:infoPath.path];
+@@ -536,10 +812,14 @@ static int ContinuumLockAppChanges(const char *path) {
+         }
+         val57 = token.val[7] | ((uint64_t)token.val[5] << 32);
+     }
+-    info[folderName] = @{
++    NSMutableDictionary *entry = [@{
+         @"runningLC": lc,
+         @"auditToken57": @(val57)
+-    };
++    } mutableCopy];
++    if (tweakKeys) {
++        entry[@"tweakKeys"] = tweakKeys;
++    }
++    info[folderName] = entry;
+     
+     info[lc] = @(val57);
+ 
 diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
-index d553cff..8fa950a 100644
+index d553cff..30936cb 100644
 --- a/LiveContainerSwiftUI/Models/LCAppModel.swift
 +++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
-@@ -484,58 +484,140 @@ public class LCAppModel: NSObject, ObservableObject {
+@@ -484,58 +484,176 @@ public class LCAppModel: NSObject, ObservableObject {
          appInfo.containers.map(\.folderName) + [appInfo.bundlePath()].compactMap { $0 }
      }
  
@@ -238,49 +482,86 @@ index d553cff..8fa950a 100644
 +        )
 +    }
 +
++    private var guestTweakKeys: [String] {
++        let tweakRoot = appInfo.isShared ? LCPath.lcGroupTweakPath.path : LCPath.tweakPath.path
++        return ContinuumTweakKeys.guestKeys(
++            tweakRoot: tweakRoot,
++            tweakFolder: appInfo.tweakFolder,
++            dontInjectTweakLoader: appInfo.dontInjectTweakLoader
++        )
++    }
++
      func signApp(force: Bool = false) async throws {
-         // The signing manager is part of LiveContainer and is not signed here.
+-        // The signing manager is part of LiveContainer and is not signed here.
++        // The signing manager bundle is part of LiveContainer and is not signed here,
++        // but if it has tweak folders configured, signing them must still obey tweak admission.
          if appInfo is BuiltInSideStoreAppInfo {
 -            return try await signAppFiles(force: force)
-+            return try await signAppFiles(
-+                force: force,
-+                signAppBundle: true,
-+                signAppTweaks: true,
-+                signGlobalTweaks: true
++            guard let tweakFolderURL = appTweakFolderURL else { return }
++            let tweakNeeds = ContinuumPreparationPlan.Needs(
++                app: false,
++                appTweaks: force || LCUtils.hasUnsignedTweaks(tweakFolderUrl: tweakFolderURL),
++                globalTweaks: force || LCUtils.hasUnsignedTweaks(tweakFolderUrl: LCPath.tweakPath)
 +            )
-         }
--        try await MultitaskManager.preparing(apps: changeKeys, onlyIfClosed: force) {
--            // Another copy may have removed or moved it since the list was read.
++            guard tweakNeeds.any else { return }
++            let tweakKeys = ContinuumPreparationPlan.keys(
++                containers: [],
++                bundlePath: nil,
++                appTweakPath: tweakFolderURL.path,
++                globalTweakPath: LCPath.tweakPath.path,
++                needs: tweakNeeds
++            )
++            try await MultitaskManager.preparing(apps: tweakKeys, onlyIfClosed: true) {
++                let currentNeeds = ContinuumPreparationPlan.Needs(
++                    app: false,
++                    appTweaks: force || LCUtils.hasUnsignedTweaks(tweakFolderUrl: tweakFolderURL),
++                    globalTweaks: force || LCUtils.hasUnsignedTweaks(tweakFolderUrl: LCPath.tweakPath)
++                )
++                guard currentNeeds.any else { return }
++                guard ContinuumPreparationPlan.claimedCovers(claimed: tweakNeeds, current: currentNeeds) else {
++                    throw "This app's tweaks changed while preparing. Try again."
++                }
++                try await signAppFiles(
++                    force: force,
++                    signAppBundle: false,
++                    signAppTweaks: currentNeeds.appTweaks,
++                    signGlobalTweaks: currentNeeds.globalTweaks
++                )
++            }
++            return
++        }
 +
 +        var initialNeeds = signNeeds(force: force)
 +        if !force && !initialNeeds.any {
-+            // Read-only launch: verify no other copy is mutating this app, then re-check
-+            // without claiming the app so sibling containers can open concurrently.
-+            try MultitaskManager.assertNotPreparing(apps: changeKeys)
-             guard let path = appInfo.bundlePath(), FileManager.default.fileExists(atPath: path) else {
-                 throw "This app is no longer installed here. Reopen LiveContainer to update the list."
-             }
--            try await signAppFiles(force: force)
++            // Read-only launch: verify no other copy is mutating this app or any tweak root it loads,
++            // then re-check without claiming the app so sibling containers can open concurrently.
++            try MultitaskManager.assertNotPreparing(apps: changeKeys + guestTweakKeys)
++            guard let path = appInfo.bundlePath(), FileManager.default.fileExists(atPath: path) else {
++                throw "This app is no longer installed here. Reopen LiveContainer to update the list."
++            }
 +            initialNeeds = signNeeds(force: false)
 +            if !initialNeeds.any {
 +                return
 +            }
-+        }
+         }
+-        try await MultitaskManager.preparing(apps: changeKeys, onlyIfClosed: force) {
+-            // Another copy may have removed or moved it since the list was read.
 +
 +        let claimedNeeds = initialNeeds
 +        let keys = ContinuumPreparationPlan.keys(
 +            containers: appInfo.containers.map(\.folderName),
 +            bundlePath: appInfo.bundlePath(),
-+            appTweakPath: appTweakFolderURL?.standardizedFileURL.path,
-+            globalTweakPath: LCPath.tweakPath.standardizedFileURL.path,
++            appTweakPath: appTweakFolderURL?.path,
++            globalTweakPath: LCPath.tweakPath.path,
 +            needs: claimedNeeds
 +        )
 +        // Always require closed state before mutating app or tweak files.
 +        try await MultitaskManager.preparing(apps: keys, onlyIfClosed: true) {
 +            // Another copy may have removed, moved, or finished signing it before we claimed it.
-+            guard let path = appInfo.bundlePath(), FileManager.default.fileExists(atPath: path) else {
-+                throw "This app is no longer installed here. Reopen LiveContainer to update the list."
-+            }
+             guard let path = appInfo.bundlePath(), FileManager.default.fileExists(atPath: path) else {
+                 throw "This app is no longer installed here. Reopen LiveContainer to update the list."
+             }
+-            try await signAppFiles(force: force)
 +            let currentNeeds = signNeeds(force: force)
 +            guard currentNeeds.any else {
 +                return
@@ -367,11 +648,36 @@ index d553cff..8fa950a 100644
      }
  
      @MainActor
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+index 92b49e3..978b858 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+@@ -57,8 +57,9 @@
+         UIKitFixesInit();
+     });
+     
+-    // Count the starting session before asking the extension to launch.
+-    self.warmSessionToken = dataUUID.length ? [MultitaskManager reserveContainer:dataUUID] : nil;
++    // Count the starting session (and the tweak roots it may load) before asking the extension to launch.
++    NSArray<NSString *> *tweakKeys = [LCSharedUtils continuumTweakKeysForBundleId:bundleId];
++    self.warmSessionToken = dataUUID.length ? [MultitaskManager reserveContainer:dataUUID tweakKeys:tweakKeys] : nil;
+     if(!self.warmSessionToken) {
+         NSString* reason = [MultitaskManager admissionFailureForContainer:dataUUID ?: @""] ?: @"The app could not be opened just now. Try again.";
+         NSError* admissionError = [NSError errorWithDomain:@"ContinuumWarmApps" code:1 userInfo:@{NSLocalizedDescriptionKey: reason}];
 diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
-index babc0bb..485eb72 100644
+index babc0bb..4f650c6 100644
 --- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
 +++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
-@@ -818,6 +818,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -648,6 +648,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         var stage: Stage
+         var guestPID: Int32?
+         let boot: ContinuumBootStamp
++        // nil (including legacy records) means unknown tweak usage and conflicts with any tweak write.
++        var tweakKeys: [String]? = nil
+     }
+     // Written while a copy patches or signs an app, before it is open.
+     private struct Preparation: Codable {
+@@ -818,6 +820,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          return unlink(preparationURL(token).path) == 0
      }
  
@@ -385,10 +691,151 @@ index babc0bb..485eb72 100644
      // Caller holds the app change lock. Only an owner that has certainly ended
      // is cleared; anything unreadable refuses the change.
      private func isPreparing(_ apps: [String]) throws -> Bool {
-@@ -1196,6 +1203,37 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -839,27 +848,29 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             let ended = owner.boot.predatesRestart(probe) || (!ownPreparations.contains(owner.token) && isFormerHost(owner.hostPID))
+             if ended {
+                 try? FileManager.default.removeItem(at: file)
+-            } else if !Set(owner.apps).isDisjoint(with: apps) {
++            } else if ContinuumTweakKeys.anyConflicts(owner.apps, with: apps) {
+                 found = true
+             }
+         }
+         return found
+     }
+ 
+-    func reserve(_ container: String) throws -> String {
++    func reserve(_ container: String, tweakKeys: [String]? = nil) throws -> String {
+         try holdingAppChangeLock {
+-            // Its files are not final while a copy signs them.
+-            if try isPreparing([container]) { throw Denial.changing }
+-            return try reserveHoldingLock(container)
++            // Its files and loaded tweak roots are not final while a copy signs them.
++            let checkKeys = [container] + (tweakKeys ?? [ContinuumTweakKeys.any])
++            if try isPreparing(checkKeys) { throw Denial.changing }
++            return try reserveHoldingLock(container, tweakKeys: tweakKeys)
+         }
+     }
+ 
+-    private func reserveHoldingLock(_ container: String) throws -> String {
++    private func reserveHoldingLock(_ container: String, tweakKeys: [String]?) throws -> String {
+         gate.lock(); defer { gate.unlock() }
+         if let denial = denial(container) { throw denial }
+         guard let token = admission.reserve(container) else { throw Denial.inUse }
+         let record = Record(container: container, token: token, hostPID: probe.processID,
+-                            stage: .prepared, guestPID: nil, boot: ContinuumBootStamp(probe))
++                            stage: .prepared, guestPID: nil, boot: ContinuumBootStamp(probe),
++                            tweakKeys: tweakKeys)
+         do {
+             // Evidence first: never publish a reservation nobody could reconcile.
+             try save(record)
+@@ -1070,11 +1081,32 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         return result
+     }
+ 
+-    // nil means that no open app uses these containers right now. Only
+-    // changeApp may act on that. An unreadable state is not proof of it.
+-    func changeDenial(_ containers: [String]) -> Denial? {
++    // nil means that no open app uses these containers or tweak roots right now. Only
++    // changeApp/beginPreparing may act on that. An unreadable state is not proof of it.
++    func changeDenial(_ keys: [String]) -> Denial? {
+         guard let open = try? sessions() else { return .storage }
+-        return open.contains { containers.contains($0.id) } ? .inUse : nil
++        if open.contains(where: { keys.contains($0.id) }) { return .inUse }
++        let requestedTweakKeys = keys.filter { ContinuumTweakKeys.isTweakKey($0) }
++        guard !requestedTweakKeys.isEmpty else { return nil }
++        gate.lock(); defer { gate.unlock() }
++        let records = loadRecords()
++        var recordsByContainer: [String: [Record]] = [:]
++        for record in records.values where !isTerminated(record, local: own[record.token] != nil) {
++            recordsByContainer[record.container, default: []].append(record)
++        }
++        for session in open {
++            guard let matching = recordsByContainer[session.id], !matching.isEmpty else {
++                // Unknown guest (e.g., elsewhere or needsRestart without a record file): fail closed.
++                return .inUse
++            }
++            for record in matching {
++                let effective = record.tweakKeys ?? [ContinuumTweakKeys.any]
++                if ContinuumTweakKeys.anyConflicts(effective, with: requestedTweakKeys) {
++                    return .inUse
++                }
++            }
++        }
++        return nil
+     }
+ 
+     func status() throws -> Status {
+@@ -1196,6 +1228,106 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          try? FileManager.default.removeItem(at: observationURL)
      }
  }
++
++enum ContinuumTweakKeys {
++    static let prefix = "tweak:"
++    static let treePrefix = "tweak-tree:"
++    static let any = "tweak:*"
++
++    static func normalizePath(_ path: String) -> String {
++        guard !path.isEmpty else { return "" }
++        var normalized = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
++        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
++        return normalized
++    }
++
++    static func isTweakKey(_ key: String) -> Bool {
++        key.hasPrefix(prefix) || key.hasPrefix(treePrefix)
++    }
++
++    static func isSameOrInside(_ child: String, of parent: String) -> Bool {
++        if child == parent { return true }
++        if parent == "/" { return child.hasPrefix("/") }
++        return child.hasPrefix(parent + "/")
++    }
++
++    static func conflicts(_ lhs: String, _ rhs: String) -> Bool {
++        let lhsTweak = isTweakKey(lhs)
++        let rhsTweak = isTweakKey(rhs)
++        if !lhsTweak && !rhsTweak { return lhs == rhs }
++        if lhsTweak != rhsTweak { return false }
++        if lhs == any || rhs == any { return true }
++        let lhsTree = lhs.hasPrefix(treePrefix)
++        let rhsTree = rhs.hasPrefix(treePrefix)
++        let lhsPath = String(lhs.dropFirst((lhsTree ? treePrefix : prefix).count))
++        let rhsPath = String(rhs.dropFirst((rhsTree ? treePrefix : prefix).count))
++        if lhsPath.isEmpty || rhsPath.isEmpty { return true }
++        if lhsTree && rhsTree {
++            return isSameOrInside(lhsPath, of: rhsPath) || isSameOrInside(rhsPath, of: lhsPath)
++        }
++        if lhsTree { return isSameOrInside(rhsPath, of: lhsPath) }
++        if rhsTree { return isSameOrInside(lhsPath, of: rhsPath) }
++        return lhsPath == rhsPath
++    }
++
++    static func anyConflicts(_ lhs: [String], with rhs: [String]) -> Bool {
++        for a in lhs {
++            for b in rhs where conflicts(a, b) {
++                return true
++            }
++        }
++        return false
++    }
++
++    /// Exact parity with TweakLoader.m: opt-out apps load nothing; otherwise they load
++    /// `<root>` (TweakLoader.dylib/root tweaks), `<root>/global`, and optional `<root>/<folder>` recursively.
++    static func guestKeys(tweakRoot: String?, tweakFolder: String?, dontInjectTweakLoader: Bool) -> [String] {
++        if dontInjectTweakLoader { return [] }
++        guard let tweakRoot, !tweakRoot.isEmpty else { return [any] }
++        let root = normalizePath(tweakRoot)
++        guard !root.isEmpty else { return [any] }
++        var keys = [prefix + root, prefix + (root == "/" ? "/global" : root + "/global")]
++        if let tweakFolder, !tweakFolder.isEmpty {
++            let candidate = normalizePath((root as NSString).appendingPathComponent(tweakFolder))
++            guard !candidate.isEmpty, isSameOrInside(candidate, of: root) else { return [any] }
++            keys.append(treePrefix + candidate)
++        }
++        return keys
++    }
++}
 +
 +enum ContinuumPreparationPlan {
 +    struct Needs: Equatable {
@@ -408,10 +855,12 @@ index babc0bb..485eb72 100644
 +        var result = containers
 +        if let bundlePath, !bundlePath.isEmpty { result.append(bundlePath) }
 +        if needs.appTweaks, let appTweakPath, !appTweakPath.isEmpty {
-+            result.append("tweak:" + appTweakPath)
++            let normalized = ContinuumTweakKeys.normalizePath(appTweakPath)
++            result.append(normalized.isEmpty ? ContinuumTweakKeys.any : ContinuumTweakKeys.treePrefix + normalized)
 +        }
 +        if needs.globalTweaks, let globalTweakPath, !globalTweakPath.isEmpty {
-+            result.append("tweak:" + globalTweakPath)
++            let normalized = ContinuumTweakKeys.normalizePath(globalTweakPath)
++            result.append(normalized.isEmpty ? ContinuumTweakKeys.any : ContinuumTweakKeys.prefix + normalized)
 +        }
 +        return result
 +    }
@@ -423,10 +872,28 @@ index babc0bb..485eb72 100644
  // END CONTINUUM GUEST RECOVERY
  
  @objc class MultitaskManager : NSObject {
-@@ -1331,6 +1369,15 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -1258,8 +1390,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+ 
+     @objc(reserveContainer:)
+     class func reserve(container: String) -> String? {
++        reserve(container: container, tweakKeys: nil)
++    }
++
++    @objc(reserveContainer:tweakKeys:)
++    class func reserve(container: String, tweakKeys: [String]?) -> String? {
+         defer { announceSessionChange() }
+-        return try? coordinator?.reserve(container)
++        return try? coordinator?.reserve(container, tweakKeys: tweakKeys)
+     }
+ 
+     @objc(markRequestedForContainer:token:)
+@@ -1331,9 +1468,23 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          guard coordinator.endPreparing(token) else { throw "This app changed while it was being prepared. Try again." }
      }
  
+-    // Apps opened without a warm session.
+-    private class func mayBeOpenElsewhere(_ containers: [String]) -> Bool {
+-        containers.contains { LCSharedUtils.continuumMayUseContainer($0) }
 +    class func assertNotPreparing(apps: [String]) throws {
 +        guard let coordinator else { throw changeMessage(.storage) }
 +        do {
@@ -436,9 +903,17 @@ index babc0bb..485eb72 100644
 +        }
 +    }
 +
-     // Apps opened without a warm session.
-     private class func mayBeOpenElsewhere(_ containers: [String]) -> Bool {
-         containers.contains { LCSharedUtils.continuumMayUseContainer($0) }
++    // Apps opened without a warm session, including their loaded tweak roots.
++    private class func mayBeOpenElsewhere(_ keys: [String]) -> Bool {
++        let tweakKeys = keys.filter { ContinuumTweakKeys.isTweakKey($0) }
++        let otherKeys = keys.filter { !ContinuumTweakKeys.isTweakKey($0) }
++        if otherKeys.contains(where: { LCSharedUtils.continuumMayUseContainer($0) }) {
++            return true
++        }
++        return !tweakKeys.isEmpty && LCSharedUtils.continuumMayUseTweakKeys(tweakKeys)
+     }
+ 
+     private class func changeMessage(_ reason: WarmSessionCoordinator.Denial) -> String {
 diff --git a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift b/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift
 index db38f17..1bce271 100644
 --- a/LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift

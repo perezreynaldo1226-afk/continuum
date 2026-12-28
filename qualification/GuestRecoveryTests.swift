@@ -110,6 +110,7 @@ struct GuestRecoveryTests {
         try dispatchBootStampFirstReboot()
         try windowCloseAfterExit()
         try preparationAdmissionAndTweakKeys()
+        try sharedTweakAdmission()
         try restartEvidencePreserved()
         try pendingRecoveryAdmission()
         try appFileChanges()
@@ -1117,5 +1118,92 @@ struct GuestRecoveryTests {
             claimed: .init(app: true, appTweaks: true, globalTweaks: true),
             current: .init(app: false, appTweaks: true, globalTweaks: false)
         ), "subset of claimed tweak folders allowed")
+    }
+
+    static func sharedTweakAdmission() throws {
+        // Key matching boundaries: prefix, nested subtree, wildcard, opt-out, traversal.
+        check(!ContinuumTweakKeys.conflicts("tweak-tree:/Tweaks/Foo", "tweak-tree:/Tweaks/FooBar"), "sibling prefix does not falsely conflict")
+        check(ContinuumTweakKeys.conflicts("tweak-tree:/Tweaks/Foo", "tweak:/Tweaks/Foo/Sub"), "nested folder conflicts with subtree")
+        check(ContinuumTweakKeys.conflicts("tweak:*", "tweak:/Tweaks/Global"), "wildcard conflicts with any tweak key")
+        check(!ContinuumTweakKeys.conflicts("tweak:/Tweaks/Global", "container-a"), "tweak key never matches container key")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: true).isEmpty, "opt-out guest loads no tweaks")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "../escape", dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "traversal fails closed")
+        check(ContinuumTweakKeys.guestKeys(tweakRoot: nil, tweakFolder: "Shared", dontInjectTweakLoader: false) == [ContinuumTweakKeys.any], "missing tweak root fails closed")
+
+        let appATweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: false)
+        let appBTweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: false)
+        let appOtherTweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Other", dontInjectTweakLoader: false)
+        let optOutTweaks = ContinuumTweakKeys.guestKeys(tweakRoot: "/Tweaks", tweakFolder: "Shared", dontInjectTweakLoader: true)
+
+        // Order 1: App A open with Shared -> App B cannot sign/change Shared, can change Other.
+        let w1 = World()
+        let h1 = w1.host(10)
+        let h2 = w1.host(20)
+        let aTok = try h1.reserve("a1", tweakKeys: appATweaks)
+        check(h1.markRequested("a1", token: aTok), "app A requested with shared tweaks")
+        var prepDeniedInUse = false
+        do { _ = try h2.beginPreparing(["tweak-tree:/Tweaks/Shared"], onlyIfClosed: true) }
+        catch let d as WarmSessionCoordinator.Denial { prepDeniedInUse = (d == .inUse) }
+        check(prepDeniedInUse, "writer refused on shared tweak folder while app A is open")
+        var changeDeniedInUse = false
+        do { try h2.changeApp(["tweak-tree:/Tweaks/Shared"]) { } }
+        catch let d as WarmSessionCoordinator.Denial { changeDeniedInUse = (d == .inUse) }
+        check(changeDeniedInUse, "management change refused on shared tweak folder while app A is open")
+        var globalDeniedInUse = false
+        do { _ = try h2.beginPreparing(["tweak:/Tweaks/global"], onlyIfClosed: true) }
+        catch let d as WarmSessionCoordinator.Denial { globalDeniedInUse = (d == .inUse) }
+        check(globalDeniedInUse, "global tweak write refused while non-opt-out app A is open")
+        let otherTok = try h2.beginPreparing(["tweak-tree:/Tweaks/Other"], onlyIfClosed: true)
+        check(h2.endPreparing(otherTok), "unrelated Other folder allowed while app A is open")
+        h1.release("a1", token: aTok)
+
+        // Order 2: Writer claims Shared -> App B warm reserve and read-only check refused; Other & opt-out allowed.
+        let wTok = try h1.beginPreparing(["tweak-tree:/Tweaks/Shared"], onlyIfClosed: true)
+        var bReserveDenied = false
+        do { _ = try h2.reserve("b1", tweakKeys: appBTweaks) }
+        catch let d as WarmSessionCoordinator.Denial { bReserveDenied = (d == .changing) }
+        check(bReserveDenied, "app B launch refused while Shared tweak folder is being written")
+        var bReadOnlyDenied = false
+        do { try h2.assertNotPreparing(["b1"] + appBTweaks) }
+        catch let d as WarmSessionCoordinator.Denial { bReadOnlyDenied = (d == .changing) }
+        check(bReadOnlyDenied, "read-only check refused while Shared tweak folder is being written")
+        let oTok = try h2.reserve("other1", tweakKeys: appOtherTweaks)
+        h2.release("other1", token: oTok)
+        let optTok = try h2.reserve("opt1", tweakKeys: optOutTweaks)
+        h2.release("opt1", token: optTok)
+        check(h1.endPreparing(wTok), "shared tweak write finished")
+
+        // Global write vs opt-out: opt-out app open does NOT block global write; global write blocks non-opt-out only.
+        let optLive = try h1.reserve("opt2", tweakKeys: optOutTweaks)
+        check(h1.markRequested("opt2", token: optLive), "opt-out app open")
+        let gTok = try h2.beginPreparing(["tweak:/Tweaks/global"], onlyIfClosed: true)
+        var nonOptDenied = false
+        do { _ = try h1.reserve("a2", tweakKeys: appATweaks) }
+        catch let d as WarmSessionCoordinator.Denial { nonOptDenied = (d == .changing) }
+        check(nonOptDenied, "global write blocks non-opt-out app")
+        let optLaunch2 = try h1.reserve("opt3", tweakKeys: optOutTweaks)
+        h1.release("opt3", token: optLaunch2)
+        check(h2.endPreparing(gTok), "global write allowed with only opt-out open")
+        h1.release("opt2", token: optLive)
+
+        // Legacy/unknown open record (tweakKeys == nil) conservatively blocks any tweak write.
+        let wLegacy = World()
+        let lh1 = wLegacy.host(10)
+        let lh2 = wLegacy.host(20)
+        let legacyTok = try lh1.reserve("legacy1", tweakKeys: nil)
+        var legacyDenied = false
+        do { _ = try lh2.beginPreparing(["tweak-tree:/Tweaks/Other"], onlyIfClosed: true) }
+        catch let d as WarmSessionCoordinator.Denial { legacyDenied = (d == .inUse) }
+        check(legacyDenied, "legacy record with unknown tweakKeys blocks tweak writes")
+        lh1.release("legacy1", token: legacyTok)
+
+        // Recovery: abandoned preparation from dead host clears and unblocks affected tweak launch.
+        let wRec = World()
+        let deadHost = wRec.host(10)
+        let liveHost = wRec.host(20)
+        _ = try deadHost.beginPreparing(["tweak:/Tweaks/global"], onlyIfClosed: true)
+        wRec.lock.lock(); wRec.gone.insert(10); wRec.lock.unlock()
+        let recTok = try liveHost.reserve("rec1", tweakKeys: appATweaks)
+        liveHost.release("rec1", token: recTok)
     }
 }

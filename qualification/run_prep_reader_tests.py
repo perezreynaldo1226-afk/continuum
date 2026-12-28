@@ -26,14 +26,25 @@ def main():
         if needle not in extracted:
             raise RuntimeError(f"missing required guard in prep reader: {needle}")
 
+    import re
     app_model = (a.livecontainer / "LiveContainerSwiftUI/Models/LCAppModel.swift").read_text()
     if "onlyIfClosed: true" not in app_model or "onlyIfClosed: force" in app_model:
         raise RuntimeError("LCAppModel.signApp must always pass onlyIfClosed: true for mutating preparations")
     if "assertNotPreparing" not in app_model:
         raise RuntimeError("LCAppModel.signApp must use read-only assertNotPreparing on already-prepared path")
+    if "changeKeys + guestTweakKeys" not in app_model:
+        raise RuntimeError("LCAppModel.signApp read-only path must check guestTweakKeys")
+    if "continuumMayUseTweakKeys" not in text:
+        raise RuntimeError("LCSharedUtils.m must implement continuumMayUseTweakKeys")
+
+    app_info_m = (a.livecontainer / "LiveContainerSwiftUI/Models/LCAppInfo.m").read_text()
+    m_obj = re.search(r"int\s+currentPatchRev\s*=\s*(\d+)\s*;", app_info_m)
+    m_sw = re.search(r"let\s+currentPatchRev\s*=\s*(\d+)\b", app_model)
+    if not m_obj or not m_sw or m_obj.group(1) != m_sw.group(1):
+        raise RuntimeError(f"currentPatchRev mismatch: LCAppInfo.m={m_obj.group(1) if m_obj else None} vs LCAppModel.swift={m_sw.group(1) if m_sw else None}")
 
     if a.extract_only:
-        print("Extracted ObjC prep reader and checked LCAppModel admission invariants (no clang run).")
+        print("Extracted ObjC prep reader, verified currentPatchRev parity, and checked LCAppModel/tweak admission invariants (no clang run).")
         return
 
     if platform.system() != "Darwin" or not shutil.which("clang"):
