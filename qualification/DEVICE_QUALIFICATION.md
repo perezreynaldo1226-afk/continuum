@@ -29,7 +29,9 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | App changes and launches | While one LiveContainer copy installs over, moves or uninstalls a shared app, another copy refuses to open it, then opens it normally afterwards. |
 | Welcome and setup | A new installation shows the welcome sheet once; an installation with apps never does. Steps tick off after importing a certificate, adding an app and opening it. |
 | Settings pages | Every earlier option is in Settings or under Advanced, and keeps its saved value. |
-| Tab order | A fresh install shows Apps, Sources, Renewal, Tweaks and Settings. After an update, a saved order, hidden tabs and the startup tab are unchanged. |
+| Tab order | A fresh install shows Apps, Repos, Renewal, Tweaks and Settings. After an update, Repos has the place Sources had in a saved order, stays hidden if Sources was hidden, and other tabs are unchanged. |
+| Repositories | Repositories saved in Sources are in Repos after an update. A repository link opens Repos and asks before adding; a second LiveContainer explains where to open it. Installing from Repos opens the usual install steps. |
+| Shared tweaks | While an app that uses a tweak folder is open, that folder and the tweaks for all apps cannot be changed or signed, from any LiveContainer copy; other folders can. |
 | Renewal list and history | Each signed app, its date, paused state and latest result match the signing manager. A renewal that was cut off shows no result, not success. A summary written by the previous version shows totals only until the signing manager opens. |
 | Bridge | Progress, terminal results and timeout correlate to request; lost reply, cancellation and peer exit do not become false success. |
 | Persistence | Journal, policy, and database changes survive restarts; storage failures fail closed. |

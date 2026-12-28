@@ -1,0 +1,162 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index eb22b97..fc1d485 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -1057,11 +1057,6 @@ int LiveContainerMain(int argc, char *argv[]) {
+ #endif
+             dlopen("@executable_path/Frameworks/TweakLoader.dylib", RTLD_LAZY);
+         }
+-        
+-        if (addOnsEnabled) {
+-            NSNumber* sourceManagerEnabled = [lcUserDefaults objectForKey:@"LCAddOnEnabled.LCSourceManagerAddOn"];
+-            if(!sourceManagerEnabled || [sourceManagerEnabled boolValue]) dlopen("@executable_path/Frameworks/LCSourceManagerAddOn.dylib", RTLD_LAZY);
+-        }
+     }
+ 
+     int (*LiveContainerSwiftUIMain)(void) = dlsym(LiveContainerSwiftUIHandle, "main");
+diff --git a/LiveContainerSwiftUI/Models/LCTab.swift b/LiveContainerSwiftUI/Models/LCTab.swift
+index 80db935..b721a17 100644
+--- a/LiveContainerSwiftUI/Models/LCTab.swift
++++ b/LiveContainerSwiftUI/Models/LCTab.swift
+@@ -12,11 +12,11 @@ enum LCTabOrdering {
+     // LCUITweakHelper reserves the same tags, so an AddOn cannot replace one.
+     static let builtIn = ["apps", "repos", "renewal", "tweaks", "settings"]
+ 
+-    // Turned on in the change that adds the Repos screen and stops loading the
+-    // Sources AddOn, so that there is never both or neither.
+-    static let reposReplacesSources = false
++    // The Repos screen replaced the Sources AddOn, which is no longer loaded.
++    // There is never both or neither.
++    static let reposReplacesSources = true
+ 
+-    // AddOn tabs, such as Sources, follow Apps and Repos.
++    // AddOn tabs follow Apps and Repos.
+     static func standard(addOns: [String]) -> [String] {
+         ["apps", "repos"] + addOns.filter { !builtIn.contains($0) } + ["renewal", "tweaks", "settings"]
+     }
+@@ -111,6 +111,10 @@ extension SharedModel {
+         if UserDefaults.sideStoreExist() {
+             items.append(LCTab(id: "renewal", title: "Renewal", systemImage: "arrow.triangle.2.circlepath"))
+         }
++        // Like Sources before it, only in the main LiveContainer.
++        if multiLCStatus == 0 {
++            items.append(LCTab(id: "repos", title: "Repos", systemImage: "books.vertical"))
++        }
+         if multiLCStatus == 0 {
+             items.append(LCTab(id: "tweaks", title: "lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver"))
+         }
+diff --git a/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m b/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
+index 2e9fa25..004f133 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
++++ b/LiveContainerSwiftUI/Utilities/LCUITweakHelper.m
+@@ -51,7 +51,7 @@ static NSMutableArray<LCUITweakTabBarItem*>* tabBarItems;
+ }
+ 
+ + (void)registerTabBarItem:(UIViewController* (^)(void))vcBuilder tag:(NSString*)tag tabBarText:(NSString*)tabBarText tabBarSystemImage:(NSString*)tabBarSystemImage {
+-    if (!tag.length || !vcBuilder || [@[@"apps", @"repos", @"renewal", @"tweaks", @"settings"] containsObject:tag]) {
++    if (!tag.length || !vcBuilder || [@[@"apps", @"repos", @"renewal", @"tweaks", @"settings", @"sources"] containsObject:tag]) {
+         return;
+     }
+     for (LCUITweakTabBarItem *existing in tabBarItems) {
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index a483474..49f247a 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -62,7 +62,6 @@ class SharedModel: ObservableObject {
+ 
+     enum AppRequest: Equatable {
+         case open(URL)
+-        case install(URL)
+         case importPackage(LCRepositoryPackage)
+         case manageSigning
+     }
+@@ -344,10 +343,6 @@ struct JITStreamerEBMountResponse : Codable {
+ 
+ 
+ 
+-extension NSNotification {
+-    static let InstallAppNotification = Notification.Name.init("InstallAppNotification")
+-}
+-
+ enum BatchMoveError: LocalizedError {
+     case emptySource(URL)
+     case sourceDoesNotExist(URL)
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 3e254c1..a227b74 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -21,8 +21,6 @@ extension LCAppListViewController {
+         switch request {
+         case .open(let url):
+             handleURL(url: url)
+-        case .install(let url):
+-            Task { await installFromUrl(urlStr: url.absoluteString) }
+         case .importPackage(let package):
+             Task { await importPackage(package) }
+         case .manageSigning:
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 7acbcc4..25be1f1 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -90,6 +90,11 @@ struct LCTabView: View {
+                 .environmentObject(sharedModel)
+         }
+         .task {
++            // Until this is set, every change to a tweak is refused.
++            LCTweakAdmission.configure(
++                prepare: { try await MultitaskManager.preparing(apps: $0, onlyIfClosed: true, $1) },
++                change: { try MultitaskManager.changeApp(containers: $0, $1) }
++            )
+             closeDuplicatedWindow()
+             checkLastLaunchError()
+             checkTeamId()
+@@ -108,11 +113,6 @@ struct LCTabView: View {
+                 }
+             }
+         }
+-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.InstallAppNotification)) { notification in
+-            if let info = notification.object as? [String: Any], let url = info["url"] as? URL {
+-                openAppsPage(.install(url))
+-            }
+-        }
+         .onChange(of: sharedModel.repositoryImport) { _ in
+             // Read the current value: another window may have taken it.
+             guard let package = sharedModel.repositoryImport else { return }
+@@ -130,6 +130,8 @@ struct LCTabView: View {
+         case "apps":
+             LCAppListView()
+                 .ignoresSafeArea(.container)
++        case "repos":
++            LCReposView()
+         case "renewal":
+             LCRenewalView {
+                 openAppsPage(.manageSigning)
+@@ -171,7 +173,8 @@ struct LCTabView: View {
+             return
+         }
+         guard LCUITweakHelper.selectTab("repos") else {
+-            errorInfo = "Turn on the Repos tab in Settings, then open the link again."
++            errorInfo = sharedModel.multiLCStatus == 0 ? "Turn on the Repos tab in Settings, then open the link again."
++                : "Repositories are only in the main LiveContainer. Open the link there."
+             errorShow = true
+             return
+         }
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift b/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift
+index 57a4fc7..a63a130 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift
+@@ -14,14 +14,6 @@ struct LCAddOnsView: View {
+                 Text("lc.addOns.restart".loc)
+             }
+ 
+-            Section {
+-                ForEach(LCAddOn.builtIns, id: \.identifier) { addOn in
+-                    addOnRow(addOn: addOn)
+-                }
+-            } header: {
+-                Text("lc.addOns.builtIn".loc)
+-            }
+-
+             Section {
+                 if external.isEmpty {
+                     Text("lc.common.none".loc)

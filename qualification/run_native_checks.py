@@ -42,7 +42,8 @@ for script,opts in [
     ("run_bridge_tests.py",["--livecontainer",host]),
     ("run_interface_tests.py",["--livecontainer",host]),
     ("run_prep_reader_tests.py",["--livecontainer",host]),
-    ("run_repos_tweaks_tests.py",["--livecontainer",host])
+    ("run_repos_tweaks_tests.py",["--livecontainer",host]),
+    ("run_integration_tests.py",["--livecontainer",host])
 ]:
     run(sys.executable,str(HERE/script),*opts)
 run("sh",str(HERE/"run_profile_tests.sh"))
