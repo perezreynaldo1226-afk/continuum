@@ -11,9 +11,14 @@ credentials, pairing records, personal logs or signed binaries in the repository
 | Initial setup and cold launch | Host and signing manager open; reported app state is explicitly advisory. |
 | Selective renewal | Paused apps are skipped; explicit renewal and expiration changes agree with independent installed-profile evidence. |
 | Refresh and install interruption | Disconnect before dispatch, during upload, after dispatch and before reply; no ambiguous mutation is automatically repeated. |
+| Upload failure and retry | Disconnect during an upload: nothing is installed, no restart is needed, and a retry installs only its own files. Repeat for IPA and app-bundle uploads on both gateways. |
+| Upload leftovers | Record free space before and after a successful install and after failed uploads. Each attempt has its own staging folder (one uniquely named file for an IPA sent through libimobiledevice) and the pinned gateways cannot delete it, so note what iOS removes and when. |
 | Self-renewal / replacement | Exact replacement profile and draft token reconcile on startup or through the existing refresh intent before any new device mutation; mismatch preserves pending state and does not report success. |
 | Recovery after process death | A reserved but undispatched transaction can recover; dispatched ambiguous work remains blocked pending valid evidence. |
 | Restart recovery | Pending maintenance is not silently cleared; documented confirmation and evidence govern recovery. |
+| Opening the signing manager while pending | After a self-replacement or an interrupted install, Manage signed apps in the Renewal tab opens SideStore, which settles a matching replacement and refuses other device changes. The share sheet, sidestore links, shortcuts and the SideStore button stay blocked, as do apps. |
+| First restart counts | Interrupt an install and restart without opening the Renewal tab: the pending status can be cleared after that one restart. |
+| Closing a crashed app | Crash an open app, then close its window with the close button and from the Renewal tab: the window goes away once, and its slot frees only after the app is confirmed gone. |
 | Warm apps | Three distinct guests at most, fourth denied; repeated launch does not create a duplicate. |
 | Guest death and close | Closing stays pending until exit evidence; force termination and late PID callback do not remove a new session. |
 | Cross-process contention | Simultaneous renewal, install, uninstall and launch cannot overlap incompatible operations; no second signing manager during active refresh. |

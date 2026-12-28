@@ -1,0 +1,184 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index ac49926..3c5f294 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -671,6 +671,11 @@ private extension AppDelegate {
+         }
+     }
+     
++}
++
++// Not private: the background refresh intent settles a pending replacement
++// before it starts new work.
++extension AppDelegate {
+     static func reconcileSelfReinstallationIfNeeded() {
+         guard let appGroup = Bundle.main.altstoreAppGroup,
+               let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) else {
+diff --git a/SideStore/Core/Operations/PipelineExecutor.swift b/SideStore/Core/Operations/PipelineExecutor.swift
+index c2037b5..6435688 100644
+--- a/SideStore/Core/Operations/PipelineExecutor.swift
++++ b/SideStore/Core/Operations/PipelineExecutor.swift
+@@ -71,8 +71,19 @@ final class PipelineExecutor: @unchecked Sendable {
+                 }
+                 finalApp = try await ContinuumDeviceTransaction.perform(in: .integratedLocation()) { transaction in
+                     var result: InstalledApp?
++                    var backupError: Error?
+                     do {
+                         for item in tail {
++                            if case .removeBackupData = item.step {
++                                // Local cleanup. Its failure says nothing about the
++                                // uninstall, so it must not leave that unresolved.
++                                do {
++                                    _ = try await self.executeStep(item.step, context: context, appOperation: operation,
++                                                                   group: group, downloadingApp: downloadingApp,
++                                                                   permissionsMode: permissionsMode, progress: operationProgress)
++                                } catch { backupError = error }
++                                continue
++                            }
+                             if let app = try await self.executeStep(item.step, context: context, appOperation: operation,
+                                                                    group: group, downloadingApp: downloadingApp,
+                                                                    permissionsMode: permissionsMode, progress: operationProgress,
+@@ -83,6 +94,7 @@ final class PipelineExecutor: @unchecked Sendable {
+                         let db = context.dbBackgroundContext
+                         try await db.perform { if db.hasChanges { try db.save() } }
+                         transaction.confirm()
++                        if let backupError { throw ContinuumBackupNotRemoved(underlying: backupError) }
+                         return result
+                     } catch {
+                         let db = context.dbBackgroundContext
+diff --git a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+index e31e59d..3ec1989 100644
+--- a/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/InstallAppOperation.swift
+@@ -105,7 +105,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                             storeBuildVersion: String?,
+                             authTeam: ALTTeam) async throws -> InstalledApp
+     {
+-        let (installedApp, isDifferentSideStore, bundleID, isSelfReinstall, isSideBackup, stagedSelfReinstallData) = try await backgroundContext.perform {
++        let (installedApp, isDifferentSideStore, isSelfReinstall, isSideBackup, stagedSelfReinstallData) = try await backgroundContext.perform {
+             let utis = resignedAppBundle.infoPlist[Bundle.Info.exportedUTIs] as? [[String: Any]]
+             let isSideBackup = utis?.first?["UTTypeDescription"] as? String == "SideStore Backup App"
+             
+@@ -119,7 +119,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                     storeBuildVersion: storeBuildVersion,
+                     authTeam: authTeam
+                 )
+-                return (installedApp, false, self.context.targetBundleIdentifier, false, true, nil as Data?)
++                return (installedApp, false, false, true, nil as Data?)
+             }
+ 
+             /* App */
+@@ -189,7 +189,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+                 stagedDataToWrite = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+             }
+             
+-            return (installedApp, isDifferentSideStore, self.context.targetBundleIdentifier, isSelfReinstall, false, stagedDataToWrite)
++            return (installedApp, isDifferentSideStore, isSelfReinstall, false, stagedDataToWrite)
+         }
+ 
+         // A crash from here until dispatch leaves a draft whose reservation was
+@@ -206,7 +206,8 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         }
+         
+         try await ensureMinimuxerReady()
+-        try transaction.continueDispatch()
++        // From here the device may install; an error no longer proves it did not.
++        try transaction.dispatch()
+         self.setProgress(30)
+         
+         // Self-reinstall background suspension
+@@ -216,9 +217,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
+         
+         // Phase 2: App installation
+         if preferIPA {
+-            try await installIPA(bundleID)
++            try await installIPA(transaction.stagingName)
+         } else {
+-            try await installAppBundle(bundleID, appName: resignedAppBundle.fileURL.lastPathComponent)
++            try await installAppBundle(transaction.stagingName, appName: resignedAppBundle.fileURL.lastPathComponent)
+         }
+         
+         // A self-install may replace the hosting process. Its reservation stays
+diff --git a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+index 824435d..09297b3 100644
+--- a/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/SendAppOperation.swift
+@@ -31,12 +31,13 @@ final class SendAppOperation: BasePipelineOperation<InstallAppOperationContext,
+             throw OperationError.invalidParameters("SendAppOperation.main: self.resignedAppBundle is nil")
+         }
+ 
+-        let bundleIdentifier = self.context.targetBundleIdentifier
+         let appURL = resignedAppBundle.fileURL
+         verboseLog("[SendAppOperation] AFC App Bundle `fileURL`: \(appURL.absoluteString)")
+ 
+-        // The remote staging files are mutable and shared by bundle ID.
+-        // Keep their reservation dispatched through the paired install.
++        // Only this attempt's install reads this staging folder, so a failed or
++        // late upload cannot reach another one. Nothing is installed yet: the
++        // reservation stays unsent and is released if the upload fails.
++        let stagingName = transaction.stagingName
+         do {
+             await CellularRefreshManager.shared.turnOffDataIfNeeded()
+             try await ensureMinimuxerReady()
+@@ -45,11 +46,11 @@ final class SendAppOperation: BasePipelineOperation<InstallAppOperationContext,
+                     throw OperationError.invalidParameters("Missing IPA for upload.")
+                 }
+                 let rawBytes = try Data(contentsOf: ipaURL, options: .mappedIfSafe)
+-                try transaction.dispatch()
+-                try await sendIpaAfc(bundleIdentifier, rawBytes)
++                try Task.checkCancellation()
++                try await sendIpaAfc(stagingName, rawBytes)
+             } else {
+-                try transaction.dispatch()
+-                try await sendAppBundleAfc(bundleIdentifier, at: appURL)
++                try Task.checkCancellation()
++                try await sendAppBundleAfc(stagingName, at: appURL)
+             }
+             self.setProgress(100)
+         } catch {
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 664c28a..83c6f75 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -453,6 +453,14 @@ struct ContinuumNotAttempted: LocalizedError {
+     }
+ }
+ 
++// The app is gone from the device and from the records.
++struct ContinuumBackupNotRemoved: LocalizedError {
++    let underlying: Error
++    var errorDescription: String? {
++        "The app was removed, but its backup could not be deleted. " + underlying.localizedDescription
++    }
++}
++
+ // First-in, first-out. Lets separate pipelines in this process take turns
+ // instead of failing each other on the shared fence.
+ final class ContinuumDeviceGate: @unchecked Sendable {
+@@ -503,6 +511,10 @@ final class ContinuumDeviceTransaction: @unchecked Sendable {
+ 
+     var identifier: String { lease.identifier }
+ 
++    // The pinned gateways use this name only to build the upload path under
++    // PublicStaging. One per reservation, so every attempt has its own folder.
++    var stagingName: String { "Continuum-" + lease.identifier }
++
+     // Call after every local check, immediately before the first request that
+     // changes installed apps or profiles. May be called again after confirm().
+     func dispatch() throws {
+@@ -518,15 +530,6 @@ final class ContinuumDeviceTransaction: @unchecked Sendable {
+         }
+     }
+ 
+-    // Continue an already-dispatched compound operation (upload + install)
+-    // without declaring its staging mutation complete or releasing the fence.
+-    func continueDispatch() throws {
+-        try lock.withLock {
+-            guard stage == .sent else { throw ContinuumFence.FenceError.stale }
+-            try Task.checkCancellation()
+-        }
+-    }
+-
+     // Every request and its required local metadata commit succeeded.
+     // A subsequent unrelated failure does not invalidate that completion.
+     func confirm() {

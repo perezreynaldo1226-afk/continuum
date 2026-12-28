@@ -52,9 +52,48 @@ struct FenceTests {
             try require(try fence.recoverAbandonedReservation() == .activeOrBusy, "same process live lease not recovered")
             try rejects("cannot finish before dispatch") { try lease.finish() }
             try lease.markDispatched()
+            let dispatched = try fence.snapshot()
+            try require(dispatched.maintenanceStage == .dispatched && dispatched.maintenanceBoot?.isValid == true, "dispatch records valid boot stamp")
             try rejects("double dispatch rejected") { try lease.markDispatched() }
             try lease.finish()
-            try require(try fence.snapshot().maintenance == nil, "normal completion clears")
+            let cleared = try fence.snapshot()
+            try require(cleared.maintenance == nil && cleared.maintenanceStage == nil && cleared.maintenanceBoot == nil, "normal completion clears boot stamp")
+        case "invalidBootStamp":
+            let lease = try fence.beginMaintenance()
+            defer { withExtendedLifetime(lease) {} }
+            try rejects("negative uptime rejected") { try lease.markDispatched(boot: .init(bootID: nil, uptime: -1)) }
+            try rejects("NaN uptime rejected") { try lease.markDispatched(boot: .init(bootID: nil, uptime: .nan)) }
+            try rejects("infinite uptime rejected") { try lease.markDispatched(boot: .init(bootID: nil, uptime: .infinity)) }
+            try rejects("non-UUID bootID rejected") { try lease.markDispatched(boot: .init(bootID: "not-a-uuid", uptime: 10)) }
+            let stillReserved = try fence.snapshot()
+            try require(stillReserved.maintenanceStage == .reserved && stillReserved.maintenanceBoot == nil, "failed dispatch keeps reserved state")
+        case "corruptBootStamp":
+            let token = UUID().uuidString
+            let stateURL = root.appendingPathComponent("ContinuumFence-v1.json")
+            for json in [
+                "{\"schema\":1,\"guests\":{},\"maintenance\":null,\"maintenanceBoot\":{\"uptime\":10}}",
+                "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(token)\",\"maintenanceStage\":\"reserved\",\"maintenanceBoot\":{\"uptime\":10}}",
+                "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(token)\",\"maintenanceStage\":\"dispatched\",\"maintenanceBoot\":{\"uptime\":-5}}",
+                "{\"schema\":1,\"guests\":{},\"maintenance\":\"\(token)\",\"maintenanceStage\":\"dispatched\",\"maintenanceBoot\":{\"bootID\":\"BAD\",\"uptime\":10}}"
+            ] {
+                try Data(json.utf8).write(to: stateURL, options: .atomic)
+                try rejects("corrupt boot stamp rejected") { _ = try fence.snapshot() }
+            }
+        case "completeClearsBoot":
+            let token = try fence.snapshot().maintenance!
+            try fence.completeAfterVerifiedOutcome(token)
+            let cleared = try fence.snapshot()
+            try require(cleared.maintenance == nil && cleared.maintenanceStage == nil && cleared.maintenanceBoot == nil, "verified completion clears boot stamp")
+        case "symlinkState":
+            let stateURL = root.appendingPathComponent("ContinuumFence-v1.json")
+            let target = root.appendingPathComponent("state-target.json")
+            try FileManager.default.moveItem(at: stateURL, to: target)
+            try require(symlink(target.path, stateURL.path) == 0, "create state symlink")
+            try rejects("symlinked state rejected") { _ = try fence.snapshot() }
+        case "oversizedState":
+            let stateURL = root.appendingPathComponent("ContinuumFence-v1.json")
+            try Data(repeating: 0x20, count: 16_385).write(to: stateURL)
+            try rejects("oversized state rejected") { _ = try fence.snapshot() }
         case "raceGuest":
             do { try fence.reserveGuest("race", token: UUID().uuidString); print("ADMITTED") }
             catch { print("REJECTED") }

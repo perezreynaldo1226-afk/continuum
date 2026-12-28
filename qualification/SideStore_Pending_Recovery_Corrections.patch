@@ -1,0 +1,25 @@
+diff --git a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+index 5683c7f..803fe09 100644
+--- a/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
++++ b/SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift
+@@ -441,6 +441,20 @@ struct ContinuumFence: Sendable {
+         try? FileManager.default.removeItem(at: ownerURL(token))
+     }
+ 
++    // Says only that no process is still working on the pending request, so
++    // the store may open to check it. Not evidence of what the device did.
++    func pendingOwnerHasExited() throws -> Bool {
++        guard let token = try snapshot().maintenance else { return false }
++        let fd = ownerURL(token).path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
++        guard fd >= 0 else { throw FenceError.storage }
++        defer { Darwin.close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw FenceError.corrupt }
++        if flock(fd, LOCK_SH | LOCK_NB) == 0 { return true }
++        guard errno == EWOULDBLOCK || errno == EAGAIN else { throw FenceError.storage }
++        return false
++    }
++
+     // Completes one exact dispatched reservation whose process has exited. The
+     // caller must already hold independent evidence of the device outcome;
+     // this only checks that the reservation is the one the evidence is about.
