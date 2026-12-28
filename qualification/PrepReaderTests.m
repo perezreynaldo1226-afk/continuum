@@ -1,7 +1,8 @@
-@import Foundation;
+#import <Foundation/Foundation.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <math.h>
+#import <string.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <time.h>
@@ -92,31 +93,45 @@ int main(int argc, const char *argv[]) {
         check(mkfifo([pFifo URLByAppendingPathComponent:tokName].fileSystemRepresentation, 0600) == 0, "mkfifo");
         check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rFifo bootID:bootA uptime:100], "FIFO refuses without hanging");
 
-        // 8. Symlink .json record -> YES.
+        // 8. Symlink .json record -> YES even for unrelated app c2 (realJSON only names c1).
         NSURL *rSymFile = [base URLByAppendingPathComponent:@"symfile" isDirectory:YES];
         NSURL *pSymFile = [rSymFile URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
         [fm createDirectoryAtURL:pSymFile withIntermediateDirectories:YES attributes:nil error:nil];
         NSURL *realJSON = [pValid URLByAppendingPathComponent:tokName];
         check(symlink(realJSON.fileSystemRepresentation, [pSymFile URLByAppendingPathComponent:tokName].fileSystemRepresentation) == 0, "symlink json");
-        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rSymFile bootID:bootA uptime:100], "symlink json refuses");
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c2" inRoot:rSymFile bootID:bootA uptime:100], "symlink json refuses unrelated app");
 
-        // 9. Oversized (>65536) record -> YES.
+        // 9. Exact 65536-byte valid padded record allows c2; 65537-byte valid padded record refuses c2.
+        NSData *validBytes = [NSJSONSerialization dataWithJSONObject:@{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @50}} options:0 error:nil];
+        check(validBytes != nil && validBytes.length < 65536, "valid JSON smaller than size limit");
+        NSURL *rExact = [base URLByAppendingPathComponent:@"exact" isDirectory:YES];
+        NSURL *pExact = [rExact URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
+        [fm createDirectoryAtURL:pExact withIntermediateDirectories:YES attributes:nil error:nil];
+        NSMutableData *exactData = [validBytes mutableCopy];
+        NSMutableData *exactPad = [NSMutableData dataWithLength:(65536 - validBytes.length)];
+        memset(exactPad.mutableBytes, ' ', exactPad.length);
+        [exactData appendData:exactPad];
+        writeFile([pExact URLByAppendingPathComponent:tokName], exactData);
+        check(![LCSharedUtils continuumMayBePreparingContainer:@"c2" inRoot:rExact bootID:bootA uptime:100], "65536-byte valid padded record allows unrelated app");
+
         NSURL *rBig = [base URLByAppendingPathComponent:@"big" isDirectory:YES];
         NSURL *pBig = [rBig URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
         [fm createDirectoryAtURL:pBig withIntermediateDirectories:YES attributes:nil error:nil];
-        NSMutableData *bigData = [NSMutableData dataWithLength:65537];
+        NSMutableData *bigData = [exactData mutableCopy];
+        [bigData appendBytes:" " length:1];
         writeFile([pBig URLByAppendingPathComponent:tokName], bigData);
-        check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rBig bootID:bootA uptime:100], "oversized record refuses");
+        check([LCSharedUtils continuumMayBePreparingContainer:@"c2" inRoot:rBig bootID:bootA uptime:100], "65537-byte valid padded record refuses unrelated app");
 
         // 10. Malformed schema / bool schema / token mismatch / non-string apps / bool hostPID / missing boot / negative uptime / bad bootID.
+        // Query c2 (not named in valid apps) and keep bootID: bootA except where boot/bootID is under test.
         NSArray<NSDictionary *> *badRecords = @[
-            @{@"schema": @2, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
-            @{@"schema": @YES, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
-            @{@"schema": @1, @"token": @"BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
-            @{@"schema": @1, @"token": tok, @"apps": @[@123], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @1}},
-            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": @YES, @"boot": @{@"uptime": @1}},
+            @{@"schema": @2, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @1}},
+            @{@"schema": @YES, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @1}},
+            @{@"schema": @1, @"token": @"BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB", @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @1}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@123], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @1}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": @YES, @"boot": @{@"bootID": bootA, @"uptime": @1}},
             @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID},
-            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"uptime": @(-1)}},
+            @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": bootA, @"uptime": @(-1)}},
             @{@"schema": @1, @"token": tok, @"apps": @[@"c1"], @"hostPID": liveOtherPID, @"boot": @{@"bootID": @"not-a-uuid", @"uptime": @1}},
         ];
         for (NSUInteger i = 0; i < badRecords.count; i++) {
@@ -124,7 +139,7 @@ int main(int argc, const char *argv[]) {
             NSURL *pBad = [rBad URLByAppendingPathComponent:@"ContinuumPreparing-v1" isDirectory:YES];
             [fm createDirectoryAtURL:pBad withIntermediateDirectories:YES attributes:nil error:nil];
             writeJSON(pBad, tokName, badRecords[i]);
-            check([LCSharedUtils continuumMayBePreparingContainer:@"c1" inRoot:rBad bootID:bootA uptime:100], "malformed record refuses");
+            check([LCSharedUtils continuumMayBePreparingContainer:@"c2" inRoot:rBad bootID:bootA uptime:100], "malformed record refuses unrelated app");
         }
 
         // 11. Corrupt non-JSON file -> YES.
