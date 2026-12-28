@@ -1,7 +1,11 @@
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <limits.h>
 #import <math.h>
+#import <stdbool.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
@@ -22,6 +26,20 @@
 + (nullable NSURL *)appGroupPath { return nil; }
 /* EXTRACTED_PREP_READER */
 @end
+
+// The loader, with a dlopen that only writes down what it is asked for.
+static NSMutableArray<NSString *> *loaded;
+static void *TestOpen(const char *path, int mode) {
+    (void)mode;
+    [loaded addObject:@(path)];
+    return (void *)1;
+}
+static const char *TestError(void) { return NULL; }
+#define dlopen TestOpen
+#define dlerror TestError
+/* EXTRACTED_TWEAK_LOADING */
+#undef dlopen
+#undef dlerror
 
 static void check(BOOL cond, const char *msg) {
     if (!cond) {
@@ -202,7 +220,31 @@ int main(int argc, const char *argv[]) {
             check([keys isEqualToArray:expected], "linked tweak folder keys");
         }
 
-        printf("PrepReaderTests passed (13 suites).\n");
+        // 14. The loader takes real tweaks at any depth, and nothing behind a link.
+        NSString *tweaks = [base.path stringByAppendingPathComponent:@"Loader"];
+        void (^put)(NSString *, NSDictionary *) = ^(NSString *name, NSDictionary *plist) {
+            NSString *file = [tweaks stringByAppendingPathComponent:name];
+            check([fm createDirectoryAtPath:file.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil], "tweak folder");
+            check(plist ? [plist writeToFile:file atomically:YES] : [[NSData dataWithBytes:"x" length:1] writeToFile:file atomically:YES], "tweak file");
+        };
+        for (NSString *name in @[@"B/b.dylib", @"B/B.framework/B", @"A/a.dylib", @"A/off.dylib.disabled", @"A/note.txt", @"A/Deep/d.dylib", @"A/Good.framework/Good"]) put(name, nil);
+        put(@"B/B.framework/Info.plist", @{@"CFBundleExecutable": @"B"});
+        put(@"A/Good.framework/Info.plist", @{@"CFBundleExecutable": @"Good"});
+        put(@"A/Out.framework/Info.plist", @{@"CFBundleExecutable": @"../../B/b.dylib"});
+        put(@"A/Alias.framework/Info.plist", @{@"CFBundleExecutable": @"Alias"});
+        for (NSArray<NSString *> *item in @[@[@"A/link.dylib", @"../B/b.dylib"], @[@"A/Link.framework", @"../B/B.framework"], @[@"A/Loop", @"."],
+                                            @[@"A/Folder", @"../B"], @[@"A/Alias.framework/Alias", @"../../B/b.dylib"]]) {
+            check(symlink(item[1].fileSystemRepresentation, [tweaks stringByAppendingPathComponent:item[0]].fileSystemRepresentation) == 0, "tweak alias");
+        }
+        loaded = [NSMutableArray new];
+        NSMutableArray *errors = [NSMutableArray new];
+        loadTweaksRecursively([NSURL fileURLWithPath:[tweaks stringByAppendingPathComponent:@"A"]], errors);
+        NSMutableSet *names = [NSMutableSet new];
+        for (NSString *path in loaded) [names addObject:path.lastPathComponent];
+        check(loaded.count == 3 && [names isEqualToSet:[NSSet setWithObjects:@"a.dylib", @"d.dylib", @"Good", nil]], "only real tweaks are loaded");
+        check(errors.count == 4, "every tweak that was left out is reported");
+
+        printf("PrepReaderTests passed (14 suites).\n");
     }
     return 0;
 }

@@ -154,6 +154,39 @@ struct IntegrationTests {
         try link("Lost", to: "Missing", root)
         try require(keys(root, "Lost") == ["tweak:*"], "so does an app folder that leads to nothing")
 
+        // Links further down. The app holds its own folder, not what these lead
+        // to, so they are never loaded. PrepReaderTests.m runs the loader itself.
+        root = try world()
+        connect(host(root))
+        func put(_ path: String) throws {
+            let file = tweaks(root).appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: file)
+        }
+        func isReal(_ folder: String, _ name: String, isFolder: Bool = false) -> Bool { TestIsReal(tweaks(root).appendingPathComponent(folder).path, name, isFolder ? 1 : 0) == 1 }
+        for path in ["Other/B.dylib", "Other/B.framework/B", "Used/A.dylib", "Used/Deep/A.dylib", "Used/A.framework/A", "Used/Bad.framework/Info.plist", "global/A.dylib"] { try put(path) }
+        try require(isReal("Used", "A.dylib") && isReal("Used", "Deep", isFolder: true) && isReal("Used/Deep", "A.dylib") && isReal("Used", "A.framework", isFolder: true)
+                    && isReal("Used/A.framework", "A") && isReal("global", "A.dylib"), "real tweaks are loaded")
+        for folder in ["Used", "global"] {
+            try link(folder + "/L.dylib", to: "../Other/B.dylib", root)
+            try link(folder + "/L.framework", to: "../Other/B.framework", root)
+            try link(folder + "/Loop", to: ".", root)
+            try require(!isReal(folder, "L.dylib") && !isReal(folder, "L.framework", isFolder: true) && !isReal(folder, "L.framework/B") && !isReal(folder, "Loop", isFolder: true),
+                        "no link in \(folder) is followed")
+        }
+        try link("Used/Bad.framework/Bad", to: "../../Other/B.dylib", root)
+        for name in ["Bad", "../../Other/B.dylib", "../A.dylib", "", ".", "..", "/", "Info.plist/", "Missing", "Info.plist/x"] {
+            try require(!isReal("Used/Bad.framework", name) && !isReal("Used/Bad.framework", name, isFolder: true), "main file '\(name)' is refused")
+        }
+        let bad = tweaks(root).appendingPathComponent("Used/Bad.framework"), good = tweaks(root).appendingPathComponent("Used/A.framework")
+        try require(LCTweakCompatibility.isInside(good.appendingPathComponent("A"), good), "a framework is signed")
+        for name in ["Bad", "../../Other/B.dylib", ""] {
+            try require(!LCTweakCompatibility.isInside(bad.appendingPathComponent(name), bad), "nothing is signed through '\(name)'")
+        }
+        try await during("app", root) {
+            try require(await denial { try await LCTweakAdmission.prepare(keys: inside("Other", root), nothing) } == nil, "which is needed, because the other tweak can be signed meanwhile")
+        }
+
         // A tweak that is still being installed. Moving it would take it away
         // from the lock of its owner, and the keys alone do not refuse that.
         root = try world()

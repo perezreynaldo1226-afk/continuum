@@ -47,6 +47,14 @@ def main():
     if "shouldSkipDanglingSharedTweakItem" not in dmv or "MultitaskManager.changeApp(containers: tweakKeys)" not in dmv:
         raise RuntimeError("LCDataManagementView.moveDanglingFolders must skip global and guard each move with MultitaskManager.changeApp")
 
+    loader = (a.livecontainer / "TweakLoader/TweakLoader.m").read_text()
+    loading = ""
+    for name in ("FILES", "LOADING"):
+        first, last = f"// BEGIN CONTINUUM TWEAK {name}", f"// END CONTINUUM TWEAK {name}"
+        if loader.count(first) != 1 or loader.count(last) != 1:
+            raise RuntimeError(f"TWEAK {name} markers missing or duplicated in TweakLoader.m")
+        loading += loader.split(first, 1)[1].split(last, 1)[0]
+
     if a.extract_only:
         print("Extracted ObjC prep reader, verified currentPatchRev parity, and checked LCAppModel/tweak admission invariants (no clang run).")
         return
@@ -55,7 +63,7 @@ def main():
         p.error("macOS with clang required; use --extract-only on Linux")
 
     template = pathlib.Path(__file__).with_name("PrepReaderTests.m").read_text()
-    combined = template.replace("/* EXTRACTED_PREP_READER */", extracted)
+    combined = template.replace("/* EXTRACTED_PREP_READER */", extracted).replace("/* EXTRACTED_TWEAK_LOADING */", loading)
     with tempfile.TemporaryDirectory() as tmp:
         t = pathlib.Path(tmp)
         m_file = t / "PrepReaderTests.m"
