@@ -10,7 +10,8 @@ def run(root,*args):subprocess.run(["git","-C",str(root),*args],check=True)
 def touched(patches):
     files=set()
     for patch in patches:
-        out=subprocess.check_output(["git","apply","--numstat","-z",str(HERE/patch)])
+        # Inside a repository's subfolder Git would silently skip other paths.
+        out=subprocess.check_output(["git","apply","--numstat","-z",str(HERE/patch)],cwd=HERE.anchor)
         for entry in out.split(b"\0"):
             if not entry:continue
             name=entry.decode().split("\t",2)[2]

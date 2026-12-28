@@ -1,0 +1,336 @@
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index e4388af..9b937bd 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -533,8 +533,12 @@ enum WarmClosePoll {
+     // A nil status means the read failed or a reload was skipped; never treat
+     // that as proof that any target session ended.
+     static func allTargetsClosed(targets: [String], status: WarmSessionCoordinator.Status?) -> Bool {
+-        guard let status else { return false }
+-        let active = Set(status.sessions.map(\.id))
++        allTargetsClosed(targets: targets, sessions: status?.sessions)
++    }
++
++    static func allTargetsClosed(targets: [String], sessions: [WarmSessionCoordinator.Session]?) -> Bool {
++        guard let sessions else { return false }
++        let active = Set(sessions.map(\.id))
+         return targets.allSatisfy { !active.contains($0) }
+     }
+ }
+@@ -937,6 +941,43 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         return active
+     }
+ 
++    private func sessionsLocked(_ current: ContinuumFence.State) -> [Session] {
++        let records = loadRecords()
++        let local = admission.snapshot()
++        return current.guests.map { container, token -> Session in
++            let identified = records[token]?.stage == .identified
++            let mine = local[container]?.token == token
++            let phase: Session.Phase
++            switch (mine, local[container]?.phase) {
++            case (true, .running?): phase = .running
++            case (true, .starting?): phase = .starting
++            case (true, _): phase = identified ? .closing : .needsRestart
++            default: phase = identified ? .elsewhere : .needsRestart
++            }
++            return Session(id: container, phase: phase, ownedHere: mine)
++        }.sorted { $0.id < $1.id }
++    }
++
++    // Open apps only. Unlike status(), this leaves the one-time note about a
++    // cleared renewal for the Renewal tab.
++    func sessions() throws -> [Session] {
++        var ended: [(String, String)] = []
++        let result: [Session] = try {
++            gate.lock(); defer { gate.unlock() }
++            reconcileLocked(ended: &ended)
++            return sessionsLocked(try state())
++        }()
++        notifyEnded(ended)
++        return result
++    }
++
++    // nil means that no open app uses these containers, so their app and data
++    // may be replaced or deleted. An unreadable state is not proof of that.
++    func changeDenial(_ containers: [String]) -> Denial? {
++        guard let open = try? sessions() else { return .storage }
++        return open.contains { containers.contains($0.id) } ? .inUse : nil
++    }
++
+     func status() throws -> Status {
+         var ended: [(String, String)] = []
+         let result: Status = try {
+@@ -947,20 +988,7 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             // must not hide the rest of the status.
+             let recovery = try? retrying { try fence.recoverAbandonedReservation() }
+             let current = try state()
+-            let records = loadRecords()
+-            let local = admission.snapshot()
+-            let sessions = current.guests.map { container, token -> Session in
+-                let identified = records[token]?.stage == .identified
+-                let mine = local[container]?.token == token
+-                let phase: Session.Phase
+-                switch (mine, local[container]?.phase) {
+-                case (true, .running?): phase = .running
+-                case (true, .starting?): phase = .starting
+-                case (true, _): phase = identified ? .closing : .needsRestart
+-                default: phase = identified ? .elsewhere : .needsRestart
+-                }
+-                return Session(id: container, phase: phase, ownedHere: mine)
+-            }.sorted { $0.id < $1.id }
++            let sessions = sessionsLocked(current)
+             let maintenance: Maintenance
+             if current.maintenance == nil {
+                 maintenance = recovery == .recoveredBeforeDispatch || clearedUnsentWrite ? .recoveredBeforeDispatch : .idle
+@@ -1093,6 +1121,7 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     private static let coordinator: WarmSessionCoordinator? = LCSharedUtils.appGroupPath().map {
+         WarmSessionCoordinator(root: $0, probe: probe, onSessionEnded: { container, token in
+             closeRegistry.clear(container: container, token: token)
++            announceSessionChange()
+         })
+     }
+     private static let launchAdmission = WarmLaunchAdmission(
+@@ -1129,7 +1158,10 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     }
+ 
+     @objc(reserveContainer:)
+-    class func reserve(container: String) -> String? { try? coordinator?.reserve(container) }
++    class func reserve(container: String) -> String? {
++        defer { announceSessionChange() }
++        return try? coordinator?.reserve(container)
++    }
+ 
+     @objc(markRequestedForContainer:token:)
+     class func markRequested(container: String, token: String) -> Bool {
+@@ -1138,7 +1170,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+ 
+     @objc(markRunningForContainer:token:pid:)
+     class func markRunning(container: String, token: String, pid: Int32) -> Bool {
+-        coordinator?.markRunning(container, token: token, pid: pid) ?? false
++        defer { announceSessionChange() }
++        return coordinator?.markRunning(container, token: token, pid: pid) ?? false
+     }
+ 
+     @objc(markUnknownForContainer:token:)
+@@ -1155,6 +1188,34 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     @objc class func isUsing(container: String) -> Bool { coordinator?.isUsing(container) ?? false }
+     @objc class func isMultitasking() -> Bool { coordinator?.isMultitasking() ?? false }
+ 
++    static let sessionsDidChange = Notification.Name("ContinuumSessionsDidChange")
++    private class func announceSessionChange() {
++        DispatchQueue.main.async { NotificationCenter.default.post(name: sessionsDidChange, object: nil) }
++    }
++
++    // nil when the open apps could not be read.
++    class func sessions() -> [WarmSessionCoordinator.Session]? { try? coordinator?.sessions() }
++
++    // nil means that this app's files may be replaced or deleted now.
++    class func changeDenial(containers: [String]) -> String? {
++        let reason = coordinator?.changeDenial(containers)
++        if let reason, reason != .inUse { return reason.localizedDescription }
++        guard reason == .inUse || containers.contains(where: { LCSharedUtils.getContainerUsingLCScheme(withFolderName: $0) != nil })
++        else { return nil }
++        return "This app is still open. Close it, then try again. If it cannot be closed, restart this device."
++    }
++
++    // A close request is not proof that the app ended; wait for its session.
++    @MainActor class func close(containers: [String]) async -> Bool {
++        containers.forEach { requestClose(container: $0) }
++        for _ in 0..<10 {
++            try? await Task.sleep(nanoseconds: 1_000_000_000)
++            let open = await Task.detached { sessions() }.value
++            if WarmClosePoll.allTargetsClosed(targets: containers, sessions: open) { return true }
++        }
++        return false
++    }
++
+     class func status() throws -> WarmSessionCoordinator.Status {
+         guard let coordinator else { throw ContinuumFence.FenceError.storage }
+         return try coordinator.status()
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift b/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift
+index 7fe7865..1fac0fb 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift
+@@ -54,10 +54,25 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+             })
+         }
+ 
++        let closable = sessions(of: model).filter { $0.ownedHere && ($0.phase == .running || $0.phase == .starting) }.map(\.id)
++        if !closable.isEmpty {
++            sectionChildren.append(UIAction(title: "Close App", image: UIImage(systemName: "xmark.circle")) { [weak self] _ in
++                Task { [weak self] in
++                    guard await MultitaskManager.close(containers: closable) == false else { return }
++                    self?.showError("The app has not closed yet. Wait a moment, then try again.")
++                }
++            })
++        }
++
+         let addToHomeScreenMenu = UIMenu(
+             title: "lc.appBanner.addToHomeScreen".loc,
+             image: UIImage(systemName: "plus.app"),
+             children: [
++                UIAction(title: "lc.appBanner.createAppClip".loc, subtitle: "Adds an icon that opens this app", image: UIImage(systemName: "appclip")) { [weak self] _ in
++                    Task { [weak self] in
++                        await self?.createAppClip(model)
++                    }
++                },
+                 UIAction(title: "lc.appBanner.copyLaunchUrl".loc, image: UIImage(systemName: "link")) { [weak self] _ in
+                     self?.copyLaunchUrl(model)
+                 },
+@@ -65,11 +80,6 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+                     Task { [weak self] in
+                         await self?.saveIcon(model)
+                     }
+-                },
+-                UIAction(title: "lc.appBanner.createAppClip".loc, image: UIImage(systemName: "appclip")) { [weak self] _ in
+-                    Task { [weak self] in
+-                        await self?.createAppClip(model)
+-                    }
+                 }
+             ]
+         )
+@@ -120,9 +130,21 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+         UIApplication.shared.open(url)
+     }
+ 
++    // nil means that the app's files may be replaced or deleted now.
++    func changeDenial(_ model: LCAppModel) -> String? {
++        if model.isAppRunning || model.isSigningInProgress {
++            return "This app is being opened or signed. Wait for it to finish, then try again."
++        }
++        return MultitaskManager.changeDenial(containers: model.appInfo.containers.map(\.folderName))
++    }
++
+     private func uninstall(_ model: LCAppModel) async {
+         let appInfo = model.appInfo
+         let displayName = appInfo.displayName() ?? model.displayName
++        if let reason = changeDenial(model) {
++            showError(reason)
++            return
++        }
+         let shouldUninstall = await promptPresenter.presentConfirmation(
+             title: "lc.appBanner.confirmUninstallTitle".loc,
+             message: "lc.appBanner.confirmUninstallMsg %@".localizeWithFormat(displayName),
+@@ -149,6 +171,9 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+                 throw CocoaError(.fileNoSuchFile)
+             }
+ 
++            // The app may have been opened while the questions were shown.
++            if let reason = changeDenial(model) { throw reason }
++
+             let fileManager = FileManager.default
+             try fileManager.removeItem(atPath: bundlePath)
+             sharedModel.apps.removeAll { $0 === model }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift
+index eeef799..e31bcf5 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift
+@@ -91,6 +91,14 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+         }
+     }
+ 
++    // Only the badges change, so leave the layout and any drag alone.
++    func refreshOpenBadges() {
++        for case let cell as LCAppIconCell in collection.visibleCells {
++            guard let indexPath = collection.indexPath(for: cell), let model = model(at: indexPath) else { continue }
++            cell.configure(model, darkIcon: darkIcon, isOpen: controller?.sessions(of: model).isEmpty == false)
++        }
++    }
++
+     private func section(_ index: Int, width: CGFloat) -> NSCollectionLayoutSection {
+         let layout = LCAppGridLayout(columns: columns, width: width, isPad: collection.traitCollection.userInterfaceIdiom == .pad)
+         let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .absolute(layout.rowHeight))
+@@ -138,7 +146,7 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+             return collectionView.dequeueReusableCell(withReuseIdentifier: "skeleton", for: indexPath)
+         }
+         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "icon", for: indexPath) as! LCAppIconCell
+-        cell.configure(model, darkIcon: darkIcon)
++        cell.configure(model, darkIcon: darkIcon, isOpen: controller?.sessions(of: model).isEmpty == false)
+         cell.setEditingLayout(editingLayout)
+         return cell
+     }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift b/LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift
+index 6cf1aae..b0e2eaa 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift
+@@ -127,13 +127,17 @@ final class LCAppIconCell: UICollectionViewCell {
+                      endAngle: 1.5 * .pi, clockwise: true).cgPath
+     }
+ 
+-    func configure(_ model: LCAppModel, darkIcon: Bool) {
++    func configure(_ model: LCAppModel, darkIcon: Bool, isOpen: Bool) {
+         icon.image = model.appInfo.iconIsDarkIcon(darkIcon) ?? UIImage(systemName: "app")
+         name.text = model.displayName
+         accessibilityLabel = model.displayName
+         badges.arrangedSubviews.forEach { $0.removeFromSuperview() }
+         badges.distribution = .fillEqually
+         var labels = [String]()
++        if isOpen {
++            addBadge("play.fill", color: .systemGreen)
++            labels.append("Open")
++        }
+         if model.uiIsShared {
+             addBadge("arrowshape.turn.up.left.fill", color: UIColor(named: "BadgeColor") ?? .systemOrange)
+             labels.append("lc.appList.shared".loc)
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 4831406..6bd3631 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -232,7 +232,11 @@ extension LCAppListViewController {
+             }
+             appRelativePath = installOptionChosen.nameOfFolderToInstall
+             appToReplace = installOptionChosen.appToReplace
+-            if appToReplace != nil {
++            if let appToReplace {
++                if let reason = changeDenial(appToReplace) {
++                    try? fm.removeItem(at: payloadPath)
++                    throw reason
++                }
+                 try fm.removeItem(at: outputFolder)
+             }
+         }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+index f092b55..cce7933 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -53,6 +53,7 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+     private var lastHiddenApps: [LCAppModel] = []
+     private var unlocked = false
+     private var query = ""
++    private var openSessions: [WarmSessionCoordinator.Session] = []
+     var canEditLayout: Bool { sharedModel.canEditAppGrid && query.isEmpty }
+ 
+     init(sharedModel: SharedModel, sceneDelegate: SceneDelegate, downloadHelper: DownloadHelper) {
+@@ -87,6 +88,8 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+             NotificationCenter.default.addObserver(self, selector: #selector(refreshSharedLayout),
+                                                    name: UIScene.didActivateNotification, object: nil)
+         }
++        NotificationCenter.default.addObserver(self, selector: #selector(refreshOpenApps),
++                                               name: MultitaskManager.sessionsDidChange, object: nil)
+         grid.controller = self
+         let collection = grid.collection
+         // Search animates the top inset while the keyboard resizes the host.
+@@ -103,6 +106,22 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+         super.viewWillAppear(animated)
+         // Settings may have changed an icon, lock state or the selected container.
+         refresh()
++        refreshOpenApps()
++    }
++
++    func sessions(of model: LCAppModel) -> [WarmSessionCoordinator.Session] {
++        let containers = Set(model.appInfo.containers.map(\.folderName))
++        return openSessions.filter { containers.contains($0.id) }
++    }
++
++    // An unreadable state shows no badge. Every action checks again.
++    @objc private func refreshOpenApps() {
++        Task { [weak self] in
++            let latest = await Task.detached { MultitaskManager.sessions() ?? [] }.value
++            guard let self, latest != self.openSessions else { return }
++            self.openSessions = latest
++            self.grid.refreshOpenBadges()
++        }
+     }
+ 
+     @objc private func refreshSharedLayout(_ notification: Notification) {

@@ -65,6 +65,11 @@ class SourceCoverageTests(unittest.TestCase):
         self.assertEqual(set(result), {NEW, "Views/Old.swift"})
         self.assertFalse((self.repo / NEW).exists(), "replay must not touch the source")
 
+    def test_working_folder(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo / "Views")
+        self.assertEqual(touched([self.patch("0.patch", self.create("Other/New.swift"))]), ["Other/New.swift"])
+
     def test_optional(self):
         del self.spec["absent_files"]
         self.assertEqual(absent_paths(self.spec), set())

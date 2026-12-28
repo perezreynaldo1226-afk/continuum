@@ -1,0 +1,840 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index 2a5f0f2..c8320df 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -329,6 +329,14 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
+     return nil;
+ }
+ 
++static int continuumAppChangeLock = -1;
++static void continuumReleaseAppChangeLock(void) {
++    if(continuumAppChangeLock >= 0) {
++        close(continuumAppChangeLock);
++    }
++    continuumAppChangeLock = -1;
++}
++
+ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContainer, int argc, char *argv[]) {
+     NSString *appError = nil;
+     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
+@@ -565,7 +573,17 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
+     NSString* containerInfoPath = [newHomePath stringByAppendingPathComponent:@"LCContainerInfo.plist"];
+     guestContainerInfo = [NSDictionary dictionaryWithContentsOfFile:containerInfoPath];
+     
++    // Other LiveContainer copies must see this app as open before they may
++    // change its files again. A warm app is already covered by its session.
++    if(continuumAppChangeLock < 0) {
++        continuumAppChangeLock = [LCSharedUtils continuumLockAppChanges];
++    }
+     [LCSharedUtils setContainerUsingByLC:lcAppUrlScheme folderName:dataUUID auditToken:0];
++    BOOL registered = isLiveProcess || isSideStore || [LCSharedUtils getContainerUsingLCSchemeWithFolderName:dataUUID];
++    continuumReleaseAppChangeLock();
++    if(!registered) {
++        return @"The app could not be marked as open. Try again.";
++    }
+ 
+     // Overwrite NSBundle
+     overwriteMainNSBundle(appBundle);
+@@ -869,6 +887,21 @@ int LiveContainerMain(int argc, char *argv[]) {
+         }
+     }
+     
++    if(!isLiveProcess && selectedApp && !isSideStore) {
++        // Held until the app is registered as open, so its files cannot be
++        // replaced or removed in between.
++        continuumAppChangeLock = [LCSharedUtils continuumLockAppChanges];
++        if(continuumAppChangeLock < 0) {
++            [lcUserDefaults removeObjectForKey:@"selected"];
++            [lcUserDefaults removeObjectForKey:@"selectedContainer"];
++            [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
++            [lcUserDefaults setObject:@"An app is being installed, moved or removed. Try again in a moment." forKey:@"error"];
++            selectedApp = nil;
++            selectedContainer = nil;
++            launchUrl = nil;
++        }
++    }
++
+     if(selectedApp && !isSideStore && !selectedContainer) {
+         selectedContainer = [LCSharedUtils findDefaultContainerWithBundleId:selectedApp];
+     }
+@@ -918,6 +951,9 @@ int LiveContainerMain(int argc, char *argv[]) {
+         });
+ 
+     }
++    if(!selectedApp) {
++        continuumReleaseAppChangeLock();
++    }
+     NSSetUncaughtExceptionHandler(&exceptionHandler);
+     if (selectedApp || isSideStore) {
+         [lcUserDefaults removeObjectForKey:@"selected"];
+diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
+index ae0e3f4..f2be66d 100644
+--- a/LiveContainer/LCSharedUtils.h
++++ b/LiveContainer/LCSharedUtils.h
+@@ -15,6 +15,10 @@
+ + (BOOL)isLCSchemeInUse:(NSString*)lc;
+ + (NSString*)getContainerUsingLCSchemeWithFolderName:(NSString*)folderName;
+ + (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57;
++// Held only while an app is registered as open or while its files change.
++// Returns a descriptor to close, -1 if it is busy or -2 if it is unavailable.
+++ (int)continuumLockAppChanges;
+++ (BOOL)continuumMayUseContainer:(NSString *)folderName;
+ + (void)moveSharedAppFolderBack;
+ + (NSBundle*)findBundleWithBundleId:(NSString*)bundleId isSharedAppOut:(bool*)isSharedAppOut;
+ + (void)dumpPreferenceToPath:(NSString*)plistLocationTo dataUUID:(NSString*)dataUUID;
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index ac947d1..059e871 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -16,6 +16,23 @@ extern NSBundle *lcMainBundle;
+ NSString* FBSOpenApplicationOptionKeyActivateAsClassic = @"__ActivateAsClassic";
+ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+ 
++// BEGIN CONTINUUM APP CHANGE LOCK
++// Shared by every LiveContainer copy. The kernel releases it if a process ends.
++static int ContinuumLockAppChanges(const char *path) {
++    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
++    if (fd < 0) return -2;
++    struct stat info;
++    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) { close(fd); return -2; }
++    for (int attempt = 0; attempt < 200; attempt++) {
++        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
++        if (errno != EWOULDBLOCK && errno != EINTR) { close(fd); return -2; }
++        usleep(5000);
++    }
++    close(fd);
++    return -1;
++}
++// END CONTINUUM APP CHANGE LOCK
++
+ @interface LCSharedUtils ()
+ + (NSString *)continuumReadFenceState:(NSURL *)stateURL requireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery;
+ @end
+@@ -452,6 +469,27 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+     return errno==ESRCH ? nil : appUsageInfo[@"runningLC"];
+ }
+ 
+++ (int)continuumLockAppChanges {
++    NSURL *root = [self appGroupPath];
++    return root ? ContinuumLockAppChanges([root URLByAppendingPathComponent:@"ContinuumAppChange-v1.lock"].fileSystemRepresentation) : -2;
++}
++
++// Only a missing or readable record can show that an app is not open.
+++ (BOOL)continuumMayUseContainer:(NSString *)folderName {
++    NSString *path = [self containerLockPath].path;
++    if (!path) return YES;
++    struct stat status;
++    errno = 0;
++    if (lstat(path.fileSystemRepresentation, &status) != 0) return errno != ENOENT;
++    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:path];
++    if (!info) return YES;
++    id entry = info[folderName];
++    if (!entry) return NO;
++    if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"auditToken57"] isKindOfClass:NSNumber.class] ||
++        ![entry[@"runningLC"] isKindOfClass:NSString.class]) return YES;
++    return [self getContainerUsingLCSchemeWithFolderName:folderName] != nil;
++}
++
+ // lc can be something like livecontainer or livecontainer2.liveprocess, such that one LC can jump to another LC hosting the multitask app when user presses run while it's running
+ + (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57 {
+     NSURL* infoPath = [self containerLockPath];
+diff --git a/LiveContainerSwiftUI/Models/LCAppFileChange.swift b/LiveContainerSwiftUI/Models/LCAppFileChange.swift
+new file mode 100644
+index 0000000..be31867
+--- /dev/null
++++ b/LiveContainerSwiftUI/Models/LCAppFileChange.swift
+@@ -0,0 +1,83 @@
++import Darwin
++import Foundation
++
++// BEGIN CONTINUUM APP FILE CHANGE
++// One install at a time in this process, whichever screen started it. It owns
++// one private folder and never touches the folder of another install.
++final class LCInstallAttempt {
++    enum Failure: LocalizedError {
++        case busy
++        var errorDescription: String? { "Another app is being installed. Try again when it has finished." }
++    }
++
++    private static let lock = NSLock()
++    private static var active = false
++    let folder: URL
++    private var finished = false
++
++    private init(folder: URL) { self.folder = folder }
++
++    static func begin(in root: URL) throws -> LCInstallAttempt {
++        lock.lock(); defer { lock.unlock() }
++        guard !active else { throw Failure.busy }
++        let attempt = LCInstallAttempt(folder: try LCAppFileChange.workFolder(in: root))
++        active = true
++        return attempt
++    }
++
++    func finish() {
++        Self.lock.lock(); defer { Self.lock.unlock() }
++        guard !finished else { return }
++        finished = true
++        Self.active = false
++        try? FileManager.default.removeItem(at: folder)
++    }
++}
++
++// Every step here is a rename, so an app is either fully changed or as before.
++enum LCAppFileChange {
++    // A new private folder. Other folders may be in use, so only one that a
++    // crash left behind more than a day ago is removed.
++    static func workFolder(in root: URL) throws -> URL {
++        let fm = FileManager.default
++        let all = root.appendingPathComponent(".ContinuumChanges", isDirectory: true)
++        try fm.createDirectory(at: all, withIntermediateDirectories: true)
++        for old in (try? fm.contentsOfDirectory(at: all, includingPropertiesForKeys: nil)) ?? [] {
++            guard let date = (try? fm.attributesOfItem(atPath: old.path))?[.modificationDate] as? Date,
++                  date.timeIntervalSinceNow < -86_400 else { continue }
++            try? fm.removeItem(at: old)
++        }
++        let folder = all.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
++        return folder
++    }
++
++    // Swaps the finished new version in. `prepared` then holds the old one.
++    static func replace(_ current: URL, with prepared: URL) throws {
++        for url in [current, prepared] {
++            var info = stat()
++            guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { throw CocoaError(.fileNoSuchFile) }
++        }
++        guard renamex_np(current.path, prepared.path, UInt32(RENAME_SWAP)) == 0 else {
++            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
++        }
++    }
++
++    // Moves everything into `folder`, or puts back what was already moved.
++    // The caller then deletes the folder.
++    static func remove(_ items: [URL], into folder: URL) throws {
++        let fm = FileManager.default
++        var moved: [(from: URL, to: URL)] = []
++        do {
++            for (index, item) in items.enumerated() {
++                let target = folder.appendingPathComponent(String(index))
++                try fm.moveItem(at: item, to: target)
++                moved.append((item, target))
++            }
++        } catch {
++            for step in moved.reversed() { try fm.moveItem(at: step.to, to: step.from) }
++            throw error
++        }
++    }
++}
++// END CONTINUUM APP FILE CHANGE
+diff --git a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
+index c528067..181f5b4 100644
+--- a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
++++ b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
+@@ -22,18 +22,19 @@ struct LCRepositoryPackage: Equatable, Sendable {
+     }
+ 
+     // Takes the file away from its sender, then checks what was taken, so the
+-    // bytes that are checked are the bytes that get installed. The caller
+-    // removes the result. Only one import runs at a time.
++    // bytes that are checked are the bytes that get installed. Each claim has
++    // its own folder inside `root`, which the caller owns and removes.
+     func claim(in root: URL) throws -> URL {
+         let format = file.pathExtension.lowercased()
+         guard file.isFileURL, ["ipa", "tipa"].contains(format), Self.isDigest(sha256) else { throw ImportError.notLocalPackage }
+         let fm = FileManager.default
+-        let folder = root.appendingPathComponent("ContinuumImport", isDirectory: true)
+-        // An import that was cut off leaves its file here.
+-        try? fm.removeItem(at: folder)
+-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+-        let claimed = folder.appendingPathComponent(UUID().uuidString + "." + format)
+-        do { try fm.moveItem(at: file, to: claimed) } catch { throw ImportError.unreadable }
++        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
++        let claimed = folder.appendingPathComponent("package." + format)
++        do { try fm.moveItem(at: file, to: claimed) } catch {
++            try? fm.removeItem(at: folder)
++            throw ImportError.unreadable
++        }
+         do {
+             let attributes = try fm.attributesOfItem(atPath: claimed.path)
+             // A second hard link could still change the file after the check.
+@@ -42,7 +43,7 @@ struct LCRepositoryPackage: Equatable, Sendable {
+             guard try Self.digest(of: claimed) == sha256.lowercased() else { throw ImportError.changed }
+             return claimed
+         } catch {
+-            try? fm.removeItem(at: claimed)
++            try? fm.removeItem(at: folder)
+             throw error as? ImportError ?? ImportError.unreadable
+         }
+     }
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 9b937bd..861e46d 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -591,8 +591,8 @@ struct WarmLaunchAdmission {
+             return mode != .directLaunch
+                 ? "Close all open apps before opening the signing manager. The Renewal tab lists them."
+                 : "Close all open apps before launching in single-app mode. The Renewal tab lists them."
+-        case .invalid:
+-            return WarmSessionCoordinator.Denial.invalid.localizedDescription
++        case .invalid, .changing:
++            return denial.localizedDescription
+         }
+     }
+ }
+@@ -627,7 +627,7 @@ extension ContinuumFence {
+ 
+ final class WarmSessionCoordinator: @unchecked Sendable {
+     enum Denial: LocalizedError, Equatable {
+-        case invalid, inUse, capacity, maintenance, storage
++        case invalid, inUse, capacity, maintenance, storage, changing
+         var errorDescription: String? {
+             switch self {
+             case .invalid: return "No app container was selected. Choose the app again."
+@@ -635,6 +635,7 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+             case .capacity: return "Three apps are already open. Close one and wait for it to finish before opening another."
+             case .maintenance: return "Renewal or installation is pending. Check the Renewal tab before opening an app."
+             case .storage: return "Shared app storage could not be read. Try again, or reopen LiveContainer."
++            case .changing: return "An app is being installed, moved or removed. Try again in a moment."
+             }
+         }
+     }
+@@ -676,6 +677,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     private let probe: ContinuumProbe
+     private let admission = WarmAdmission()
+     private let onSessionEnded: ((String, String) -> Void)?
++    // LCSharedUtils.continuumLockAppChanges
++    private let lockAppChanges: () -> Int32
+     // Covers local and shared state together, so a sweep cannot observe a
+     // reservation that is only half made.
+     private let gate = NSRecursiveLock()
+@@ -684,7 +687,9 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     private static let maxRecordBytes = 65_536
+     private static let maxObservationBytes = 16_384
+ 
+-    init(root: URL, probe: ContinuumProbe, onSessionEnded: ((String, String) -> Void)? = nil) {
++    init(root: URL, probe: ContinuumProbe, lockAppChanges: @escaping () -> Int32,
++         onSessionEnded: ((String, String) -> Void)? = nil) {
++        self.lockAppChanges = lockAppChanges
+         self.root = root
+         self.fence = ContinuumFence(root: root)
+         self.probe = probe
+@@ -755,7 +760,29 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     // This process cannot be the recorded host of a token it does not hold.
+     private func isFormerHost(_ pid: Int32) -> Bool { pid == probe.processID || probe.isGone(pid) }
+ 
++    // Always taken before `gate`.
++    private func holdingAppChangeLock<T>(_ body: () throws -> T) throws -> T {
++        let fd = lockAppChanges()
++        guard fd >= 0 else { throw fd == -1 ? Denial.changing : Denial.storage }
++        defer { Darwin.close(fd) }
++        return try body()
++    }
++
++    // Replaces or deletes the files of apps that are closed. No app can be
++    // registered as open until `body` has finished or undone its work.
++    func changeApp<T>(_ containers: [String], alsoInUse: () -> Bool = { false }, _ body: () throws -> T) throws -> T {
++        try holdingAppChangeLock {
++            if let denial = changeDenial(containers) { throw denial }
++            if alsoInUse() { throw Denial.inUse }
++            return try body()
++        }
++    }
++
+     func reserve(_ container: String) throws -> String {
++        try holdingAppChangeLock { try reserveHoldingLock(container) }
++    }
++
++    private func reserveHoldingLock(_ container: String) throws -> String {
+         gate.lock(); defer { gate.unlock() }
+         if let denial = denial(container) { throw denial }
+         guard let token = admission.reserve(container) else { throw Denial.inUse }
+@@ -971,8 +998,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+         return result
+     }
+ 
+-    // nil means that no open app uses these containers, so their app and data
+-    // may be replaced or deleted. An unreadable state is not proof of that.
++    // nil means that no open app uses these containers right now. Only
++    // changeApp may act on that. An unreadable state is not proof of it.
+     func changeDenial(_ containers: [String]) -> Denial? {
+         guard let open = try? sessions() else { return .storage }
+         return open.contains { containers.contains($0.id) } ? .inUse : nil
+@@ -1119,7 +1146,7 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     )
+     private static let closeRegistry = WarmCloseRegistry()
+     private static let coordinator: WarmSessionCoordinator? = LCSharedUtils.appGroupPath().map {
+-        WarmSessionCoordinator(root: $0, probe: probe, onSessionEnded: { container, token in
++        WarmSessionCoordinator(root: $0, probe: probe, lockAppChanges: { LCSharedUtils.continuumLockAppChanges() }, onSessionEnded: { container, token in
+             closeRegistry.clear(container: container, token: token)
+             announceSessionChange()
+         })
+@@ -1196,13 +1223,34 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     // nil when the open apps could not be read.
+     class func sessions() -> [WarmSessionCoordinator.Session]? { try? coordinator?.sessions() }
+ 
+-    // nil means that this app's files may be replaced or deleted now.
++    // An early answer, before asking the user anything. nil is no permission
++    // to change files: only changeApp gives that.
+     class func changeDenial(containers: [String]) -> String? {
+-        let reason = coordinator?.changeDenial(containers)
+-        if let reason, reason != .inUse { return reason.localizedDescription }
+-        guard reason == .inUse || containers.contains(where: { LCSharedUtils.getContainerUsingLCScheme(withFolderName: $0) != nil })
+-        else { return nil }
+-        return "This app is still open. Close it, then try again. If it cannot be closed, restart this device."
++        guard let coordinator else { return changeMessage(.storage) }
++        if let reason = coordinator.changeDenial(containers) { return changeMessage(reason) }
++        return mayBeOpenElsewhere(containers) ? changeMessage(.inUse) : nil
++    }
++
++    // Runs `body` only while these apps are closed, and keeps every
++    // LiveContainer copy from opening one until it returns.
++    class func changeApp<T>(containers: [String], _ body: () throws -> T) throws -> T {
++        guard let coordinator else { throw changeMessage(.storage) }
++        do {
++            return try coordinator.changeApp(containers, alsoInUse: { mayBeOpenElsewhere(containers) }, body)
++        } catch let reason as WarmSessionCoordinator.Denial {
++            throw changeMessage(reason)
++        }
++    }
++
++    // Apps opened without a warm session.
++    private class func mayBeOpenElsewhere(_ containers: [String]) -> Bool {
++        containers.contains { LCSharedUtils.continuumMayUseContainer($0) }
++    }
++
++    private class func changeMessage(_ reason: WarmSessionCoordinator.Denial) -> String {
++        reason == .inUse
++            ? "This app is still open. Close it, then try again. If it cannot be closed, restart this device."
++            : reason.localizedDescription
+     }
+ 
+     // A close request is not proof that the app ended; wait for its session.
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index 8cc4baf..a483474 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -67,7 +67,9 @@ class SharedModel: ObservableObject {
+         case manageSigning
+     }
+ 
+-    @Published var appRequest: AppRequest?
++    // Waiting for the Apps screen, oldest first. A new request never replaces
++    // one that has not been handled yet.
++    @Published var appRequests: [AppRequest] = []
+     @Published var settingsDeepLink: URL?
+     // Set by Repos to install a finished download. The tab view passes it on.
+     @Published var repositoryImport: LCRepositoryPackage?
+diff --git a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+index 50e8528..8344711 100644
+--- a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+@@ -642,7 +642,9 @@ struct LCAppSettingsView: View {
+                 ))
+             }
+             
+-            try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
++            try MultitaskManager.changeApp(containers: appInfo.containers.map(\.folderName)) {
++                try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
++            }
+             
+             for container in model.uiContainers {
+                 if container.storageBookMark != nil {
+@@ -705,7 +707,9 @@ struct LCAppSettingsView: View {
+                 ))
+             }
+             
+-            try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
++            try MultitaskManager.changeApp(containers: appInfo.containers.map(\.folderName)) {
++                try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
++            }
+             
+             for container in model.uiContainers {
+                 if container.storageBookMark != nil {
+diff --git a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift
+index 2a06026..e912771 100644
+--- a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift
+@@ -274,7 +274,9 @@ struct LCContainerView : View {
+         }
+         do {
+             let fm = FileManager.default
+-            try fm.removeItem(at: container.containerURL)
++            try MultitaskManager.changeApp(containers: [container.folderName]) {
++                try fm.removeItem(at: container.containerURL)
++            }
+         } catch {
+             errorInfo = error.localizedDescription
+             errorShow = true
+@@ -320,11 +322,13 @@ struct LCContainerView : View {
+         }
+         do {
+             let fm = FileManager.default
+-            for file in try fm.contentsOfDirectory(at: container.containerURL, includingPropertiesForKeys: nil) {
+-                if file.lastPathComponent == "LCContainerInfo.plist" {
+-                    continue
++            try MultitaskManager.changeApp(containers: [container.folderName]) {
++                for file in try fm.contentsOfDirectory(at: container.containerURL, includingPropertiesForKeys: nil) {
++                    if file.lastPathComponent == "LCContainerInfo.plist" {
++                        continue
++                    }
++                    try fm.removeItem(at: file)
+                 }
+-                try fm.removeItem(at: file)
+             }
+         } catch {
+             errorInfo = error.localizedDescription
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift b/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift
+index 1fac0fb..4f4a1dd 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppActions.swift
+@@ -130,7 +130,7 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+         UIApplication.shared.open(url)
+     }
+ 
+-    // nil means that the app's files may be replaced or deleted now.
++    // Asked early so the user gets the reason first. changeApp decides.
+     func changeDenial(_ model: LCAppModel) -> String? {
+         if model.isAppRunning || model.isSigningInProgress {
+             return "This app is being opened or signed. Wait for it to finish, then try again."
+@@ -138,6 +138,12 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+         return MultitaskManager.changeDenial(containers: model.appInfo.containers.map(\.folderName))
+     }
+ 
++    // Runs `body` only while the app is closed, and keeps it closed meanwhile.
++    func changeApp<T>(_ model: LCAppModel, _ body: () throws -> T) throws -> T {
++        if let reason = changeDenial(model) { throw reason }
++        return try MultitaskManager.changeApp(containers: model.appInfo.containers.map(\.folderName), body)
++    }
++
+     private func uninstall(_ model: LCAppModel) async {
+         let appInfo = model.appInfo
+         let displayName = appInfo.displayName() ?? model.displayName
+@@ -171,21 +177,28 @@ extension LCAppListViewController: UIDocumentPickerDelegate, UIAdaptivePresentat
+                 throw CocoaError(.fileNoSuchFile)
+             }
+ 
+-            // The app may have been opened while the questions were shown.
+-            if let reason = changeDenial(model) { throw reason }
+-
+             let fileManager = FileManager.default
+-            try fileManager.removeItem(atPath: bundlePath)
++            let bundle = URL(fileURLWithPath: bundlePath, isDirectory: true)
++            // Data kept outside LiveContainer is not deleted with the app.
++            let removed = shouldRemoveAppFolders ? containers.filter { $0.storageBookMark == nil } : []
++            let folders = removed.map(\.containerURL).filter { fileManager.fileExists(atPath: $0.path) }
++            let trash = try LCAppFileChange.workFolder(in: bundle.deletingLastPathComponent().deletingLastPathComponent())
++            // The app may have been opened while the questions were shown.
++            do {
++                try changeApp(model) { try LCAppFileChange.remove([bundle] + folders, into: trash) }
++            } catch {
++                // Fails if anything could not be put back, and then keeps it.
++                rmdir(trash.path)
++                throw error
++            }
++            defer { try? fileManager.removeItem(at: trash) }
+             sharedModel.apps.removeAll { $0 === model }
+             sharedModel.hiddenApps.removeAll { $0 === model }
+ 
+-            if shouldRemoveAppFolders {
+-                for container in containers {
+-                    let dataUUID = container.folderName
+-                    try fileManager.removeItem(at: LCPath.dataPath.appendingPathComponent(dataUUID))
+-                    LCUtils.removeAppKeychain(dataUUID: dataUUID)
+-                    sharedModel.appDataFolderNames.removeAll { $0 == dataUUID }
+-                }
++            for container in removed {
++                let dataUUID = container.folderName
++                LCUtils.removeAppKeychain(dataUUID: dataUUID)
++                sharedModel.appDataFolderNames.removeAll { $0 == dataUUID }
+             }
+         } catch {
+             showError(error.localizedDescription)
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index 6bd3631..3e254c1 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -12,12 +12,12 @@ extension LCAppListViewController {
+             UserDefaults.standard.removeObject(forKey: "webPageToOpen")
+             Task { await openWebView(urlString: webPage) }
+         }
+-        guard let request = sharedModel.appRequest else { return }
++        guard let request = sharedModel.appRequests.first else { return }
+         if navigationController?.topViewController !== self {
+             closeNavigationView()
+             return
+         }
+-        sharedModel.appRequest = nil
++        sharedModel.appRequests.removeFirst()
+         switch request {
+         case .open(let url):
+             handleURL(url: url)
+@@ -105,12 +105,29 @@ extension LCAppListViewController {
+         showBrowser(urlToOpen.url!)
+     }
+ 
++    // Every install starts here, from a file, a link or Repos, and holds the
++    // attempt until its files are in place or cleaned up.
++    private func beginInstall() -> LCInstallAttempt? {
++        do {
++            let attempt = try LCInstallAttempt.begin(in: FileManager.default.temporaryDirectory)
++            installing = true
++            return attempt
++        } catch {
++            showError(error.localizedDescription)
++            return nil
++        }
++    }
++
++    private func endInstall(_ attempt: LCInstallAttempt) {
++        attempt.finish()
++        installing = false
++    }
++
+     func startInstallApp(_ fileUrl: URL) async {
+-        guard !installing, sharedModel.multiLCStatus != 2 else { return }
+-        installing = true
+-        defer { installing = false }
++        guard sharedModel.multiLCStatus != 2, let attempt = beginInstall() else { return }
++        defer { endInstall(attempt) }
+         do {
+-            try await installIpaFile(fileUrl)
++            try await installIpaFile(fileUrl, attempt: attempt)
+             try FileManager.default.removeItem(at: fileUrl)
+         } catch {
+             showError(error.localizedDescription)
+@@ -119,21 +136,16 @@ extension LCAppListViewController {
+ 
+     // Installs a download from Repos through the same steps as any other IPA.
+     func importPackage(_ package: LCRepositoryPackage) async {
+-        if installing {
+-            showError("Another app is being installed. Try again when it has finished.")
+-            return
+-        }
+         if sharedModel.multiLCStatus == 2 {
+             showError("lc.appList.manageInPrimaryTip".loc)
+             return
+         }
+-        installing = true
+-        defer { installing = false }
++        guard let attempt = beginInstall() else { return }
++        defer { endInstall(attempt) }
+         do {
+-            let root = FileManager.default.temporaryDirectory
++            let root = attempt.folder
+             let claimed = try await Task.detached { try package.claim(in: root) }.value
+-            defer { try? FileManager.default.removeItem(at: claimed) }
+-            try await installIpaFile(claimed)
++            try await installIpaFile(claimed, attempt: attempt)
+         } catch {
+             showError(error.localizedDescription)
+         }
+@@ -143,7 +155,7 @@ extension LCAppListViewController {
+         extract(path, destination, progress)
+     }
+ 
+-    func installIpaFile(_ url:URL) async throws {
++    private func installIpaFile(_ url:URL, attempt: LCInstallAttempt) async throws {
+         let fm = FileManager()
+ 
+         let progress = Progress.discreteProgress(totalUnitCount: 100)
+@@ -155,13 +167,12 @@ extension LCAppListViewController {
+         }
+         let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
+         progress.addChild(decompressProgress, withPendingUnitCount: 80)
+-        let payloadPath = fm.temporaryDirectory.appendingPathComponent("Payload")
+-        if fm.fileExists(atPath: payloadPath.path) {
+-            try fm.removeItem(at: payloadPath)
+-        }
++        let extracted = attempt.folder.appendingPathComponent("Extracted", isDirectory: true)
++        try fm.createDirectory(at: extracted, withIntermediateDirectories: false)
++        let payloadPath = extracted.appendingPathComponent("Payload")
+ 
+         // decompress
+-        guard await decompress(url.path, fm.temporaryDirectory.path, decompressProgress) == 0 else {
++        guard await decompress(url.path, extracted.path, decompressProgress) == 0 else {
+             throw "lc.appList.urlFileIsNotIpaError".loc
+         }
+ 
+@@ -221,7 +232,6 @@ extension LCAppListViewController {
+                 return (path, .destructive, AppReplaceOption(nameOfFolderToInstall: path, appToReplace: app))
+             }
+             guard let installOptionChosen = await choose(alert, choices: options, cancel: "lc.appList.abortInstallation".loc) else {
+-                try fm.removeItem(at: payloadPath)
+                 return
+             }
+ 
+@@ -232,22 +242,16 @@ extension LCAppListViewController {
+             }
+             appRelativePath = installOptionChosen.nameOfFolderToInstall
+             appToReplace = installOptionChosen.appToReplace
+-            if let appToReplace {
+-                if let reason = changeDenial(appToReplace) {
+-                    try? fm.removeItem(at: payloadPath)
+-                    throw reason
+-                }
+-                try fm.removeItem(at: outputFolder)
+-            }
++            if let appToReplace, let reason = changeDenial(appToReplace) { throw reason }
+         }
+-        // Move it!
+-        try fm.moveItem(at: appFolderPath, to: outputFolder)
+-        let finalNewApp = LCAppInfo(bundlePath: outputFolder.path)
+-        finalNewApp?.relativeBundlePath = appRelativePath
+-
+-        guard let finalNewApp else {
+-            showError("lc.appList.appInfoInitError".loc)
+-            return
++        // Finish the new version next to its final place. An installed version
++        // stays untouched until the new one is ready.
++        let work = try LCAppFileChange.workFolder(in: outputFolder.deletingLastPathComponent().deletingLastPathComponent())
++        defer { try? fm.removeItem(at: work) }
++        let preparedFolder = work.appendingPathComponent(outputFolder.lastPathComponent)
++        try fm.moveItem(at: appFolderPath, to: preparedFolder)
++        guard let preparedApp = LCAppInfo(bundlePath: preparedFolder.path) else {
++            throw "lc.appList.appInfoInitError".loc
+         }
+ 
+         // patch and sign it
+@@ -255,9 +259,9 @@ extension LCAppListViewController {
+         var signSuccess = false
+         await withUnsafeContinuation({ c in
+             if appToReplace?.uiDontSign ?? false || LCUtils.appGroupUserDefault.bool(forKey: "LCDontSignApp") {
+-                finalNewApp.dontSign = true
++                preparedApp.dontSign = true
+             }
+-            finalNewApp.patchExecAndSignIfNeed(completionHandler: { success, error in
++            preparedApp.patchExecAndSignIfNeed(completionHandler: { success, error in
+                 signError = error
+                 signSuccess = success
+                 c.resume()
+@@ -266,18 +270,31 @@ extension LCAppListViewController {
+             }, forceSign: false)
+         })
+ 
++        if appToReplace != nil && !signSuccess {
++            throw "The new version could not be prepared, so the installed one was kept.\n\n\((signError ?? "").loc)"
++        }
+         // Preserve the option to install an unsigned app.
+         if let signError {
+             showError(signSuccess ? "\("lc.appList.signSuccessWithError".loc)\n\n\(signError)" : signError.loc)
+         }
+ 
+         if let appToReplace {
+-            LCAppModel.copy(fromApp: appToReplace, toAppInfo: finalNewApp)
++            try changeApp(appToReplace) {
++                LCAppModel.copy(fromApp: appToReplace, toAppInfo: preparedApp)
++                preparedApp.installationDate = Date.now
++                try LCAppFileChange.replace(outputFolder, with: preparedFolder)
++            }
+         } else {
+             // Enable SDK version spoofing by default.
+-            finalNewApp.spoofSDKVersion = true
++            preparedApp.spoofSDKVersion = true
++            preparedApp.installationDate = Date.now
++            try fm.moveItem(at: preparedFolder, to: outputFolder)
+         }
+-        finalNewApp.installationDate = Date.now
++        guard let finalNewApp = LCAppInfo(bundlePath: outputFolder.path) else {
++            throw "lc.appList.appInfoInitError".loc
++        }
++        finalNewApp.relativeBundlePath = appRelativePath
++        finalNewApp.isShared = appToReplace?.appInfo.isShared ?? false
+ 
+         let model = LCAppModel(appInfo: finalNewApp, delegate: self)
+         if let appToReplace {
+@@ -306,10 +323,6 @@ extension LCAppListViewController {
+     }
+ 
+     func installFromPlist(urlStr: String) async {
+-        if installing {
+-            return
+-        }
+-
+         if sharedModel.multiLCStatus == 2 {
+             showError("lc.appList.manageInPrimaryTip".loc)
+             return
+@@ -366,11 +379,6 @@ extension LCAppListViewController {
+     }
+ 
+     func installFromUrl(urlStr: String) async {
+-        // ignore any install request if we are installing another app
+-        if installing {
+-            return
+-        }
+-
+         if sharedModel.multiLCStatus == 2 {
+             showError("lc.appList.manageInPrimaryTip".loc)
+             return
+@@ -381,10 +389,8 @@ extension LCAppListViewController {
+             return
+         }
+ 
+-        installing = true
+-        defer {
+-            installing = false
+-        }
++        guard let attempt = beginInstall() else { return }
++        defer { endInstall(attempt) }
+ 
+         if installUrl.isFileURL {
+             // install from local, we directly call local install method
+@@ -430,7 +436,7 @@ extension LCAppListViewController {
+             }
+ 
+             do {
+-                try await installIpaFile(installUrl)
++                try await installIpaFile(installUrl, attempt: attempt)
+             } catch {
+                 showError(error.localizedDescription)
+             }
+@@ -452,18 +458,13 @@ extension LCAppListViewController {
+         }
+ 
+         do {
+-            let fileManager = FileManager.default
+-            let destinationURL = fileManager.temporaryDirectory.appendingPathComponent(installUrl.lastPathComponent)
+-            if fileManager.fileExists(atPath: destinationURL.path) {
+-                try fileManager.removeItem(at: destinationURL)
+-            }
++            let destinationURL = attempt.folder.appendingPathComponent("download.ipa")
+ 
+             try await downloadHelper.download(url: installUrl, to: destinationURL)
+             if downloadHelper.cancelled {
+                 return
+             }
+-            try await installIpaFile(destinationURL)
+-            try fileManager.removeItem(at: destinationURL)
++            try await installIpaFile(destinationURL, attempt: attempt)
+         } catch {
+             showError(error.localizedDescription)
+         }
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+index cce7933..d691239 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -157,7 +157,7 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+             let countChanged = sharedModel.apps.count != lastApps.count || sharedModel.hiddenApps.count != lastHiddenApps.count
+             refresh(animateChanges: countChanged && unlocked == sharedModel.isHiddenAppUnlocked)
+         }
+-        if sharedModel.appRequest != nil {
++        if !sharedModel.appRequests.isEmpty {
+             DispatchQueue.main.async { [weak self] in self?.handleAppRequest() }
+         }
+     }
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 4d7804a..f2b0361 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -172,7 +172,9 @@ struct LCTabView: View {
+     }
+ 
+     private func openAppsPage(_ request: SharedModel.AppRequest) {
+-        sharedModel.appRequest = request
++        if !sharedModel.appRequests.contains(request) {
++            sharedModel.appRequests.append(request)
++        }
+         if sharedModel.tabLayout.isVisible("apps") {
+             sharedModel.selectedTab = "apps"
+         } else {
