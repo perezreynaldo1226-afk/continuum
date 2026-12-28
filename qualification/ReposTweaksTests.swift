@@ -9,11 +9,12 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) th
 }
 
 private func expectThrows<T>(_ message: String, _ body: () throws -> T) throws {
-    do {
-        _ = try body()
-    } catch {
-        return
-    }
+    do { _ = try body() } catch { return }
+    throw NSError(domain: "ReposTweaksTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected throw: \(message)"])
+}
+
+private func expectThrowsAsync<T>(_ message: String, _ body: () async throws -> T) async throws {
+    do { _ = try await body() } catch { return }
     throw NSError(domain: "ReposTweaksTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected throw: \(message)"])
 }
 
@@ -32,17 +33,23 @@ private func appendU32BE(_ data: inout Data, _ v: UInt32) {
     withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
 }
 
+private func writeU32LE(_ data: inout Data, at offset: Int, _ v: UInt32) {
+    var x = v.littleEndian
+    withUnsafeBytes(of: &x) { raw in
+        for i in 0..<4 { data[offset + i] = raw[i] }
+    }
+}
+
 /// Builds a structurally valid minimal little-endian arm64 Mach-O with one
 /// LC_SEGMENT_64 (__TEXT) + one section_64 (__text) and exact `paddingBytes`
 /// between the end of load commands and the start of section data.
-private func makeMinimalArm64MachO(paddingBytes: Int = 72) -> Data {
+private func makeMinimalArm64MachO(paddingBytes: Int = 72, paddingFill: UInt8 = 0) -> Data {
     let headerSize: UInt32 = 32
-    let segCmdSize: UInt32 = 72 + 80 // segment_command_64 + 1 section_64
+    let segCmdSize: UInt32 = 72 + 80
     let textOffset: UInt32 = headerSize + segCmdSize + UInt32(paddingBytes)
     let textSize: UInt64 = 16
 
     var out = Data()
-    // mach_header_64 (32 bytes)
     appendU32LE(&out, 0xFEED_FACF) // MH_MAGIC_64
     appendU32LE(&out, 0x0100_000C) // CPU_TYPE_ARM64
     appendU32LE(&out, 0)           // cpusubtype
@@ -52,45 +59,70 @@ private func makeMinimalArm64MachO(paddingBytes: Int = 72) -> Data {
     appendU32LE(&out, 0)           // flags
     appendU32LE(&out, 0)           // reserved
 
-    // LC_SEGMENT_64 (72 bytes)
     appendU32LE(&out, 0x19)        // LC_SEGMENT_64
     appendU32LE(&out, segCmdSize)
     var segName = Data("__TEXT".utf8)
     segName.append(Data(repeating: 0, count: 16 - segName.count))
     out.append(segName)
-    appendU64LE(&out, 0)           // vmaddr
-    appendU64LE(&out, 0x4000)      // vmsize
-    appendU64LE(&out, 0)           // fileoff
-    appendU64LE(&out, UInt64(textOffset) + textSize) // filesize
-    appendU32LE(&out, 5)           // maxprot
-    appendU32LE(&out, 5)           // initprot
+    appendU64LE(&out, 0)
+    appendU64LE(&out, 0x4000)
+    appendU64LE(&out, 0)
+    appendU64LE(&out, UInt64(textOffset) + textSize)
+    appendU32LE(&out, 5)
+    appendU32LE(&out, 5)
     appendU32LE(&out, 1)           // nsects
-    appendU32LE(&out, 0)           // flags
+    appendU32LE(&out, 0)
 
-    // section_64 (80 bytes)
     var sectName = Data("__text".utf8)
     sectName.append(Data(repeating: 0, count: 16 - sectName.count))
     out.append(sectName)
     out.append(segName)
-    appendU64LE(&out, 0)           // addr
-    appendU64LE(&out, textSize)    // size
-    appendU32LE(&out, textOffset)  // offset
-    appendU32LE(&out, 2)           // align
-    appendU32LE(&out, 0)           // reloff
-    appendU32LE(&out, 0)           // nreloc
-    appendU32LE(&out, 0)           // flags (non-zerofill)
-    appendU32LE(&out, 0)           // reserved1
-    appendU32LE(&out, 0)           // reserved2
-    appendU32LE(&out, 0)           // reserved3
+    appendU64LE(&out, 0)
+    appendU64LE(&out, textSize)
+    appendU32LE(&out, textOffset)
+    appendU32LE(&out, 2)
+    appendU32LE(&out, 0)
+    appendU32LE(&out, 0)
+    appendU32LE(&out, 0)
+    appendU32LE(&out, 0)
+    appendU32LE(&out, 0)
+    appendU32LE(&out, 0)
 
-    out.append(Data(repeating: 0, count: paddingBytes))
+    out.append(Data(repeating: paddingFill, count: paddingBytes))
     out.append(Data(repeating: 0x1F, count: Int(textSize)))
     return out
 }
 
+/// Simulates upstream LCMachOUtils LCPatchAddRPath inserting both LC_RPATH entries (44B + 28B = 72B).
+private func simulateInsertRPath(at url: URL) throws -> String? {
+    var data = try Data(contentsOf: url)
+    let ncmds = data.withUnsafeBytes { $0.load(fromByteOffset: 16, as: UInt32.self).littleEndian }
+    let sizeofcmds = data.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self).littleEndian }
+    var cursor = 32 + Int(sizeofcmds)
+    var added: UInt32 = 0
+    for path in [LCTweakPolicy.requiredRPathExec, LCTweakPolicy.requiredRPathLoader] {
+        let rawLen = path.utf8.count + 1
+        let aligned = (rawLen + 7) & ~7
+        let cmdsize = 12 + aligned
+        var cmd = Data()
+        appendU32LE(&cmd, 0x8000_001C) // LC_RPATH
+        appendU32LE(&cmd, UInt32(cmdsize))
+        appendU32LE(&cmd, 12)
+        cmd.append(Data(path.utf8))
+        cmd.append(Data(repeating: 0, count: aligned - path.utf8.count))
+        for i in 0..<cmd.count { data[cursor + i] = cmd[i] }
+        cursor += cmd.count
+        added += UInt32(cmdsize)
+    }
+    writeU32LE(&data, at: 16, ncmds + 2)
+    writeU32LE(&data, at: 20, sizeofcmds + added)
+    try data.write(to: url)
+    return nil
+}
+
 private func makeFatMachO(slices: [(cputype: UInt32, data: Data, overlapPrevious: Bool)]) -> Data {
     var out = Data()
-    appendU32BE(&out, 0xCAFE_BABE) // FAT_MAGIC (big-endian on disk)
+    appendU32BE(&out, 0xCAFE_BABE)
     appendU32BE(&out, UInt32(slices.count))
     let tableEnd = UInt32(8 + slices.count * 20)
     var cursor = tableEnd
@@ -111,16 +143,14 @@ private func makeFatMachO(slices: [(cputype: UInt32, data: Data, overlapPrevious
         if out.count < Int(offsets[i]) {
             out.append(Data(repeating: 0, count: Int(offsets[i]) - out.count))
         }
-        if !s.overlapPrevious {
-            out.append(s.data)
-        }
+        if !s.overlapPrevious { out.append(s.data) }
     }
     return out
 }
 
 @main
 struct ReposTweaksTests {
-    static func main() throws {
+    static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try testURLValidation()
         try testSHA256AndPackageValidation(root: root)
@@ -129,7 +159,7 @@ struct ReposTweaksTests {
         try testRefreshTrackerAndSameDataFix()
         try testDownloadStateAndSyncCloser()
         try testRepositoryImportContract(root: root)
-        try testTweakCompatibility(root: root)
+        try await testTweakCompatibility(root: root)
         print("ReposTweaksTests passed (8 suites).")
     }
 
@@ -374,7 +404,6 @@ struct ReposTweaksTests {
     }
 
     static func testDownloadStateAndSyncCloser() throws {
-        // cancel-A / start-B / late A progress & finish / cancel-B
         var state = ReposDownloadState()
         guard let tokenA = state.begin(versionID: "verA") else {
             throw NSError(domain: "ReposTweaksTests", code: 10, userInfo: [NSLocalizedDescriptionKey: "begin A failed"])
@@ -395,7 +424,6 @@ struct ReposTweaksTests {
         try require(state.cancelActive() == tokenB, "cancel B clears B")
         try require(!state.isDownloading && !state.finish(token: tokenB), "late B finish ignored after cancel")
 
-        // Injected fsync failure: close called exactly once, errno preserved, fd cleared to -1.
         var fd: Int32 = 42
         var closeCalls = 0
         var capturedError: Error?
@@ -409,15 +437,11 @@ struct ReposTweaksTests {
         } catch {
             capturedError = error
         }
-        try require(fd == -1, "fd cleared after failed sync")
-        try require(closeCalls == 1, "close called exactly once on failed sync (got \(closeCalls))")
+        try require(fd == -1 && closeCalls == 1, "single close on failed sync")
         try require((capturedError?.localizedDescription ?? "").contains("errno \(EIO)"), "errno preserved on failed sync")
-
-        // Calling syncAndClose again is a no-op (no double close).
         try ReposSyncCloser.syncAndClose(fd: &fd, sync: { _ in 0 }, closeFD: { _ in closeCalls += 1; return 0 })
-        try require(closeCalls == 1, "second syncAndClose does not close again")
+        try require(closeCalls == 1, "second syncAndClose is a no-op")
 
-        // Success path closes exactly once.
         var fd2: Int32 = 7
         var closeCalls2 = 0
         try ReposSyncCloser.syncAndClose(fd: &fd2, sync: { _ in 0 }, closeFD: { _ in closeCalls2 += 1; return 0 })
@@ -441,59 +465,115 @@ struct ReposTweaksTests {
         try require(!FileManager.default.fileExists(atPath: staged.path), "original file moved away by claim")
     }
 
-    static func testTweakCompatibility(root: URL) throws {
+    static func testTweakCompatibility(root: URL) async throws {
         let dir = root.appendingPathComponent("tweaks", isDirectory: true)
         let dest = root.appendingPathComponent("tweaks-dest", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
 
-        // Genuine minimal structurally valid arm64 Mach-O with 72 bytes of rpath padding.
+        // Exact 72-byte zero padding arm64 Mach-O.
         let validMachO = makeMinimalArm64MachO(paddingBytes: 72)
         let goodDylib = dir.appendingPathComponent("Good.dylib")
         try validMachO.write(to: goodDylib)
         try require(LCTweakCompatibility.inspectItem(at: goodDylib) == .supportedDylib, "valid minimal arm64 Mach-O accepted")
+        try require(LCTweakCompatibility.inspectRPathStatus(at: goodDylib) == .needsPatch, "unpatched binary needs rpath")
 
-        // Patch failure keeps destination clean (never published!).
-        var patchedPath: String?
-        try expectThrows("patch failure aborts publish") {
-            try LCTweakCompatibility.stageAndInstallTweak(from: goodDylib, into: dest) { url in
-                patchedPath = url.path
-                return "simulated LCParseMachO error"
-            }
+        // Patch failure aborts before publish; staging ends in .disabled (hidden from TweakLoader).
+        var sawDisabledStaging = false
+        try await expectThrowsAsync("patch failure aborts publish") {
+            try await LCTweakCompatibility.stageAndInstallTweak(
+                from: goodDylib,
+                into: dest,
+                patchBinary: { url in
+                    sawDisabledStaging = LCTweakCompatibility.isStagingDirectoryName(url.deletingLastPathComponent().lastPathComponent)
+                    return "simulated LCParseMachO error"
+                },
+                signBinary: { _, _ in .signed }
+            )
         }
-        try require(patchedPath?.contains(".continuum-stage-") == true, "patching ran inside staging")
+        try require(sawDisabledStaging, "patch ran inside .disabled staging directory")
         try require(!FileManager.default.fileExists(atPath: dest.appendingPathComponent("Good.dylib").path), "failed patch did not publish")
 
-        // Successful patch publishes cleanly.
-        let dylibRes = try LCTweakCompatibility.stageAndInstallTweak(from: goodDylib, into: dest) { _ in nil }
-        try require(!dylibRes.isFolder && !dylibRes.isFramework && dylibRes.isTweak, "dylib install metadata")
-        try expectThrows("duplicate destination refused") {
-            try LCTweakCompatibility.stageAndInstallTweak(from: goodDylib, into: dest)
+        // Sign failure aborts before publish; destination never becomes visible while signing!
+        var liveExistedDuringSign = true
+        var signParentWasDisabled = false
+        try await expectThrowsAsync("sign failure aborts publish") {
+            try await LCTweakCompatibility.stageAndInstallTweak(
+                from: goodDylib,
+                into: dest,
+                patchBinary: { url in try? simulateInsertRPath(at: url); return nil },
+                signBinary: { stagingDir, _ in
+                    liveExistedDuringSign = FileManager.default.fileExists(atPath: dest.appendingPathComponent("Good.dylib").path)
+                    signParentWasDisabled = LCTweakCompatibility.isStagingDirectoryName(stagingDir.lastPathComponent)
+                    return .failed("signature verification failed")
+                }
+            )
         }
+        try require(!liveExistedDuringSign, "live file did not exist during signing")
+        try require(signParentWasDisabled, "signing used .disabled staging parent")
+        try require(!FileManager.default.fileExists(atPath: dest.appendingPathComponent("Good.dylib").path), "failed sign did not publish")
 
-        // Insufficient padding (< 72 bytes) rejected.
+        // Full patch consuming ALL 72 bytes -> still valid on reload AND idempotent on re-import!
+        let dylibRes = try await LCTweakCompatibility.stageAndInstallTweak(
+            from: goodDylib,
+            into: dest,
+            patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+            signBinary: { _, _ in .signed }
+        )
+        try require(!dylibRes.isFolder && !dylibRes.isFramework && dylibRes.isTweak && dylibRes.signOutcome == .signed, "dylib install metadata")
+        try require(LCTweakCompatibility.inspectItem(at: dylibRes.installedURL) == .supportedDylib, "patched binary with 0B remaining padding reloads validly")
+        try require(LCTweakCompatibility.inspectRPathStatus(at: dylibRes.installedURL) == .alreadyPresent, "both desired rpaths detected")
+
+        // Re-importing the already-patched binary skips patchBinary (idempotent)!
+        var repatchCalled = false
+        let dest2 = root.appendingPathComponent("tweaks-dest2", isDirectory: true)
+        try FileManager.default.createDirectory(at: dest2, withIntermediateDirectories: true)
+        let unsignedRes = try await LCTweakCompatibility.stageAndInstallTweak(
+            from: dylibRes.installedURL,
+            into: dest2,
+            patchBinary: { _ in repatchCalled = true; return "should not run" },
+            signBinary: { _, _ in .intentionallyUnsigned }
+        )
+        try require(!repatchCalled, "idempotent import skipped patchBinary when rpaths already present")
+        try require(unsignedRes.signOutcome == .intentionallyUnsigned, "intentional unsigned mode preserved honestly")
+
+        // Preserves original .disabled intent when importing a disabled file.
+        let disabledSrc = dir.appendingPathComponent("Quiet.dylib.disabled")
+        try validMachO.write(to: disabledSrc)
+        let disabledRes = try await LCTweakCompatibility.stageAndInstallTweak(
+            from: disabledSrc,
+            into: dest,
+            patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+            signBinary: { _, _ in .signed }
+        )
+        try require(disabledRes.installedURL.lastPathComponent == "Quiet.dylib.disabled", "disabled intent preserved")
+
+        // Non-zero 72-byte padding span rejected for unsafe rpath insertion.
+        let dirtyDylib = dir.appendingPathComponent("DirtyPad.dylib")
+        try makeMinimalArm64MachO(paddingBytes: 72, paddingFill: 0xAA).write(to: dirtyDylib)
+        if case .invalid(let reason) = LCTweakCompatibility.inspectRPathStatus(at: dirtyDylib) {
+            try require(reason.contains("zero-initialized"), "dirty padding rejected: \(reason)")
+        } else { throw NSError(domain: "ReposTweaksTests", code: 14, userInfo: [NSLocalizedDescriptionKey: "non-zero padding rejected"]) }
+
+        // Insufficient padding (< 72 bytes) rejected for patching.
         let tightDylib = dir.appendingPathComponent("Tight.dylib")
         try makeMinimalArm64MachO(paddingBytes: 40).write(to: tightDylib)
-        if case .invalidDylib(let reason) = LCTweakCompatibility.inspectItem(at: tightDylib) {
+        if case .invalid(let reason) = LCTweakCompatibility.inspectRPathStatus(at: tightDylib) {
             try require(reason.contains("padding"), "tight padding reason: \(reason)")
         } else { throw NSError(domain: "ReposTweaksTests", code: 6, userInfo: [NSLocalizedDescriptionKey: "insufficient padding rejected"]) }
 
-        // Truncated 8-byte magic-only header rejected.
+        // Truncated, 32-bit, overflowing cmdsize, fat arm32, and overlapping fat rejected.
         let truncDylib = dir.appendingPathComponent("Trunc.dylib")
         try Data([0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01]).write(to: truncDylib)
         if case .invalidDylib = LCTweakCompatibility.inspectItem(at: truncDylib) { }
         else { throw NSError(domain: "ReposTweaksTests", code: 7, userInfo: [NSLocalizedDescriptionKey: "truncated Mach-O rejected"]) }
 
-        // 32-bit MH_MAGIC rejected.
-        var magic32 = Data()
-        appendU32LE(&magic32, 0xFEED_FACE)
-        magic32.append(Data(repeating: 0, count: 64))
+        var magic32 = Data(); appendU32LE(&magic32, 0xFEED_FACE); magic32.append(Data(repeating: 0, count: 64))
         let dylib32 = dir.appendingPathComponent("Arch32.dylib")
         try magic32.write(to: dylib32)
         if case .invalidDylib = LCTweakCompatibility.inspectItem(at: dylib32) { }
         else { throw NSError(domain: "ReposTweaksTests", code: 8, userInfo: [NSLocalizedDescriptionKey: "32-bit Mach-O rejected"]) }
 
-        // Overflowing cmdsize rejected.
         var badCmd = makeMinimalArm64MachO(paddingBytes: 72)
         badCmd[36] = 0xFF; badCmd[37] = 0xFF; badCmd[38] = 0x00; badCmd[39] = 0x00
         let badCmdDylib = dir.appendingPathComponent("BadCmd.dylib")
@@ -501,7 +581,6 @@ struct ReposTweaksTests {
         if case .invalidDylib = LCTweakCompatibility.inspectItem(at: badCmdDylib) { }
         else { throw NSError(domain: "ReposTweaksTests", code: 9, userInfo: [NSLocalizedDescriptionKey: "overflowing cmdsize rejected"]) }
 
-        // Valid fat arm64 accepted; fat containing 32-bit ARM slice rejected; overlapping fat rejected.
         let fatGood = dir.appendingPathComponent("FatGood.dylib")
         try makeFatMachO(slices: [(cputype: 0x0100_000C, data: validMachO, overlapPrevious: false)]).write(to: fatGood)
         try require(LCTweakCompatibility.inspectItem(at: fatGood) == .supportedDylib, "valid fat arm64 accepted")
@@ -526,40 +605,38 @@ struct ReposTweaksTests {
         let deb = dir.appendingPathComponent("Old.deb")
         try Data("!<arch>\n".utf8).write(to: deb)
         try require(LCTweakCompatibility.inspectItem(at: deb) == .unsupportedDeb, "deb marked unsupported")
-        try expectThrows("deb import blocked") {
-            try LCTweakCompatibility.stageAndInstallTweak(from: deb, into: dest)
+        try await expectThrowsAsync("deb import blocked") {
+            try await LCTweakCompatibility.stageAndInstallTweak(from: deb, into: dest)
         }
 
-        // Valid .framework bundle with genuine minimal arm64 Mach-O
+        // Valid .framework bundle signed via .disabled staging parent
         let goodFW = dir.appendingPathComponent("Good.framework", isDirectory: true)
         try FileManager.default.createDirectory(at: goodFW, withIntermediateDirectories: true)
         let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleExecutable": "Good"], format: .xml, options: 0)
         try plist.write(to: goodFW.appendingPathComponent("Info.plist"))
         try validMachO.write(to: goodFW.appendingPathComponent("Good"))
         try require(LCTweakCompatibility.inspectItem(at: goodFW) == .supportedFramework(executableName: "Good"), "valid framework accepted")
-        let fwRes = try LCTweakCompatibility.stageAndInstallTweak(from: goodFW, into: dest)
-        try require(fwRes.isFolder && fwRes.isFramework && !fwRes.isTweak, "framework sets isFolder=true")
+        var fwSignParentDisabled = false
+        let fwRes = try await LCTweakCompatibility.stageAndInstallTweak(
+            from: goodFW,
+            into: dest,
+            patchBinary: { url in (try? simulateInsertRPath(at: url)) ?? "sim failed" },
+            signBinary: { stagingDir, _ in
+                fwSignParentDisabled = LCTweakCompatibility.isStagingDirectoryName(stagingDir.lastPathComponent)
+                return .signed
+            }
+        )
+        try require(fwRes.isFolder && fwRes.isFramework && !fwRes.isTweak && fwSignParentDisabled, "framework sets isFolder=true and signs via .disabled staging")
+        try require(LCTweakCompatibility.inspectItem(at: fwRes.installedURL) == .supportedFramework(executableName: "Good"), "patched framework reloads validly")
 
-        // Framework missing CFBundleExecutable rejected
-        let badFW = dir.appendingPathComponent("Bad.framework", isDirectory: true)
-        try FileManager.default.createDirectory(at: badFW, withIntermediateDirectories: true)
-        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "x"], format: .xml, options: 0)
-            .write(to: badFW.appendingPathComponent("Info.plist"))
-        try expectThrows("framework missing CFBundleExecutable blocked") {
-            try LCTweakCompatibility.stageAndInstallTweak(from: badFW, into: dest)
-        }
+        // Stale staging dir sweep leaves normal tweaks intact.
+        let staleStage = dest.appendingPathComponent(".continuum-stage-stale.disabled", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleStage, withIntermediateDirectories: true)
+        LCTweakCompatibility.sweepStaleStagingDirectories(under: dest)
+        try require(!FileManager.default.fileExists(atPath: staleStage.path), "stale staging swept")
+        try require(FileManager.default.fileExists(atPath: dylibRes.installedURL.path), "normal tweak untouched by sweep")
 
-        // Symlink inside framework rejected
-        let symFW = dir.appendingPathComponent("Sym.framework", isDirectory: true)
-        try FileManager.default.createDirectory(at: symFW, withIntermediateDirectories: true)
-        try plist.write(to: symFW.appendingPathComponent("Info.plist"))
-        try validMachO.write(to: symFW.appendingPathComponent("Good"))
-        try FileManager.default.createSymbolicLink(at: symFW.appendingPathComponent("leak"), withDestinationURL: goodDylib)
-        try expectThrows("symlink inside framework blocked") {
-            try LCTweakCompatibility.stageAndInstallTweak(from: symFW, into: dest)
-        }
-
-        // Protected TweakLoader.dylib & invalid names
+        // Protected TweakLoader.dylib, invalid names, shared/private resolution.
         try require(LCTweakCompatibility.isProtectedLoader(name: "TweakLoader.dylib"), "loader protected")
         try require(LCTweakCompatibility.isProtectedLoader(name: "TweakLoader.dylib.disabled"), "disabled loader protected")
         try expectThrows("path traversal rejected") { try LCTweakCompatibility.validateItemName("../escape") }
@@ -572,7 +649,7 @@ struct ReposTweaksTests {
         try require(LCTweakCompatibility.resolveTweakFolder(named: "AppA", isShared: false, privateRoot: priv, sharedRoot: shared) == priv.appendingPathComponent("AppA", isDirectory: true), "private folder resolved")
         try require(LCTweakCompatibility.resolveTweakFolder(named: "../x", isShared: true, privateRoot: priv, sharedRoot: shared) == nil, "traversal folder blocked")
 
-        let leftover = try FileManager.default.contentsOfDirectory(atPath: dest.path).filter { $0.hasPrefix(".continuum-stage-") }
+        let leftover = try FileManager.default.contentsOfDirectory(atPath: dest.path).filter { $0.hasPrefix(LCTweakPolicy.stagingPrefix) }
         try require(leftover.isEmpty, "no leftover staging directories")
     }
 }

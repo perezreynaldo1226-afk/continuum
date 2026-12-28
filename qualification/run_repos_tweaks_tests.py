@@ -45,8 +45,10 @@ def main():
     tweak_view_text = tweak_view.read_text()
     if "stageAndInstallTweak" not in tweak_view_text:
         raise RuntimeError("LCTweaksView must use stageAndInstallTweak")
-    if "try? FileManager.default.removeItem(at: toPath)" not in tweak_view_text:
-        raise RuntimeError("LCTweaksView must roll back installed tweak if signing fails")
+    if "signBinary:" not in tweak_view_text or "checkCodeSignature(" not in tweak_view_text:
+        raise RuntimeError("LCTweaksView must sign inside staging and verify code signature")
+    if ".intentionallyUnsigned" not in tweak_view_text:
+        raise RuntimeError("LCTweaksView must distinguish intentional unsigned mode")
     if "isFolder: result.isFolder" not in tweak_view_text:
         raise RuntimeError("LCTweaksView must preserve framework isFolder flag")
     if "newFolderInput.open()" not in tweak_view_text:
