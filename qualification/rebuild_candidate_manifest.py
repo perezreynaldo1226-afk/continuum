@@ -3,7 +3,7 @@ import argparse
 import json
 import pathlib
 import tempfile
-from prepare_review import HERE, replay, touched
+from prepare_review import HERE, replay, reviewed, touched
 from verify_baseline import check_repo
 
 def main():
@@ -32,9 +32,10 @@ def main():
         errors = check_repo(root, spec)
         if errors:
             p.error(f"{key}: pinned source verification failed: {errors}")
-        uncovered = set(touched(patches)) - set(spec["files"])
-        if uncovered:
-            p.error(f"{key}: new source paths need separate baseline review: {sorted(uncovered)}")
+        try:
+            reviewed(touched(patches), spec)
+        except (RuntimeError, ValueError) as e:
+            p.error(f"{key}: {e}")
         expected[key] = replay(root, spec, patches)
     destination = HERE / "patched_blob_manifest.json"
     if not args.write:
