@@ -1,0 +1,329 @@
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index 4ba1dc4..931fd5b 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -201,14 +201,33 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
+     id guests = state[@"guests"];
+     id maintenance = state[@"maintenance"];
+     id stage = state[@"maintenanceStage"];
++    id maintenanceBoot = state[@"maintenanceBoot"];
+     BOOL hasMaintenance = maintenance && maintenance != NSNull.null;
+     BOOL hasStage = stage && stage != NSNull.null;
++    BOOL hasMaintenanceBoot = maintenanceBoot && maintenanceBoot != NSNull.null;
+     if (![schema isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)schema) == CFBooleanGetTypeID() ||
+         ![schema isEqualToNumber:@1] || ![guests isKindOfClass:NSDictionary.class] ||
+         [(NSDictionary *)guests count] > 3 || (hasStage && !hasMaintenance) ||
+-        (hasStage && ![stage isEqual:@"reserved"] && ![stage isEqual:@"dispatched"])) {
++        (hasStage && ![stage isEqual:@"reserved"] && ![stage isEqual:@"dispatched"]) ||
++        (hasMaintenanceBoot && (!hasMaintenance || ![stage isEqual:@"dispatched"]))) {
+         return @"Shared app storage could not be read. Try again.";
+     }
++    if (hasMaintenanceBoot) {
++        if (![maintenanceBoot isKindOfClass:NSDictionary.class]) {
++            return @"Shared app storage could not be read. Try again.";
++        }
++        id uptime = ((NSDictionary *)maintenanceBoot)[@"uptime"];
++        id bootID = ((NSDictionary *)maintenanceBoot)[@"bootID"];
++        if (![uptime isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)uptime) == CFBooleanGetTypeID() ||
++            !isfinite([(NSNumber *)uptime doubleValue]) || [(NSNumber *)uptime doubleValue] < 0) {
++            return @"Shared app storage could not be read. Try again.";
++        }
++        if (bootID && bootID != NSNull.null) {
++            if (![bootID isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:bootID]) {
++                return @"Shared app storage could not be read. Try again.";
++            }
++        }
++    }
+     NSMutableSet *tokens = [NSMutableSet set];
+     for (NSString *key in (NSDictionary *)guests) {
+         id token = guests[key];
+diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+index 2192c70..69b6d69 100644
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -89,12 +89,37 @@ struct ContinuumFence: Sendable {
+         }
+     }
+     enum Stage: String, Codable, Equatable, Sendable { case reserved, dispatched }
++    struct BootStamp: Codable, Equatable, Sendable {
++        let bootID: String?
++        let uptime: Double
++
++        static func current() -> BootStamp {
++            let bootID: String? = {
++                // May be denied by the sandbox; the uptime comparison still works.
++                var size = 0
++                guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
++                var value = [CChar](repeating: 0, count: size)
++                guard sysctlbyname("kern.bootsessionuuid", &value, &size, nil, 0) == 0 else { return nil }
++                return UUID(uuidString: String(cString: value))?.uuidString
++            }()
++            // Monotonic since boot, including sleep; unaffected by date changes.
++            let uptime = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
++            return BootStamp(bootID: bootID, uptime: uptime)
++        }
++
++        var isValid: Bool {
++            uptime.isFinite && uptime >= 0 && (bootID.map { UUID(uuidString: $0) != nil } ?? true)
++        }
++    }
+     struct State: Codable, Equatable, Sendable {
+         var schema = 1
+         var guests: [String: String] = [:]
+         var maintenance: String? = nil
+         // Legacy markers have no stage; never infer they were unsent.
+         var maintenanceStage: Stage? = nil
++        // Recorded atomically with maintenanceStage = .dispatched. Nil on
++        // legacy markers or unsent reservations; never inferred or fabricated.
++        var maintenanceBoot: BootStamp? = nil
+     }
+     enum Recovery: Equatable, Sendable {
+         case idle, activeOrBusy, recoveredBeforeDispatch, needsTerminalEvidence
+@@ -112,7 +137,7 @@ struct ContinuumFence: Sendable {
+         // Stored beside a self-replacement draft so only that exact
+         // reservation can be completed after the owning process is gone.
+         var identifier: String { token }
+-        func markDispatched() throws { try fence.markDispatched(token) }
++        func markDispatched(boot: BootStamp = .current()) throws { try fence.markDispatched(token, boot: boot) }
+         func finish() throws { try fence.finishMaintenance(token) }
+         // Only a reservation that never reached dispatch can be cancelled.
+         func cancel() throws { try fence.cancelMaintenance(token) }
+@@ -128,6 +153,7 @@ struct ContinuumFence: Sendable {
+     // that race must not strand a write that already happened, so an owner's
+     // own transitions wait briefly. New reservations still fail at once.
+     private static let ownerPatience: TimeInterval = 1
++    private static let maxStateBytes = 16_384
+ 
+     private static func lock(_ fd: Int32, patience: TimeInterval) -> Bool {
+         let deadline = ProcessInfo.processInfo.systemUptime + patience
+@@ -139,18 +165,48 @@ struct ContinuumFence: Sendable {
+         return true
+     }
+ 
++    private func stateExists() -> Bool {
++        var st = stat()
++        errno = 0
++        return lstat(stateURL.path, &st) == 0 || errno != ENOENT
++    }
++
++    private func readState() throws -> State {
++        errno = 0
++        let fd = stateURL.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
++        guard fd >= 0 else { throw FenceError.storage }
++        defer { Darwin.close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
++              st.st_size >= 0, st.st_size <= Int64(Self.maxStateBytes) else { throw FenceError.corrupt }
++        var data = Data()
++        var buffer = [UInt8](repeating: 0, count: 4096)
++        while true {
++            let n = buffer.withUnsafeMutableBytes { raw -> Int in
++                Darwin.read(fd, raw.baseAddress, raw.count)
++            }
++            if n < 0 {
++                if errno == EINTR { continue }
++                throw FenceError.storage
++            }
++            if n == 0 { break }
++            if data.count + n > Self.maxStateBytes { throw FenceError.corrupt }
++            data.append(contentsOf: buffer[..<n])
++        }
++        do {
++            return try JSONDecoder().decode(State.self, from: data)
++        } catch {
++            throw FenceError.corrupt
++        }
++    }
++
+     private func mutate<T>(bootstrap: Bool = false, patience: TimeInterval = 0, _ body: (inout State) throws -> T) throws -> T {
+         var created = false
+         var fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
+         if fd < 0 && bootstrap && errno == ENOENT {
+             // Do not replace a lost lock when a state file still exists.
+             // Otherwise a surviving writer could be locking a different inode.
+-            do {
+-                _ = try Data(contentsOf: stateURL)
+-                throw FenceError.corrupt
+-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+-                // First initialization only.
+-            }
++            if stateExists() { throw FenceError.corrupt }
+             fd = lockURL.path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600)) }
+             if fd >= 0 { created = true }
+             else if errno == EEXIST {
+@@ -166,23 +222,21 @@ struct ContinuumFence: Sendable {
+         if created {
+             // A missing lock with a surviving state is not a fresh bootstrap.
+             // Retain existing evidence and fail closed.
+-            do {
+-                _ = try Data(contentsOf: stateURL)
+-                throw FenceError.corrupt
+-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+-                state = State()
+-                try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+-            }
++            if stateExists() { throw FenceError.corrupt }
++            state = State()
++            try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+         } else {
+             // Never recreate missing state after an interrupted initialization.
+-            state = try JSONDecoder().decode(State.self, from: Data(contentsOf: stateURL))
++            state = try readState()
+         }
+         guard state.schema == 1, state.guests.count <= 3,
+               state.guests.allSatisfy({ !$0.key.isEmpty && UUID(uuidString: $0.value) != nil }),
+               Set(state.guests.values).count == state.guests.count,
+               state.maintenance.map({ UUID(uuidString: $0) != nil }) ?? true,
+               state.maintenance != nil || state.maintenanceStage == nil,
+-              state.maintenance == nil || state.guests.isEmpty else { throw FenceError.corrupt }
++              state.maintenance == nil || state.guests.isEmpty,
++              state.maintenanceBoot == nil || (state.maintenance != nil && state.maintenanceStage == .dispatched),
++              state.maintenanceBoot.map({ $0.isValid }) ?? true else { throw FenceError.corrupt }
+         let before = state
+         let result = try body(&state)
+         if before != state { try JSONEncoder().encode(state).write(to: stateURL, options: .atomic) }
+@@ -219,6 +273,7 @@ struct ContinuumFence: Sendable {
+                 guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
+                 state.maintenance = token
+                 state.maintenanceStage = .reserved
++                state.maintenanceBoot = nil
+             }
+             return Lease(fence: self, token: token, ownerFD: fd)
+         } catch {
+@@ -227,11 +282,13 @@ struct ContinuumFence: Sendable {
+             throw error
+         }
+     }
+-    private func markDispatched(_ token: String) throws {
++    private func markDispatched(_ token: String, boot: BootStamp) throws {
++        guard boot.isValid else { throw FenceError.storage }
+         try mutate(patience: Self.ownerPatience) { state in
+             guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
+             // MUST succeed before any request that changes installed apps or profiles.
+             state.maintenanceStage = .dispatched
++            state.maintenanceBoot = boot
+         }
+     }
+     private func cancelMaintenance(_ token: String) throws {
+@@ -239,6 +296,7 @@ struct ContinuumFence: Sendable {
+             guard state.maintenance == token, state.maintenanceStage == .reserved else { throw FenceError.stale }
+             state.maintenance = nil
+             state.maintenanceStage = nil
++            state.maintenanceBoot = nil
+         }
+         try? FileManager.default.removeItem(at: ownerURL(token))
+     }
+@@ -247,6 +305,7 @@ struct ContinuumFence: Sendable {
+             guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
+             state.maintenance = nil
+             state.maintenanceStage = nil
++            state.maintenanceBoot = nil
+         }
+         try? FileManager.default.removeItem(at: ownerURL(token))
+     }
+@@ -257,15 +316,18 @@ struct ContinuumFence: Sendable {
+     func completeAfterVerifiedOutcome(_ token: String, committing: () throws -> Void = {}) throws {
+         guard UUID(uuidString: token) != nil else { throw FenceError.stale }
+         let url = ownerURL(token)
+-        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+         guard fd >= 0 else { throw FenceError.stale }
+         defer { Darwin.close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw FenceError.corrupt }
+         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FenceError.busy }
+         try mutate(patience: Self.ownerPatience) { state in
+             guard state.maintenance == token, state.maintenanceStage == .dispatched else { throw FenceError.stale }
+             try committing()
+             state.maintenance = nil
+             state.maintenanceStage = nil
++            state.maintenanceBoot = nil
+         }
+         try? FileManager.default.removeItem(at: url)
+     }
+@@ -278,9 +340,11 @@ struct ContinuumFence: Sendable {
+         guard let token = observed.maintenance else { return .idle }
+         guard observed.maintenanceStage == .reserved else { return .needsTerminalEvidence }
+         let url = ownerURL(token)
+-        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW) }
++        let fd = url.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+         guard fd >= 0 else { throw FenceError.storage }
+         defer { Darwin.close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw FenceError.corrupt }
+         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+             if errno == EWOULDBLOCK || errno == EAGAIN { return .activeOrBusy }
+             throw FenceError.storage
+@@ -290,6 +354,7 @@ struct ContinuumFence: Sendable {
+             guard state.maintenance == token, state.maintenanceStage == .reserved else { return .activeOrBusy }
+             state.maintenance = nil
+             state.maintenanceStage = nil
++            state.maintenanceBoot = nil
+             return .recoveredBeforeDispatch
+         }
+         if result == .recoveredBeforeDispatch {
+@@ -511,6 +576,7 @@ extension ContinuumFence {
+             guard state.maintenance == token else { throw FenceError.stale }
+             state.maintenance = nil
+             state.maintenanceStage = nil
++            state.maintenanceBoot = nil
+         }
+         if fd >= 0 { try? FileManager.default.removeItem(at: url) }
+     }
+@@ -850,11 +916,55 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+     }
+ 
+     // A dispatched write has no completion receipt. A device restart after the
+-    // marker was seen pending proves it is no longer in flight, not that it
++    // dispatch-time boot stamp (or, for legacy markers without one, after the
++    // marker was seen pending) proves it is no longer in flight, not that it
+     // succeeded. Preserve the earliest reliable observation and never infer a
+     // restart from unreadable, symlinked, corrupt, or inconclusive evidence.
++    private func hasStickyRestart(token: String) -> Bool {
++        let read = ContinuumFileIO.readRegularFile(at: observationURL, maxBytes: Self.maxObservationBytes)
++        guard read.exists, let data = read.data,
++              let seen = try? JSONDecoder().decode(MaintenanceObservation.self, from: data),
++              seen.schema == 1, seen.token == token else {
++            return false
++        }
++        return seen.restarted
++    }
++
++    private func recordStickyRestartIfSafe(token: String, boot: ContinuumBootStamp) {
++        let read = ContinuumFileIO.readRegularFile(at: observationURL, maxBytes: Self.maxObservationBytes)
++        if read.exists {
++            guard let data = read.data,
++                  let seen = try? JSONDecoder().decode(MaintenanceObservation.self, from: data),
++                  seen.schema == 1 else {
++                // Never overwrite unexpected, symlinked, oversized, or corrupt evidence.
++                return
++            }
++            if seen.token == token && seen.restarted { return }
++        }
++        let updated = MaintenanceObservation(token: token, boot: boot, restarted: true)
++        try? JSONEncoder().encode(updated).write(to: observationURL, options: .atomic)
++    }
++
+     private func observeRestart(_ current: ContinuumFence.State) -> Bool {
+         guard let token = current.maintenance else { return false }
++        if let dispatchBoot = current.maintenanceBoot {
++            guard dispatchBoot.isValid else { return false }
++            let dispatchStamp = ContinuumBootStamp(bootID: dispatchBoot.bootID, uptime: dispatchBoot.uptime)
++            if dispatchStamp.predatesRestart(probe) {
++                recordStickyRestartIfSafe(token: token, boot: dispatchStamp)
++                return true
++            }
++            // Equal reliable boot identities prove the same boot even if a sidecar claims otherwise.
++            if dispatchBoot.bootID != nil && probe.bootID != nil { return false }
++            // Mismatched bootID availability is inconclusive.
++            if dispatchBoot.bootID != nil || probe.bootID != nil { return false }
++            // Both bootIDs are nil and uptime has caught up: accept only a prior
++            // sticky restart observation for this exact token.
++            return hasStickyRestart(token: token)
++        }
++        // Legacy marker without a dispatch-time boot stamp: never fabricate a
++        // stamp or imply a restart on first sight. Require a provable reboot
++        // strictly after a valid persisted observation.
+         let read = ContinuumFileIO.readRegularFile(at: observationURL, maxBytes: Self.maxObservationBytes)
+         if read.exists {
+             guard let data = read.data,
