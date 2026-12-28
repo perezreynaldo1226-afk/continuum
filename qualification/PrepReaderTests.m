@@ -2,6 +2,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <math.h>
+#import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
 #import <sys/sysctl.h>
@@ -169,6 +170,14 @@ int main(int argc, const char *argv[]) {
         check([LCSharedUtils continuumMayBePreparingKeys:@[@"c2", @"tweak-tree:/Tweaks/Shared/Sub"] inRoot:rTweak bootID:bootA uptime:100], "prep on shared tweak tree blocks guest loading nested folder");
         check(![LCSharedUtils continuumMayBePreparingKeys:@[@"c2", @"tweak-tree:/Tweaks/Other"] inRoot:rTweak bootID:bootA uptime:100], "prep on shared tweak tree allows unrelated folder");
         check(![LCSharedUtils continuumMayBePreparingKeys:@[@"c2"] inRoot:rTweak bootID:bootA uptime:100], "prep on shared tweak tree allows opt-out guest with no tweak keys");
+
+        NSURL *realParent = [base URLByAppendingPathComponent:@"realParent" isDirectory:YES];
+        NSURL *linkParent = [base URLByAppendingPathComponent:@"linkParent" isDirectory:YES];
+        [fm createDirectoryAtURL:realParent withIntermediateDirectories:YES attributes:nil error:nil];
+        check(symlink(realParent.fileSystemRepresentation, linkParent.fileSystemRepresentation) == 0, "symlink parent");
+        NSString *normViaLink = [LCSharedUtils continuumNormalizeTweakPath:[linkParent URLByAppendingPathComponent:@"DoesNotExist"].path];
+        NSString *normViaReal = [LCSharedUtils continuumNormalizeTweakPath:[realParent URLByAppendingPathComponent:@"DoesNotExist"].path];
+        check([normViaLink isEqualToString:normViaReal], "nonexistent path normalizes symlinked ancestor identically");
 
         printf("PrepReaderTests passed (12 suites).\n");
     }

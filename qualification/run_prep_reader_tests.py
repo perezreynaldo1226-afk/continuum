@@ -43,6 +43,10 @@ def main():
     if not m_obj or not m_sw or m_obj.group(1) != m_sw.group(1):
         raise RuntimeError(f"currentPatchRev mismatch: LCAppInfo.m={m_obj.group(1) if m_obj else None} vs LCAppModel.swift={m_sw.group(1) if m_sw else None}")
 
+    dmv = (a.livecontainer / "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift").read_text()
+    if "shouldSkipDanglingSharedTweakItem" not in dmv or "MultitaskManager.changeApp(containers: tweakKeys)" not in dmv:
+        raise RuntimeError("LCDataManagementView.moveDanglingFolders must skip global and guard each move with MultitaskManager.changeApp")
+
     if a.extract_only:
         print("Extracted ObjC prep reader, verified currentPatchRev parity, and checked LCAppModel/tweak admission invariants (no clang run).")
         return

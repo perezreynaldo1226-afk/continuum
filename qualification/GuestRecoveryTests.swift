@@ -1205,5 +1205,68 @@ struct GuestRecoveryTests {
         wRec.lock.lock(); wRec.gone.insert(10); wRec.lock.unlock()
         let recTok = try liveHost.reserve("rec1", tweakKeys: appATweaks)
         liveHost.release("rec1", token: recTok)
+
+        // Move between private and shared: open app B using Shared blocks app A's moveToAppGroup and movePrivateDoc.
+        let wMove = World()
+        let mh1 = wMove.host(10)
+        let mh2 = wMove.host(20)
+        let sharedBase = wMove.root.appendingPathComponent("sharedTweaks", isDirectory: true)
+        let privBase = wMove.root.appendingPathComponent("privTweaks", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedBase, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: privBase, withIntermediateDirectories: true)
+        let sharedFolderURL = sharedBase.appendingPathComponent("Shared", isDirectory: true)
+        let privFolderURL = privBase.appendingPathComponent("Shared", isDirectory: true)
+        let appBSharedKeys = ContinuumTweakKeys.guestKeys(tweakRoot: sharedBase.path, tweakFolder: "Shared", dontInjectTweakLoader: false)
+        let bOpenTok = try mh1.reserve("appB", tweakKeys: appBSharedKeys)
+        check(mh1.markRequested("appB", token: bOpenTok), "app B open using shared folder")
+
+        let toSharedMoveKeys = ["appA"] + ContinuumTweakKeys.moveKeys(from: privFolderURL.path, to: sharedFolderURL.path)
+        var moveToSharedDenied = false
+        do { try mh2.changeApp(toSharedMoveKeys) { } }
+        catch let d as WarmSessionCoordinator.Denial { moveToSharedDenied = (d == .inUse) }
+        check(moveToSharedDenied, "moveToAppGroup refused while open app B uses destination shared tweak folder")
+
+        let toPrivMoveKeys = ["appA"] + ContinuumTweakKeys.moveKeys(from: sharedFolderURL.path, to: privFolderURL.path)
+        var moveToPrivDenied = false
+        do { try mh2.changeApp(toPrivMoveKeys) { } }
+        catch let d as WarmSessionCoordinator.Denial { moveToPrivDenied = (d == .inUse) }
+        check(moveToPrivDenied, "movePrivateDoc refused while open app B uses source shared tweak folder")
+
+        // Dangling folder cleanup skips global, global.disabled, TweakLoader.dylib, and known in-use folders.
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("global", inUse: []), "global skipped by dangling cleanup")
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("global.disabled", inUse: []), "global.disabled skipped by dangling cleanup")
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("TweakLoader.dylib", inUse: []), "TweakLoader.dylib skipped by dangling cleanup")
+        check(ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("Shared", inUse: ["Shared"]), "in-use folder skipped")
+        check(!ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem("Dangling", inUse: ["Shared"]), "unused folder eligible")
+
+        // Open shared app blocks moving its tweak folder and moving global, while allowing genuinely dangling folder.
+        var danglingInUseDenied = false
+        do { try mh2.changeApp(ContinuumTweakKeys.moveKeys(from: sharedFolderURL.path, to: privFolderURL.path)) { } }
+        catch let d as WarmSessionCoordinator.Denial { danglingInUseDenied = (d == .inUse) }
+        check(danglingInUseDenied, "dangling cleanup cannot move folder used by open shared app")
+        var danglingGlobalDenied = false
+        let globalSrc = sharedBase.appendingPathComponent("global").path
+        let globalDst = privBase.appendingPathComponent("global").path
+        do { try mh2.changeApp(ContinuumTweakKeys.moveKeys(from: globalSrc, to: globalDst)) { } }
+        catch let d as WarmSessionCoordinator.Denial { danglingGlobalDenied = (d == .inUse) }
+        check(danglingGlobalDenied, "dangling cleanup cannot move global while shared app is open")
+        let danglingSrc = sharedBase.appendingPathComponent("Dangling").path
+        let danglingDst = privBase.appendingPathComponent("Dangling").path
+        var danglingAllowed = false
+        try mh2.changeApp(ContinuumTweakKeys.moveKeys(from: danglingSrc, to: danglingDst)) { danglingAllowed = true }
+        check(danglingAllowed, "unused dangling folder can move when no open app uses it")
+        mh1.release("appB", token: bOpenTok)
+
+        // Once app B closes, moving Shared between shared and private succeeds.
+        var moveAllowedAfterClose = false
+        try mh2.changeApp(toPrivMoveKeys) { moveAllowedAfterClose = true }
+        check(moveAllowedAfterClose, "movePrivateDoc succeeds after app B closes")
+
+        // Nonexistent destination path resolves symlinks on deepest existing ancestor.
+        let linkParent = wMove.root.appendingPathComponent("sharedLink", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkParent, withDestinationURL: sharedBase)
+        let normViaLink = ContinuumTweakKeys.normalizePath(linkParent.appendingPathComponent("NonExistentFolder").path)
+        let normViaReal = ContinuumTweakKeys.normalizePath(sharedBase.appendingPathComponent("NonExistentFolder").path)
+        check(normViaLink == normViaReal, "nonexistent path normalizes symlinked ancestor identically")
     }
 }

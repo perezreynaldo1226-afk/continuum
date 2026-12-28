@@ -78,7 +78,7 @@ index ff9ef36..1cb96e2 100644
  + (NSBundle*)findBundleWithBundleId:(NSString*)bundleId isSharedAppOut:(bool*)isSharedAppOut;
  + (void)dumpPreferenceToPath:(NSString*)plistLocationTo dataUUID:(NSString*)dataUUID;
 diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
-index d67bb7c..4b6abe8 100644
+index d67bb7c..f79608c 100644
 --- a/LiveContainer/LCSharedUtils.m
 +++ b/LiveContainer/LCSharedUtils.m
 @@ -6,6 +6,9 @@
@@ -91,7 +91,7 @@ index d67bb7c..4b6abe8 100644
  #import <unistd.h>
  @import MachO;
  
-@@ -476,30 +479,262 @@ static int ContinuumLockAppChanges(const char *path) {
+@@ -476,30 +479,281 @@ static int ContinuumLockAppChanges(const char *path) {
  
  // Reads the owners that MultitaskManager.beginPreparing saves. The caller holds
  // the app change lock and owns none itself. Anything unreadable counts as YES.
@@ -123,7 +123,26 @@ index d67bb7c..4b6abe8 100644
 +
 ++ (NSString *)continuumNormalizeTweakPath:(NSString *)path {
 +    if (path.length == 0) return @"";
-+    NSString *normalized = [[[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath] URLByStandardizingPath].path;
++    NSURL *current = [[NSURL fileURLWithPath:path] URLByStandardizingPath];
++    NSMutableArray<NSString *> *missing = [NSMutableArray array];
++    struct stat st;
++    while (![current.path isEqualToString:@"/"] && lstat(current.fileSystemRepresentation, &st) != 0) {
++        [missing addObject:current.lastPathComponent];
++        current = [current URLByDeletingLastPathComponent];
++    }
++    NSString *resolved = nil;
++    char *realC = realpath(current.fileSystemRepresentation, NULL);
++    if (realC) {
++        resolved = [NSString stringWithUTF8String:realC];
++        free(realC);
++    } else {
++        resolved = [[current URLByResolvingSymlinksInPath] URLByStandardizingPath].path;
++    }
++    NSURL *rebuilt = [NSURL fileURLWithPath:resolved ?: current.path];
++    for (NSString *component in [missing reverseObjectEnumerator]) {
++        rebuilt = [rebuilt URLByAppendingPathComponent:component];
++    }
++    NSString *normalized = [rebuilt URLByStandardizingPath].path;
 +    while (normalized.length > 1 && [normalized hasSuffix:@"/"]) {
 +        normalized = [normalized substringToIndex:normalized.length - 1];
 +    }
@@ -367,7 +386,7 @@ index d67bb7c..4b6abe8 100644
  
  // Only a missing or readable record can show that an app is not open.
  + (BOOL)continuumMayUseContainer:(NSString *)folderName {
-@@ -517,8 +752,49 @@ static int ContinuumLockAppChanges(const char *path) {
+@@ -517,8 +771,49 @@ static int ContinuumLockAppChanges(const char *path) {
      return [self getContainerUsingLCSchemeWithFolderName:folderName] != nil;
  }
  
@@ -417,7 +436,7 @@ index d67bb7c..4b6abe8 100644
      NSURL* infoPath = [self containerLockPath];
      
      NSMutableDictionary *info = [NSMutableDictionary dictionaryWithContentsOfFile:infoPath.path];
-@@ -536,10 +812,14 @@ static int ContinuumLockAppChanges(const char *path) {
+@@ -536,10 +831,14 @@ static int ContinuumLockAppChanges(const char *path) {
          }
          val57 = token.val[7] | ((uint64_t)token.val[5] << 32);
      }
@@ -665,7 +684,7 @@ index 92b49e3..978b858 100644
          NSString* reason = [MultitaskManager admissionFailureForContainer:dataUUID ?: @""] ?: @"The app could not be opened just now. Try again.";
          NSError* admissionError = [NSError errorWithDomain:@"ContinuumWarmApps" code:1 userInfo:@{NSLocalizedDescriptionKey: reason}];
 diff --git a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
-index babc0bb..4f650c6 100644
+index babc0bb..1f636f5 100644
 --- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
 +++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
 @@ -648,6 +648,8 @@ final class WarmSessionCoordinator: @unchecked Sendable {
@@ -765,7 +784,7 @@ index babc0bb..4f650c6 100644
      }
  
      func status() throws -> Status {
-@@ -1196,6 +1228,106 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -1196,6 +1228,137 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          try? FileManager.default.removeItem(at: observationURL)
      }
  }
@@ -777,9 +796,40 @@ index babc0bb..4f650c6 100644
 +
 +    static func normalizePath(_ path: String) -> String {
 +        guard !path.isEmpty else { return "" }
-+        var normalized = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
++        var current = URL(fileURLWithPath: path).standardizedFileURL
++        var missing: [String] = []
++        var st = stat()
++        while current.path != "/" && lstat(current.path, &st) != 0 {
++            missing.append(current.lastPathComponent)
++            current.deleteLastPathComponent()
++        }
++        var resolved: String
++        if let realC = realpath(current.path, nil) {
++            resolved = String(cString: realC)
++            free(realC)
++        } else {
++            resolved = current.resolvingSymlinksInPath().standardizedFileURL.path
++        }
++        var rebuilt = URL(fileURLWithPath: resolved)
++        for component in missing.reversed() {
++            rebuilt.appendPathComponent(component)
++        }
++        var normalized = rebuilt.standardizedFileURL.path
 +        while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
 +        return normalized
++    }
++
++    static func moveKeys(from sourcePath: String, to destinationPath: String) -> [String] {
++        let src = normalizePath(sourcePath)
++        let dst = normalizePath(destinationPath)
++        guard !src.isEmpty, !dst.isEmpty else { return [any] }
++        let srcKey = treePrefix + src
++        let dstKey = treePrefix + dst
++        return srcKey == dstKey ? [srcKey] : [srcKey, dstKey]
++    }
++
++    static func shouldSkipDanglingSharedTweakItem(_ name: String, inUse: Set<String>) -> Bool {
++        name == "TweakLoader.dylib" || name == "global" || name == "global.disabled" || inUse.contains(name)
 +    }
 +
 +    static func isTweakKey(_ key: String) -> Bool {
@@ -872,7 +922,7 @@ index babc0bb..4f650c6 100644
  // END CONTINUUM GUEST RECOVERY
  
  @objc class MultitaskManager : NSObject {
-@@ -1258,8 +1390,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -1258,8 +1421,13 @@ final class WarmSessionCoordinator: @unchecked Sendable {
  
      @objc(reserveContainer:)
      class func reserve(container: String) -> String? {
@@ -887,7 +937,7 @@ index babc0bb..4f650c6 100644
      }
  
      @objc(markRequestedForContainer:token:)
-@@ -1331,9 +1468,23 @@ final class WarmSessionCoordinator: @unchecked Sendable {
+@@ -1331,9 +1499,23 @@ final class WarmSessionCoordinator: @unchecked Sendable {
          guard coordinator.endPreparing(token) else { throw "This app changed while it was being prepared. Try again." }
      }
  
@@ -970,3 +1020,93 @@ index db38f17..1bce271 100644
      public static func signTweaks(tweakFolderUrl: URL, force : Bool = false, progressHandler : ((Progress) -> Void)? = nil) async throws {
          guard LCSharedUtils.certificatePassword() != nil else {
              return
+diff --git a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+index 536357b..8920fb0 100644
+--- a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+@@ -635,14 +635,15 @@ struct LCAppSettingsView: View {
+                     LCPath.lcGroupDataPath.appendingPathComponent(container.folderName)
+                 ))
+             }
++            var changeKeys = model.changeKeys
+             if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
+-                moves.append((
+-                    LCPath.tweakPath.appendingPathComponent(tweakFolder),
+-                    LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
+-                ))
++                let src = LCPath.tweakPath.appendingPathComponent(tweakFolder)
++                let dst = LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
++                moves.append((src, dst))
++                changeKeys.append(contentsOf: ContinuumTweakKeys.moveKeys(from: src.path, to: dst.path))
+             }
+             
+-            try MultitaskManager.changeApp(containers: model.changeKeys) {
++            try MultitaskManager.changeApp(containers: changeKeys) {
+                 try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
+             }
+             
+@@ -700,14 +701,15 @@ struct LCAppSettingsView: View {
+                     LCPath.dataPath.appendingPathComponent(container.folderName)
+                 ))
+             }
++            var changeKeys = model.changeKeys
+             if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
+-                moves.append((
+-                    LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder),
+-                    LCPath.tweakPath.appendingPathComponent(tweakFolder)
+-                ))
++                let src = LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
++                let dst = LCPath.tweakPath.appendingPathComponent(tweakFolder)
++                moves.append((src, dst))
++                changeKeys.append(contentsOf: ContinuumTweakKeys.moveKeys(from: src.path, to: dst.path))
+             }
+             
+-            try MultitaskManager.changeApp(containers: model.changeKeys) {
++            try MultitaskManager.changeApp(containers: changeKeys) {
+                 try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
+             }
+             
+diff --git a/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift b/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift
+index 8af714c..2f55835 100644
+--- a/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift
+@@ -389,16 +389,34 @@ struct LCDataManagementView : View {
+             }
+             
+             var movedTweakFolderCount = 0
++            var skippedTweakFolderCount = 0
++            var lastSkippedTweakReason: String?
+             let sharedTweakFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupTweakPath.path)
+             for tweakFolderInUse in sharedTweakFolders {
+-                if tweakFoldersInUse.contains(tweakFolderInUse) || tweakFolderInUse == "TweakLoader.dylib" {
++                if ContinuumTweakKeys.shouldSkipDanglingSharedTweakItem(tweakFolderInUse, inUse: tweakFoldersInUse) {
+                     continue
+                 }
+-                try fm.moveItem(at: LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolderInUse), to: LCPath.tweakPath.appendingPathComponent(tweakFolderInUse))
+-                movedTweakFolderCount += 1
++                let src = LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolderInUse)
++                let dst = LCPath.tweakPath.appendingPathComponent(tweakFolderInUse)
++                let tweakKeys = ContinuumTweakKeys.moveKeys(from: src.path, to: dst.path)
++                do {
++                    try MultitaskManager.changeApp(containers: tweakKeys) {
++                        try fm.moveItem(at: src, to: dst)
++                    }
++                    movedTweakFolderCount += 1
++                } catch {
++                    skippedTweakFolderCount += 1
++                    lastSkippedTweakReason = error.localizedDescription
++                }
++            }
++            let summary = "lc.settings.moveDanglingFolderComplete %lld %lld".localizeWithFormat(movedDataFolderCount, movedTweakFolderCount)
++            if skippedTweakFolderCount > 0 {
++                errorInfo = "\(summary)\nSkipped \(skippedTweakFolderCount) shared tweak item(s): \(lastSkippedTweakReason ?? "in use")"
++                errorShow = true
++            } else {
++                successInfo = summary
++                successShow = true
+             }
+-            successInfo = "lc.settings.moveDanglingFolderComplete %lld %lld".localizeWithFormat(movedDataFolderCount,movedTweakFolderCount)
+-            successShow = true
+             
+         } catch {
+             errorInfo = error.localizedDescription

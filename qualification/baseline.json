@@ -44,7 +44,8 @@
         "LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift": "eeef79928036ee6bc1ebc53acf6d55d544229d4d",
         "LiveContainerSwiftUI/Views/AppList/LCAppIconCell.swift": "6cf1aaeba91dcc255371fd0c61f31b6e50013c8b",
         "LiveContainerSwiftUI/Views/AppList/AppSettings/LCContainerView.swift": "2a06026e83f12d459d1dcf84b7bca2be6287c1cc",
-        "LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift": "50e8528468fd5454c9e507d9d47e25bec345e791"
+        "LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift": "50e8528468fd5454c9e507d9d47e25bec345e791",
+        "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift": "8af714c276a6f5eae4816b1da654ea621de5e391"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",

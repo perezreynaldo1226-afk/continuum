@@ -41,7 +41,8 @@ assert install.index("patchExecAndSignIfNeed")<install.index("appToReplace != ni
 assert "removeItem(at: outputFolder)" not in install and "temporaryDirectory" not in install
 assert apps.count("installing = true")==1 and apps.count("= beginInstall()")==3
 settings=text(UI+"Views/AppList/AppSettings/LCAppSettingsView.swift")
-assert settings.count("moveFilesAtomicallyAfterPreflight(moves)")==settings.count("changeApp(containers: model.changeKeys) {\n                try LCUtils.moveFiles")==2
+assert settings.count("moveFilesAtomicallyAfterPreflight(moves)")==settings.count("changeApp(containers: changeKeys) {\n                try LCUtils.moveFiles")==2
+assert settings.count("ContinuumTweakKeys.moveKeys(from: src.path, to: dst.path)")==2
 wrapper=source.split("class func changeApp<T>",1)[1].split("\n    }\n",1)[0]
 assert "guard let coordinator else { throw" in wrapper and "mayBeOpenElsewhere(containers)" in wrapper
 locks=boot.index("continuumAppChangeLock = [LCSharedUtils continuumLockAppChanges]",boot.index("continuumDirectLaunchDenialForSigningManager:NO"))
