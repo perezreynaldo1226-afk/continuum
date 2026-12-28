@@ -8,12 +8,47 @@ import Foundation
 //   Dependencies/minimuxer/Common/PairingProtocol.swift
 //   Dependencies/minimuxer/Common/PairingFile.swift
 //
-// SECURITY: Never returns, logs, or persists raw private keys, escrow bags, or
-// certificate blobs inside metadata or error values.
+// SECURITY & PRIVACY:
+//   - Never returns, logs, or persists raw private keys, escrow bags, or cert blobs.
+//   - UDID, pairing identifier, rawDigest, and canonicalFingerprint are private
+//     linkable metadata and are omitted from `description` / `redactedSummary`.
+//   - Structural validation proves only plist shape; device authentication MUST
+//     additionally succeed via `PairingDeviceVerifier` before any mutation.
 
 enum VerifiedPairingProtocol: String, Codable, Equatable {
     case rppairing
     case lockdown
+}
+
+struct QualifiedOSBuild: Codable, Equatable, Hashable {
+    let major: Int
+    let minor: Int
+    let patch: Int
+    /// Optional exact build identifier (e.g., "24A100"). When non-nil, the device's
+    /// OS build string must match verbatim (no silent assumption across point updates).
+    let build: String?
+
+    init(major: Int, minor: Int, patch: Int, build: String? = nil) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+        self.build = build
+    }
+
+    func matches(os: OperatingSystemVersion, build actualBuild: String?) -> Bool {
+        guard os.majorVersion == major,
+              os.minorVersion == minor,
+              os.patchVersion == patch else {
+            return false
+        }
+        if let requiredBuild = build?.trimmingCharacters(in: .whitespacesAndNewlines), !requiredBuild.isEmpty {
+            guard let actual = actualBuild?.trimmingCharacters(in: .whitespacesAndNewlines), !actual.isEmpty else {
+                return false
+            }
+            return actual == requiredBuild
+        }
+        return true
+    }
 }
 
 enum PairingValidationError: Error, Equatable {
@@ -21,6 +56,7 @@ enum PairingValidationError: Error, Equatable {
     case tooLarge
     case invalidPlist
     case ambiguousFormat
+    case unexpectedKeys(protocolType: VerifiedPairingProtocol, keys: [String])
     case missingKeys(protocolType: VerifiedPairingProtocol, keys: [String])
     case invalidFieldType(protocolType: VerifiedPairingProtocol, key: String)
     case emptyField(protocolType: VerifiedPairingProtocol, key: String)
@@ -29,18 +65,44 @@ enum PairingValidationError: Error, Equatable {
 }
 
 /// Secret-free summary returned after validating a pairing record.
-struct ValidatedPairingMetadata: Codable, Equatable {
+/// Note: `udid`, `identifier`, `rawDigest`, and `canonicalFingerprint` are private
+/// linkable metadata — never emit them into diagnostics or exported logs.
+struct ValidatedPairingMetadata: Codable, Equatable, CustomStringConvertible {
     let protocolType: VerifiedPairingProtocol
-    /// SHA-256 hex digest of the canonicalized XML plist bytes (never the raw secrets).
-    let fingerprint: String
+    /// SHA-256 hex digest of the exact raw imported bytes (binds every byte, not just filtered keys).
+    let rawDigest: String
+    /// SHA-256 hex digest of the canonicalized XML plist bytes (approved keys only).
+    let canonicalFingerprint: String
     /// Device UDID for `.lockdown` records; `nil` for `.rppairing` (which uses `identifier`).
     let udid: String?
     /// Pairing identifier for `.rppairing` records; `nil` for `.lockdown`.
     let identifier: String?
     /// True only when `.lockdown` UDID matched an explicit `expectedUDID`.
-    /// `.rppairing` does not embed a UDID, so callers must verify identity on-device.
     let udidVerifiedLocally: Bool
     let keyCount: Int
+
+    var redactedSummary: String {
+        "Pairing(protocol: \(protocolType.rawValue), keys: \(keyCount), udidVerifiedLocally: \(udidVerifiedLocally))"
+    }
+
+    var description: String { redactedSummary }
+}
+
+/// Proof returned by an injectable device-side pairing verifier adapter.
+struct DevicePairingProof: Equatable, Codable {
+    let verifiedRawDigest: String
+    let protocolType: VerifiedPairingProtocol
+    let authenticatedDeviceUDID: String
+    let deviceAuthenticated: Bool
+    let minimuxerConnected: Bool
+}
+
+protocol PairingDeviceVerifier {
+    func verifyPairing(
+        approvedBytes: Data,
+        metadata: ValidatedPairingMetadata,
+        expectedDeviceUDID: String
+    ) throws -> DevicePairingProof
 }
 
 enum PairingRecordValidator {
@@ -63,7 +125,8 @@ enum PairingRecordValidator {
         at url: URL,
         preferred: VerifiedPairingProtocol? = nil,
         expectedUDID: String? = nil,
-        os: OperatingSystemVersion? = nil
+        os: OperatingSystemVersion? = nil,
+        strictKeys: Bool = true
     ) throws -> ValidatedPairingMetadata {
         let data: Data
         do {
@@ -71,14 +134,21 @@ enum PairingRecordValidator {
         } catch {
             throw PairingValidationError.unreadable
         }
-        return try validate(data: data, preferred: preferred, expectedUDID: expectedUDID, os: os)
+        return try validate(
+            data: data,
+            preferred: preferred,
+            expectedUDID: expectedUDID,
+            os: os,
+            strictKeys: strictKeys
+        )
     }
 
     static func validate(
         data: Data,
         preferred: VerifiedPairingProtocol? = nil,
         expectedUDID: String? = nil,
-        os: OperatingSystemVersion? = nil
+        os: OperatingSystemVersion? = nil,
+        strictKeys: Bool = true
     ) throws -> ValidatedPairingMetadata {
         guard data.count <= maxBytes else { throw PairingValidationError.tooLarge }
         guard !data.isEmpty else { throw PairingValidationError.invalidPlist }
@@ -130,6 +200,14 @@ enum PairingRecordValidator {
             dataKeys = lockdownDataKeys
         }
 
+        // Strict mode rejects unexpected extra keys so excluded fields cannot be smuggled in.
+        if strictKeys {
+            let unexpected = Set(dict.keys).subtracting(allowedKeys).sorted()
+            if !unexpected.isEmpty {
+                throw PairingValidationError.unexpectedKeys(protocolType: chosen, keys: unexpected)
+            }
+        }
+
         for key in stringKeys.sorted() {
             guard let value = dict[key] as? String else {
                 throw PairingValidationError.invalidFieldType(protocolType: chosen, key: key)
@@ -148,7 +226,7 @@ enum PairingRecordValidator {
             }
         }
 
-        // Canonicalize to allowed keys only with sorted XML keys for a stable secret-free fingerprint.
+        let rawDigest = updateHex(SHA256.hash(data: data))
         let filtered = dict.filter { allowedKeys.contains($0.key) }
         guard let canonicalData = try? PropertyListSerialization.data(
             fromPropertyList: filtered,
@@ -157,7 +235,7 @@ enum PairingRecordValidator {
         ) else {
             throw PairingValidationError.invalidPlist
         }
-        let fingerprint = updateHex(SHA256.hash(data: canonicalData))
+        let canonicalFingerprint = updateHex(SHA256.hash(data: canonicalData))
 
         switch chosen {
         case .lockdown:
@@ -171,7 +249,8 @@ enum PairingRecordValidator {
             }
             return ValidatedPairingMetadata(
                 protocolType: .lockdown,
-                fingerprint: fingerprint,
+                rawDigest: rawDigest,
+                canonicalFingerprint: canonicalFingerprint,
                 udid: udid,
                 identifier: nil,
                 udidVerifiedLocally: matched,
@@ -181,7 +260,8 @@ enum PairingRecordValidator {
             let identifier = (filtered["identifier"] as! String).trimmingCharacters(in: .whitespacesAndNewlines)
             return ValidatedPairingMetadata(
                 protocolType: .rppairing,
-                fingerprint: fingerprint,
+                rawDigest: rawDigest,
+                canonicalFingerprint: canonicalFingerprint,
                 udid: nil,
                 identifier: identifier,
                 udidVerifiedLocally: false,
@@ -212,12 +292,23 @@ enum BootstrapMethod: String, Codable, Equatable {
     var isExperimental: Bool { self == .onDeviceLoopbackPairing }
 }
 
+/// Explicitly approved team/identifier/App-Group mapping used to derive the canonical
+/// target `CopyIdentity` strictly from a verified `UpdateManifest`.
+struct BootstrapIdentityMapping: Codable, Equatable {
+    let team: String
+    let hostIdentifier: String
+    let appGroups: Set<String>
+    let otherCopyIdentifiers: Set<String>
+}
+
 struct BootstrapCapability: Equatable {
     let os: OperatingSystemVersion
-    /// Explicitly qualified OS major versions for experimental on-device loopback pairing.
+    let osBuild: String?
+    /// Exact qualified full OS version/build tuples for experimental on-device loopback pairing.
     /// Defaults to empty (unverified), causing selection to fall back honestly.
-    let verifiedOnDevicePairingMajorVersions: Set<Int>
+    let qualifiedOnDevicePairingBuilds: Set<QualifiedOSBuild>
     let hasUserConsentedTerminal: Bool
+    /// Only supplied when the user already owns a preflight-validated pairing record.
     let existingPairing: ValidatedPairingMetadata?
     let activeHostAppsOnDevice: Int
     let maxActiveAppSlots: Int
@@ -226,7 +317,8 @@ struct BootstrapCapability: Equatable {
 
     init(
         os: OperatingSystemVersion,
-        verifiedOnDevicePairingMajorVersions: Set<Int> = [],
+        osBuild: String? = nil,
+        qualifiedOnDevicePairingBuilds: Set<QualifiedOSBuild> = [],
         hasUserConsentedTerminal: Bool = false,
         existingPairing: ValidatedPairingMetadata? = nil,
         activeHostAppsOnDevice: Int = 0,
@@ -235,13 +327,28 @@ struct BootstrapCapability: Equatable {
         requiredDiskBytes: Int64
     ) {
         self.os = os
-        self.verifiedOnDevicePairingMajorVersions = verifiedOnDevicePairingMajorVersions
+        self.osBuild = osBuild
+        self.qualifiedOnDevicePairingBuilds = qualifiedOnDevicePairingBuilds
         self.hasUserConsentedTerminal = hasUserConsentedTerminal
         self.existingPairing = existingPairing
         self.activeHostAppsOnDevice = activeHostAppsOnDevice
         self.maxActiveAppSlots = maxActiveAppSlots
         self.availableDiskBytes = availableDiskBytes
         self.requiredDiskBytes = requiredDiskBytes
+    }
+
+    static func == (lhs: BootstrapCapability, rhs: BootstrapCapability) -> Bool {
+        lhs.os.majorVersion == rhs.os.majorVersion
+            && lhs.os.minorVersion == rhs.os.minorVersion
+            && lhs.os.patchVersion == rhs.os.patchVersion
+            && lhs.osBuild == rhs.osBuild
+            && lhs.qualifiedOnDevicePairingBuilds == rhs.qualifiedOnDevicePairingBuilds
+            && lhs.hasUserConsentedTerminal == rhs.hasUserConsentedTerminal
+            && lhs.existingPairing == rhs.existingPairing
+            && lhs.activeHostAppsOnDevice == rhs.activeHostAppsOnDevice
+            && lhs.maxActiveAppSlots == rhs.maxActiveAppSlots
+            && lhs.availableDiskBytes == rhs.availableDiskBytes
+            && lhs.requiredDiskBytes == rhs.requiredDiskBytes
     }
 }
 
@@ -254,14 +361,82 @@ enum CompatibilityStatus: Equatable {
 struct InstallCompatibilityReport: Equatable {
     let status: CompatibilityStatus
     let selectedMethod: BootstrapMethod
-    let budgetEstimate: AppIDBudgetEstimate
+    let derivedTarget: CopyIdentity?
+    let budgetEstimate: AppIDBudgetEstimate?
     let warnings: [String]
 }
 
 enum InstallCompatibilityEvaluator {
+    /// Derives the canonical target `CopyIdentity` strictly from a verified `UpdateManifest`
+    /// and explicit same-team `BootstrapIdentityMapping` (matching `UpdatePlan.make` suffix rules).
+    static func deriveTargetIdentity(
+        from manifest: UpdateManifest,
+        mapping: BootstrapIdentityMapping
+    ) -> Result<CopyIdentity, [String]> {
+        var errors: [String] = []
+        let team = mapping.team.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostID = mapping.hostIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if team.isEmpty {
+            errors.append("Signing team identifier is missing.")
+        }
+        if !isUpdateIdentifier(hostID) {
+            errors.append("Invalid host bundle identifier mapping.")
+        }
+        if mapping.appGroups.isEmpty || mapping.appGroups.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            errors.append("At least one valid App Group entitlement is required.")
+        }
+
+        let sortedBundles = manifest.bundles.sorted { $0.role < $1.role }
+        let roleSet = Set(sortedBundles.map(\.role))
+        if roleSet.count != sortedBundles.count {
+            errors.append("Manifest contains duplicate bundle roles.")
+        }
+        if !roleSet.contains(.host) {
+            errors.append("Manifest is missing the host bundle.")
+        }
+        if manifest.variant == .primary && !roleSet.contains(.liveProcess) {
+            errors.append("Primary Continuum requires LiveProcess.appex for warm guest isolation.")
+        }
+        if manifest.variant == .secondary && sortedBundles.count != 1 {
+            errors.append("Secondary copies must contain only the host bundle.")
+        }
+
+        guard errors.isEmpty else { return .failure(errors) }
+
+        let otherLower = Set(mapping.otherCopyIdentifiers.map { $0.lowercased() })
+        var seen = Set<String>()
+        var derived: [InstalledBundle] = []
+        for bundle in sortedBundles {
+            let identifier = (bundle.role == .host) ? hostID : hostID + manifest.suffix(of: bundle)
+            if !isUpdateIdentifier(identifier) {
+                errors.append("Derived identifier is invalid for role \(bundle.role.rawValue).")
+            }
+            let lower = identifier.lowercased()
+            if !seen.insert(lower).inserted || otherLower.contains(lower) {
+                errors.append("Derived identifier collides with another bundle or installed copy.")
+            }
+            derived.append(InstalledBundle(
+                role: bundle.role,
+                identifier: identifier,
+                appGroups: mapping.appGroups,
+                usesHostProfile: false
+            ))
+        }
+
+        guard errors.isEmpty else { return .failure(errors) }
+        return .success(CopyIdentity(
+            sequence: manifest.sequence,
+            version: manifest.version,
+            build: manifest.build,
+            team: team,
+            bundles: derived
+        ))
+    }
+
     static func evaluate(
         release: VerifiedRelease,
-        target: CopyIdentity,
+        mapping: BootstrapIdentityMapping,
         signer: UpdateSigner,
         portal: PortalSnapshot,
         pendingRequests: [UpdateJournal.Request],
@@ -282,18 +457,22 @@ enum InstallCompatibilityEvaluator {
             reasons.append("Release minimumOS format is invalid.")
         }
 
-        // Variant & LiveProcess consistency.
-        let roles = Set(target.bundles.map(\.role))
-        if release.manifest.variant == .primary && !roles.contains(.liveProcess) {
-            reasons.append("Primary Continuum requires LiveProcess.appex for warm guest isolation.")
-        }
-        if release.manifest.variant == .secondary && target.bundles.count != 1 {
-            reasons.append("Secondary copies must contain only the host bundle.")
+        // Derive canonical target strictly from verified manifest + approved mapping.
+        let derivedTarget: CopyIdentity?
+        switch deriveTargetIdentity(from: release.manifest, mapping: mapping) {
+        case .success(let target):
+            derivedTarget = target
+        case .failure(let targetErrors):
+            derivedTarget = nil
+            reasons.append(contentsOf: targetErrors)
         }
 
         // Signer certificate checks.
-        if signer.team != target.team {
-            reasons.append("Signing team does not match target identity team.")
+        if signer.team != mapping.team {
+            reasons.append("Signing team does not match approved mapping team.")
+        }
+        if signer.certificateSerial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            reasons.append("Signing certificate serial is missing.")
         }
         if !signer.hasPrivateKey {
             reasons.append("Signing certificate private key is missing.")
@@ -309,59 +488,65 @@ enum InstallCompatibilityEvaluator {
             reasons.append("Insufficient free device storage for verified staging and installation.")
         }
 
-        // Reuse Phase 4 AppIDBudgetEstimator for active app slot + App ID quota + pending requests.
-        let budget = AppIDBudgetEstimator.estimate(AppIDBudgetRequest(
-            variant: release.manifest.variant,
-            target: target,
-            previous: nil,
-            activeHostAppsOnDevice: capability.activeHostAppsOnDevice,
-            maxActiveAppSlots: capability.maxActiveAppSlots,
-            portal: portal,
-            pendingRequests: pendingRequests,
-            now: now
-        ))
-
-        switch budget.status {
-        case .ready, .readyNoRegistrationsNeeded:
-            break
-        case .blockedActiveAppSlotLimit(let needed, let maxSlots):
-            reasons.append("Active free-account app slots exceeded (\(needed) needed, \(maxSlots) max).")
-        case .blockedIdentityMismatch(let idReasons):
-            reasons.append(contentsOf: idReasons)
-        case .blockedPortalUnusable:
-            reasons.append("Apple Developer portal snapshot is stale, incomplete, or mismatched.")
-        case .blockedAmbiguousRequests(let ids):
-            reasons.append("Unresolved pending App ID request(s) must be checked before installing: \(ids.joined(separator: ", ")).")
-        case .blockedCapacityUnknown:
-            reasons.append("Remaining App ID capacity is unknown.")
-        case .blockedInsufficientAppIDs(let needed, let remaining, _):
-            reasons.append("Insufficient App IDs (\(needed) reserved/needed, \(remaining) remaining).")
+        // Reuse accepted Phase 4 AppIDBudgetEstimator when target derivation succeeded.
+        var budget: AppIDBudgetEstimate?
+        if let target = derivedTarget {
+            let est = AppIDBudgetEstimator.estimate(AppIDBudgetRequest(
+                variant: release.manifest.variant,
+                target: target,
+                previous: nil,
+                otherCopyIdentifiers: mapping.otherCopyIdentifiers,
+                activeHostAppsOnDevice: capability.activeHostAppsOnDevice,
+                maxActiveAppSlots: capability.maxActiveAppSlots,
+                portal: portal,
+                pendingRequests: pendingRequests,
+                now: now
+            ))
+            budget = est
+            switch est.status {
+            case .ready, .readyNoRegistrationsNeeded:
+                break
+            case .blockedActiveAppSlotLimit(let needed, let maxSlots):
+                reasons.append("Active free-account app slots exceeded (\(needed) needed, \(maxSlots) max).")
+            case .blockedIdentityMismatch(let idReasons):
+                reasons.append(contentsOf: idReasons)
+            case .blockedPortalUnusable:
+                reasons.append("Apple Developer portal snapshot is stale, incomplete, or mismatched.")
+            case .blockedAmbiguousRequests(let ids):
+                reasons.append("Unresolved pending App ID request(s) must be checked before installing: \(ids.joined(separator: ", ")).")
+            case .blockedCapacityUnknown:
+                reasons.append("Remaining App ID capacity is unknown.")
+            case .blockedInsufficientAppIDs(let needed, let remaining, _):
+                reasons.append("Insufficient App IDs (\(needed) reserved/needed, \(remaining) remaining).")
+            }
         }
 
-        // Honest method selection: never advertise unverified OS versions as computer-free.
+        // Honest method selection: require exact qualified full OS/build tuple + consent for experimental path.
         let selectedMethod: BootstrapMethod
         var fallbackNote: String?
+        let osQualified = capability.qualifiedOnDevicePairingBuilds.contains {
+            $0.matches(os: capability.os, build: capability.osBuild)
+        }
 
         if let pairing = capability.existingPairing {
             if PairingRecordValidator.isProtocolCompatible(pairing.protocolType, with: capability.os) {
                 selectedMethod = .existingPairingImport
                 if pairing.protocolType == .rppairing && !pairing.udidVerifiedLocally {
-                    warnings.append("Remote Pairing record does not embed a UDID; verify device match during pairing handoff.")
+                    warnings.append("Remote Pairing record does not embed a UDID; live device authentication is required before mutation.")
                 }
             } else {
                 selectedMethod = .computerAssistedFallback
                 fallbackNote = "Existing .\(pairing.protocolType.rawValue) pairing record is incompatible with iOS \(capability.os.majorVersion); create a fresh pairing using a computer."
             }
-        } else if capability.verifiedOnDevicePairingMajorVersions.contains(capability.os.majorVersion)
-                    && capability.hasUserConsentedTerminal {
+        } else if osQualified && capability.hasUserConsentedTerminal {
             selectedMethod = .onDeviceLoopbackPairing
             warnings.append("On-device loopback pairing is experimental and depends on user-consented terminal setup; keep computer-assisted setup available as a fallback.")
         } else {
             selectedMethod = .computerAssistedFallback
-            if capability.verifiedOnDevicePairingMajorVersions.contains(capability.os.majorVersion) && !capability.hasUserConsentedTerminal {
+            if osQualified && !capability.hasUserConsentedTerminal {
                 fallbackNote = "User consent for on-device terminal pairing is required; falling back to computer-assisted setup."
             } else {
-                fallbackNote = "On-device pairing is not qualified for iOS \(capability.os.majorVersion); use computer-assisted setup."
+                fallbackNote = "On-device pairing is not qualified for this exact iOS version/build; use computer-assisted setup."
             }
         }
 
@@ -377,6 +562,7 @@ enum InstallCompatibilityEvaluator {
         return InstallCompatibilityReport(
             status: status,
             selectedMethod: selectedMethod,
+            derivedTarget: derivedTarget,
             budgetEstimate: budget,
             warnings: warnings
         )
