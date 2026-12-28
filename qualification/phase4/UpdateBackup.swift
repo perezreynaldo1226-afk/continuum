@@ -234,6 +234,19 @@ struct UpdateBackup: Codable, Equatable {
         var entries: [Entry] = []
         // Something that could not be read can be lost without being noticed.
         var isComplete: Bool { !entries.contains { $0.kind == .unreadable || $0.kind == .other } }
+
+        // True if everything in `other` is in here as well, in the same place.
+        // What could not be read never is. The owner's rights to a folder do not
+        // count, because deleting changes them, and neither do those of a source
+        // itself, which can be a folder that was made for the restore.
+        func covers(_ other: Inventory) -> Bool {
+            let known = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0) })
+            return other.isComplete && other.entries.allSatisfy {
+                guard let mine = known[$0.path] else { return false }
+                if $0.kind == .folder { return mine.kind == .folder && (!$0.path.contains("/") || $0.mode | 0o700 == mine.mode | 0o700) }
+                return $0 == mine
+            }
+        }
     }
 
     fileprivate static func inventory(_ places: [String: URL]) throws -> Inventory {
@@ -266,16 +279,9 @@ struct UpdateBackup: Codable, Equatable {
         return result
     }
 
-    // True if everything in these folders is in the backup as well, in the same
-    // place. A link, or anything else that a backup leaves out, never is. The
-    // owner's rights to a folder do not count, because deleting changes them.
-    fileprivate func covers(_ places: [String: URL]) throws -> Bool {
-        let known = Dictionary(uniqueKeysWithValues: items.map { ($0.path, $0) })
-        return try Self.inventory(places).entries.allSatisfy {
-            guard let item = known[$0.path] else { return false }
-            if $0.kind == .folder { return item.kind == .folder && $0.mode | 0o700 == item.mode | 0o700 }
-            return $0.kind == .file && item.kind == .file && $0.mode == item.mode && $0.size == item.size && $0.sha256 == item.sha256
-        }
+    // As it is in the backup, to compare a folder with it.
+    fileprivate var inventory: Inventory {
+        Inventory(entries: items.map { .init(path: $0.path, kind: $0.kind == .folder ? .folder : .file, size: $0.size, sha256: $0.sha256, mode: $0.mode) })
     }
 
     // MARK: Files
@@ -402,7 +408,8 @@ final class UpdateRestore {
         var wasUsable = false
         // The user goes on with data that is not verified.
         var acceptsChanges = false
-        // Set only if what stays was verified. Otherwise the rest is put aside.
+        // Set only if what stays was verified. Even then only what it has as well
+        // is deleted, and the rest is put aside.
         var deletesOther = false
         // What was found out about the data that stays, once the user has decided.
         var live = Condition.changed
@@ -873,9 +880,14 @@ final class UpdateRestore {
 
     private func isCovered(_ entry: Kept.Entry, by backup: UpdateBackup) throws -> Bool {
         let url = place("aside", entry.folder)
-        if let source = entry.source { return try backup.covers([source: url]) }
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return false }
-        return try backup.covers(Dictionary(uniqueKeysWithValues: names.map { ($0, url.appendingPathComponent($0)) }))
+        if let source = entry.source { return try backup.inventory.covers(UpdateBackup.inventory([source: url])) }
+        return try backup.inventory.covers(content(of: url))
+    }
+
+    // Of a folder that holds sources.
+    private func content(of url: URL) throws -> UpdateBackup.Inventory {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { throw UpdateBackupError.unreadable(url.lastPathComponent) }
+        return try UpdateBackup.inventory(Dictionary(uniqueKeysWithValues: names.map { ($0, url.appendingPathComponent($0)) }))
     }
 
     // True when `resume` would go on by itself.
@@ -927,10 +939,11 @@ final class UpdateRestore {
 
     // MARK: Finish
 
-    // Only after the user or the app has confirmed the result. The other copy is
-    // deleted only if what stays is verified, file by file. Otherwise it is put
-    // aside, which is normal if an app has been used since. Returns what is
-    // known about the data that stays.
+    // Only after the user or the app has confirmed the result. That is no wish to
+    // lose anything: the other copy is deleted only if what stays is verified,
+    // file by file, and has everything of it. Otherwise it is put aside, which
+    // is normal if an app has been used since the backup or the restore. Returns
+    // what is known about the data that stays.
     @discardableResult func finish() throws -> Condition {
         guard var next = record, [.replaced, .undone, .recovered, .finished].contains(next.phase) else { throw UpdateBackupError.wrongStep }
         if next.phase == .replaced { try require(Self.replaced) }
@@ -967,7 +980,10 @@ final class UpdateRestore {
         guard let record, let copy = keptCopy else { throw UpdateBackupError.wrongStep }
         if try record.deletesOther && hasOther() {
             guard try condition(copy) == .verified else { throw UpdateBackupError.changed(copy.rawValue) }
-            for kind in ["old", "discarded"] { try delete(place(kind)) }
+            let kept = try UpdateBackup.inventory(Dictionary(uniqueKeysWithValues: record.sources.map { ($0.name, live[$0.name]!) }))
+            for kind in ["old", "discarded"] where try Self.number(place(kind)) != nil {
+                if try kept.covers(content(of: place(kind))) { try delete(place(kind)) }
+            }
         }
         try putWorkAside()
         try UpdateFile.flushFolder(folder)

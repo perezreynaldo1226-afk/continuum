@@ -194,6 +194,21 @@ extension UpdateContractTests {
         return (root, saved, try picture(root))
     }
 
+    // Nothing was changed since the backup, so each copy has all of the other.
+    static func same() throws -> URL {
+        let root = try ready(), base = root.appendingPathComponent("live"), locked = base.appendingPathComponent("Data/A/locked")
+        try write("old", locked.appendingPathComponent("file"), mode: 0o400)
+        for path in try FileManager.default.subpathsOfDirectory(atPath: base.path) {
+            let url = base.appendingPathComponent(path)
+            var info = stat()
+            if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK || UpdateBackup.isSecret(url.lastPathComponent) { try FileManager.default.removeItem(at: url) }
+        }
+        try require(chmod(locked.path, 0o500) == 0, "mode")
+        _ = try back(root)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("restore"), withIntermediateDirectories: false)
+        return root
+    }
+
     // As before the restore. A folder that was missing is an empty one now.
     static func undone(_ current: [String: String]) -> [String: String] { current.merging(["Groups": "700"], uniquingKeysWith: { old, _ in old }) }
 
@@ -339,12 +354,13 @@ extension UpdateContractTests {
                 try rejects(UpdateBackupError.wrongStep, "deleting too early") { try restore.deleteSetAside(backup: root.appendingPathComponent("backup"), current: identity(12)) }
                 try restore.finish()
                 let aside = restore.setAside
-                try require(try picture(root) == (copy == .original ? current : saved) && left(root) == (strangers == 0 ? [] : ["aside"]) && aside.count == strangers, name + ": finished")
-                for item in aside { try require(String(contentsOf: root.appendingPathComponent("restore/aside/\(item)/file"), encoding: .utf8) == "stranger", "stranger is whole") }
+                try require(try picture(root) == (copy == .original ? current : saved) && left(root) == (aside.isEmpty ? [] : ["aside"]), name + ": finished")
+                let found = aside.filter { (try? String(contentsOf: root.appendingPathComponent("restore/aside/\($0)/file"), encoding: .utf8)) == "stranger" }
+                // The other set is there as well, unless it was lost or this one has all of it.
+                try require(found.count == strangers && aside.count <= strangers + 1, "stranger is whole")
                 try restore.resume()
                 try require(restore.setAside == aside, "kept until asked")
                 try deleteAll(restore, root, name)
-                try require(left(root).isEmpty, "deleted when asked")
             }
             try require(killAt > 1, name + ": was stopped")
         }
@@ -394,9 +410,9 @@ extension UpdateContractTests {
                     try manager.moveItem(at: root.appendingPathComponent("away"), to: root.appendingPathComponent("live/Data"))
                 }
                 try open(root).resume()
-                try require(try picture(root) == (keepsRestored ? saved : current) && left(root).isEmpty, "deleting goes on")
+                try require(try picture(root) == (keepsRestored ? saved : current) && left(root) == ["aside"], "finishing goes on")
             }
-            try require(killAt > 2, "stopped while deleting")
+            try require(killAt > 2, "stopped while finishing")
         }
         // An administrator can read everything.
         if geteuid() != 0 {
@@ -413,7 +429,7 @@ extension UpdateContractTests {
             try begin(restore, root)
             try restore.undo { true }
             // Locked folders in the copy that goes do not stop it from being put aside.
-            try require(restore.finish() == .incomplete && restore.setAside.count == 1 && restore.isIncomplete, "an original that was never read is not whole")
+            try require(restore.finish() == .incomplete && restore.setAside.count == 2 && restore.isIncomplete, "an original that was never read is not whole")
             chmod(closed.path, 0o700)
         }
         do {
@@ -801,22 +817,38 @@ extension UpdateContractTests {
         func start(_ restore: UpdateRestore, _ backup: URL) throws { try restore.start(backup, current: me, available: plenty) { true } }
         func used(_ root: URL, _ text: String = "used") throws { try Data(text.utf8).write(to: root.appendingPathComponent("live/Data/A/big")) }
 
-        // Stopped at every step of finishing. Then what stays is damaged.
-        for undone in [false, true] {
-            var killAt = 0, refused = 0
+        // Stopped at every step of finishing. Then what stays is damaged. The
+        // other copy is only deleted if what stays had all of it.
+        for (undone, isCovered) in [(false, true), (true, true), (false, false), (true, false)] {
+            var killAt = 0, refused = 0, wasAside = false
             while true {
-                let (root, _, _) = try changed(), other = root.appendingPathComponent(undone ? "restore/discarded" : "restore/old")
+                let root = isCovered ? try same() : try changed().root, other = root.appendingPathComponent(undone ? "restore/discarded" : "restore/old")
                 try require(!run(root, "start", killAt: -1) && (!undone || !run(root, "undo", killAt: -1)), "prepared")
-                let whole = try files(other)
-                guard try run(root, "finish", killAt: killAt) else { break }
+                let whole = try files(other), name = "finish stopped at \(killAt), undone: \(undone), covered: \(isCovered)"
+                func aside(_ restore: UpdateRestore) throws -> Bool {
+                    let kept = restore.setAside
+                    return try kept.count == 1 && files(root.appendingPathComponent("restore/aside/" + kept[0])) == whole
+                }
+                guard try run(root, "finish", killAt: killAt) else {
+                    let restore = try open(root)
+                    try require(isCovered ? restore.setAside.isEmpty && !restore.needsItsBackup : aside(restore), name + ": finished")
+                    break
+                }
                 killAt += 1
-                let name = "finish stopped at \(killAt), undone: \(undone)", left = try files(other)
-                let folders = names.filter { manager.fileExists(atPath: other.appendingPathComponent($0).path) }
+                let left = try files(other), folders = names.filter { manager.fileExists(atPath: other.appendingPathComponent($0).path) }
+                if killAt % 2 == 0, !isCovered {
+                    // Nothing is damaged.
+                    let restore = try open(root)
+                    try restore.resume()
+                    try require(restore.phase == nil && aside(restore), name + ": kept")
+                    continue
+                }
                 try used(root, "damage")
                 let restore = try open(root)
                 if folders.isEmpty {
                     try restore.resume()
-                    try require(restore.phase == nil, name + ": nothing left to lose")
+                    try require(restore.phase == nil && (isCovered ? restore.setAside.isEmpty : aside(restore)), name + ": nothing left to lose")
+                    wasAside = true
                     continue
                 }
                 refused += 1
@@ -828,9 +860,44 @@ extension UpdateContractTests {
                     try require(left == whole, name + ": whole")
                     try restore.recover(copy) { true }
                     try require(restore.finish() == .verified && files(root.appendingPathComponent("live")) == whole, name + ": brought back")
-                } else { try require(restore.mustStartOver(), name + ": needs a backup") }
+                } else { try require(isCovered && restore.mustStartOver(), name + ": needs a backup") }
             }
-            try require(refused >= 3, "stopped while deleting")
+            try require(refused >= (isCovered ? 3 : 1) && wasAside, "stopped at each kind of step")
+        }
+
+        // One file is all the difference.
+        for (name, change) in [
+            ("one file more", { try write("mine", $0.appendingPathComponent("Data/mine")) }), ("one other file", { try write("mine", $0.appendingPathComponent("Data/A/big")) }),
+            ("one file with other rights", { chmod($0.appendingPathComponent("Data/A/big").path, 0o600) }), ("a link", { try manager.createSymbolicLink(atPath: $0.appendingPathComponent("Data/link").path, withDestinationPath: "A") }),
+            ("a secret", { try write("mine", $0.appendingPathComponent("Data/a.p12")) }), ("an empty folder", { try manager.createDirectory(at: $0.appendingPathComponent("Data/none"), withIntermediateDirectories: false) })
+        ] as [(String, (URL) throws -> Void)] {
+            for isMissing in [false, true] {
+                // Only the original has it, or only the backup. Links and secrets are never in a backup.
+                if isMissing, name == "a link" || name == "a secret" { continue }
+                let root = try same(), live = root.appendingPathComponent("live")
+                if isMissing {
+                    let copy = root.appendingPathComponent("copy")
+                    try manager.copyItem(at: live, to: copy)
+                    try change(copy)
+                    try manager.removeItem(at: root.appendingPathComponent("backup"))
+                    try manager.moveItem(at: made(root, "other", names.map { .init(name: $0, url: copy.appendingPathComponent($0)) }), to: root.appendingPathComponent("backup"))
+                } else { try change(live) }
+                let restore = try open(root)
+                try begin(restore, root)
+                if isMissing { try restore.undo { true } }
+                let kept = try files(root.appendingPathComponent(isMissing ? "restore/discarded" : "restore/old"))
+                try require(restore.finish() == .verified && restore.phase == nil, name + ": finished")
+                try require(files(root.appendingPathComponent("restore/aside/" + require1(restore.setAside, name))) == kept, name + ": kept")
+            }
+        }
+
+        do {
+            // The source folder itself was made with other rights. It has nothing in it.
+            let root = try same(), restore = try open(root)
+            try manager.createDirectory(at: root.appendingPathComponent("live/Tweaks"), withIntermediateDirectories: true)
+            chmod(root.appendingPathComponent("live/Tweaks").path, 0o755)
+            try begin(restore, root)
+            try require(restore.finish() == .verified && restore.setAside.isEmpty, "an empty source is no difference")
         }
 
         // Stopped while deleting what was put aside.
@@ -856,8 +923,11 @@ extension UpdateContractTests {
                 let restore = try open(root), left = try files(aside), name = "deleting stopped at \(killAt)"
                 try restore.resume()
                 // The next restore cleans up as well, but not this.
+                let earlier = restore.setAside
                 try begin(restore, root)
-                try require(restore.finish() == .verified && files(aside) == left, name + ": kept")
+                try require(restore.finish() == .verified && left.allSatisfy { try files(aside)[$0.key] == $0.value }, name + ": kept")
+                // What this restore replaced goes first.
+                for entry in Set(restore.setAside).subtracting(earlier) { try restore.deleteSetAside(backup: twin(root, entry), current: me) }
                 let newer = try made(root, "newer", sources(root))
                 if left.keys.contains(where: { $0.hasSuffix("added") || $0.hasSuffix("added.dylib") }) {
                     for backup in [newer, root.appendingPathComponent("backup")] { try rejects(UpdateBackupError.changed("backup"), name) { try restore.deleteSetAside(backup: backup, current: me) } }
@@ -1007,7 +1077,7 @@ extension UpdateContractTests {
             try restore.finish()
             try begin(restore, root)
             try restore.finish()
-            try require(try picture(root) == saved && left(root).isEmpty, "finished, nothing left behind")
+            try require(try picture(root) == saved && left(root).sorted() == ["aside", "kept.json"] && restore.setAside.count == 2, "finished, and what each one replaced is kept")
         }
         do {
             let (root, _, current) = try changed()
@@ -1132,7 +1202,7 @@ extension UpdateContractTests {
             chmod(root.appendingPathComponent(other + "/A/locked").path, 0o700)
             try manager.removeItem(at: root.appendingPathComponent(other))
             try open(root).resume()
-            try require(try picture(root) == result && left(root).isEmpty, "deleting goes on")
+            try require(try picture(root) == result && left(root).sorted() == ["aside", "kept.json"], "finishing goes on, with what is left")
         }
         do {
             // Before the decision the data is checked at every start as well.
@@ -1194,7 +1264,7 @@ extension UpdateContractTests {
             try restore.undo { true }
             try require(try picture(root) == undone(current), "damaged copy undone")
             try restore.finish()
-            try require(try picture(root) == undone(current) && left(root).isEmpty, "original kept")
+            try require(try picture(root) == undone(current) && left(root).sorted() == ["aside", "kept.json"], "original in place, and the damaged copy is kept")
         }
         do {
             // The record is lost while the original is still aside.
@@ -1241,7 +1311,7 @@ extension UpdateContractTests {
             do { try restore.finish() } catch is UpdateFile.Unusable {}
             try require(chmod(place.path, 0o700) == 0, "mode")
             try restore.resume()
-            try require(try picture(root) == saved && left(root).isEmpty && restore.phase == nil, "finished later")
+            try require(try picture(root) == saved && left(root).sorted() == ["aside", "kept.json"] && restore.phase == nil, "finished later")
 
             let folder = try folder(), journal = try started(folder)
             try require(chmod(folder.path, 0o300) == 0, "mode")
@@ -1267,7 +1337,7 @@ extension UpdateContractTests {
                 case .undone: try require(result == undone(current) && action == "undo", name + ": undone")
                 case nil:
                     try require(result == (action == "finish" ? saved : current), name + ": unchanged")
-                    try require(try left(root).isEmpty, name + ": cleaned up")
+                    try require(try left(root).sorted() == (action == "finish" ? ["aside", "kept.json"] : []), name + ": cleaned up")
                 default: throw Failure.assertion(name)
                 }
                 step += 1
