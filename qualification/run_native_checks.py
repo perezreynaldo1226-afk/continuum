@@ -31,6 +31,7 @@ def run(*args):subprocess.run(args,check=True)
 run(sys.executable,str(HERE/"test_build_provenance.py"))
 run(sys.executable,str(HERE/"test_source_coverage.py"))
 host=str(roots["livecontainer"]);store=str(roots["sidestore"])
+failed=[]
 for script,opts in [
     ("run_journal_tests.py",["--sidestore",store]),
     ("run_renewal_policy_tests.py",["--sidestore",store]),
@@ -46,12 +47,16 @@ for script,opts in [
     ("run_repos_tweaks_tests.py",["--livecontainer",host]),
     ("run_integration_tests.py",["--livecontainer",host])
 ]:
-    run(sys.executable,str(HERE/script),*opts)
+    # A failure still fails the whole check, but only after the builds, so that
+    # one run shows both.
+    try:run(sys.executable,str(HERE/script),*opts)
+    except subprocess.CalledProcessError as e:
+        failed.append(script);print(f"FAILED: {script}: {e.returncode}",flush=True)
 run("sh",str(HERE/"run_profile_tests.sh"))
 run(sys.executable,str(HERE/"run_update_contract_tests.py"))
 run(sys.executable,str(HERE/"run_appid_diagnostics_tests.py"))
 run(sys.executable,str(HERE/"run_phase4_flow_tests.py"))
-print("Native core tests passed; not full app compilation.")
+print("FAILED: "+", ".join(failed) if failed else "Native core tests passed; not full app compilation.",flush=True)
 for key,spec in zip(roots,specs):check_sources(key,spec)
 projects=[("sidestore",roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),
           ("livecontainer",roots["livecontainer"]/"LiveContainer.xcodeproj",a.host_scheme)]
@@ -87,3 +92,4 @@ if a.build:
     print("Unsigned compile and package pin checks passed; no IPA or device installation.")
 else:
     print("Scheme listing and package pin checks only; run --build with reviewed schemes to compile.")
+if failed:raise SystemExit("Native core tests failed: "+", ".join(failed))

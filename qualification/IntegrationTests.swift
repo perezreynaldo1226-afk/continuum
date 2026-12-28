@@ -51,15 +51,31 @@ private func child(_ action: String, _ root: URL) async throws {
     }
 }
 
+// `waitUntilExit` depends on the run loop of its thread. An async function has no
+// thread of its own, so this waits for the call that the system makes instead.
+private final class Ending {
+    private let process: Process, ended = DispatchSemaphore(value: 0)
+    init(_ process: Process) {
+        self.process = process
+        process.terminationHandler = { [ended] _ in ended.signal() }
+    }
+    func end() {
+        // A process started from a background thread can have the usual signal
+        // blocked, and then never ends.
+        kill(process.processIdentifier, SIGKILL)
+        ended.wait()
+    }
+}
+
 private func during(_ action: String, _ root: URL, _ body: () async throws -> Void) async throws {
     let process = Process(), pipe = Pipe()
     process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
     process.arguments = ["child", root.path, action]
     process.standardOutput = pipe
+    let ending = Ending(process)
+    print("start: " + action)
     try process.run()
-    // A process started from a background thread can have the usual signal blocked,
-    // and then never ends.
-    defer { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+    defer { ending.end(); print("end: " + action) }
     guard pipe.fileHandleForReading.readData(ofLength: 5) == Data("ready".utf8) else { throw Failure(name: action + " did not start") }
     try await body()
 }
