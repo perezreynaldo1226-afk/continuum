@@ -124,6 +124,7 @@ extension UpdateContractTests {
             try FileManager.default.createSymbolicLink(atPath: $0.appendingPathComponent("data/" + save).path, withDestinationPath: "x")
         }
         try damaged("Data/extra") { try Data().write(to: $0.appendingPathComponent("data/Data/extra")) }
+        try damaged("Extra") { try FileManager.default.createDirectory(at: $0.appendingPathComponent("data/Extra"), withIntermediateDirectories: false) }
         try damaged("Data/A/inside") {
             try FileManager.default.removeItem(at: $0.appendingPathComponent("data/Data/A/inside"))
             try FileManager.default.createSymbolicLink(atPath: $0.appendingPathComponent("data/Data/A/inside").path, withDestinationPath: "../B/y")
@@ -316,6 +317,25 @@ extension UpdateContractTests {
                 try require(restore.phase == phase, name + ": undo refused")
             }
             try require(try tree(root) == before, name + ": undo touched nothing")
+        }
+        do {
+            // The record names another list than the one it holds.
+            let (root, _, _) = try changed(), file = root.appendingPathComponent("restore/restore.json")
+            try require(run(root, "start", killAt: 1), "killed")
+            let digest = try UpdateBackup.verify(root.appendingPathComponent("backup")).receipt.digest, text = try String(contentsOf: file, encoding: .utf8)
+            try require(text.contains(digest), "digest is recorded")
+            try Data(text.replacingOccurrences(of: digest, with: String(digest.reversed())).utf8).write(to: file)
+            let before = try tree(root)
+            try rejects(UpdateBackupError.damaged("restore record"), "other list") { _ = try open(root) }
+            try require(try tree(root) == before, "nothing touched")
+        }
+        do {
+            // A file where a data folder belongs.
+            let (root, _, _) = try changed(), tweaks = root.appendingPathComponent("live/Tweaks"), restore = try open(root)
+            try manager.removeItem(at: tweaks)
+            try write("file", tweaks)
+            try rejects(UpdateBackupError.unexpected("Tweaks"), "data is a file") { try begin(restore, root) }
+            try require(String(contentsOf: tweaks, encoding: .utf8) == "file" && restore.phase == nil, "file untouched")
         }
         do {
             // Finished, but a copy is no longer what it was.
