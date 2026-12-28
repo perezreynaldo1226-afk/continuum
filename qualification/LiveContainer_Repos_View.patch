@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
 new file mode 100644
-index 0000000..e03ecac
+index 0000000..74413f7
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
-@@ -0,0 +1,2337 @@
+@@ -0,0 +1,2417 @@
 +//
 +//  LCReposView.swift
 +//  LiveContainerSwiftUI
@@ -956,6 +956,78 @@ index 0000000..e03ecac
 +    }
 +}
 +
++/// Single-owner fsync + close helper preserving errno before any error handling or cleanup.
++enum ReposSyncCloser {
++    static func syncAndClose(
++        fd: inout Int32,
++        sync: (Int32) -> Int32 = { Darwin.fsync($0) },
++        closeFD: (Int32) -> Int32 = { Darwin.close($0) },
++        getErrno: () -> Int32 = { Darwin.errno }
++    ) throws {
++        guard fd >= 0 else { return }
++        let ownedFD = fd
++        fd = -1
++        let syncResult = sync(ownedFD)
++        let savedErrno = getErrno()
++        _ = closeFD(ownedFD)
++        if syncResult != 0 {
++            throw ReposValidationError.ioFailure("fsync failed for downloaded package (errno \(savedErrno)).")
++        }
++    }
++}
++
++/// Generation-scoped download state preventing cancelled attempts from clobbering newer ones.
++struct ReposDownloadState {
++    private var nextToken: UInt64 = 1
++    private(set) var activeToken: UInt64?
++    private(set) var isDownloading = false
++    private(set) var activeVersionID: String?
++    private(set) var statusText: String?
++
++    @discardableResult
++    mutating func begin(versionID: String) -> UInt64? {
++        guard !isDownloading else { return nil }
++        let token = nextToken
++        nextToken &+= 1
++        activeToken = token
++        isDownloading = true
++        activeVersionID = versionID
++        statusText = "Downloading…"
++        return token
++    }
++
++    func isCurrent(_ token: UInt64) -> Bool {
++        activeToken == token
++    }
++
++    @discardableResult
++    mutating func updateProgress(token: UInt64, text: String) -> Bool {
++        guard activeToken == token else { return false }
++        statusText = text
++        return true
++    }
++
++    @discardableResult
++    mutating func cancelActive() -> UInt64? {
++        let cancelled = activeToken
++        activeToken = nil
++        isDownloading = false
++        activeVersionID = nil
++        statusText = nil
++        return cancelled
++    }
++
++    @discardableResult
++    mutating func finish(token: UInt64) -> Bool {
++        guard activeToken == token else { return false }
++        activeToken = nil
++        isDownloading = false
++        activeVersionID = nil
++        statusText = nil
++        return true
++    }
++}
++
 +// END CONTINUUM REPOS CORE
 +
 +// MARK: - Safe Local Helpers (avoids Shared.swift:244 force-unwrap & symbol collisions)
@@ -1242,37 +1314,31 @@ index 0000000..e03ecac
 +        }
 +
 +        let stagedFile = attemptDir.appendingPathComponent("package.\(ext)")
-+        let fd = open(stagedFile.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
++        var fd = open(stagedFile.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
 +        guard fd >= 0 else {
 +            throw ReposValidationError.ioFailure("Cannot create staging file (errno \(errno)).")
++        }
++        defer {
++            if fd >= 0 {
++                close(fd)
++            }
 +        }
 +
 +        var request = URLRequest(url: validatedURL)
 +        request.httpMethod = "GET"
 +        request.timeoutInterval = ReposPolicy.downloadTimeoutSeconds
 +
-+        let byteCount: Int64
-+        let digest: String
-+        do {
-+            let result = try await runStreamingRequest(
-+                request: request,
-+                maxBytes: ReposPolicy.maxPackageBytes,
-+                destinationFD: fd,
-+                allowedJSONOnly: false,
-+                timeout: ReposPolicy.downloadTimeoutSeconds,
-+                onProgress: onProgress
-+            )
-+            byteCount = result.1
-+            digest = result.2
-+            if fsync(fd) != 0 {
-+                close(fd)
-+                throw ReposValidationError.ioFailure("fsync failed for downloaded package (errno \(errno)).")
-+            }
-+            close(fd)
-+        } catch {
-+            close(fd)
-+            throw error
-+        }
++        let result = try await runStreamingRequest(
++            request: request,
++            maxBytes: ReposPolicy.maxPackageBytes,
++            destinationFD: fd,
++            allowedJSONOnly: false,
++            timeout: ReposPolicy.downloadTimeoutSeconds,
++            onProgress: onProgress
++        )
++        let byteCount = result.1
++        let digest = result.2
++        try ReposSyncCloser.syncAndClose(fd: &fd)
 +
 +        try Task.checkCancellation()
 +
@@ -1531,14 +1597,20 @@ index 0000000..e03ecac
 +    @Published var activeVersionID: String?
 +    @Published var statusText: String?
 +
++    private var state = ReposDownloadState()
 +    private var downloadTask: Task<Void, Never>?
 +
++    private func syncPublished() {
++        isDownloading = state.isDownloading
++        activeVersionID = state.activeVersionID
++        statusText = state.statusText
++    }
++
 +    func cancel() {
++        state.cancelActive()
 +        downloadTask?.cancel()
 +        downloadTask = nil
-+        isDownloading = false
-+        activeVersionID = nil
-+        statusText = nil
++        syncPublished()
 +    }
 +
 +    func downloadAndHandoff(
@@ -1546,55 +1618,63 @@ index 0000000..e03ecac
 +        sharedModel: SharedModel,
 +        onError: @escaping (String) -> Void
 +    ) {
-+        guard !isDownloading else { return }
++        guard !state.isDownloading else { return }
 +        guard sharedModel.repositoryImport == nil else {
 +            onError("Another repository package import is already pending.")
 +            return
 +        }
-+        isDownloading = true
-+        activeVersionID = version.id
-+        statusText = "Downloading…"
++        guard let token = state.begin(versionID: version.id) else { return }
++        syncPublished()
 +
 +        downloadTask = Task { [weak self] in
 +            defer {
 +                Task { @MainActor [weak self] in
-+                    self?.isDownloading = false
-+                    self?.activeVersionID = nil
-+                    self?.statusText = nil
-+                    self?.downloadTask = nil
++                    guard let self, self.state.finish(token: token) else { return }
++                    self.downloadTask = nil
++                    self.syncPublished()
 +                }
 +            }
 +            do {
 +                let package = try await ReposNetworkClient.downloadAndVerifyPackage(version: version) { received, expected in
 +                    Task { @MainActor [weak self] in
++                        guard let self, self.state.isCurrent(token) else { return }
 +                        let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
++                        let text: String
 +                        if let expected {
 +                            let cap = ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)
-+                            self?.statusText = "Downloading \(got) / \(cap)…"
++                            text = "Downloading \(got) / \(cap)…"
 +                        } else {
-+                            self?.statusText = "Downloading \(got)…"
++                            text = "Downloading \(got)…"
++                        }
++                        if self.state.updateProgress(token: token, text: text) {
++                            self.syncPublished()
 +                        }
 +                    }
 +                }
-+                guard !Task.isCancelled else {
-+                    ReposSafeFileIO.removeAttemptDirectory(package.attemptDir)
-+                    return
-+                }
-+                await MainActor.run {
++                let handedOff = await MainActor.run { [weak self] () -> Bool in
++                    guard let self, !Task.isCancelled, self.state.isCurrent(token) else {
++                        return false
++                    }
 +                    guard sharedModel.repositoryImport == nil else {
-+                        ReposSafeFileIO.removeAttemptDirectory(package.attemptDir)
 +                        onError("Another repository package import is already pending.")
-+                        return
++                        return false
 +                    }
 +                    sharedModel.repositoryImport = LCRepositoryPackage(
 +                        file: package.localURL,
 +                        sha256: package.sha256
 +                    )
++                    return true
++                }
++                if !handedOff {
++                    ReposSafeFileIO.removeAttemptDirectory(package.attemptDir)
 +                }
 +            } catch ReposValidationError.cancelled, is CancellationError {
 +                // Attempt directory already removed.
 +            } catch {
-+                await MainActor.run { onError(error.localizedDescription) }
++                await MainActor.run { [weak self] in
++                    guard let self, self.state.isCurrent(token) else { return }
++                    onError(error.localizedDescription)
++                }
 +            }
 +        }
 +    }

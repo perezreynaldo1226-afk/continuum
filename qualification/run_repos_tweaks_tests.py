@@ -33,6 +33,10 @@ def main():
         raise RuntimeError("LCReposView must hand off via sharedModel.repositoryImport")
     if "sharedModel.pendingRepositoryAddress" not in repos_text:
         raise RuntimeError("LCReposView must observe sharedModel.pendingRepositoryAddress")
+    if "ReposSyncCloser.syncAndClose" not in repos_text:
+        raise RuntimeError("LCReposView must use single-owner ReposSyncCloser.syncAndClose")
+    if "state.isCurrent(token)" not in repos_text or "state.finish(token: token)" not in repos_text:
+        raise RuntimeError("LCReposView downloader callbacks must be token-scoped")
     if "InstallAppNotification" in repos_text:
         raise RuntimeError("LCReposView must not use legacy InstallAppNotification")
     if "URLSession.shared.data(" in repos_text:
@@ -41,6 +45,8 @@ def main():
     tweak_view_text = tweak_view.read_text()
     if "stageAndInstallTweak" not in tweak_view_text:
         raise RuntimeError("LCTweaksView must use stageAndInstallTweak")
+    if "try? FileManager.default.removeItem(at: toPath)" not in tweak_view_text:
+        raise RuntimeError("LCTweaksView must roll back installed tweak if signing fails")
     if "isFolder: result.isFolder" not in tweak_view_text:
         raise RuntimeError("LCTweaksView must preserve framework isFolder flag")
     if "newFolderInput.open()" not in tweak_view_text:

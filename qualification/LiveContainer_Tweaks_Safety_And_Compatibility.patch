@@ -1,15 +1,16 @@
 diff --git a/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
 new file mode 100644
-index 0000000..e3e1cc6
+index 0000000..b635f5d
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,592 @@
 +//
 +//  LCTweakCompatibility.swift
 +//  LiveContainerSwiftUI
 +//
-+//  Pure validation, classification, and safe staging helpers for experimental
-+//  tweak management (.dylib and .framework only; .deb stays unsupported).
++//  Pure validation, structural Mach-O checking, classification, and safe staging
++//  helpers for experimental tweak management (.dylib and .framework only;
++//  .deb stays unsupported).
 +//
 +
 +import Foundation
@@ -24,6 +25,10 @@ index 0000000..e3e1cc6
 +    static let maxFrameworkBytes: Int64 = 512 * 1024 * 1024
 +    static let maxFrameworkFileCount: Int = 2000
 +    static let maxInfoPlistBytes: Int = 1 * 1024 * 1024
++    static let maxFatSlices: UInt32 = 16
++    /// Exact space needed by LCMachOUtils LCPatchAddRPath:
++    /// "@executable_path/../../Tweaks" (12 + rnd32(30, 8) = 44) + "@loader_path" (12 + rnd32(13, 8) = 28).
++    static let requiredRPathPaddingBytes: UInt64 = 72
 +}
 +
 +enum LCTweakFormat: String, Equatable {
@@ -69,6 +74,7 @@ index 0000000..e3e1cc6
 +    case unsafeSource(String)
 +    case invalidDylib(String)
 +    case invalidFramework(String)
++    case patchFailed(String)
 +    case ioFailure(String)
 +
 +    var errorDescription: String? {
@@ -84,6 +90,7 @@ index 0000000..e3e1cc6
 +        case .unsafeSource(let reason): return "Refused unsafe tweak item: \(reason)"
 +        case .invalidDylib(let reason): return "Invalid .dylib: \(reason)"
 +        case .invalidFramework(let reason): return "Invalid .framework bundle: \(reason)"
++        case .patchFailed(let reason): return "Failed to prepare tweak binary: \(reason)"
 +        case .ioFailure(let reason): return "File error: \(reason)"
 +        }
 +    }
@@ -98,6 +105,21 @@ index 0000000..e3e1cc6
 +}
 +
 +enum LCTweakCompatibility {
++    private static let cpuTypeARM: UInt32 = 12
++    private static let cpuTypeARM64: UInt32 = 0x0100_000C
++    private static let lcSegment64: UInt32 = 0x19
++    private static let lcSymtab: UInt32 = 0x02
++    private static let lcDysymtab: UInt32 = 0x0B
++    private static let lcCodeSignature: UInt32 = 0x1D
++    private static let lcSegmentSplitInfo: UInt32 = 0x1E
++    private static let lcFunctionStarts: UInt32 = 0x26
++    private static let lcDataInCode: UInt32 = 0x29
++    private static let lcDyldExportsTrie: UInt32 = 0x8000_0033
++    private static let lcDyldChainedFixups: UInt32 = 0x8000_0034
++    private static let sZerofill: UInt32 = 0x01
++    private static let sGBZerofill: UInt32 = 0x0B
++    private static let sThreadLocalZerofill: UInt32 = 0x0C
++
 +    static func stripDisabledSuffix(_ fileName: String) -> (baseName: String, isEnabled: Bool) {
 +        if fileName.hasSuffix(LCTweakPolicy.disabledSuffix) {
 +            return (String(fileName.dropLast(LCTweakPolicy.disabledSuffix.count)), false)
@@ -132,21 +154,220 @@ index 0000000..e3e1cc6
 +        return isDirectory ? .folder : .other
 +    }
 +
-+    static func hasValidMachOMagic(at url: URL) -> Bool {
-+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-+        guard fd >= 0 else { return false }
-+        defer { close(fd) }
-+        var st = stat()
-+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 4 else { return false }
-+        var header = [UInt8](repeating: 0, count: 4)
-+        guard read(fd, &header, 4) == 4 else { return false }
-+        let magic = (UInt32(header[0]) << 24) | (UInt32(header[1]) << 16) | (UInt32(header[2]) << 8) | UInt32(header[3])
-+        switch magic {
-+        case 0xFEEDFACF, 0xCFFAEDFE, 0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA:
-+            return true
-+        default:
-+            return false
++    /// Reads exact bounded bytes from an already-open regular fd at `offset`.
++    private static func readExact(fd: Int32, offset: UInt64, count: Int) -> [UInt8]? {
++        guard count >= 0, offset <= UInt64(Int64.max) else { return nil }
++        var buf = [UInt8](repeating: 0, count: count)
++        var done = 0
++        while done < count {
++            let n = buf.withUnsafeMutableBytes { raw -> Int in
++                guard let base = raw.baseAddress else { return -1 }
++                return pread(fd, base.advanced(by: done), count - done, off_t(offset + UInt64(done)))
++            }
++            if n > 0 { done += n }
++            else if n < 0 && errno == EINTR { continue }
++            else { return nil }
 +        }
++        return buf
++    }
++
++    private static func readU32LE(_ bytes: [UInt8], _ off: Int) -> UInt32 {
++        UInt32(bytes[off])
++            | (UInt32(bytes[off + 1]) << 8)
++            | (UInt32(bytes[off + 2]) << 16)
++            | (UInt32(bytes[off + 3]) << 24)
++    }
++
++    private static func readU64LE(_ bytes: [UInt8], _ off: Int) -> UInt64 {
++        UInt64(readU32LE(bytes, off)) | (UInt64(readU32LE(bytes, off + 4)) << 32)
++    }
++
++    private static func readU32BE(_ bytes: [UInt8], _ off: Int) -> UInt32 {
++        (UInt32(bytes[off]) << 24)
++            | (UInt32(bytes[off + 1]) << 16)
++            | (UInt32(bytes[off + 2]) << 8)
++            | UInt32(bytes[off + 3])
++    }
++
++    /// Structurally validates a Mach-O file for safe handling by LCMachOUtils
++    /// (LCParseMachO + LCPatchAddRPath). Returns nil when valid or a failure reason.
++    static func validateMachOStructure(at url: URL) -> String? {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
++        guard fd >= 0 else { return "Cannot open binary (errno \(errno))." }
++        defer { close(fd) }
++
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
++            return "Binary must be a regular non-symlink file."
++        }
++        guard st.st_size >= 8 else { return "Binary is truncated (smaller than Mach-O header)." }
++        let fileSize = UInt64(st.st_size)
++
++        guard let top = readExact(fd: fd, offset: 0, count: 8) else {
++            return "Failed reading binary header."
++        }
++        let magicLE = readU32LE(top, 0)
++        if magicLE == 0xFEED_FACF {
++            // Thin little-endian 64-bit Mach-O (MH_MAGIC_64).
++            return validateThinArm64Slice(fd: fd, sliceOffset: 0, sliceSize: fileSize)
++        }
++        let magicBE = readU32BE(top, 0)
++        if magicBE == 0xCAFE_BABE {
++            // Universal/fat binary (FAT_MAGIC big-endian on disk = FAT_CIGAM in LE memory).
++            let nfat = readU32BE(top, 4)
++            guard nfat >= 1 && nfat <= LCTweakPolicy.maxFatSlices else {
++                return "Unsupported universal binary slice count (\(nfat))."
++            }
++            let tableEnd = UInt64(8) + UInt64(nfat) * UInt64(20)
++            guard tableEnd <= fileSize else {
++                return "Universal binary slice table is truncated."
++            }
++            guard let table = readExact(fd: fd, offset: 8, count: Int(nfat) * 20) else {
++                return "Failed reading universal binary slice table."
++            }
++            var ranges: [(UInt64, UInt64)] = []
++            var arm64Slices: [(UInt64, UInt64)] = []
++            for i in 0..<Int(nfat) {
++                let base = i * 20
++                let cputype = readU32BE(table, base)
++                let sliceOff = UInt64(readU32BE(table, base + 8))
++                let sliceSz = UInt64(readU32BE(table, base + 12))
++                guard sliceOff >= tableEnd, sliceSz > 0 else {
++                    return "Universal binary slice \(i) has invalid offset or size."
++                }
++                let (sliceEnd, overflow) = sliceOff.addingReportingOverflow(sliceSz)
++                guard !overflow && sliceEnd <= fileSize else {
++                    return "Universal binary slice \(i) extends past end of file."
++                }
++                for (prevStart, prevEnd) in ranges {
++                    if sliceOff < prevEnd && prevStart < sliceEnd {
++                        return "Universal binary contains overlapping slices."
++                    }
++                }
++                ranges.append((sliceOff, sliceEnd))
++                if cputype == cpuTypeARM {
++                    return "32-bit ARM slice is unsupported (would be mis-patched as 64-bit)."
++                }
++                if cputype == cpuTypeARM64 {
++                    arm64Slices.append((sliceOff, sliceSz))
++                }
++            }
++            guard !arm64Slices.isEmpty else {
++                return "Universal binary contains no arm64 slice."
++            }
++            for (sliceOff, sliceSz) in arm64Slices {
++                if let err = validateThinArm64Slice(fd: fd, sliceOffset: sliceOff, sliceSize: sliceSz) {
++                    return err
++                }
++            }
++            return nil
++        }
++        return "Unsupported binary format (requires little-endian 64-bit arm64 Mach-O or universal binary)."
++    }
++
++    private static func validateThinArm64Slice(fd: Int32, sliceOffset: UInt64, sliceSize: UInt64) -> String? {
++        let headerSize: UInt64 = 32
++        guard sliceSize >= headerSize else { return "Mach-O slice is truncated (smaller than 32-byte header)." }
++        guard let hdr = readExact(fd: fd, offset: sliceOffset, count: Int(headerSize)) else {
++            return "Failed reading Mach-O slice header."
++        }
++        guard readU32LE(hdr, 0) == 0xFEED_FACF else {
++            return "Mach-O arm64 slice is not little-endian MH_MAGIC_64."
++        }
++        guard readU32LE(hdr, 4) == cpuTypeARM64 else {
++            return "Unsupported CPU architecture (requires arm64)."
++        }
++        let ncmds = readU32LE(hdr, 16)
++        let sizeofcmds = UInt64(readU32LE(hdr, 20))
++        let (cmdsEnd, cmdsOverflow) = headerSize.addingReportingOverflow(sizeofcmds)
++        guard !cmdsOverflow && cmdsEnd <= sliceSize else {
++            return "Mach-O load commands extend past end of slice."
++        }
++        let (paddedEnd, padOverflow) = cmdsEnd.addingReportingOverflow(LCTweakPolicy.requiredRPathPaddingBytes)
++        guard !padOverflow && paddedEnd <= sliceSize else {
++            return "Insufficient space after load commands to add rpath entries safely."
++        }
++        guard ncmds <= 4096, sizeofcmds <= 4 * 1024 * 1024 else {
++            return "Mach-O load command table exceeds safety bounds."
++        }
++        guard let cmdsBytes = readExact(fd: fd, offset: sliceOffset + headerSize, count: Int(sizeofcmds)) else {
++            return "Failed reading Mach-O load commands."
++        }
++
++        var cursor: Int = 0
++        let cmdsLimit = Int(sizeofcmds)
++        var firstDataOffset: UInt64 = sliceSize
++
++        func noteDataOffset(_ off: UInt64, size: UInt64) -> String? {
++            guard size > 0 else { return nil }
++            let (end, ov) = off.addingReportingOverflow(size)
++            guard !ov && end <= sliceSize else {
++                return "Mach-O payload reference extends past end of slice."
++            }
++            if off > 0 && off < firstDataOffset {
++                firstDataOffset = off
++            }
++            return nil
++        }
++
++        for _ in 0..<ncmds {
++            guard cursor + 8 <= cmdsLimit else {
++                return "Mach-O load command header is truncated."
++            }
++            let cmd = readU32LE(cmdsBytes, cursor)
++            let cmdsize = Int(readU32LE(cmdsBytes, cursor + 4))
++            guard cmdsize >= 8, (cmdsize % 4) == 0, cursor + cmdsize <= cmdsLimit else {
++                return "Mach-O load command has invalid or overflowing cmdsize."
++            }
++
++            if cmd == lcSegment64 {
++                guard cmdsize >= 72 else { return "Truncated LC_SEGMENT_64 command." }
++                let fileoff = readU64LE(cmdsBytes, cursor + 40)
++                let filesize = readU64LE(cmdsBytes, cursor + 48)
++                if let err = noteDataOffset(fileoff, size: filesize) { return err }
++                let nsects = Int(readU32LE(cmdsBytes, cursor + 64))
++                guard nsects >= 0, nsects <= 4096, 72 + nsects * 80 <= cmdsize else {
++                    return "LC_SEGMENT_64 section table overflows command."
++                }
++                for j in 0..<nsects {
++                    let sOff = cursor + 72 + j * 80
++                    let sectSize = readU64LE(cmdsBytes, sOff + 40)
++                    let sectOffset = UInt64(readU32LE(cmdsBytes, sOff + 48))
++                    let sectFlags = readU32LE(cmdsBytes, sOff + 64) & 0xFF
++                    if sectFlags != sZerofill && sectFlags != sGBZerofill && sectFlags != sThreadLocalZerofill {
++                        if let err = noteDataOffset(sectOffset, size: sectSize) { return err }
++                    }
++                }
++            } else if cmd == lcCodeSignature || cmd == lcSegmentSplitInfo || cmd == lcFunctionStarts
++                        || cmd == lcDataInCode || cmd == lcDyldExportsTrie || cmd == lcDyldChainedFixups {
++                guard cmdsize >= 16 else { return "Truncated linkedit data command." }
++                let dataoff = UInt64(readU32LE(cmdsBytes, cursor + 8))
++                let datasize = UInt64(readU32LE(cmdsBytes, cursor + 12))
++                if let err = noteDataOffset(dataoff, size: datasize) { return err }
++            } else if cmd == lcSymtab {
++                guard cmdsize >= 24 else { return "Truncated LC_SYMTAB command." }
++                let symoff = UInt64(readU32LE(cmdsBytes, cursor + 8))
++                let nsyms = UInt64(readU32LE(cmdsBytes, cursor + 12))
++                let stroff = UInt64(readU32LE(cmdsBytes, cursor + 16))
++                let strsize = UInt64(readU32LE(cmdsBytes, cursor + 20))
++                let (symBytes, ov) = nsyms.multipliedReportingOverflow(by: 16)
++                guard !ov else { return "LC_SYMTAB symbol table size overflows." }
++                if let err = noteDataOffset(symoff, size: symBytes) { return err }
++                if let err = noteDataOffset(stroff, size: strsize) { return err }
++            } else if cmd == lcDysymtab {
++                guard cmdsize >= 80 else { return "Truncated LC_DYSYMTAB command." }
++            }
++
++            cursor += cmdsize
++        }
++
++        guard cursor == cmdsLimit else {
++            return "Mach-O load command size mismatch."
++        }
++        guard paddedEnd <= firstDataOffset else {
++            return "Insufficient header padding (\(firstDataOffset >= cmdsEnd ? firstDataOffset - cmdsEnd : 0) bytes free; \(LCTweakPolicy.requiredRPathPaddingBytes) required) to insert rpath commands safely."
++        }
++        return nil
 +    }
 +
 +    static func inspectItem(at url: URL) -> LCTweakCompatibilityStatus {
@@ -177,8 +398,8 @@ index 0000000..e3e1cc6
 +        case .dylib:
 +            guard st.st_size > 0 else { return .invalidDylib(reason: "File is empty.") }
 +            guard st.st_size <= LCTweakPolicy.maxDylibBytes else { return .invalidDylib(reason: "File exceeds size limit.") }
-+            guard hasValidMachOMagic(at: url) else {
-+                return .invalidDylib(reason: "Not a 64-bit or universal Mach-O binary.")
++            if let reason = validateMachOStructure(at: url) {
++                return .invalidDylib(reason: reason)
 +            }
 +            return .supportedDylib
 +        case .framework:
@@ -217,8 +438,8 @@ index 0000000..e3e1cc6
 +        guard execStat.st_size > 0 && execStat.st_size <= LCTweakPolicy.maxFrameworkBytes else {
 +            return .invalidFramework(reason: "Executable is empty or exceeds size limit.")
 +        }
-+        guard hasValidMachOMagic(at: executableURL) else {
-+            return .invalidFramework(reason: "Executable is not a 64-bit or universal Mach-O binary.")
++        if let reason = validateMachOStructure(at: executableURL) {
++            return .invalidFramework(reason: reason)
 +        }
 +
 +        var totalBytes: Int64 = 0
@@ -265,7 +486,14 @@ index 0000000..e3e1cc6
 +        return (isShared ? sharedRoot : privateRoot).appendingPathComponent(safeName, isDirectory: true)
 +    }
 +
-+    static func stageAndInstallTweak(from sourceURL: URL, into destinationDir: URL) throws -> LCTweakInstallResult {
++    /// Validates, copies into a private staging sibling, re-validates copied bytes,
++    /// optionally runs `patchBinary` inside staging (returning an error string to abort),
++    /// and only then publishes the item at `destinationDir/<name>`.
++    static func stageAndInstallTweak(
++        from sourceURL: URL,
++        into destinationDir: URL,
++        patchBinary: ((URL) -> String?)? = nil
++    ) throws -> LCTweakInstallResult {
 +        guard sourceURL.isFileURL else { throw LCTweakValidationError.notFileURL }
 +        let safeName = try validateItemName(sourceURL.lastPathComponent)
 +        if isProtectedLoader(name: safeName) { throw LCTweakValidationError.protectedLoader }
@@ -303,6 +531,19 @@ index 0000000..e3e1cc6
 +
 +        let postStatus = inspectItem(at: stagedURL)
 +        try throwIfUnsupported(postStatus, name: safeName)
++
++        // Patch strictly inside staging so any parser/rpath error leaves destination untouched.
++        if let patchBinary {
++            let targetURL: URL
++            if case .supportedFramework(let executableName) = postStatus {
++                targetURL = stagedURL.appendingPathComponent(executableName)
++            } else {
++                targetURL = stagedURL
++            }
++            if let patchError = patchBinary(targetURL), !patchError.isEmpty {
++                throw LCTweakValidationError.patchFailed(patchError)
++            }
++        }
 +
 +        var recheckStat = stat()
 +        if lstat(finalURL.path, &recheckStat) == 0 { throw LCTweakValidationError.destinationExists(safeName) }
@@ -356,7 +597,7 @@ index 0000000..e3e1cc6
 +
 +// END CONTINUUM TWEAK COMPAT CORE
 diff --git a/LiveContainerSwiftUI/Views/LCTweaksView.swift b/LiveContainerSwiftUI/Views/LCTweaksView.swift
-index a50f724..930dd01 100644
+index a50f724..68eae75 100644
 --- a/LiveContainerSwiftUI/Views/LCTweaksView.swift
 +++ b/LiveContainerSwiftUI/Views/LCTweaksView.swift
 @@ -15,48 +15,89 @@ struct LCTweakItem : Hashable {
@@ -693,11 +934,11 @@ index a50f724..930dd01 100644
 -            errorShow = true
 -            errorInfo = error.localizedDescription
 -            return
--        }
--        guard let index = tweakItems.firstIndex(of: tweakItem) else {
--            return
 +            errorShow = true; errorInfo = error.localizedDescription; return
          }
+-        guard let index = tweakItems.firstIndex(of: tweakItem) else {
+-            return
+-        }
 -        tweakItems[index] = LCTweakItem(fileUrl: newUrl, isFolder: tweakItem.isFolder, isFramework: tweakItem.isFramework, isTweak: tweakItem.isTweak, isEnabled: enabled)
 +        guard let index = tweakItems.firstIndex(of: tweakItem) else { return }
 +        tweakItems[index] = LCTweakItem(
@@ -881,21 +1122,16 @@ index a50f724..930dd01 100644
 -                // handle deb file
 -                if(!fileUrl.isFileURL) {
 -                    throw "lc.tweakView.notFileError %@".localizeWithFormat(fileUrl.lastPathComponent)
-+                if !fileUrl.isFileURL { throw LCTweakValidationError.notFileURL }
-+                let result = try LCTweakCompatibility.stageAndInstallTweak(from: fileUrl, into: self.baseUrl)
-+                let toPath = result.installedURL
-+                let patchTarget: URL
-+                if result.isFramework, case .supportedFramework(let executableName) = result.status {
-+                    patchTarget = toPath.appendingPathComponent(executableName)
-+                } else {
-+                    patchTarget = toPath
-                 }
+-                }
 -                let toPath = self.baseUrl.appendingPathComponent(fileUrl.lastPathComponent)
 -                try fm.moveItem(at: fileUrl, to: toPath)
 -                LCParseMachO((toPath.path as NSString).utf8String, false) { path, header, _, _, _ in
 -                    LCPatchAddRPath(path, header);
-+                LCParseMachO((patchTarget.path as NSString).utf8String, false) { path, header, _, _, _ in
-+                    LCPatchAddRPath(path, header)
++                if !fileUrl.isFileURL { throw LCTweakValidationError.notFileURL }
++                let result = try LCTweakCompatibility.stageAndInstallTweak(from: fileUrl, into: self.baseUrl) { targetURL in
++                    LCParseMachO((targetURL.path as NSString).utf8String, false) { path, header, _, _, _ in
++                        LCPatchAddRPath(path, header)
++                    }
                  }
 -
 -                let isFramework = toPath.lastPathComponent.hasSuffix(".framework")
@@ -904,6 +1140,20 @@ index a50f724..930dd01 100644
 -                
 -                try await LCUtils.signTweaks(tweakFolderUrl: toPath, force: true) { p in
 -                    isTweakSigning = true
++                let toPath = result.installedURL
++                // Sign before publishing to tweakItems; roll back on signing failure so failed imports stay absent.
++                do {
++                    defer { isTweakSigning = false }
++                    if result.isFramework {
++                        try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: false) { _ in isTweakSigning = true }
++                    } else {
++                        try await LCUtils.signTweaks(tweakFolderUrl: toPath, force: true) { _ in isTweakSigning = true }
++                    }
++                } catch {
++                    try? FileManager.default.removeItem(at: toPath)
++                    throw error
+                 }
+-                isTweakSigning = false
 +                let parsed = LCTweakCompatibility.stripDisabledSuffix(toPath.lastPathComponent)
 +                self.tweakItems.append(LCTweakItem(
 +                    fileUrl: toPath,
@@ -913,14 +1163,6 @@ index a50f724..930dd01 100644
 +                    isEnabled: parsed.isEnabled,
 +                    compatibilityStatus: result.status
 +                ))
-+                // Sign via the parent folder so .framework executables are signed properly.
-+                defer { isTweakSigning = false }
-+                if result.isFramework {
-+                    try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: false) { _ in isTweakSigning = true }
-+                } else {
-+                    try await LCUtils.signTweaks(tweakFolderUrl: toPath, force: true) { _ in isTweakSigning = true }
-                 }
--                isTweakSigning = false
              }
          } catch {
 -            errorInfo = error.localizedDescription
