@@ -48,6 +48,7 @@ for script,opts in [
     run(sys.executable,str(HERE/script),*opts)
 run("sh",str(HERE/"run_profile_tests.sh"))
 run(sys.executable,str(HERE/"run_update_contract_tests.py"))
+run(sys.executable,str(HERE/"run_appid_diagnostics_tests.py"))
 print("Native core tests passed; not full app compilation.")
 for key,spec in zip(roots,specs):check_sources(key,spec)
 projects=[("sidestore",roots["sidestore"]/"AltStore.xcodeproj",a.store_scheme),
