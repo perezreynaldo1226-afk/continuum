@@ -1,0 +1,962 @@
+diff --git a/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
+new file mode 100644
+index 0000000..e3e1cc6
+--- /dev/null
++++ b/LiveContainerSwiftUI/Models/LCTweakCompatibility.swift
+@@ -0,0 +1,351 @@
++//
++//  LCTweakCompatibility.swift
++//  LiveContainerSwiftUI
++//
++//  Pure validation, classification, and safe staging helpers for experimental
++//  tweak management (.dylib and .framework only; .deb stays unsupported).
++//
++
++import Foundation
++import Darwin
++
++// BEGIN CONTINUUM TWEAK COMPAT CORE
++
++enum LCTweakPolicy {
++    static let disabledSuffix = ".disabled"
++    static let protectedLoaderName = "TweakLoader.dylib"
++    static let maxDylibBytes: Int64 = 256 * 1024 * 1024
++    static let maxFrameworkBytes: Int64 = 512 * 1024 * 1024
++    static let maxFrameworkFileCount: Int = 2000
++    static let maxInfoPlistBytes: Int = 1 * 1024 * 1024
++}
++
++enum LCTweakFormat: String, Equatable {
++    case dylib, framework, deb, folder, other
++}
++
++enum LCTweakCompatibilityStatus: Equatable {
++    case supportedDylib
++    case supportedFramework(executableName: String)
++    case unsupportedDeb
++    case invalidDylib(reason: String)
++    case invalidFramework(reason: String)
++    case unsafeItem(reason: String)
++    case unknownFormat(reason: String)
++
++    var isSupportedForImport: Bool {
++        switch self {
++        case .supportedDylib, .supportedFramework: return true
++        default: return false
++        }
++    }
++
++    var badgeText: String {
++        switch self {
++        case .supportedDylib: return "dylib • Experimental"
++        case .supportedFramework: return "framework • Experimental"
++        case .unsupportedDeb: return "deb • Unsupported (disabled)"
++        case .invalidDylib(let reason): return "Invalid dylib: \(reason)"
++        case .invalidFramework(let reason): return "Invalid framework: \(reason)"
++        case .unsafeItem(let reason): return "Blocked: \(reason)"
++        case .unknownFormat(let reason): return reason
++        }
++    }
++}
++
++enum LCTweakValidationError: Error, LocalizedError, Equatable {
++    case notFileURL
++    case invalidName(String)
++    case protectedLoader
++    case unsupportedDeb
++    case unsupportedFormat(String)
++    case destinationExists(String)
++    case unsafeSource(String)
++    case invalidDylib(String)
++    case invalidFramework(String)
++    case ioFailure(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .notFileURL: return "Selected tweak is not a local file."
++        case .invalidName(let reason): return "Invalid name: \(reason)"
++        case .protectedLoader: return "TweakLoader.dylib is protected and cannot be overwritten, renamed, or disabled."
++        case .unsupportedDeb:
++            return ".deb packages are not supported yet (no package extractor or dependency resolver). Extract a compatible .dylib or .framework manually instead."
++        case .unsupportedFormat(let name):
++            return "Unsupported tweak format for '\(name)'. Only .dylib and .framework bundles are supported."
++        case .destinationExists(let name): return "An item named '\(name)' already exists in this folder."
++        case .unsafeSource(let reason): return "Refused unsafe tweak item: \(reason)"
++        case .invalidDylib(let reason): return "Invalid .dylib: \(reason)"
++        case .invalidFramework(let reason): return "Invalid .framework bundle: \(reason)"
++        case .ioFailure(let reason): return "File error: \(reason)"
++        }
++    }
++}
++
++struct LCTweakInstallResult: Equatable {
++    let installedURL: URL
++    let isFolder: Bool
++    let isFramework: Bool
++    let isTweak: Bool
++    let status: LCTweakCompatibilityStatus
++}
++
++enum LCTweakCompatibility {
++    static func stripDisabledSuffix(_ fileName: String) -> (baseName: String, isEnabled: Bool) {
++        if fileName.hasSuffix(LCTweakPolicy.disabledSuffix) {
++            return (String(fileName.dropLast(LCTweakPolicy.disabledSuffix.count)), false)
++        }
++        return (fileName, true)
++    }
++
++    static func isProtectedLoader(name: String) -> Bool {
++        stripDisabledSuffix(name).baseName == LCTweakPolicy.protectedLoaderName
++    }
++
++    static func validateItemName(_ raw: String) throws -> String {
++        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { throw LCTweakValidationError.invalidName("Name cannot be empty.") }
++        guard trimmed != "." && trimmed != ".." else {
++            throw LCTweakValidationError.invalidName("Relative path names are not allowed.")
++        }
++        guard !trimmed.contains("/") && !trimmed.contains("\\") else {
++            throw LCTweakValidationError.invalidName("Path separators are not allowed.")
++        }
++        guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
++            throw LCTweakValidationError.invalidName("Control characters are not allowed.")
++        }
++        return trimmed
++    }
++
++    static func classifyFormat(fileName: String, isDirectory: Bool) -> LCTweakFormat {
++        let lower = stripDisabledSuffix(fileName).baseName.lowercased()
++        if lower.hasSuffix(".deb") { return .deb }
++        if lower.hasSuffix(".framework") { return isDirectory ? .framework : .other }
++        if lower.hasSuffix(".dylib") { return isDirectory ? .other : .dylib }
++        return isDirectory ? .folder : .other
++    }
++
++    static func hasValidMachOMagic(at url: URL) -> Bool {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
++        guard fd >= 0 else { return false }
++        defer { close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 4 else { return false }
++        var header = [UInt8](repeating: 0, count: 4)
++        guard read(fd, &header, 4) == 4 else { return false }
++        let magic = (UInt32(header[0]) << 24) | (UInt32(header[1]) << 16) | (UInt32(header[2]) << 8) | UInt32(header[3])
++        switch magic {
++        case 0xFEEDFACF, 0xCFFAEDFE, 0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA:
++            return true
++        default:
++            return false
++        }
++    }
++
++    static func inspectItem(at url: URL) -> LCTweakCompatibilityStatus {
++        var st = stat()
++        guard lstat(url.path, &st) == 0 else {
++            return .unsafeItem(reason: "Item cannot be read (errno \(errno)).")
++        }
++        let fileType = st.st_mode & S_IFMT
++        if fileType == S_IFLNK { return .unsafeItem(reason: "Symbolic links are not allowed.") }
++        let isDir = fileType == S_IFDIR
++        let isReg = fileType == S_IFREG
++        if !isDir && !isReg { return .unsafeItem(reason: "Only regular files and directories are allowed.") }
++
++        switch classifyFormat(fileName: url.lastPathComponent, isDirectory: isDir) {
++        case .deb:
++            return .unsupportedDeb
++        case .folder:
++            return .unknownFormat(reason: "Folder")
++        case .other:
++            let base = stripDisabledSuffix(url.lastPathComponent).baseName.lowercased()
++            if base.hasSuffix(".framework") && !isDir {
++                return .invalidFramework(reason: "Expected directory bundle, found file.")
++            }
++            if base.hasSuffix(".dylib") && isDir {
++                return .invalidDylib(reason: "Expected file, found directory.")
++            }
++            return .unknownFormat(reason: "Unsupported file format")
++        case .dylib:
++            guard st.st_size > 0 else { return .invalidDylib(reason: "File is empty.") }
++            guard st.st_size <= LCTweakPolicy.maxDylibBytes else { return .invalidDylib(reason: "File exceeds size limit.") }
++            guard hasValidMachOMagic(at: url) else {
++                return .invalidDylib(reason: "Not a 64-bit or universal Mach-O binary.")
++            }
++            return .supportedDylib
++        case .framework:
++            return inspectFrameworkBundle(at: url)
++        }
++    }
++
++    private static func inspectFrameworkBundle(at url: URL) -> LCTweakCompatibilityStatus {
++        let infoPlistURL = url.appendingPathComponent("Info.plist")
++        var plistStat = stat()
++        guard lstat(infoPlistURL.path, &plistStat) == 0 else { return .invalidFramework(reason: "Missing Info.plist.") }
++        guard (plistStat.st_mode & S_IFMT) == S_IFREG else {
++            return .invalidFramework(reason: "Info.plist must be a regular non-symlink file.")
++        }
++        guard plistStat.st_size > 0 && plistStat.st_size <= Int64(LCTweakPolicy.maxInfoPlistBytes) else {
++            return .invalidFramework(reason: "Info.plist is empty or too large.")
++        }
++        guard let plistData = try? readRegularFile(at: infoPlistURL, maxBytes: LCTweakPolicy.maxInfoPlistBytes),
++              let plistObject = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil),
++              let dict = plistObject as? [String: Any],
++              let rawExecutable = dict["CFBundleExecutable"] as? String else {
++            return .invalidFramework(reason: "Info.plist missing valid CFBundleExecutable.")
++        }
++        let executableName: String
++        do { executableName = try validateItemName(rawExecutable) }
++        catch { return .invalidFramework(reason: "Invalid CFBundleExecutable name.") }
++
++        let executableURL = url.appendingPathComponent(executableName)
++        var execStat = stat()
++        guard lstat(executableURL.path, &execStat) == 0 else {
++            return .invalidFramework(reason: "Executable '\(executableName)' not found.")
++        }
++        guard (execStat.st_mode & S_IFMT) == S_IFREG else {
++            return .invalidFramework(reason: "Executable must be a regular non-symlink file.")
++        }
++        guard execStat.st_size > 0 && execStat.st_size <= LCTweakPolicy.maxFrameworkBytes else {
++            return .invalidFramework(reason: "Executable is empty or exceeds size limit.")
++        }
++        guard hasValidMachOMagic(at: executableURL) else {
++            return .invalidFramework(reason: "Executable is not a 64-bit or universal Mach-O binary.")
++        }
++
++        var totalBytes: Int64 = 0
++        var fileCount = 0
++        if let err = walkBundleCheckingSafety(at: url, totalBytes: &totalBytes, fileCount: &fileCount) {
++            return err
++        }
++        return .supportedFramework(executableName: executableName)
++    }
++
++    private static func walkBundleCheckingSafety(at dir: URL, totalBytes: inout Int64, fileCount: inout Int) -> LCTweakCompatibilityStatus? {
++        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
++            return .invalidFramework(reason: "Could not enumerate framework contents.")
++        }
++        for name in entries {
++            fileCount += 1
++            if fileCount > LCTweakPolicy.maxFrameworkFileCount {
++                return .invalidFramework(reason: "Bundle contains too many files.")
++            }
++            let child = dir.appendingPathComponent(name)
++            var st = stat()
++            guard lstat(child.path, &st) == 0 else {
++                return .unsafeItem(reason: "Unreadable entry '\(name)' inside bundle.")
++            }
++            let type = st.st_mode & S_IFMT
++            if type == S_IFLNK {
++                return .unsafeItem(reason: "Bundle contains a symbolic link ('\(name)').")
++            } else if type == S_IFREG {
++                totalBytes += st.st_size
++                if totalBytes > LCTweakPolicy.maxFrameworkBytes {
++                    return .invalidFramework(reason: "Bundle exceeds maximum size limit.")
++                }
++            } else if type == S_IFDIR {
++                if let err = walkBundleCheckingSafety(at: child, totalBytes: &totalBytes, fileCount: &fileCount) { return err }
++            } else {
++                return .unsafeItem(reason: "Bundle contains unsupported special file '\(name)'.")
++            }
++        }
++        return nil
++    }
++
++    static func resolveTweakFolder(named rawName: String, isShared: Bool, privateRoot: URL, sharedRoot: URL) -> URL? {
++        guard let safeName = try? validateItemName(rawName) else { return nil }
++        return (isShared ? sharedRoot : privateRoot).appendingPathComponent(safeName, isDirectory: true)
++    }
++
++    static func stageAndInstallTweak(from sourceURL: URL, into destinationDir: URL) throws -> LCTweakInstallResult {
++        guard sourceURL.isFileURL else { throw LCTweakValidationError.notFileURL }
++        let safeName = try validateItemName(sourceURL.lastPathComponent)
++        if isProtectedLoader(name: safeName) { throw LCTweakValidationError.protectedLoader }
++        let lowerBase = stripDisabledSuffix(safeName).baseName.lowercased()
++        if lowerBase.hasSuffix(".deb") { throw LCTweakValidationError.unsupportedDeb }
++        if !lowerBase.hasSuffix(".dylib") && !lowerBase.hasSuffix(".framework") {
++            throw LCTweakValidationError.unsupportedFormat(safeName)
++        }
++        var sourceStat = stat()
++        guard lstat(sourceURL.path, &sourceStat) == 0 else {
++            throw LCTweakValidationError.unsafeSource("Source file cannot be inspected (errno \(errno)).")
++        }
++        let sourceType = sourceStat.st_mode & S_IFMT
++        if sourceType == S_IFLNK { throw LCTweakValidationError.unsafeSource("Symbolic links are not allowed.") }
++        guard sourceType == S_IFREG || sourceType == S_IFDIR else {
++            throw LCTweakValidationError.unsafeSource("Source must be a regular file or directory.")
++        }
++
++        try throwIfUnsupported(inspectItem(at: sourceURL), name: safeName)
++
++        let finalURL = destinationDir.appendingPathComponent(safeName)
++        var destStat = stat()
++        if lstat(finalURL.path, &destStat) == 0 { throw LCTweakValidationError.destinationExists(safeName) }
++        else if errno != ENOENT { throw LCTweakValidationError.ioFailure("Cannot inspect destination (errno \(errno)).") }
++
++        let fm = FileManager.default
++        let stagingDir = destinationDir.appendingPathComponent(".continuum-stage-\(UUID().uuidString)", isDirectory: true)
++        guard mkdir(stagingDir.path, 0o700) == 0 else {
++            throw LCTweakValidationError.ioFailure("Cannot create staging directory (errno \(errno)).")
++        }
++        defer { try? fm.removeItem(at: stagingDir) }
++
++        let stagedURL = stagingDir.appendingPathComponent(safeName)
++        try fm.copyItem(at: sourceURL, to: stagedURL)
++
++        let postStatus = inspectItem(at: stagedURL)
++        try throwIfUnsupported(postStatus, name: safeName)
++
++        var recheckStat = stat()
++        if lstat(finalURL.path, &recheckStat) == 0 { throw LCTweakValidationError.destinationExists(safeName) }
++        try fm.moveItem(at: stagedURL, to: finalURL)
++
++        switch postStatus {
++        case .supportedFramework:
++            return LCTweakInstallResult(installedURL: finalURL, isFolder: true, isFramework: true, isTweak: false, status: postStatus)
++        case .supportedDylib:
++            return LCTweakInstallResult(installedURL: finalURL, isFolder: false, isFramework: false, isTweak: true, status: postStatus)
++        default:
++            return LCTweakInstallResult(installedURL: finalURL, isFolder: false, isFramework: false, isTweak: false, status: postStatus)
++        }
++    }
++
++    private static func throwIfUnsupported(_ status: LCTweakCompatibilityStatus, name: String) throws {
++        switch status {
++        case .supportedDylib, .supportedFramework: return
++        case .unsupportedDeb: throw LCTweakValidationError.unsupportedDeb
++        case .invalidDylib(let reason): throw LCTweakValidationError.invalidDylib(reason)
++        case .invalidFramework(let reason): throw LCTweakValidationError.invalidFramework(reason)
++        case .unsafeItem(let reason): throw LCTweakValidationError.unsafeSource(reason)
++        case .unknownFormat: throw LCTweakValidationError.unsupportedFormat(name)
++        }
++    }
++
++    private static func readRegularFile(at url: URL, maxBytes: Int) throws -> Data {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
++        guard fd >= 0 else { throw LCTweakValidationError.unsafeSource("Cannot open \(url.lastPathComponent).") }
++        defer { close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
++            throw LCTweakValidationError.unsafeSource("Invalid regular file \(url.lastPathComponent).")
++        }
++        var data = Data()
++        var buffer = [UInt8](repeating: 0, count: 16_384)
++        while true {
++            let n = read(fd, &buffer, buffer.count)
++            if n > 0 {
++                if data.count + n > maxBytes {
++                    throw LCTweakValidationError.unsafeSource("\(url.lastPathComponent) exceeded size limit.")
++                }
++                data.append(contentsOf: buffer[0..<n])
++            } else if n == 0 { break }
++            else if errno == EINTR { continue }
++            else { throw LCTweakValidationError.ioFailure("read failed (errno \(errno)).") }
++        }
++        return data
++    }
++}
++
++// END CONTINUUM TWEAK COMPAT CORE
+diff --git a/LiveContainerSwiftUI/Views/LCTweaksView.swift b/LiveContainerSwiftUI/Views/LCTweaksView.swift
+index a50f724..930dd01 100644
+--- a/LiveContainerSwiftUI/Views/LCTweaksView.swift
++++ b/LiveContainerSwiftUI/Views/LCTweaksView.swift
+@@ -15,48 +15,89 @@ struct LCTweakItem : Hashable {
+     let isFramework: Bool
+     let isTweak: Bool
+     let isEnabled: Bool
++    let compatibilityStatus: LCTweakCompatibilityStatus
+ 
+     var displayName: String {
+         let name = fileUrl.lastPathComponent
+         return isEnabled ? name : String(name.dropLast(LCTweakItem.disabledSuffix.count))
+     }
+ 
+-    static let disabledSuffix = ".disabled"
++    var isUnsupportedDeb: Bool {
++        compatibilityStatus == .unsupportedDeb
++    }
++
++    var isToggleDisabled: Bool {
++        displayName == LCTweakPolicy.protectedLoaderName || isUnsupportedDeb
++    }
++
++    static let disabledSuffix = LCTweakPolicy.disabledSuffix
++
++    static func make(fileUrl: URL) -> LCTweakItem {
++        let fm = FileManager.default
++        var isFolderObjC: ObjCBool = false
++        fm.fileExists(atPath: fileUrl.path, isDirectory: &isFolderObjC)
++        let status = LCTweakCompatibility.inspectItem(at: fileUrl)
++        let parsed = LCTweakCompatibility.stripDisabledSuffix(fileUrl.lastPathComponent)
++        let isFramework: Bool
++        let isTweak: Bool
++        let isFolder: Bool
++        switch status {
++        case .supportedFramework, .invalidFramework:
++            isFramework = true; isTweak = false; isFolder = isFolderObjC.boolValue
++        case .supportedDylib, .invalidDylib:
++            isFramework = false; isTweak = true; isFolder = false
++        default:
++            let baseLower = parsed.baseName.lowercased()
++            isFramework = isFolderObjC.boolValue && baseLower.hasSuffix(".framework")
++            isTweak = !isFolderObjC.boolValue && baseLower.hasSuffix(".dylib")
++            isFolder = isFolderObjC.boolValue
++        }
++        return LCTweakItem(
++            fileUrl: fileUrl,
++            isFolder: isFolder,
++            isFramework: isFramework,
++            isTweak: isTweak,
++            isEnabled: parsed.isEnabled,
++            compatibilityStatus: status
++        )
++    }
++
++    func hash(into hasher: inout Hasher) {
++        hasher.combine(fileUrl)
++        hasher.combine(isFolder)
++        hasher.combine(isFramework)
++        hasher.combine(isTweak)
++        hasher.combine(isEnabled)
++    }
+ }
+ 
+ struct LCTweakFolderView : View {
+     @State var baseUrl : URL
+     @State var tweakItems : [LCTweakItem]
+     private var isRoot : Bool
++    private var isSharedStorage : Bool
+     @EnvironmentObject private var sharedModel: SharedModel
+-    
++
+     @State private var errorShow = false
+     @State private var errorInfo = ""
+-    
++
+     @StateObject private var newFolderInput = InputHelper()
+-    
+     @StateObject private var renameFileInput = InputHelper()
+-    
+     @State private var choosingTweak = false
+-    
+     @State private var isTweakSigning = false
+-    
++
+     init(baseUrl: URL, isRoot: Bool = false) {
+         _baseUrl = State(initialValue: baseUrl)
+         self.isRoot = isRoot
++        let sharedRoot = LCPath.lcGroupTweakPath.standardizedFileURL.path
++        self.isSharedStorage = baseUrl.standardizedFileURL.path.hasPrefix(sharedRoot)
+         var tmpTweakItems : [LCTweakItem] = []
+         let fm = FileManager()
+         do {
+-            let files = try fm.contentsOfDirectory(atPath: baseUrl.path)
++            let files = try fm.contentsOfDirectory(atPath: baseUrl.path).sorted()
+             for fileName in files {
+-                let fileUrl = baseUrl.appendingPathComponent(fileName)
+-                var isFolder : ObjCBool = false
+-                fm.fileExists(atPath: fileUrl.path, isDirectory: &isFolder)
+-                let isEnabled = !fileName.hasSuffix(LCTweakItem.disabledSuffix)
+-                let baseName = isEnabled ? fileName : String(fileName.dropLast(LCTweakItem.disabledSuffix.count))
+-                let isFramework = isFolder.boolValue && baseName.hasSuffix(".framework")
+-                let isTweak = !isFolder.boolValue && baseName.hasSuffix(".dylib")
+-                tmpTweakItems.append(LCTweakItem(fileUrl: fileUrl, isFolder: isFolder.boolValue, isFramework: isFramework, isTweak: isTweak, isEnabled: isEnabled))
++                if fileName.hasPrefix(".continuum-stage-") { continue }
++                tmpTweakItems.append(LCTweakItem.make(fileUrl: baseUrl.appendingPathComponent(fileName)))
+             }
+             _tweakItems = State(initialValue: tmpTweakItems)
+         } catch {
+@@ -74,7 +115,6 @@ struct LCTweakFolderView : View {
+                     HStack {
+                         Group {
+                             if tweakItem.isFolder && !tweakItem.isFramework {
+-                                // hidden link so the row navigates without the toggle triggering it
+                                 ZStack {
+                                     NavigationLink {
+                                         LCTweakFolderView(baseUrl: tweakItem.fileUrl, isRoot: false)
+@@ -90,19 +130,22 @@ struct LCTweakFolderView : View {
+                                             .foregroundColor(.secondary)
+                                     }
+                                 }
+-                            } else if tweakItem.isFramework {
+-                                Label(tweakItem.displayName, systemImage: "shippingbox.fill")
+-                                Spacer()
+-                            } else if tweakItem.isTweak {
+-                                Label(tweakItem.displayName, systemImage: "building.columns.fill")
+-                                Spacer()
+                             } else {
+-                                Label(tweakItem.displayName, systemImage: "document.fill")
+-                                Spacer()
++                                HStack(spacing: 10) {
++                                    Image(systemName: iconName(for: tweakItem))
++                                        .foregroundColor(iconColor(for: tweakItem))
++                                    VStack(alignment: .leading, spacing: 2) {
++                                        Text(tweakItem.displayName)
++                                        Text(statusSubtitle(for: tweakItem))
++                                            .font(.caption2)
++                                            .foregroundColor(subtitleColor(for: tweakItem))
++                                    }
++                                    Spacer()
++                                }
+                             }
+                         }
+-                        .opacity(tweakItem.isEnabled ? 1 : 0.4)
+-                        if tweakItem.displayName != "TweakLoader.dylib" {
++                        .opacity((tweakItem.isEnabled && !tweakItem.isUnsupportedDeb) ? 1 : 0.45)
++                        if !tweakItem.isToggleDisabled {
+                             Toggle("", isOn: Binding(
+                                 get: { tweakItem.isEnabled },
+                                 set: { setTweakEnabled(tweakItem: tweakItem, enabled: $0) }
+@@ -111,31 +154,30 @@ struct LCTweakFolderView : View {
+                         }
+                     }
+                     .contextMenu {
+-                        Button {
+-                            Task { await renameTweakItem(tweakItem: tweakItem)}
+-                        } label: {
+-                            Label("lc.common.rename".loc, systemImage: "pencil")
++                        if tweakItem.displayName != LCTweakPolicy.protectedLoaderName {
++                            Button { Task { await renameTweakItem(tweakItem: tweakItem) } } label: {
++                                Label("lc.common.rename".loc, systemImage: "pencil")
++                            }
+                         }
+-
+-                        Button(role: .destructive) {
+-                            deleteTweakItem(tweakItem: tweakItem)
+-                        } label: {
++                        Button(role: .destructive) { deleteTweakItem(tweakItem: tweakItem) } label: {
+                             Label("lc.common.delete".loc, systemImage: "trash")
+                         }
+                     }
+-
+                 }.onDelete { indexSet in
+                     deleteTweakItem(indexSet: indexSet)
+                 }
+             } footer: {
+-                if isRoot {
+-                    Text("lc.tweakView.globalFolderDesc".loc)
+-                        .foregroundStyle(.gray)
+-                        .font(.system(size: 12))
+-                } else {
+-                    Text("lc.tweakView.appFolderDesc".loc)
+-                        .foregroundStyle(.gray)
+-                        .font(.system(size: 12))
++                VStack(alignment: .leading, spacing: 6) {
++                    if isRoot {
++                        Text("lc.tweakView.globalFolderDesc".loc).foregroundStyle(.gray).font(.system(size: 12))
++                    } else {
++                        Text(isSharedStorage
++                             ? "Shared app tweak folder. \("lc.tweakView.appFolderDesc".loc)"
++                             : "lc.tweakView.appFolderDesc".loc)
++                            .foregroundStyle(.gray).font(.system(size: 12))
++                    }
++                    Text("Experimental support: .dylib and .framework bundles only. .deb packages are unsupported and remain disabled. Compatibility varies per app and tweaks are never injected automatically.")
++                        .foregroundStyle(.gray).font(.system(size: 11))
+                 }
+             }
+         }
+@@ -143,13 +185,10 @@ struct LCTweakFolderView : View {
+         .toolbar {
+             ToolbarItem(placement: .topBarTrailing) {
+                 if !isTweakSigning && LCSharedUtils.certificatePassword() != nil {
+-                    Button {
+-                        Task { await signAllTweaks() }
+-                    } label: {
++                    Button { Task { await signAllTweaks() } } label: {
+                         Label("sign".loc, systemImage: "signature")
+                     }
+                 }
+-
+             }
+             ToolbarItem(placement: .topBarTrailing) {
+                 if !isTweakSigning {
+@@ -157,19 +196,14 @@ struct LCTweakFolderView : View {
+                         Button {
+                             if choosingTweak {
+                                 choosingTweak = false
+-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: {
+-                                    choosingTweak = true
+-                                })
++                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { choosingTweak = true }
+                             } else {
+                                 choosingTweak = true
+                             }
+                         } label: {
+                             Label("lc.tweakView.importTweak".loc, systemImage: "square.and.arrow.down")
+                         }
+-                        
+-                        Button {
+-                            Task { await createNewFolder() }
+-                        } label: {
++                        Button { Task { await createNewFolder() } } label: {
+                             Label("lc.tweakView.newFolder".loc, systemImage: "folder.badge.plus")
+                         }
+                     } label: {
+@@ -178,65 +212,88 @@ struct LCTweakFolderView : View {
+                 } else {
+                     ProgressView().progressViewStyle(.circular)
+                 }
+-
+             }
+         }
+         .alert("lc.common.error".loc, isPresented: $errorShow) {
+-            Button("lc.common.ok".loc, action: {
+-            })
+-        } message: {
+-            Text(errorInfo)
+-        }
++            Button("lc.common.ok".loc, action: {})
++        } message: { Text(errorInfo) }
+         .textFieldAlert(
+             isPresented: $newFolderInput.show,
+             title: "lc.common.enterNewFolderName".loc,
+             text: $newFolderInput.initVal,
+             placeholder: "",
+-            action: { newText in
+-                newFolderInput.close(result: newText)
+-            },
+-            actionCancel: {_ in
+-                newFolderInput.close(result: "")
+-            }
++            action: { newText in newFolderInput.close(result: newText) },
++            actionCancel: { _ in newFolderInput.close(result: "") }
+         )
+         .textFieldAlert(
+             isPresented: $renameFileInput.show,
+             title: "lc.common.enterNewName".loc,
+             text: $renameFileInput.initVal,
+             placeholder: "",
+-            action: { newText in
+-                renameFileInput.close(result: newText)
+-            },
+-            actionCancel: {_ in
+-                renameFileInput.close(result: "")
+-            }
++            action: { newText in renameFileInput.close(result: newText) },
++            actionCancel: { _ in renameFileInput.close(result: "") }
+         )
+         .betterFileImporter(isPresented: $choosingTweak, types: [.dylib, .lcFramework, /*.deb*/], multiple: true, callback: { fileUrls in
+             Task { await startInstallTweak(fileUrls) }
+-        }, onDismiss: {
+-            choosingTweak = false
+-        })
++        }, onDismiss: { choosingTweak = false })
++    }
++
++    private func iconName(for item: LCTweakItem) -> String {
++        if item.isUnsupportedDeb { return "nosign" }
++        if item.isFramework { return "shippingbox.fill" }
++        if item.isTweak { return "building.columns.fill" }
++        return "document.fill"
++    }
++
++    private func iconColor(for item: LCTweakItem) -> Color {
++        if item.isUnsupportedDeb { return .orange }
++        switch item.compatibilityStatus {
++        case .invalidDylib, .invalidFramework, .unsafeItem: return .red
++        default: return .primary
++        }
++    }
++
++    private func statusSubtitle(for item: LCTweakItem) -> String {
++        if item.displayName == LCTweakPolicy.protectedLoaderName { return "Protected system loader" }
++        return item.compatibilityStatus.badgeText
+     }
+-    
++
++    private func subtitleColor(for item: LCTweakItem) -> Color {
++        if item.isUnsupportedDeb { return .orange }
++        switch item.compatibilityStatus {
++        case .invalidDylib, .invalidFramework, .unsafeItem: return .red
++        default: return .secondary
++        }
++    }
++
+     func setTweakEnabled(tweakItem: LCTweakItem, enabled: Bool) {
+-        if tweakItem.isEnabled == enabled {
+-            return
++        if tweakItem.isEnabled == enabled { return }
++        if tweakItem.isUnsupportedDeb && enabled {
++            errorShow = true; errorInfo = LCTweakValidationError.unsupportedDeb.localizedDescription; return
++        }
++        if tweakItem.displayName == LCTweakPolicy.protectedLoaderName {
++            errorShow = true; errorInfo = LCTweakValidationError.protectedLoader.localizedDescription; return
+         }
+         let displayName = tweakItem.displayName
+         let newName = enabled ? displayName : displayName + LCTweakItem.disabledSuffix
+         let newUrl = baseUrl.appendingPathComponent(newName)
+         let fm = FileManager()
+         do {
++            _ = try LCTweakCompatibility.validateItemName(newName)
++            if fm.fileExists(atPath: newUrl.path) { throw LCTweakValidationError.destinationExists(newName) }
+             try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
+         } catch {
+-            errorShow = true
+-            errorInfo = error.localizedDescription
+-            return
+-        }
+-        guard let index = tweakItems.firstIndex(of: tweakItem) else {
+-            return
++            errorShow = true; errorInfo = error.localizedDescription; return
+         }
+-        tweakItems[index] = LCTweakItem(fileUrl: newUrl, isFolder: tweakItem.isFolder, isFramework: tweakItem.isFramework, isTweak: tweakItem.isTweak, isEnabled: enabled)
++        guard let index = tweakItems.firstIndex(of: tweakItem) else { return }
++        tweakItems[index] = LCTweakItem(
++            fileUrl: newUrl,
++            isFolder: tweakItem.isFolder,
++            isFramework: tweakItem.isFramework,
++            isTweak: tweakItem.isTweak,
++            isEnabled: enabled,
++            compatibilityStatus: tweakItem.compatibilityStatus
++        )
+     }
+ 
+     func deleteTweakItem(indexSet: IndexSet) {
+@@ -244,154 +301,123 @@ struct LCTweakFolderView : View {
+         let fm = FileManager()
+         do {
+             for i in indexSet {
+-                let tweakItem = tweakItems[i]
+-                try fm.removeItem(at: tweakItem.fileUrl)
++                try fm.removeItem(at: tweakItems[i].fileUrl)
+                 indexToRemove.append(i)
+             }
+         } catch {
+-            errorShow = true
+-            errorInfo = error.localizedDescription
+-            return
++            errorShow = true; errorInfo = error.localizedDescription; return
+         }
+         if isRoot {
+             for iToRemove in indexToRemove {
+-                sharedModel.tweakFolderNames.removeAll(where: { s in
+-                    return s == tweakItems[iToRemove].displayName
+-                })
++                sharedModel.tweakFolderNames.removeAll(where: { $0 == tweakItems[iToRemove].displayName })
+             }
+         }
+-
+         tweakItems.remove(atOffsets: IndexSet(indexToRemove))
+     }
+ 
+     func deleteTweakItem(tweakItem: LCTweakItem) {
+-        var indexToRemove : Int?
+         let fm = FileManager()
++        let indexToRemove: Int?
+         do {
+-
+             try fm.removeItem(at: tweakItem.fileUrl)
+-            indexToRemove = tweakItems.firstIndex(where: { s in
+-                return s == tweakItem
+-            })
++            indexToRemove = tweakItems.firstIndex(where: { $0 == tweakItem })
+         } catch {
+-            errorShow = true
+-            errorInfo = error.localizedDescription
+-            return
+-        }
+-
+-        guard let indexToRemove = indexToRemove else {
+-            return
++            errorShow = true; errorInfo = error.localizedDescription; return
+         }
++        guard let indexToRemove else { return }
+         tweakItems.remove(at: indexToRemove)
+         if isRoot {
+-            sharedModel.tweakFolderNames.removeAll(where: { s in
+-                return s == tweakItem.displayName
+-            })
++            sharedModel.tweakFolderNames.removeAll(where: { $0 == tweakItem.displayName })
+         }
+     }
+-    
++
+     func renameTweakItem(tweakItem: LCTweakItem) async {
+-        guard let newName = await renameFileInput.open(initVal: tweakItem.displayName), newName != "" else {
+-            return
++        if tweakItem.displayName == LCTweakPolicy.protectedLoaderName {
++            errorShow = true; errorInfo = LCTweakValidationError.protectedLoader.localizedDescription; return
+         }
+-
+-        let indexToRename = tweakItems.firstIndex(where: { s in
+-            return s == tweakItem
+-        })
+-        guard let indexToRename = indexToRename else {
+-            return
++        guard let rawName = await renameFileInput.open(initVal: tweakItem.displayName), rawName != "" else { return }
++        let newName: String
++        do {
++            newName = try LCTweakCompatibility.validateItemName(rawName)
++            if LCTweakCompatibility.isProtectedLoader(name: newName) { throw LCTweakValidationError.protectedLoader }
++        } catch {
++            errorShow = true; errorInfo = error.localizedDescription; return
+         }
++        guard let indexToRename = tweakItems.firstIndex(where: { $0 == tweakItem }) else { return }
+         let newFileName = tweakItem.isEnabled ? newName : newName + LCTweakItem.disabledSuffix
+         let newUrl = self.baseUrl.appendingPathComponent(newFileName)
+-
+         let fm = FileManager()
+         do {
++            if fm.fileExists(atPath: newUrl.path) { throw LCTweakValidationError.destinationExists(newFileName) }
+             try fm.moveItem(at: tweakItem.fileUrl, to: newUrl)
+         } catch {
+-            errorShow = true
+-            errorInfo = error.localizedDescription
+-            return
++            errorShow = true; errorInfo = error.localizedDescription; return
+         }
+         tweakItems.remove(at: indexToRename)
+-        let newTweakItem = LCTweakItem(fileUrl: newUrl, isFolder: tweakItem.isFolder, isFramework: tweakItem.isFramework, isTweak: tweakItem.isTweak, isEnabled: tweakItem.isEnabled)
+-        tweakItems.insert(newTweakItem, at: indexToRename)
+-
+-        if isRoot {
+-            let indexToRename2 = sharedModel.tweakFolderNames.firstIndex(of: tweakItem.displayName)
+-            guard let indexToRename2 = indexToRename2 else {
+-                return
+-            }
++        tweakItems.insert(LCTweakItem.make(fileUrl: newUrl), at: indexToRename)
++        if isRoot, let indexToRename2 = sharedModel.tweakFolderNames.firstIndex(of: tweakItem.displayName) {
+             sharedModel.tweakFolderNames.remove(at: indexToRename2)
+             sharedModel.tweakFolderNames.insert(newName, at: indexToRename2)
+-
+         }
+     }
+-    
++
+     func signAllTweaks() async {
+         do {
+-            defer {
+-                isTweakSigning = false
+-            }
+-            
+-            try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true) { p in
+-                isTweakSigning = true
+-            }
+-
++            defer { isTweakSigning = false }
++            try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: true) { _ in isTweakSigning = true }
+         } catch {
+-            errorInfo = error.localizedDescription
+-            errorShow = true
+-            return
++            errorInfo = error.localizedDescription; errorShow = true; return
+         }
+     }
+-    
++
+     func createNewFolder() async {
+-        guard let newName = await renameFileInput.open(), newName != "" else {
+-            return
+-        }
++        // Fix upstream bug: open newFolderInput (not renameFileInput) for creating a folder.
++        guard let rawName = await newFolderInput.open(), rawName != "" else { return }
++        let newName: String
++        do { newName = try LCTweakCompatibility.validateItemName(rawName) }
++        catch { errorShow = true; errorInfo = error.localizedDescription; return }
+         let fm = FileManager()
+         let dest = baseUrl.appendingPathComponent(newName)
+-        do {
+-            try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+-        } catch {
+-            errorShow = true
+-            errorInfo = error.localizedDescription
+-            return
+-        }
+-        tweakItems.append(LCTweakItem(fileUrl: dest, isFolder: true, isFramework: false, isTweak: false, isEnabled: true))
+-        if isRoot {
+-            sharedModel.tweakFolderNames.append(newName)
+-        }
++        do { try fm.createDirectory(at: dest, withIntermediateDirectories: false) }
++        catch { errorShow = true; errorInfo = error.localizedDescription; return }
++        tweakItems.append(LCTweakItem.make(fileUrl: dest))
++        if isRoot { sharedModel.tweakFolderNames.append(newName) }
+     }
+-    
++
+     func startInstallTweak(_ urls: [URL]) async {
+         do {
+-            let fm = FileManager()
+-            // we will sign later before app launch
+-            
+             for fileUrl in urls {
+-                // handle deb file
+-                if(!fileUrl.isFileURL) {
+-                    throw "lc.tweakView.notFileError %@".localizeWithFormat(fileUrl.lastPathComponent)
++                if !fileUrl.isFileURL { throw LCTweakValidationError.notFileURL }
++                let result = try LCTweakCompatibility.stageAndInstallTweak(from: fileUrl, into: self.baseUrl)
++                let toPath = result.installedURL
++                let patchTarget: URL
++                if result.isFramework, case .supportedFramework(let executableName) = result.status {
++                    patchTarget = toPath.appendingPathComponent(executableName)
++                } else {
++                    patchTarget = toPath
+                 }
+-                let toPath = self.baseUrl.appendingPathComponent(fileUrl.lastPathComponent)
+-                try fm.moveItem(at: fileUrl, to: toPath)
+-                LCParseMachO((toPath.path as NSString).utf8String, false) { path, header, _, _, _ in
+-                    LCPatchAddRPath(path, header);
++                LCParseMachO((patchTarget.path as NSString).utf8String, false) { path, header, _, _, _ in
++                    LCPatchAddRPath(path, header)
+                 }
+-
+-                let isFramework = toPath.lastPathComponent.hasSuffix(".framework")
+-                let isTweak = toPath.lastPathComponent.hasSuffix(".dylib")
+-                self.tweakItems.append(LCTweakItem(fileUrl: toPath, isFolder: false, isFramework: isFramework, isTweak: isTweak, isEnabled: true))
+-                
+-                try await LCUtils.signTweaks(tweakFolderUrl: toPath, force: true) { p in
+-                    isTweakSigning = true
++                let parsed = LCTweakCompatibility.stripDisabledSuffix(toPath.lastPathComponent)
++                self.tweakItems.append(LCTweakItem(
++                    fileUrl: toPath,
++                    isFolder: result.isFolder,
++                    isFramework: result.isFramework,
++                    isTweak: result.isTweak,
++                    isEnabled: parsed.isEnabled,
++                    compatibilityStatus: result.status
++                ))
++                // Sign via the parent folder so .framework executables are signed properly.
++                defer { isTweakSigning = false }
++                if result.isFramework {
++                    try await LCUtils.signTweaks(tweakFolderUrl: self.baseUrl, force: false) { _ in isTweakSigning = true }
++                } else {
++                    try await LCUtils.signTweaks(tweakFolderUrl: toPath, force: true) { _ in isTweakSigning = true }
+                 }
+-                isTweakSigning = false
+             }
+         } catch {
+-            errorInfo = error.localizedDescription
+-            errorShow = true            
+-            return
++            errorInfo = error.localizedDescription; errorShow = true; return
+         }
+     }
+ }
+@@ -402,6 +428,5 @@ struct LCTweaksView: View {
+             LCTweakFolderView(baseUrl: LCPath.tweakPath, isRoot: true)
+         }
+         .navigationViewStyle(StackNavigationViewStyle())
+-
+     }
+ }
+diff --git a/TweakLoader/TweakLoader.m b/TweakLoader/TweakLoader.m
+index 31e1510..01b5ba6 100644
+--- a/TweakLoader/TweakLoader.m
++++ b/TweakLoader/TweakLoader.m
+@@ -79,8 +79,17 @@ static void showDlerrAlert(NSString *error) {
+  __attribute__((constructor))
+ static void TweakLoaderConstructor(void) {
+     const char *tweakFolderC = getenv("LC_TWEAKS_FOLDER_ROOT");
+-    NSString *tweakFolderRoot = @(tweakFolderC);
++    if (!tweakFolderC || tweakFolderC[0] == '\0') {
++        unsetenv("LC_TWEAKS_FOLDER_ROOT");
++        NSLog(@"Skip loading tweaks: LC_TWEAKS_FOLDER_ROOT is unset or empty");
++        return;
++    }
++    NSString *tweakFolderRoot = [NSString stringWithUTF8String:tweakFolderC];
+     unsetenv("LC_TWEAKS_FOLDER_ROOT");
++    if (tweakFolderRoot.length == 0) {
++        NSLog(@"Skip loading tweaks: LC_TWEAKS_FOLDER_ROOT is not valid UTF-8");
++        return;
++    }
+     
+     if([NSUserDefaults.guestAppInfo[@"dontInjectTweakLoader"] boolValue]) {
+         // don't load any tweak since tweakloader is loaded after all initializers

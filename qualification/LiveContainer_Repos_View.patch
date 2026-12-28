@@ -1,0 +1,2343 @@
+diff --git a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
+new file mode 100644
+index 0000000..e03ecac
+--- /dev/null
++++ b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
+@@ -0,0 +1,2337 @@
++//
++//  LCReposView.swift
++//  LiveContainerSwiftUI
++//
++//  Adapted from pinned LiveContainer AddOns/LCSourceManagerAddOn/LCAltStoreSourcesView.swift
++//  (original author: Stephen B, 2025/2/15) into a permanent first-party Repos tab,
++//  hardened for Continuum Phase 3 against PR #15's LCRepositoryImport contract.
++//
++
++import Foundation
++import SwiftUI
++import UIKit
++import CryptoKit
++import Combine
++import Darwin
++
++// BEGIN CONTINUUM REPOS CORE
++
++enum ReposPolicy {
++    static let maxSourceBytes: Int = 8 * 1024 * 1024
++    static let maxPackageBytes: Int64 = 1024 * 1024 * 1024
++    static let maxRedirects: Int = 5
++    static let requestTimeoutSeconds: TimeInterval = 30
++    static let downloadTimeoutSeconds: TimeInterval = 300
++    static let maxAppsPerSource: Int = 2000
++    static let maxVersionsPerApp: Int = 200
++    static let maxScreenshotsPerApp: Int = 32
++    static let maxSources: Int = 200
++    static let maxStaleAttemptAgeSeconds: TimeInterval = 3600
++    static let supportedPackageExtensions: Set<String> = ["ipa", "tipa"]
++    static let defaultsKey = "LCAltStoreSourceURLs"
++    static let cacheDirectoryName = "AltStoreSourceCache"
++    static let attemptDirectoryName = "ContinuumRepoAttempts"
++}
++
++enum ReposValidationError: Error, LocalizedError, Equatable {
++    case emptyURL
++    case invalidURL(String)
++    case insecureScheme(String)
++    case unsupportedScheme(String)
++    case credentialsNotAllowed
++    case controlCharactersNotAllowed
++    case tooManyRedirects
++    case unsupportedContentType(String)
++    case httpStatus(Int)
++    case payloadTooLarge(limitBytes: Int64)
++    case emptyPayload
++    case invalidPackageExtension(String)
++    case invalidPackageArchive
++    case invalidDeclaredSHA256(String)
++    case sha256Mismatch(expected: String, actual: String)
++    case malformedCatalog(String)
++    case duplicateSource
++    case tooManySources
++    case incompatibleSource(String)
++    case unsafeFilePath(String)
++    case ioFailure(String)
++    case cancelled
++
++    var errorDescription: String? {
++        switch self {
++        case .emptyURL: return "Please enter a repository URL."
++        case .invalidURL(let raw): return "Invalid URL: \(raw)"
++        case .insecureScheme: return "Only HTTPS repository and download URLs are allowed."
++        case .unsupportedScheme(let scheme): return "Unsupported URL scheme '\(scheme)'. Only HTTPS is allowed."
++        case .credentialsNotAllowed: return "URLs with embedded usernames or passwords are not allowed."
++        case .controlCharactersNotAllowed: return "URLs must not contain control characters."
++        case .tooManyRedirects: return "Too many HTTP redirects (maximum \(ReposPolicy.maxRedirects))."
++        case .unsupportedContentType(let type): return "Unexpected content type: \(type)"
++        case .httpStatus(let code): return "Server returned HTTP \(code)."
++        case .payloadTooLarge(let limit):
++            let formatted = ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
++            return "Download exceeded the maximum allowed size (\(formatted))."
++        case .emptyPayload: return "The server returned an empty file."
++        case .invalidPackageExtension(let ext):
++            return "Unsupported package file type '.\(ext)'. Only .ipa and .tipa are supported."
++        case .invalidPackageArchive: return "Downloaded file is not a valid ZIP/IPA archive."
++        case .invalidDeclaredSHA256:
++            return "Repository provided a malformed SHA-256 checksum. Import blocked for safety."
++        case .sha256Mismatch(let expected, let actual):
++            return "Package checksum mismatch. Expected \(expected.prefix(12))…, got \(actual.prefix(12))…. Import blocked."
++        case .malformedCatalog(let reason): return "Malformed repository catalog: \(reason)"
++        case .duplicateSource: return "This repository is already added."
++        case .tooManySources: return "Maximum number of repositories (\(ReposPolicy.maxSources)) reached."
++        case .incompatibleSource(let reason): return reason
++        case .unsafeFilePath(let reason): return "Refused unsafe file operation: \(reason)"
++        case .ioFailure(let reason): return "File error: \(reason)"
++        case .cancelled: return "Download cancelled."
++        }
++    }
++}
++
++enum ReposURLValidator {
++    enum StoredClassification: Equatable {
++        case compatible(URL)
++        case incompatible(raw: String, reason: String)
++    }
++
++    static func containsControlCharacters(_ value: String) -> Bool {
++        value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
++    }
++
++    static func normalizeSourceURL(from rawValue: String) throws -> URL {
++        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty else { throw ReposValidationError.emptyURL }
++        guard !containsControlCharacters(trimmed) else { throw ReposValidationError.controlCharactersNotAllowed }
++        if trimmed.hasPrefix("/") { throw ReposValidationError.unsupportedScheme("file") }
++
++        let candidateString: String
++        if trimmed.contains("://") {
++            candidateString = trimmed
++        } else if let colonIdx = trimmed.firstIndex(of: ":"),
++                  let slashIdx = trimmed.firstIndex(of: "/"),
++                  colonIdx < slashIdx {
++            let prefix = String(trimmed[..<colonIdx]).lowercased()
++            if prefix == "http" { throw ReposValidationError.insecureScheme("http") }
++            throw ReposValidationError.unsupportedScheme(prefix)
++        } else if let colonIdx = trimmed.firstIndex(of: ":"),
++                  !trimmed.contains("/"),
++                  !trimmed[..<colonIdx].isEmpty,
++                  trimmed[..<colonIdx].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." }) {
++            let prefix = String(trimmed[..<colonIdx]).lowercased()
++            if prefix == "http" { throw ReposValidationError.insecureScheme("http") }
++            let afterColon = trimmed[trimmed.index(after: colonIdx)...]
++            if !afterColon.isEmpty && afterColon.allSatisfy(\.isNumber) {
++                candidateString = "https://\(trimmed)"
++            } else {
++                throw ReposValidationError.unsupportedScheme(prefix)
++            }
++        } else {
++            candidateString = "https://\(trimmed)"
++        }
++
++        guard let url = URL(string: candidateString) else {
++            throw ReposValidationError.invalidURL(trimmed)
++        }
++        return try validateHTTPSURL(url, stripFragment: true, normalizeDefaultPort: true)
++    }
++
++    static func validateHTTPSURL(
++        _ url: URL,
++        stripFragment: Bool = false,
++        normalizeDefaultPort: Bool = true
++    ) throws -> URL {
++        let raw = url.absoluteString
++        guard !raw.isEmpty, !containsControlCharacters(raw) else {
++            throw ReposValidationError.controlCharactersNotAllowed
++        }
++        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
++            throw ReposValidationError.invalidURL(raw)
++        }
++        guard let scheme = components.scheme?.lowercased(), !scheme.isEmpty else {
++            throw ReposValidationError.invalidURL(raw)
++        }
++        if scheme == "http" { throw ReposValidationError.insecureScheme(scheme) }
++        guard scheme == "https" else { throw ReposValidationError.unsupportedScheme(scheme) }
++        guard components.user == nil && components.password == nil else {
++            throw ReposValidationError.credentialsNotAllowed
++        }
++        guard let host = components.host?.lowercased(), !host.isEmpty else {
++            throw ReposValidationError.invalidURL(raw)
++        }
++        components.scheme = "https"
++        components.host = host
++        if normalizeDefaultPort && components.port == 443 { components.port = nil }
++        if stripFragment { components.fragment = nil }
++        guard let normalized = components.url else { throw ReposValidationError.invalidURL(raw) }
++        return normalized
++    }
++
++    static func resolveHTTPSURL(from string: String?, baseURL: URL) -> URL? {
++        guard let string else { return nil }
++        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty, !containsControlCharacters(trimmed) else { return nil }
++        let candidate: URL?
++        if let parsed = URL(string: trimmed), parsed.scheme != nil {
++            candidate = parsed
++        } else if trimmed.hasPrefix("//") {
++            candidate = URL(string: "https:\(trimmed)")
++        } else {
++            candidate = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
++        }
++        guard let candidate else { return nil }
++        return try? validateHTTPSURL(candidate, stripFragment: false, normalizeDefaultPort: true)
++    }
++
++    static func validateRedirectURL(to nextURL: URL, redirectCount: Int) throws -> URL {
++        guard redirectCount < ReposPolicy.maxRedirects else {
++            throw ReposValidationError.tooManyRedirects
++        }
++        return try validateHTTPSURL(nextURL, stripFragment: true, normalizeDefaultPort: true)
++    }
++
++    static func canonicalSourceKey(_ url: URL) -> String {
++        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
++            return url.absoluteString.lowercased()
++        }
++        components.scheme = components.scheme?.lowercased()
++        components.host = components.host?.lowercased()
++        if components.port == 443 { components.port = nil }
++        components.fragment = nil
++        if components.path.count > 1 {
++            while components.path.hasSuffix("/") { components.path.removeLast() }
++        }
++        return components.url?.absoluteString ?? url.absoluteString
++    }
++
++    static func classifyStoredSourceURL(_ raw: String) -> StoredClassification {
++        do {
++            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard !trimmed.isEmpty else {
++                return .incompatible(raw: raw, reason: "Empty saved repository URL.")
++            }
++            guard !containsControlCharacters(trimmed) else {
++                return .incompatible(raw: raw, reason: "Saved URL contains invalid control characters.")
++            }
++            guard let parsed = URL(string: trimmed), parsed.scheme != nil else {
++                if trimmed.hasPrefix("/") {
++                    return .incompatible(raw: raw, reason: "Local file repositories are not supported. Only HTTPS is allowed.")
++                }
++                return .incompatible(raw: raw, reason: "Saved URL is malformed.")
++            }
++            let validated = try validateHTTPSURL(parsed, stripFragment: true, normalizeDefaultPort: true)
++            return .compatible(validated)
++        } catch let error as ReposValidationError {
++            return .incompatible(raw: raw, reason: error.localizedDescription)
++        } catch {
++            return .incompatible(raw: raw, reason: error.localizedDescription)
++        }
++    }
++}
++
++enum ReposSHA256 {
++    enum DeclaredHash: Equatable, Hashable {
++        case absent
++        case valid(String)
++        case invalid(String)
++    }
++
++    enum PackageVerification: Equatable, Hashable {
++        case verified(expected: String, actual: String)
++        case unverifiedNoHash(actual: String)
++        case invalidDeclaredHash(String)
++        case mismatch(expected: String, actual: String)
++
++        var isAllowedToImport: Bool {
++            switch self {
++            case .verified, .unverifiedNoHash: return true
++            case .invalidDeclaredHash, .mismatch: return false
++            }
++        }
++
++        var isVerified: Bool {
++            if case .verified = self { return true }
++            return false
++        }
++
++        var label: String {
++            switch self {
++            case .verified: return "verified"
++            case .unverifiedNoHash: return "unverified_no_hash"
++            case .invalidDeclaredHash: return "invalid_declared_hash"
++            case .mismatch: return "mismatch"
++            }
++        }
++    }
++
++    static func classify(_ raw: String?) -> DeclaredHash {
++        guard let raw else { return .absent }
++        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
++        guard trimmed.count == 64,
++              trimmed.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else {
++            return .invalid(raw)
++        }
++        return .valid(trimmed)
++    }
++
++    static func hexDigest(of data: Data) -> String {
++        hexString(from: SHA256.hash(data: data))
++    }
++
++    static func hexString(from digest: SHA256Digest) -> String {
++        digest.map { String(format: "%02x", $0) }.joined()
++    }
++
++    static func verify(declared: DeclaredHash, actualHex: String) -> PackageVerification {
++        let normalizedActual = actualHex.lowercased()
++        switch declared {
++        case .absent:
++            return .unverifiedNoHash(actual: normalizedActual)
++        case .invalid(let raw):
++            return .invalidDeclaredHash(raw)
++        case .valid(let expected):
++            return expected == normalizedActual
++                ? .verified(expected: expected, actual: normalizedActual)
++                : .mismatch(expected: expected, actual: normalizedActual)
++        }
++    }
++}
++
++enum ReposPackageCheck {
++    static func resolvePackageExtension(for downloadURL: URL) throws -> String {
++        let ext = downloadURL.pathExtension.lowercased()
++        if ext.isEmpty { return "ipa" }
++        guard ReposPolicy.supportedPackageExtensions.contains(ext) else {
++            throw ReposValidationError.invalidPackageExtension(ext)
++        }
++        return ext
++    }
++
++    static func hasZipMagic(at url: URL) -> Bool {
++        guard let header = try? ReposSafeFileIO.readRegularFilePrefix(at: url, byteCount: 4),
++              header.count == 4 else { return false }
++        let bytes = [UInt8](header)
++        return bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04
++    }
++
++    static func validateDownloadedPackage(
++        at url: URL,
++        declaredHash: ReposSHA256.DeclaredHash,
++        actualBytes: Int64,
++        actualSHA256: String,
++        maxBytes: Int64 = ReposPolicy.maxPackageBytes
++    ) throws -> ReposSHA256.PackageVerification {
++        if case .invalid(let raw) = declaredHash {
++            throw ReposValidationError.invalidDeclaredSHA256(raw)
++        }
++        guard actualBytes > 0 else { throw ReposValidationError.emptyPayload }
++        guard actualBytes <= maxBytes else { throw ReposValidationError.payloadTooLarge(limitBytes: maxBytes) }
++        guard hasZipMagic(at: url) else { throw ReposValidationError.invalidPackageArchive }
++        let verification = ReposSHA256.verify(declared: declaredHash, actualHex: actualSHA256)
++        switch verification {
++        case .verified, .unverifiedNoHash:
++            return verification
++        case .invalidDeclaredHash(let raw):
++            throw ReposValidationError.invalidDeclaredSHA256(raw)
++        case .mismatch(let expected, let actual):
++            throw ReposValidationError.sha256Mismatch(expected: expected, actual: actual)
++        }
++    }
++}
++
++struct ReposScreenshot: Identifiable, Hashable {
++    let id: String
++    let url: URL
++    let deviceType: String
++    let width: Int?
++    let height: Int?
++}
++
++struct ReposVersionRecord: Identifiable, Hashable {
++    let id: String
++    let version: String
++    let buildVersion: String?
++    let track: String?
++    let releaseDate: Date?
++    let localizedDescription: String?
++    let downloadURL: URL
++    let size: Int64?
++    let declaredSHA256: ReposSHA256.DeclaredHash
++    let minOSVersion: String?
++    let maxOSVersion: String?
++
++    var osRequirementText: String? {
++        switch (minOSVersion, maxOSVersion) {
++        case (let min?, let max?): return "iOS \(min)–\(max)"
++        case (let min?, nil): return "iOS \(min)+"
++        case (nil, let max?): return "Up to iOS \(max)"
++        case (nil, nil): return nil
++        }
++    }
++
++    var verificationSummary: String {
++        switch declaredSHA256 {
++        case .valid: return "SHA-256 provided"
++        case .absent: return "No checksum (unverified)"
++        case .invalid: return "Invalid SHA-256 (blocked)"
++        }
++    }
++}
++
++struct ReposAppRecord: Identifiable, Hashable {
++    let id: String
++    let sourceURL: URL
++    let name: String
++    let bundleIdentifier: String
++    let developerName: String?
++    let subtitle: String?
++    let localizedDescription: String?
++    let iconURL: URL?
++    let tintColorHex: String?
++    let category: String?
++    let screenshots: [ReposScreenshot]
++    let versions: [ReposVersionRecord]
++    let latestVersion: ReposVersionRecord?
++    let skippedVersionCount: Int
++    let isBeta: Bool
++}
++
++struct ReposCatalogRecord: Identifiable, Hashable {
++    let id: String
++    let sourceURL: URL
++    let formatVersion: Int
++    let name: String
++    let identifier: String?
++    let subtitle: String?
++    let localizedDescription: String?
++    let iconURL: URL?
++    let headerURL: URL?
++    let tintColorHex: String?
++    let websiteURL: URL?
++    let apps: [ReposAppRecord]
++    let skippedAppCount: Int
++}
++
++enum ReposCatalogDecoder {
++    private struct RawSource: Decodable {
++        let version: Int?
++        let name: String?
++        let identifier: String?
++        let subtitle: String?
++        let description: String?
++        let iconURL: String?
++        let headerURL: String?
++        let tintColor: String?
++        let website: String?
++        let apps: [RawApp]?
++    }
++
++    private struct RawApp: Decodable {
++        let beta: Bool?
++        let name: String?
++        let bundleIdentifier: String?
++        let developerName: String?
++        let subtitle: String?
++        let category: String?
++        let version: String?
++        let versionDate: String?
++        let versionDescription: String?
++        let downloadURL: String?
++        let size: Int64?
++        let sha256: String?
++        let minOSVersion: String?
++        let maxOSVersion: String?
++        let localizedDescription: String?
++        let iconURL: String?
++        let tintColor: String?
++        let screenshotURLs: [String]?
++        let screenshots: RawScreenshots?
++        let versions: [RawVersion]?
++        let releaseChannels: [RawReleaseChannel]?
++    }
++
++    private struct RawReleaseChannel: Decodable {
++        let track: String?
++        let releases: [RawVersion]?
++    }
++
++    private struct RawVersion: Decodable {
++        let version: String?
++        let buildVersion: String?
++        let date: String?
++        let localizedDescription: String?
++        let downloadURL: String?
++        let size: Int64?
++        let sha256: String?
++        let minOSVersion: String?
++        let maxOSVersion: String?
++
++        private enum CodingKeys: String, CodingKey {
++            case version, buildVersion, buildNumber, date, localizedDescription
++            case downloadURL, size, sha256, minOSVersion, maxOSVersion
++        }
++
++        init(from decoder: Decoder) throws {
++            let c = try decoder.container(keyedBy: CodingKeys.self)
++            version = try c.decodeIfPresent(String.self, forKey: .version)
++            buildVersion = try c.decodeIfPresent(String.self, forKey: .buildVersion)
++                ?? c.decodeIfPresent(String.self, forKey: .buildNumber)
++            date = try c.decodeIfPresent(String.self, forKey: .date)
++            localizedDescription = try c.decodeIfPresent(String.self, forKey: .localizedDescription)
++            downloadURL = try c.decodeIfPresent(String.self, forKey: .downloadURL)
++            size = try c.decodeIfPresent(Int64.self, forKey: .size)
++            sha256 = try c.decodeIfPresent(String.self, forKey: .sha256)
++            minOSVersion = try c.decodeIfPresent(String.self, forKey: .minOSVersion)
++            maxOSVersion = try c.decodeIfPresent(String.self, forKey: .maxOSVersion)
++        }
++    }
++
++    private struct RawScreenshotEntry: Decodable {
++        let imageURL: String
++        let width: Int?
++        let height: Int?
++
++        init(from decoder: Decoder) throws {
++            if let single = try? decoder.singleValueContainer(),
++               let urlString = try? single.decode(String.self) {
++                imageURL = urlString; width = nil; height = nil
++                return
++            }
++            let c = try decoder.container(keyedBy: CodingKeys.self)
++            imageURL = try c.decode(String.self, forKey: .imageURL)
++            width = try c.decodeIfPresent(Int.self, forKey: .width)
++            height = try c.decodeIfPresent(Int.self, forKey: .height)
++        }
++
++        private enum CodingKeys: String, CodingKey { case imageURL, width, height }
++    }
++
++    private struct RawScreenshots: Decodable {
++        let iphone: [RawScreenshotEntry]
++        let ipad: [RawScreenshotEntry]
++
++        private enum CodingKeys: String, CodingKey { case iphone, ipad }
++
++        init(from decoder: Decoder) throws {
++            if let c = try? decoder.container(keyedBy: CodingKeys.self) {
++                iphone = Self.decodeLossyArray(c, forKey: .iphone)
++                ipad = Self.decodeLossyArray(c, forKey: .ipad)
++                return
++            }
++            if var unkeyed = try? decoder.unkeyedContainer() {
++                var items: [RawScreenshotEntry] = []
++                while !unkeyed.isAtEnd && items.count < ReposPolicy.maxScreenshotsPerApp {
++                    if let entry = try? unkeyed.decode(RawScreenshotEntry.self) {
++                        items.append(entry)
++                    } else {
++                        _ = try? unkeyed.decode(DiscardDecodable.self)
++                    }
++                }
++                iphone = items; ipad = []
++                return
++            }
++            iphone = []; ipad = []
++        }
++
++        private static func decodeLossyArray(
++            _ c: KeyedDecodingContainer<CodingKeys>,
++            forKey key: CodingKeys
++        ) -> [RawScreenshotEntry] {
++            guard var unkeyed = try? c.nestedUnkeyedContainer(forKey: key) else { return [] }
++            var items: [RawScreenshotEntry] = []
++            while !unkeyed.isAtEnd && items.count < ReposPolicy.maxScreenshotsPerApp {
++                if let entry = try? unkeyed.decode(RawScreenshotEntry.self) {
++                    items.append(entry)
++                } else {
++                    _ = try? unkeyed.decode(DiscardDecodable.self)
++                }
++            }
++            return items
++        }
++    }
++
++    private struct DiscardDecodable: Decodable {}
++
++    static func decode(from data: Data, baseURL: URL) throws -> ReposCatalogRecord {
++        guard data.count <= ReposPolicy.maxSourceBytes else {
++            throw ReposValidationError.payloadTooLarge(limitBytes: Int64(ReposPolicy.maxSourceBytes))
++        }
++        guard !data.isEmpty else { throw ReposValidationError.emptyPayload }
++
++        let response: RawSource
++        do {
++            response = try JSONDecoder().decode(RawSource.self, from: data)
++        } catch {
++            throw ReposValidationError.malformedCatalog(error.localizedDescription)
++        }
++        guard let rawName = cleaned(response.name) else {
++            throw ReposValidationError.malformedCatalog("Missing repository name.")
++        }
++
++        var apps: [ReposAppRecord] = []
++        var skippedApps = 0
++        var seenAppIDs = Set<String>()
++        for rawApp in response.apps ?? [] {
++            guard apps.count < ReposPolicy.maxAppsPerSource,
++                  let app = buildApp(from: rawApp, baseURL: baseURL, fallbackTintHex: response.tintColor),
++                  seenAppIDs.insert(app.id).inserted else {
++                skippedApps += 1
++                continue
++            }
++            apps.append(app)
++        }
++
++        let canonicalURL = ReposURLValidator.canonicalSourceKey(baseURL)
++        return ReposCatalogRecord(
++            id: canonicalURL,
++            sourceURL: baseURL,
++            formatVersion: max(1, response.version ?? 1),
++            name: rawName,
++            identifier: cleaned(response.identifier),
++            subtitle: cleaned(response.subtitle),
++            localizedDescription: cleaned(response.description),
++            iconURL: ReposURLValidator.resolveHTTPSURL(from: response.iconURL, baseURL: baseURL),
++            headerURL: ReposURLValidator.resolveHTTPSURL(from: response.headerURL, baseURL: baseURL),
++            tintColorHex: cleaned(response.tintColor),
++            websiteURL: ReposURLValidator.resolveHTTPSURL(from: response.website, baseURL: baseURL),
++            apps: apps,
++            skippedAppCount: skippedApps
++        )
++    }
++
++    private static func buildApp(from raw: RawApp, baseURL: URL, fallbackTintHex: String?) -> ReposAppRecord? {
++        guard let name = cleaned(raw.name), let bundleID = cleaned(raw.bundleIdentifier) else { return nil }
++        let sourceKey = ReposURLValidator.canonicalSourceKey(baseURL)
++        var versions: [ReposVersionRecord] = []
++        var skippedVersions = 0
++        var seenVersionIDs = Set<String>()
++
++        func appendVersion(_ rawVersion: RawVersion, track: String?) {
++            guard versions.count < ReposPolicy.maxVersionsPerApp,
++                  let versionText = cleaned(rawVersion.version),
++                  let downloadURL = ReposURLValidator.resolveHTTPSURL(from: rawVersion.downloadURL, baseURL: baseURL) else {
++                skippedVersions += 1
++                return
++            }
++            let build = cleaned(rawVersion.buildVersion)
++            let validSize: Int64? = (rawVersion.size ?? 0) > 0 ? rawVersion.size : nil
++            let id = [sourceKey, bundleID, track ?? "", versionText, build ?? "", downloadURL.absoluteString].joined(separator: "|")
++            guard seenVersionIDs.insert(id).inserted else { return }
++            versions.append(ReposVersionRecord(
++                id: id,
++                version: versionText,
++                buildVersion: build,
++                track: cleaned(track),
++                releaseDate: parseDate(rawVersion.date),
++                localizedDescription: cleaned(rawVersion.localizedDescription),
++                downloadURL: downloadURL,
++                size: validSize,
++                declaredSHA256: ReposSHA256.classify(rawVersion.sha256),
++                minOSVersion: cleaned(rawVersion.minOSVersion),
++                maxOSVersion: cleaned(rawVersion.maxOSVersion)
++            ))
++        }
++
++        if let channels = raw.releaseChannels {
++            for channel in channels {
++                let track = cleaned(channel.track)
++                for release in channel.releases ?? [] { appendVersion(release, track: track) }
++            }
++        }
++        if let rawVersions = raw.versions {
++            for rawVersion in rawVersions { appendVersion(rawVersion, track: nil) }
++        }
++        if versions.isEmpty, let legacyVersion = cleaned(raw.version), let legacyURLString = raw.downloadURL {
++            if let downloadURL = ReposURLValidator.resolveHTTPSURL(from: legacyURLString, baseURL: baseURL) {
++                let validSize: Int64? = (raw.size ?? 0) > 0 ? raw.size : nil
++                let id = [sourceKey, bundleID, "legacy", legacyVersion, downloadURL.absoluteString].joined(separator: "|")
++                versions.append(ReposVersionRecord(
++                    id: id,
++                    version: legacyVersion,
++                    buildVersion: nil,
++                    track: nil,
++                    releaseDate: parseDate(raw.versionDate),
++                    localizedDescription: cleaned(raw.versionDescription) ?? cleaned(raw.localizedDescription),
++                    downloadURL: downloadURL,
++                    size: validSize,
++                    declaredSHA256: ReposSHA256.classify(raw.sha256),
++                    minOSVersion: cleaned(raw.minOSVersion),
++                    maxOSVersion: cleaned(raw.maxOSVersion)
++                ))
++            } else {
++                skippedVersions += 1
++            }
++        }
++
++        return ReposAppRecord(
++            id: "\(sourceKey)|\(bundleID)",
++            sourceURL: baseURL,
++            name: name,
++            bundleIdentifier: bundleID,
++            developerName: cleaned(raw.developerName),
++            subtitle: cleaned(raw.subtitle),
++            localizedDescription: cleaned(raw.localizedDescription) ?? cleaned(raw.versionDescription),
++            iconURL: ReposURLValidator.resolveHTTPSURL(from: raw.iconURL, baseURL: baseURL),
++            tintColorHex: cleaned(raw.tintColor) ?? cleaned(fallbackTintHex),
++            category: cleaned(raw.category)?.lowercased(),
++            screenshots: buildScreenshots(from: raw, baseURL: baseURL),
++            versions: versions,
++            latestVersion: versions.first,
++            skippedVersionCount: skippedVersions,
++            isBeta: raw.beta ?? false
++        )
++    }
++
++    private static func buildScreenshots(from raw: RawApp, baseURL: URL) -> [ReposScreenshot] {
++        var result: [ReposScreenshot] = []
++        var seenURLs = Set<String>()
++        func appendEntry(_ urlString: String, deviceType: String, width: Int?, height: Int?) {
++            guard result.count < ReposPolicy.maxScreenshotsPerApp,
++                  let url = ReposURLValidator.resolveHTTPSURL(from: urlString, baseURL: baseURL),
++                  seenURLs.insert(url.absoluteString).inserted else { return }
++            result.append(ReposScreenshot(
++                id: "\(deviceType)|\(url.absoluteString)",
++                url: url,
++                deviceType: deviceType,
++                width: (width ?? 0) > 0 ? width : nil,
++                height: (height ?? 0) > 0 ? height : nil
++            ))
++        }
++        if let modern = raw.screenshots {
++            for e in modern.iphone { appendEntry(e.imageURL, deviceType: "iphone", width: e.width, height: e.height) }
++            for e in modern.ipad { appendEntry(e.imageURL, deviceType: "ipad", width: e.width, height: e.height) }
++        }
++        if result.isEmpty, let legacy = raw.screenshotURLs {
++            for s in legacy { appendEntry(s, deviceType: "iphone", width: nil, height: nil) }
++        }
++        return result
++    }
++
++    static func parseDate(_ value: String?) -> Date? {
++        guard let value = cleaned(value) else { return nil }
++        let isoFrac = ISO8601DateFormatter()
++        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
++        if let d = isoFrac.date(from: value) { return d }
++        if let d = ISO8601DateFormatter().date(from: value) { return d }
++        let short = DateFormatter()
++        short.locale = Locale(identifier: "en_US_POSIX")
++        short.timeZone = TimeZone(secondsFromGMT: 0)
++        short.dateFormat = "yyyy-MM-dd"
++        return short.date(from: value)
++    }
++
++    private static func cleaned(_ value: String?) -> String? {
++        guard let value else { return nil }
++        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        return trimmed.isEmpty ? nil : trimmed
++    }
++}
++
++enum ReposSafeFileIO {
++    static func ensureSafeDirectory(_ url: URL, permissions: mode_t = 0o700) throws {
++        var st = stat()
++        if lstat(url.path, &st) == 0 {
++            guard (st.st_mode & S_IFMT) == S_IFDIR else {
++                throw ReposValidationError.unsafeFilePath("Expected directory, found non-directory or symlink at \(url.lastPathComponent).")
++            }
++            return
++        }
++        guard errno == ENOENT else {
++            throw ReposValidationError.ioFailure("stat failed for \(url.lastPathComponent) (errno \(errno)).")
++        }
++        try FileManager.default.createDirectory(
++            at: url,
++            withIntermediateDirectories: true,
++            attributes: [.posixPermissions: NSNumber(value: permissions)]
++        )
++        if lstat(url.path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR {
++            throw ReposValidationError.unsafeFilePath("Directory verification failed for \(url.lastPathComponent).")
++        }
++    }
++
++    static func readRegularFile(at url: URL, maxBytes: Int) throws -> Data {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
++        guard fd >= 0 else {
++            if errno == ELOOP { throw ReposValidationError.unsafeFilePath("Refused symlink at \(url.lastPathComponent).") }
++            throw ReposValidationError.ioFailure("Cannot open \(url.lastPathComponent) (errno \(errno)).")
++        }
++        defer { close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0 else { throw ReposValidationError.ioFailure("fstat failed (errno \(errno)).") }
++        guard (st.st_mode & S_IFMT) == S_IFREG else {
++            throw ReposValidationError.unsafeFilePath("Expected regular file at \(url.lastPathComponent).")
++        }
++        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else {
++            throw ReposValidationError.payloadTooLarge(limitBytes: Int64(maxBytes))
++        }
++        var data = Data()
++        data.reserveCapacity(Int(min(st.st_size, Int64(maxBytes))))
++        var buffer = [UInt8](repeating: 0, count: 65_536)
++        while true {
++            let n = read(fd, &buffer, buffer.count)
++            if n > 0 {
++                if data.count + n > maxBytes { throw ReposValidationError.payloadTooLarge(limitBytes: Int64(maxBytes)) }
++                data.append(contentsOf: buffer[0..<n])
++            } else if n == 0 {
++                break
++            } else if errno == EINTR {
++                continue
++            } else {
++                throw ReposValidationError.ioFailure("read failed (errno \(errno)).")
++            }
++        }
++        return data
++    }
++
++    static func readRegularFilePrefix(at url: URL, byteCount: Int) throws -> Data {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
++        guard fd >= 0 else {
++            if errno == ELOOP { throw ReposValidationError.unsafeFilePath("Refused symlink at \(url.lastPathComponent).") }
++            throw ReposValidationError.ioFailure("Cannot open \(url.lastPathComponent) (errno \(errno)).")
++        }
++        defer { close(fd) }
++        var st = stat()
++        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
++            throw ReposValidationError.unsafeFilePath("Expected regular file at \(url.lastPathComponent).")
++        }
++        var buffer = [UInt8](repeating: 0, count: max(0, byteCount))
++        var total = 0
++        while total < byteCount {
++            let n = buffer.withUnsafeMutableBytes { raw -> Int in
++                guard let base = raw.baseAddress else { return -1 }
++                return read(fd, base.advanced(by: total), byteCount - total)
++            }
++            if n > 0 { total += n }
++            else if n == 0 { break }
++            else if errno == EINTR { continue }
++            else { throw ReposValidationError.ioFailure("read failed (errno \(errno)).") }
++        }
++        return Data(buffer[0..<total])
++    }
++
++    static func writeRegularFileAtomically(data: Data, to url: URL, maxBytes: Int) throws {
++        guard data.count <= maxBytes else {
++            throw ReposValidationError.payloadTooLarge(limitBytes: Int64(maxBytes))
++        }
++        let directory = url.deletingLastPathComponent()
++        try ensureSafeDirectory(directory)
++        var destStat = stat()
++        if lstat(url.path, &destStat) == 0 {
++            guard (destStat.st_mode & S_IFMT) == S_IFREG else {
++                throw ReposValidationError.unsafeFilePath("Refused overwriting non-regular file or symlink.")
++            }
++        } else if errno != ENOENT {
++            throw ReposValidationError.ioFailure("lstat failed (errno \(errno)).")
++        }
++        let tempURL = directory.appendingPathComponent(".tmp-\(UUID().uuidString)")
++        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
++        guard fd >= 0 else { throw ReposValidationError.ioFailure("Cannot create temp file (errno \(errno)).") }
++        var closed = false
++        defer { if !closed { close(fd) } }
++        do {
++            try data.withUnsafeBytes { rawBuffer in
++                guard let base = rawBuffer.baseAddress else { return }
++                var written = 0
++                while written < rawBuffer.count {
++                    let n = write(fd, base.advanced(by: written), rawBuffer.count - written)
++                    if n > 0 { written += n }
++                    else if n < 0 && errno == EINTR { continue }
++                    else { throw ReposValidationError.ioFailure("write failed (errno \(errno)).") }
++                }
++            }
++            if fsync(fd) != 0 { throw ReposValidationError.ioFailure("fsync failed (errno \(errno)).") }
++            close(fd); closed = true
++            if rename(tempURL.path, url.path) != 0 {
++                throw ReposValidationError.ioFailure("rename failed (errno \(errno)).")
++            }
++        } catch {
++            unlink(tempURL.path)
++            throw error
++        }
++    }
++
++    static func removeRegularFileIfPresent(at url: URL) throws {
++        var st = stat()
++        if lstat(url.path, &st) != 0 {
++            if errno == ENOENT { return }
++            throw ReposValidationError.ioFailure("lstat failed (errno \(errno)).")
++        }
++        guard (st.st_mode & S_IFMT) == S_IFREG else {
++            throw ReposValidationError.unsafeFilePath("Refused deleting non-regular file or symlink.")
++        }
++        if unlink(url.path) != 0 && errno != ENOENT {
++            throw ReposValidationError.ioFailure("unlink failed (errno \(errno)).")
++        }
++    }
++
++    static func createAttemptDirectory(under root: URL) throws -> URL {
++        try ensureSafeDirectory(root, permissions: 0o700)
++        let attemptURL = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        guard mkdir(attemptURL.path, 0o700) == 0 else {
++            throw ReposValidationError.ioFailure("Cannot create attempt directory (errno \(errno)).")
++        }
++        return attemptURL
++    }
++
++    static func removeAttemptDirectory(_ attemptURL: URL) {
++        var st = stat()
++        guard lstat(attemptURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return }
++        try? FileManager.default.removeItem(at: attemptURL)
++    }
++
++    static func sweepStaleAttempts(under root: URL, maxAgeSeconds: TimeInterval, now: Date = Date()) {
++        var rootStat = stat()
++        guard lstat(root.path, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else { return }
++        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
++        for name in entries {
++            let entryURL = root.appendingPathComponent(name)
++            var entryStat = stat()
++            guard lstat(entryURL.path, &entryStat) == 0, (entryStat.st_mode & S_IFMT) == S_IFDIR else { continue }
++            let contents = (try? FileManager.default.contentsOfDirectory(atPath: entryURL.path)) ?? []
++            let modified = Date(timeIntervalSince1970: TimeInterval(entryStat.st_mtimespec.tv_sec))
++            if contents.isEmpty || now.timeIntervalSince(modified) >= maxAgeSeconds {
++                try? FileManager.default.removeItem(at: entryURL)
++            }
++        }
++    }
++}
++
++struct ReposCacheStore {
++    let directory: URL
++
++    static func fileName(for url: URL) -> String {
++        "\(ReposSHA256.hexDigest(of: Data(url.absoluteString.utf8))).json"
++    }
++
++    func fileURL(for url: URL) -> URL {
++        directory.appendingPathComponent(Self.fileName(for: url))
++    }
++
++    func load(for url: URL) throws -> Data? {
++        let target = fileURL(for: url)
++        var st = stat()
++        if lstat(target.path, &st) != 0 {
++            if errno == ENOENT { return nil }
++            throw ReposValidationError.ioFailure("Cannot inspect cache entry (errno \(errno)).")
++        }
++        guard (st.st_mode & S_IFMT) == S_IFREG else {
++            throw ReposValidationError.unsafeFilePath("Cache entry is a symlink or non-regular file.")
++        }
++        return try ReposSafeFileIO.readRegularFile(at: target, maxBytes: ReposPolicy.maxSourceBytes)
++    }
++
++    func save(_ data: Data, for url: URL) throws {
++        try ReposSafeFileIO.writeRegularFileAtomically(data: data, to: fileURL(for: url), maxBytes: ReposPolicy.maxSourceBytes)
++    }
++
++    func remove(for url: URL) throws {
++        try ReposSafeFileIO.removeRegularFileIfPresent(at: fileURL(for: url))
++    }
++}
++
++struct ReposRefreshTracker {
++    private var nextToken: UInt64 = 1
++    private var activeTokens: [String: UInt64] = [:]
++
++    mutating func begin(for id: String) -> UInt64 {
++        let token = nextToken
++        nextToken &+= 1
++        activeTokens[id] = token
++        return token
++    }
++
++    func isCurrent(id: String, token: UInt64) -> Bool {
++        activeTokens[id] == token
++    }
++
++    mutating func cancel(for id: String) {
++        activeTokens.removeValue(forKey: id)
++    }
++}
++
++// END CONTINUUM REPOS CORE
++
++// MARK: - Safe Local Helpers (avoids Shared.swift:244 force-unwrap & symbol collisions)
++
++private enum ReposColorHelper {
++    static func color(hexString: String) -> Color? {
++        var cleaned = hexString.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
++        if cleaned.count == 3 { cleaned = cleaned.map { "\($0)\($0)" }.joined() }
++        if cleaned.count == 6 { cleaned.append("FF") }
++        guard cleaned.count == 8, let value = UInt64(cleaned, radix: 16) else { return nil }
++        let r = Double((value & 0xFF00_0000) >> 24) / 255.0
++        let g = Double((value & 0x00FF_0000) >> 16) / 255.0
++        let b = Double((value & 0x0000_FF00) >> 8) / 255.0
++        let a = Double(value & 0x0000_00FF) / 255.0
++        return Color(red: r, green: g, blue: b, opacity: a)
++    }
++
++    static func readableTextColor(for foreground: Color) -> Color {
++        var fgR: CGFloat = 0, fgG: CGFloat = 0, fgB: CGFloat = 0, fgA: CGFloat = 0
++        let uiColor = UIColor(foreground)
++        if !uiColor.getRed(&fgR, green: &fgG, blue: &fgB, alpha: &fgA) {
++            var white: CGFloat = 0
++            if uiColor.getWhite(&white, alpha: &fgA) {
++                fgR = white; fgG = white; fgB = white
++            } else if let c = uiColor.cgColor.components, c.count >= 3 {
++                fgR = c[0]; fgG = c[1]; fgB = c[2]
++            } else if let c = uiColor.cgColor.components, c.count >= 1 {
++                fgR = c[0]; fgG = c[0]; fgB = c[0]
++            } else {
++                return Color.primary
++            }
++        }
++        var bgR: CGFloat = 0, bgG: CGFloat = 0, bgB: CGFloat = 0, bgA: CGFloat = 0
++        if !UIColor(Color(.systemBackground)).getRed(&bgR, green: &bgG, blue: &bgB, alpha: &bgA) {
++            bgR = 1; bgG = 1; bgB = 1
++        }
++        var red = 0.5 * fgR + 0.5 * bgR
++        var green = 0.5 * fgG + 0.5 * bgG
++        var blue = 0.5 * fgB + 0.5 * bgB
++        let brightness = 0.2126 * red + 0.7152 * green + 0.0722 * blue
++        let offset: CGFloat = brightness < 0.5 ? 0.4 : -0.4
++        red = min(max(red + offset, 0.0), 1.0)
++        green = min(max(green + offset, 0.0), 1.0)
++        blue = min(max(blue + offset, 0.0), 1.0)
++        return Color(red: Double(red), green: Double(green), blue: Double(blue))
++    }
++}
++
++private final class ReposSearchContext: ObservableObject {
++    @Published var query: String = ""
++    @Published var debouncedQuery: String = ""
++    private var cancellables = Set<AnyCancellable>()
++
++    init() {
++        $query
++            .debounce(for: .seconds(0.2), scheduler: DispatchQueue.main)
++            .sink { [weak self] value in self?.debouncedQuery = value }
++            .store(in: &cancellables)
++    }
++}
++
++// MARK: - Streaming HTTPS Client
++
++private final class ReposStreamingDownloadDelegate: NSObject, URLSessionDataDelegate {
++    private let maxBytes: Int64
++    private let destinationFD: Int32?
++    private let allowedJSONOnly: Bool
++    private let lock = NSLock()
++    private var redirectCount = 0
++    private var receivedBytes: Int64 = 0
++    private var hasher = SHA256()
++    private var bufferedData = Data()
++    private var capturedError: Error?
++    private var completed = false
++    private let onProgress: ((Int64, Int64?) -> Void)?
++    private var expectedLength: Int64?
++    private var continuation: CheckedContinuation<(Data, Int64, String), Error>?
++
++    init(
++        maxBytes: Int64,
++        destinationFD: Int32?,
++        allowedJSONOnly: Bool,
++        onProgress: ((Int64, Int64?) -> Void)?,
++        continuation: CheckedContinuation<(Data, Int64, String), Error>
++    ) {
++        self.maxBytes = maxBytes
++        self.destinationFD = destinationFD
++        self.allowedJSONOnly = allowedJSONOnly
++        self.onProgress = onProgress
++        self.continuation = continuation
++    }
++
++    private func finish(with result: Result<(Data, Int64, String), Error>) {
++        lock.lock()
++        guard !completed, let cont = continuation else { lock.unlock(); return }
++        completed = true; continuation = nil
++        lock.unlock()
++        cont.resume(with: result)
++    }
++
++    private func fail(_ error: Error, task: URLSessionTask) {
++        lock.lock()
++        if capturedError == nil { capturedError = error }
++        lock.unlock()
++        task.cancel()
++    }
++
++    func urlSession(
++        _ session: URLSession,
++        task: URLSessionTask,
++        willPerformHTTPRedirection response: HTTPURLResponse,
++        newRequest request: URLRequest,
++        completionHandler: @escaping (URLRequest?) -> Void
++    ) {
++        lock.lock()
++        let count = redirectCount
++        redirectCount += 1
++        lock.unlock()
++        guard let nextURL = request.url else {
++            fail(ReposValidationError.invalidURL("redirect"), task: task)
++            completionHandler(nil)
++            return
++        }
++        do {
++            var nextRequest = request
++            nextRequest.url = try ReposURLValidator.validateRedirectURL(to: nextURL, redirectCount: count)
++            completionHandler(nextRequest)
++        } catch {
++            fail(error, task: task)
++            completionHandler(nil)
++        }
++    }
++
++    func urlSession(
++        _ session: URLSession,
++        dataTask: URLSessionDataTask,
++        didReceive response: URLResponse,
++        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
++    ) {
++        guard let http = response as? HTTPURLResponse else {
++            fail(ReposValidationError.invalidURL("Non-HTTP response"), task: dataTask)
++            completionHandler(.cancel); return
++        }
++        guard (200...299).contains(http.statusCode) else {
++            fail(ReposValidationError.httpStatus(http.statusCode), task: dataTask)
++            completionHandler(.cancel); return
++        }
++        if let finalURL = http.url, (try? ReposURLValidator.validateHTTPSURL(finalURL)) == nil {
++            fail(ReposValidationError.insecureScheme("non-https"), task: dataTask)
++            completionHandler(.cancel); return
++        }
++        if http.expectedContentLength > maxBytes {
++            fail(ReposValidationError.payloadTooLarge(limitBytes: maxBytes), task: dataTask)
++            completionHandler(.cancel); return
++        }
++        if allowedJSONOnly, let mime = http.mimeType?.lowercased(), !mime.isEmpty,
++           !(mime.contains("json") || mime.contains("text/plain") || mime.contains("octet-stream")) {
++            fail(ReposValidationError.unsupportedContentType(mime), task: dataTask)
++            completionHandler(.cancel); return
++        }
++        lock.lock()
++        expectedLength = http.expectedContentLength > 0 ? http.expectedContentLength : nil
++        lock.unlock()
++        completionHandler(.allow)
++    }
++
++    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
++        lock.lock()
++        if capturedError != nil { lock.unlock(); dataTask.cancel(); return }
++        let newTotal = receivedBytes + Int64(data.count)
++        guard newTotal <= maxBytes else {
++            capturedError = ReposValidationError.payloadTooLarge(limitBytes: maxBytes)
++            lock.unlock(); dataTask.cancel(); return
++        }
++        receivedBytes = newTotal
++        hasher.update(data: data)
++        let expected = expectedLength
++        lock.unlock()
++
++        if let fd = destinationFD {
++            do {
++                try data.withUnsafeBytes { rawBuffer in
++                    guard let base = rawBuffer.baseAddress else { return }
++                    var written = 0
++                    while written < rawBuffer.count {
++                        let n = write(fd, base.advanced(by: written), rawBuffer.count - written)
++                        if n > 0 { written += n }
++                        else if n < 0 && errno == EINTR { continue }
++                        else { throw ReposValidationError.ioFailure("write failed (errno \(errno)).") }
++                    }
++                }
++            } catch {
++                fail(error, task: dataTask)
++                return
++            }
++        } else {
++            lock.lock(); bufferedData.append(data); lock.unlock()
++        }
++        onProgress?(newTotal, expected)
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
++        defer { session.finishTasksAndInvalidate() }
++        lock.lock()
++        let recorded = capturedError
++        let bytes = receivedBytes
++        let data = bufferedData
++        let digest = ReposSHA256.hexString(from: hasher.finalize())
++        lock.unlock()
++
++        if let recorded { finish(with: .failure(recorded)); return }
++        if let error {
++            let ns = error as NSError
++            finish(with: .failure(ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled ? ReposValidationError.cancelled : error))
++            return
++        }
++        guard bytes > 0 else { finish(with: .failure(ReposValidationError.emptyPayload)); return }
++        finish(with: .success((data, bytes, digest)))
++    }
++}
++
++enum ReposNetworkClient {
++    static var attemptsRootURL: URL? {
++        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
++            .appendingPathComponent(ReposPolicy.attemptDirectoryName, isDirectory: true)
++    }
++
++    private static func makeSession(delegate: URLSessionDataDelegate, timeout: TimeInterval) -> URLSession {
++        let config = URLSessionConfiguration.ephemeral
++        config.timeoutIntervalForRequest = timeout
++        config.timeoutIntervalForResource = timeout
++        config.requestCachePolicy = .reloadIgnoringLocalCacheData
++        config.httpCookieStorage = nil
++        config.urlCache = nil
++        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
++    }
++
++    static func fetchCatalogData(from url: URL) async throws -> Data {
++        let validated = try ReposURLValidator.validateHTTPSURL(url, stripFragment: true, normalizeDefaultPort: true)
++        var request = URLRequest(url: validated)
++        request.httpMethod = "GET"
++        request.timeoutInterval = ReposPolicy.requestTimeoutSeconds
++        request.setValue("application/json, text/plain;q=0.8", forHTTPHeaderField: "Accept")
++        let (data, _, _) = try await runStreamingRequest(
++            request: request,
++            maxBytes: Int64(ReposPolicy.maxSourceBytes),
++            destinationFD: nil,
++            allowedJSONOnly: true,
++            timeout: ReposPolicy.requestTimeoutSeconds,
++            onProgress: nil
++        )
++        return data
++    }
++
++    struct DownloadedPackage {
++        let attemptDir: URL
++        let localURL: URL
++        let byteCount: Int64
++        let sha256: String
++        let verification: ReposSHA256.PackageVerification
++    }
++
++    static func downloadAndVerifyPackage(
++        version: ReposVersionRecord,
++        onProgress: @escaping @Sendable (Int64, Int64?) -> Void
++    ) async throws -> DownloadedPackage {
++        if case .invalid(let raw) = version.declaredSHA256 {
++            throw ReposValidationError.invalidDeclaredSHA256(raw)
++        }
++        let validatedURL = try ReposURLValidator.validateHTTPSURL(version.downloadURL)
++        let ext = try ReposPackageCheck.resolvePackageExtension(for: validatedURL)
++        guard let attemptsRoot = attemptsRootURL else {
++            throw ReposValidationError.ioFailure("Caches directory unavailable.")
++        }
++        ReposSafeFileIO.sweepStaleAttempts(under: attemptsRoot, maxAgeSeconds: ReposPolicy.maxStaleAttemptAgeSeconds)
++        let attemptDir = try ReposSafeFileIO.createAttemptDirectory(under: attemptsRoot)
++        var handedOff = false
++        defer {
++            // Only remove attemptDir on failure/cancel; on success, LCRepositoryPackage.claim(in:)
++            // moves the file away (and stale/empty dirs are swept on subsequent launches/attempts).
++            if !handedOff {
++                ReposSafeFileIO.removeAttemptDirectory(attemptDir)
++            }
++        }
++
++        let stagedFile = attemptDir.appendingPathComponent("package.\(ext)")
++        let fd = open(stagedFile.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
++        guard fd >= 0 else {
++            throw ReposValidationError.ioFailure("Cannot create staging file (errno \(errno)).")
++        }
++
++        var request = URLRequest(url: validatedURL)
++        request.httpMethod = "GET"
++        request.timeoutInterval = ReposPolicy.downloadTimeoutSeconds
++
++        let byteCount: Int64
++        let digest: String
++        do {
++            let result = try await runStreamingRequest(
++                request: request,
++                maxBytes: ReposPolicy.maxPackageBytes,
++                destinationFD: fd,
++                allowedJSONOnly: false,
++                timeout: ReposPolicy.downloadTimeoutSeconds,
++                onProgress: onProgress
++            )
++            byteCount = result.1
++            digest = result.2
++            if fsync(fd) != 0 {
++                close(fd)
++                throw ReposValidationError.ioFailure("fsync failed for downloaded package (errno \(errno)).")
++            }
++            close(fd)
++        } catch {
++            close(fd)
++            throw error
++        }
++
++        try Task.checkCancellation()
++
++        let verification = try ReposPackageCheck.validateDownloadedPackage(
++            at: stagedFile,
++            declaredHash: version.declaredSHA256,
++            actualBytes: byteCount,
++            actualSHA256: digest
++        )
++
++        handedOff = true
++        return DownloadedPackage(
++            attemptDir: attemptDir,
++            localURL: stagedFile,
++            byteCount: byteCount,
++            sha256: digest,
++            verification: verification
++        )
++    }
++
++    private static func runStreamingRequest(
++        request: URLRequest,
++        maxBytes: Int64,
++        destinationFD: Int32?,
++        allowedJSONOnly: Bool,
++        timeout: TimeInterval,
++        onProgress: ((Int64, Int64?) -> Void)?
++    ) async throws -> (Data, Int64, String) {
++        var activeTask: URLSessionDataTask?
++        var wasCancelled = false
++        let taskLock = NSLock()
++        return try await withTaskCancellationHandler {
++            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, Int64, String), Error>) in
++                let delegate = ReposStreamingDownloadDelegate(
++                    maxBytes: maxBytes,
++                    destinationFD: destinationFD,
++                    allowedJSONOnly: allowedJSONOnly,
++                    onProgress: onProgress,
++                    continuation: continuation
++                )
++                let session = makeSession(delegate: delegate, timeout: timeout)
++                let task = session.dataTask(with: request)
++                taskLock.lock()
++                if wasCancelled {
++                    taskLock.unlock()
++                    session.finishTasksAndInvalidate()
++                    continuation.resume(throwing: ReposValidationError.cancelled)
++                    return
++                }
++                activeTask = task
++                taskLock.unlock()
++                task.resume()
++            }
++        } onCancel: {
++            taskLock.lock()
++            wasCancelled = true
++            let task = activeTask
++            taskLock.unlock()
++            task?.cancel()
++        }
++    }
++}
++
++// MARK: - View Model
++
++@MainActor
++final class LCReposViewModel: ObservableObject {
++    struct SourceItem: Identifiable, Hashable {
++        let id: String
++        let rawStoredURL: String
++        let url: URL?
++        let incompatibilityReason: String?
++        var source: ReposCatalogRecord?
++        var isLoading: Bool
++        var isShowingCachedData: Bool
++        var error: String?
++        var cacheWarning: String?
++
++        init(
++            rawStoredURL: String,
++            url: URL?,
++            incompatibilityReason: String? = nil,
++            isLoading: Bool = false,
++            source: ReposCatalogRecord? = nil,
++            isShowingCachedData: Bool = false,
++            error: String? = nil,
++            cacheWarning: String? = nil
++        ) {
++            self.rawStoredURL = rawStoredURL
++            self.url = url
++            self.id = url.map(ReposURLValidator.canonicalSourceKey) ?? "invalid|\(rawStoredURL)"
++            self.incompatibilityReason = incompatibilityReason
++            self.isLoading = isLoading
++            self.source = source
++            self.isShowingCachedData = isShowingCachedData
++            self.error = error
++            self.cacheWarning = cacheWarning
++        }
++
++        var isCompatible: Bool { url != nil && incompatibilityReason == nil }
++        var displayName: String { source?.name ?? url?.host ?? rawStoredURL }
++        var displayURLString: String { url?.absoluteString ?? rawStoredURL }
++        var primaryIconURL: URL? { source?.iconURL ?? source?.apps.first(where: { $0.iconURL != nil })?.iconURL }
++    }
++
++    @Published private(set) var sources: [SourceItem] = []
++    @Published var isRefreshingAll = false
++    private let defaultsKey = ReposPolicy.defaultsKey
++    private var refreshTracker = ReposRefreshTracker()
++    private var hasLoadedSources = false
++
++    private var cacheStore: ReposCacheStore? {
++        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
++        return ReposCacheStore(directory: caches.appendingPathComponent(ReposPolicy.cacheDirectoryName, isDirectory: true))
++    }
++
++    func loadSourcesIfNeeded() {
++        guard !hasLoadedSources else { return }
++        hasLoadedSources = true
++        if let attemptsRoot = ReposNetworkClient.attemptsRootURL {
++            ReposSafeFileIO.sweepStaleAttempts(under: attemptsRoot, maxAgeSeconds: ReposPolicy.maxStaleAttemptAgeSeconds)
++        }
++        loadStoredSources()
++        Task { await refreshAllSources() }
++    }
++
++    func addSource(from rawValue: String) async -> String? {
++        let normalizedURL: URL
++        do {
++            normalizedURL = try ReposURLValidator.normalizeSourceURL(from: rawValue)
++        } catch {
++            return error.localizedDescription
++        }
++        guard sources.count < ReposPolicy.maxSources else {
++            return ReposValidationError.tooManySources.localizedDescription
++        }
++        let canonical = ReposURLValidator.canonicalSourceKey(normalizedURL)
++        if sources.contains(where: { $0.id == canonical }) {
++            return ReposValidationError.duplicateSource.localizedDescription
++        }
++        let item = SourceItem(rawStoredURL: normalizedURL.absoluteString, url: normalizedURL, isLoading: true)
++        sources.append(item)
++        persistSources()
++        await refreshSource(id: item.id)
++        return nil
++    }
++
++    func removeSource(_ item: SourceItem) {
++        refreshTracker.cancel(for: item.id)
++        sources.removeAll { $0.id == item.id }
++        persistSources()
++        if let url = item.url { try? cacheStore?.remove(for: url) }
++    }
++
++    func refreshSource(_ item: SourceItem) async {
++        await refreshSource(id: item.id)
++    }
++
++    func refreshAllSources() async {
++        let ids = sources.filter(\.isCompatible).map(\.id)
++        guard !ids.isEmpty else { return }
++        isRefreshingAll = true
++        defer { isRefreshingAll = false }
++        for id in ids { await refreshSource(id: id) }
++    }
++
++    private func refreshSource(id: String) async {
++        guard let index = sources.firstIndex(where: { $0.id == id }),
++              let url = sources[index].url,
++              sources[index].isCompatible else { return }
++
++        let token = refreshTracker.begin(for: id)
++        sources[index].isLoading = true
++        sources[index].error = nil
++        sources[index].cacheWarning = nil
++
++        var previousData: Data?
++        var cacheLoadError: String?
++        if let store = cacheStore {
++            do { previousData = try store.load(for: url) }
++            catch { cacheLoadError = error.localizedDescription }
++        }
++
++        do {
++            let data = try await ReposNetworkClient.fetchCatalogData(from: url)
++            guard refreshTracker.isCurrent(id: id, token: token),
++                  let sourceIndex = sources.firstIndex(where: { $0.id == id }) else { return }
++
++            // Fix upstream bug: only skip re-decoding when previousData matches AND source is already loaded.
++            if let previousData, previousData == data, sources[sourceIndex].source != nil {
++                sources[sourceIndex].isLoading = false
++                sources[sourceIndex].isShowingCachedData = false
++                return
++            }
++
++            let decoded = try ReposCatalogDecoder.decode(from: data, baseURL: url)
++            sources[sourceIndex].source = decoded
++            sources[sourceIndex].isLoading = false
++            sources[sourceIndex].isShowingCachedData = false
++
++            if let store = cacheStore {
++                do { try store.save(data, for: url) }
++                catch { sources[sourceIndex].cacheWarning = "Could not update offline cache: \(error.localizedDescription)" }
++            } else if let cacheLoadError {
++                sources[sourceIndex].cacheWarning = "Offline cache unavailable: \(cacheLoadError)"
++            }
++        } catch {
++            guard refreshTracker.isCurrent(id: id, token: token),
++                  let sourceIndex = sources.firstIndex(where: { $0.id == id }) else { return }
++            sources[sourceIndex].error = error.localizedDescription
++            sources[sourceIndex].isLoading = false
++            sources[sourceIndex].isShowingCachedData = sources[sourceIndex].source != nil
++        }
++    }
++
++    private func loadStoredSources() {
++        let stored = UserDefaults.standard.array(forKey: defaultsKey) as? [String] ?? []
++        var loaded: [SourceItem] = []
++        var seenIDs = Set<String>()
++        for raw in stored {
++            let item: SourceItem
++            switch ReposURLValidator.classifyStoredSourceURL(raw) {
++            case .compatible(let url):
++                item = SourceItem(rawStoredURL: raw, url: url)
++            case .incompatible(let rawURL, let reason):
++                item = SourceItem(rawStoredURL: rawURL, url: nil, incompatibilityReason: reason, error: reason)
++            }
++            if seenIDs.insert(item.id).inserted { loaded.append(item) }
++        }
++        sources = loaded
++
++        guard let store = cacheStore else { return }
++        for index in sources.indices {
++            guard let url = sources[index].url, sources[index].isCompatible else { continue }
++            do {
++                if let data = try store.load(for: url) {
++                    sources[index].source = try ReposCatalogDecoder.decode(from: data, baseURL: url)
++                    sources[index].isShowingCachedData = true
++                }
++            } catch {
++                sources[index].cacheWarning = "Cached data ignored: \(error.localizedDescription)"
++            }
++        }
++    }
++
++    private func persistSources() {
++        UserDefaults.standard.set(sources.map { $0.url?.absoluteString ?? $0.rawStoredURL }, forKey: defaultsKey)
++    }
++}
++
++// MARK: - Package Download Controller (uses PR #15 LCRepositoryPackage handoff)
++
++@MainActor
++final class ReposPackageDownloader: ObservableObject {
++    @Published var isDownloading = false
++    @Published var activeVersionID: String?
++    @Published var statusText: String?
++
++    private var downloadTask: Task<Void, Never>?
++
++    func cancel() {
++        downloadTask?.cancel()
++        downloadTask = nil
++        isDownloading = false
++        activeVersionID = nil
++        statusText = nil
++    }
++
++    func downloadAndHandoff(
++        version: ReposVersionRecord,
++        sharedModel: SharedModel,
++        onError: @escaping (String) -> Void
++    ) {
++        guard !isDownloading else { return }
++        guard sharedModel.repositoryImport == nil else {
++            onError("Another repository package import is already pending.")
++            return
++        }
++        isDownloading = true
++        activeVersionID = version.id
++        statusText = "Downloading…"
++
++        downloadTask = Task { [weak self] in
++            defer {
++                Task { @MainActor [weak self] in
++                    self?.isDownloading = false
++                    self?.activeVersionID = nil
++                    self?.statusText = nil
++                    self?.downloadTask = nil
++                }
++            }
++            do {
++                let package = try await ReposNetworkClient.downloadAndVerifyPackage(version: version) { received, expected in
++                    Task { @MainActor [weak self] in
++                        let got = ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
++                        if let expected {
++                            let cap = ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)
++                            self?.statusText = "Downloading \(got) / \(cap)…"
++                        } else {
++                            self?.statusText = "Downloading \(got)…"
++                        }
++                    }
++                }
++                guard !Task.isCancelled else {
++                    ReposSafeFileIO.removeAttemptDirectory(package.attemptDir)
++                    return
++                }
++                await MainActor.run {
++                    guard sharedModel.repositoryImport == nil else {
++                        ReposSafeFileIO.removeAttemptDirectory(package.attemptDir)
++                        onError("Another repository package import is already pending.")
++                        return
++                    }
++                    sharedModel.repositoryImport = LCRepositoryPackage(
++                        file: package.localURL,
++                        sha256: package.sha256
++                    )
++                }
++            } catch ReposValidationError.cancelled, is CancellationError {
++                // Attempt directory already removed.
++            } catch {
++                await MainActor.run { onError(error.localizedDescription) }
++            }
++        }
++    }
++}
++
++// MARK: - Root Repos View (no-arg contract for Claude's LCTabView wiring)
++
++struct LCReposView: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    @StateObject private var viewModel = LCReposViewModel()
++    @StateObject private var downloader = ReposPackageDownloader()
++    @StateObject private var searchContext = ReposSearchContext()
++    @State private var errorMessage: String?
++    @State private var sourcePendingRemoval: LCReposViewModel.SourceItem?
++    @State private var unverifiedInstallPending: ReposVersionRecord?
++    @State private var pendingRepoConfirmationURL: URL?
++    @State private var expandedSources: Set<String> = []
++    @State private var isManagingSources = false
++
++    var body: some View {
++        NavigationView {
++            Group {
++                if viewModel.sources.isEmpty {
++                    VStack(spacing: 12) {
++                        Image(systemName: "link.badge.plus")
++                            .font(.system(size: 48))
++                            .foregroundColor(.secondary)
++                        Text("No repositories added yet. Tap + to add an HTTPS repository.")
++                            .multilineTextAlignment(.center)
++                            .foregroundStyle(.secondary)
++                    }
++                    .padding()
++                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
++                } else {
++                    ScrollView {
++                        LazyVStack(spacing: 16) {
++                            if downloader.isDownloading {
++                                HStack(spacing: 10) {
++                                    ProgressView()
++                                    Text(downloader.statusText ?? "Downloading package…")
++                                        .font(.footnote)
++                                    Spacer()
++                                    Button("Cancel", role: .cancel) { downloader.cancel() }
++                                        .font(.footnote.weight(.semibold))
++                                }
++                                .padding()
++                                .background(RoundedRectangle(cornerRadius: 14).fill(Color(uiColor: .secondarySystemBackground)))
++                                .padding(.horizontal)
++                            }
++
++                            ForEach(viewModel.sources, id: \.id) { item in
++                                let apps = filteredApps(for: item)
++                                LCRepoSectionView(
++                                    item: item,
++                                    filteredApps: apps,
++                                    isFiltering: isFiltering,
++                                    isExpanded: expandedSources.contains(item.id),
++                                    onRefresh: { Task { await viewModel.refreshSource(item) } },
++                                    onInstallVersion: requestInstall(version:),
++                                    onRemove: { sourcePendingRemoval = item },
++                                    toggleExpanded: { toggleExpansion(for: item.id) },
++                                    downloader: downloader
++                                )
++                                .padding(.horizontal)
++                                .animation(.easeInOut, value: apps.count)
++                            }
++
++                            if isFiltering && totalFilteredAppCount == 0 {
++                                Text("No matching apps found.")
++                                    .foregroundStyle(.gray)
++                                    .multilineTextAlignment(.center)
++                                    .frame(maxWidth: .infinity, minHeight: 160)
++                                    .padding(.horizontal)
++                            }
++                        }
++                        .padding(.vertical)
++                    }
++                }
++            }
++            .navigationTitle("Repos")
++            .toolbar {
++                ToolbarItem(placement: .topBarLeading) {
++                    if viewModel.isRefreshingAll {
++                        ProgressView()
++                    } else {
++                        Button { Task { await viewModel.refreshAllSources() } } label: {
++                            Label("Refresh All", systemImage: "arrow.clockwise")
++                        }
++                    }
++                }
++                ToolbarItem(placement: .topBarTrailing) {
++                    Button { isManagingSources = true } label: {
++                        Label("Manage Repos", systemImage: "plus")
++                    }
++                }
++            }
++        }
++        .navigationViewStyle(StackNavigationViewStyle())
++        .alert("Error", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
++            Button("OK", role: .cancel) { errorMessage = nil }
++        } message: { Text(errorMessage ?? "") }
++        .alert("Add Repository?", isPresented: Binding(get: { pendingRepoConfirmationURL != nil }, set: { if !$0 { pendingRepoConfirmationURL = nil } })) {
++            Button("Add") {
++                if let url = pendingRepoConfirmationURL {
++                    pendingRepoConfirmationURL = nil
++                    Task {
++                        if let error = await viewModel.addSource(from: url.absoluteString) {
++                            errorMessage = error
++                        }
++                    }
++                }
++            }
++            Button("Cancel", role: .cancel) { pendingRepoConfirmationURL = nil }
++        } message: {
++            Text("Add \(pendingRepoConfirmationURL?.absoluteString ?? "this repository")?")
++        }
++        .alert("Remove Repository?", isPresented: Binding(get: { sourcePendingRemoval != nil }, set: { if !$0 { sourcePendingRemoval = nil } })) {
++            Button("Remove", role: .destructive) {
++                if let item = sourcePendingRemoval { viewModel.removeSource(item) }
++                sourcePendingRemoval = nil
++            }
++            Button("Cancel", role: .cancel) { sourcePendingRemoval = nil }
++        } message: {
++            Text("Remove \(sourcePendingRemoval?.displayName ?? "this repository") and its cached catalog?")
++        }
++        .alert("Unverified Package", isPresented: Binding(get: { unverifiedInstallPending != nil }, set: { if !$0 { unverifiedInstallPending = nil } })) {
++            Button("Download & Import") {
++                if let version = unverifiedInstallPending {
++                    unverifiedInstallPending = nil
++                    downloader.downloadAndHandoff(version: version, sharedModel: sharedModel) { errorMessage = $0 }
++                }
++            }
++            Button("Cancel", role: .cancel) { unverifiedInstallPending = nil }
++        } message: {
++            Text("This repository did not provide a SHA-256 checksum for this version. Its integrity cannot be verified before importing.")
++        }
++        .sheet(isPresented: $isManagingSources) {
++            if #available(iOS 16.0, *) {
++                ManageReposSheet(viewModel: viewModel, isPresented: $isManagingSources)
++                    .presentationDetents([.large])
++            } else {
++                ManageReposSheet(viewModel: viewModel, isPresented: $isManagingSources)
++            }
++        }
++        .searchable(text: $searchContext.query, placement: .navigationBarDrawer(displayMode: .always))
++        .onAppear {
++            viewModel.loadSourcesIfNeeded()
++            consumePendingRepositoryAddress()
++        }
++        .onChange(of: sharedModel.pendingRepositoryAddress) { _ in
++            consumePendingRepositoryAddress()
++        }
++        .onChange(of: viewModel.sources) { newSources in
++            expandedSources = expandedSources.intersection(Set(newSources.map(\.id)))
++        }
++    }
++
++    private var isFiltering: Bool {
++        !searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++    }
++
++    private var totalFilteredAppCount: Int {
++        viewModel.sources.reduce(0) { $0 + filteredApps(for: $1).count }
++    }
++
++    private func filteredApps(for item: LCReposViewModel.SourceItem) -> [ReposAppRecord] {
++        guard let source = item.source else { return [] }
++        let query = searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !query.isEmpty else { return source.apps }
++        let lower = query.lowercased()
++        return source.apps.filter { app in
++            app.name.lowercased().contains(lower)
++                || app.bundleIdentifier.lowercased().contains(lower)
++                || (app.developerName?.lowercased().contains(lower) ?? false)
++                || (app.subtitle?.lowercased().contains(lower) ?? false)
++        }
++    }
++
++    private func requestInstall(version: ReposVersionRecord) {
++        switch version.declaredSHA256 {
++        case .invalid(let raw):
++            errorMessage = ReposValidationError.invalidDeclaredSHA256(raw).localizedDescription
++        case .absent:
++            unverifiedInstallPending = version
++        case .valid:
++            downloader.downloadAndHandoff(version: version, sharedModel: sharedModel) { errorMessage = $0 }
++        }
++    }
++
++    private func consumePendingRepositoryAddress() {
++        guard let raw = sharedModel.pendingRepositoryAddress else { return }
++        sharedModel.pendingRepositoryAddress = nil
++        do {
++            pendingRepoConfirmationURL = try ReposURLValidator.normalizeSourceURL(from: raw)
++        } catch {
++            errorMessage = error.localizedDescription
++        }
++    }
++
++    private func toggleExpansion(for id: String) {
++        withAnimation(.easeInOut) {
++            if expandedSources.contains(id) { expandedSources.remove(id) }
++            else { expandedSources.insert(id) }
++        }
++    }
++}
++
++// MARK: - App Detail View
++
++private struct LCRepoAppDetailView: View {
++    let app: ReposAppRecord
++    let source: ReposCatalogRecord
++    let onInstallVersion: (ReposVersionRecord) -> Void
++    @ObservedObject var downloader: ReposPackageDownloader
++    @State private var selectedVersionID: String
++
++    init(app: ReposAppRecord, source: ReposCatalogRecord, onInstallVersion: @escaping (ReposVersionRecord) -> Void, downloader: ReposPackageDownloader) {
++        self.app = app
++        self.source = source
++        self.onInstallVersion = onInstallVersion
++        self.downloader = downloader
++        _selectedVersionID = State(initialValue: app.latestVersion?.id ?? app.versions.first?.id ?? "")
++    }
++
++    private var selectedVersion: ReposVersionRecord? {
++        app.versions.first(where: { $0.id == selectedVersionID }) ?? app.latestVersion
++    }
++
++    private var accentColor: Color {
++        app.tintColorHex.flatMap(ReposColorHelper.color(hexString:))
++            ?? source.tintColorHex.flatMap(ReposColorHelper.color(hexString:))
++            ?? .accentColor
++    }
++
++    var body: some View {
++        ScrollView {
++            VStack(alignment: .leading, spacing: 20) {
++                HStack(alignment: .top, spacing: 14) {
++                    LCRepoIconView(url: app.iconURL)
++                        .frame(width: 72, height: 72)
++                        .clipShape(RoundedRectangle(cornerRadius: 16))
++                    VStack(alignment: .leading, spacing: 6) {
++                        HStack(spacing: 6) {
++                            Text(app.name).font(.title3.bold())
++                            if app.isBeta {
++                                Text("BETA")
++                                    .font(.system(size: 10, weight: .heavy))
++                                    .foregroundColor(.white)
++                                    .padding(.horizontal, 6).padding(.vertical, 2)
++                                    .background(Capsule().fill(Color.orange))
++                            }
++                        }
++                        if let developer = app.developerName, !developer.isEmpty {
++                            Text(developer).font(.subheadline).foregroundStyle(.secondary)
++                        }
++                        if let subtitle = app.subtitle, !subtitle.isEmpty {
++                            Text(subtitle).font(.footnote).foregroundStyle(.secondary)
++                        }
++                        if let version = selectedVersion {
++                            let blocked = isBlockedHash(version)
++                            Button { onInstallVersion(version) } label: {
++                                HStack(spacing: 6) {
++                                    if downloader.isDownloading && downloader.activeVersionID == version.id {
++                                        ProgressView().tint(.white)
++                                        Text("Downloading…")
++                                    } else {
++                                        Text(blocked ? "Blocked" : "Get \(version.version)")
++                                    }
++                                }
++                                .font(.subheadline.weight(.semibold))
++                                .foregroundColor(.white)
++                                .padding(.horizontal, 16).padding(.vertical, 8)
++                                .background(Capsule().fill(blocked ? Color.gray : accentColor))
++                            }
++                            .disabled(downloader.isDownloading || blocked)
++                            .padding(.top, 2)
++                        } else {
++                            Text("No HTTPS download available").font(.footnote).foregroundStyle(.secondary)
++                        }
++                    }
++                    Spacer(minLength: 0)
++                }
++
++                if !app.screenshots.isEmpty {
++                    VStack(alignment: .leading, spacing: 8) {
++                        Text("Screenshots").font(.headline)
++                        TabView {
++                            ForEach(app.screenshots) { screenshot in
++                                AsyncImage(url: screenshot.url) { phase in
++                                    switch phase {
++                                    case .empty:
++                                        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
++                                            .background(Color(uiColor: .secondarySystemBackground))
++                                    case .success(let image):
++                                        image.resizable().scaledToFit()
++                                    case .failure:
++                                        VStack(spacing: 6) {
++                                            Image(systemName: "photo").foregroundStyle(.secondary)
++                                            Text("Screenshot unavailable").font(.caption).foregroundStyle(.secondary)
++                                        }
++                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
++                                        .background(Color(uiColor: .secondarySystemBackground))
++                                    @unknown default:
++                                        EmptyView()
++                                    }
++                                }
++                                .clipShape(RoundedRectangle(cornerRadius: 14))
++                                .padding(.horizontal, 4)
++                            }
++                        }
++                        .frame(height: 360)
++                        .tabViewStyle(.page(indexDisplayMode: .automatic))
++                    }
++                }
++
++                if let description = app.localizedDescription, !description.isEmpty {
++                    VStack(alignment: .leading, spacing: 8) {
++                        Text("Description").font(.headline)
++                        Text(description).font(.body).textSelection(.enabled)
++                    }
++                }
++
++                versionsSection
++
++                VStack(alignment: .leading, spacing: 8) {
++                    Text("Information").font(.headline)
++                    metadataRow("Source", value: source.name)
++                    metadataRow("Bundle ID", value: app.bundleIdentifier)
++                    if let category = app.category { metadataRow("Category", value: category.capitalized) }
++                    metadataRow("Catalog Format", value: "AltSource v\(source.formatVersion)")
++                    if let website = source.websiteURL {
++                        Link(destination: website) {
++                            Label("Repository Website", systemImage: "safari").font(.subheadline)
++                        }
++                        .padding(.top, 4)
++                    }
++                }
++                .padding()
++                .background(RoundedRectangle(cornerRadius: 14).fill(Color(uiColor: .secondarySystemBackground)))
++            }
++            .padding()
++        }
++        .navigationTitle(app.name)
++        .navigationBarTitleDisplayMode(.inline)
++    }
++
++    private var versionsSection: some View {
++        VStack(alignment: .leading, spacing: 10) {
++            Text("Versions").font(.headline)
++            if app.versions.isEmpty {
++                Text("This app does not expose any valid HTTPS packages.").font(.footnote).foregroundStyle(.secondary)
++            } else {
++                if app.versions.count > 1 {
++                    Picker("Version", selection: $selectedVersionID) {
++                        ForEach(app.versions) { v in Text(versionLabel(v)).tag(v.id) }
++                    }
++                    .pickerStyle(.menu)
++                }
++                if let version = selectedVersion {
++                    VStack(alignment: .leading, spacing: 8) {
++                        HStack {
++                            Text(versionLabel(version)).font(.subheadline.bold())
++                            Spacer()
++                            if let size = version.size {
++                                Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
++                                    .font(.caption).foregroundStyle(.secondary)
++                            }
++                        }
++                        if let date = version.releaseDate {
++                            Text(date.formatted(date: .abbreviated, time: .omitted))
++                                .font(.caption).foregroundStyle(.secondary)
++                        }
++                        Label(version.verificationSummary, systemImage: verificationIcon(for: version))
++                            .font(.caption.weight(.medium))
++                            .foregroundStyle(verificationColor(for: version))
++                        if let req = version.osRequirementText {
++                            Label("Requires \(req)", systemImage: "iphone").font(.caption).foregroundStyle(.secondary)
++                        } else {
++                            Label("Compatibility unknown — repository did not declare OS requirements.", systemImage: "questionmark.circle")
++                                .font(.caption).foregroundStyle(.secondary)
++                        }
++                        if let changelog = version.localizedDescription, !changelog.isEmpty {
++                            Divider()
++                            Text("What's New").font(.caption.bold()).foregroundStyle(.secondary)
++                            Text(changelog).font(.footnote).textSelection(.enabled)
++                        }
++                    }
++                    .padding()
++                    .background(RoundedRectangle(cornerRadius: 14).fill(Color(uiColor: .secondarySystemBackground)))
++                }
++                if app.skippedVersionCount > 0 {
++                    Text("\(app.skippedVersionCount) version(s) skipped due to invalid or non-HTTPS URLs.")
++                        .font(.caption).foregroundStyle(.secondary)
++                }
++            }
++        }
++    }
++
++    private func metadataRow(_ label: String, value: String) -> some View {
++        HStack {
++            Text(label).font(.caption).foregroundStyle(.secondary)
++            Spacer()
++            Text(value).font(.caption.weight(.medium)).multilineTextAlignment(.trailing).textSelection(.enabled)
++        }
++    }
++
++    private func versionLabel(_ v: ReposVersionRecord) -> String {
++        var parts = [v.version]
++        if let build = v.buildVersion, !build.isEmpty { parts.append("(\(build))") }
++        if let track = v.track, !track.isEmpty { parts.append("[\(track)]") }
++        return parts.joined(separator: " ")
++    }
++
++    private func isBlockedHash(_ v: ReposVersionRecord) -> Bool {
++        if case .invalid = v.declaredSHA256 { return true }
++        return false
++    }
++
++    private func verificationIcon(for v: ReposVersionRecord) -> String {
++        switch v.declaredSHA256 {
++        case .valid: return "checkmark.shield"
++        case .absent: return "exclamationmark.shield"
++        case .invalid: return "xmark.shield"
++        }
++    }
++
++    private func verificationColor(for v: ReposVersionRecord) -> Color {
++        switch v.declaredSHA256 {
++        case .valid: return .green
++        case .absent: return .orange
++        case .invalid: return .red
++        }
++    }
++}
++
++// MARK: - Manage Repos Sheet
++
++private struct ManageReposSheet: View {
++    @ObservedObject var viewModel: LCReposViewModel
++    @Binding var isPresented: Bool
++    @State private var manualSourceValue = ""
++    @State private var isAddingManual = false
++    @State private var addError: String?
++    @State private var sourcePendingRemoval: LCReposViewModel.SourceItem?
++    @FocusState private var isManualFieldFocused: Bool
++
++    var body: some View {
++        NavigationView {
++            List {
++                Section {
++                    if viewModel.sources.isEmpty {
++                        Text("No repositories added yet.").foregroundStyle(.secondary)
++                    } else {
++                        ForEach(viewModel.sources, id: \.id) { item in
++                            HStack(alignment: .top, spacing: 12) {
++                                LCRepoIconView(url: item.primaryIconURL)
++                                    .frame(width: 36, height: 36)
++                                    .clipShape(RoundedRectangle(cornerRadius: 8))
++                                    .opacity(item.isCompatible ? 1.0 : 0.45)
++                                VStack(alignment: .leading, spacing: 4) {
++                                    HStack(spacing: 6) {
++                                        Text(item.displayName).bold()
++                                        if !item.isCompatible {
++                                            Text("DISABLED")
++                                                .font(.system(size: 9, weight: .heavy))
++                                                .foregroundColor(.white)
++                                                .padding(.horizontal, 6).padding(.vertical, 2)
++                                                .background(Capsule().fill(Color.orange))
++                                        }
++                                    }
++                                    Text(item.displayURLString)
++                                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
++                                    if let reason = item.incompatibilityReason {
++                                        Text(reason).font(.caption2).foregroundStyle(.orange)
++                                    }
++                                }
++                            }
++                            .swipeActions(edge: .trailing) {
++                                Button(role: .destructive) { sourcePendingRemoval = item } label: {
++                                    Label("Remove", systemImage: "trash")
++                                }
++                            }
++                        }
++                    }
++                } header: { Text("Current Repositories") }
++
++                Section {
++                    VStack(alignment: .leading, spacing: 12) {
++                        TextField("https://example.com/source.json", text: $manualSourceValue)
++                            .textContentType(.URL)
++                            .keyboardType(.URL)
++                            .autocapitalization(.none)
++                            .disableAutocorrection(true)
++                            .focused($isManualFieldFocused)
++
++                        Button { attemptManualAdd() } label: {
++                            if isAddingManual { ProgressView().frame(maxWidth: .infinity) }
++                            else { Text("Add Repository").frame(maxWidth: .infinity) }
++                        }
++                        .buttonStyle(.borderedProminent)
++                        .disabled(manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isAddingManual)
++
++                        if let addError {
++                            Text(addError).font(.caption).foregroundStyle(.red)
++                        }
++                    }
++                    .padding(.vertical, 4)
++                } header: { Text("Add by URL (HTTPS only)") }
++            }
++            .listStyle(.insetGrouped)
++            .navigationTitle("Manage Repos")
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) {
++                    Button("Close") { isPresented = false }
++                }
++            }
++        }
++        .confirmationDialog(
++            "Remove Repository?",
++            isPresented: Binding(get: { sourcePendingRemoval != nil }, set: { if !$0 { sourcePendingRemoval = nil } }),
++            presenting: sourcePendingRemoval
++        ) { item in
++            Button("Remove", role: .destructive) {
++                viewModel.removeSource(item)
++                sourcePendingRemoval = nil
++            }
++            Button("Cancel", role: .cancel) { sourcePendingRemoval = nil }
++        } message: { item in
++            Text("Remove \(item.displayName)?")
++        }
++        .navigationViewStyle(StackNavigationViewStyle())
++    }
++
++    private func attemptManualAdd() {
++        let trimmed = manualSourceValue.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty, !isAddingManual else { return }
++        isAddingManual = true
++        addError = nil
++        Task {
++            if let error = await viewModel.addSource(from: trimmed) {
++                addError = error
++            } else {
++                manualSourceValue = ""
++                isManualFieldFocused = false
++            }
++            isAddingManual = false
++        }
++    }
++}
++
++// MARK: - Section, Banner & Icon Views
++
++private struct LCRepoSectionView: View {
++    let item: LCReposViewModel.SourceItem
++    let filteredApps: [ReposAppRecord]
++    let isFiltering: Bool
++    let isExpanded: Bool
++    let onRefresh: () -> Void
++    let onInstallVersion: (ReposVersionRecord) -> Void
++    let onRemove: () -> Void
++    let toggleExpanded: () -> Void
++    @ObservedObject var downloader: ReposPackageDownloader
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 12) {
++            HStack(alignment: .center, spacing: 12) {
++                Button(action: toggleExpanded) {
++                    HStack(spacing: 10) {
++                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right").foregroundStyle(.secondary)
++                        LCRepoIconView(url: item.primaryIconURL)
++                            .frame(width: 36, height: 36)
++                            .clipShape(RoundedRectangle(cornerRadius: 8))
++                            .opacity(item.isCompatible ? 1.0 : 0.45)
++                        Text(item.displayName).font(.system(.title2).bold())
++                    }
++                }
++                .buttonStyle(.plain)
++                Spacer()
++                if item.isLoading {
++                    ProgressView()
++                } else {
++                    Menu {
++                        if item.isCompatible {
++                            Button(action: onRefresh) { Label("Refresh", systemImage: "arrow.clockwise") }
++                        }
++                        Button(role: .destructive, action: onRemove) { Label("Remove", systemImage: "trash") }
++                    } label: {
++                        Image(systemName: "ellipsis.circle").imageScale(.large).foregroundColor(.secondary)
++                    }
++                }
++            }
++
++            if !item.isCompatible {
++                HStack(spacing: 8) {
++                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
++                    Text("Disabled: \(item.incompatibilityReason ?? "Incompatible URL")")
++                        .font(.footnote).foregroundStyle(.secondary)
++                }
++                .padding(10)
++                .background(RoundedRectangle(cornerRadius: 12).fill(Color(uiColor: .secondarySystemBackground)))
++            } else {
++                if let subtitle = item.source?.subtitle, !subtitle.isEmpty {
++                    Text(subtitle).font(.footnote).foregroundStyle(.secondary)
++                } else if item.source == nil, let host = item.url?.host {
++                    Text(host).font(.footnote).foregroundStyle(.secondary)
++                }
++                if let warning = item.cacheWarning {
++                    Text(warning).font(.caption).foregroundStyle(.orange)
++                }
++                if let error = item.error {
++                    VStack(alignment: .leading, spacing: 6) {
++                        Text(item.isShowingCachedData ? "Refresh failed (showing cached catalog)" : "Unable to load repository")
++                            .font(.subheadline).bold()
++                        Text(error).font(.footnote).foregroundStyle(.secondary)
++                        Button("Retry", action: onRefresh).font(.footnote)
++                    }
++                    .padding()
++                    .background(RoundedRectangle(cornerRadius: 18).fill(Color(uiColor: .secondarySystemBackground)))
++                }
++                if let source = item.source, isExpanded || isFiltering {
++                    VStack(spacing: 12) {
++                        ForEach(filteredApps[0..<min(50, filteredApps.count)]) { app in
++                            LCRepoAppBanner(app: app, source: source, onInstallVersion: onInstallVersion, downloader: downloader)
++                        }
++                        if filteredApps.isEmpty {
++                            Text("No apps in this repository.").font(.footnote).foregroundStyle(.secondary)
++                                .frame(maxWidth: .infinity, alignment: .leading)
++                        } else if filteredApps.count > 50 {
++                            Text("Showing first 50 of \(filteredApps.count) apps. Use search to narrow results.")
++                                .font(.footnote).foregroundStyle(.secondary)
++                                .frame(maxWidth: .infinity, alignment: .leading)
++                        }
++                    }
++                } else if item.isLoading && item.source == nil {
++                    ProgressView("Loading repository…").frame(maxWidth: .infinity, alignment: .leading)
++                }
++            }
++        }
++    }
++}
++
++private struct LCRepoAppBanner: View {
++    let app: ReposAppRecord
++    let source: ReposCatalogRecord
++    let onInstallVersion: (ReposVersionRecord) -> Void
++    @ObservedObject var downloader: ReposPackageDownloader
++    @AppStorage("dynamicColors") private var dynamicColors = true
++    @Environment(\.colorScheme) var colorScheme
++
++    private var primaryColor: Color {
++        guard dynamicColors else { return Color("FontColor") }
++        return app.tintColorHex.flatMap(ReposColorHelper.color(hexString:))
++            ?? source.tintColorHex.flatMap(ReposColorHelper.color(hexString:))
++            ?? Color("FontColor")
++    }
++
++    private var textColor: Color {
++        _ = colorScheme == .dark
++        return ReposColorHelper.readableTextColor(for: dynamicColors ? primaryColor : Color("FontColor"))
++    }
++
++    private var backgroundColor: Color {
++        dynamicColors ? primaryColor.opacity(0.5) : Color("AppBannerBG")
++    }
++
++    private var metadataText: String {
++        guard let latest = app.latestVersion else { return app.bundleIdentifier }
++        if let build = latest.buildVersion, !build.isEmpty {
++            return "\(latest.version) (\(build)) • \(app.bundleIdentifier)"
++        }
++        return "\(latest.version) • \(app.bundleIdentifier)"
++    }
++
++    private var subtitleText: String {
++        if let subtitle = app.subtitle, !subtitle.isEmpty { return subtitle }
++        return app.developerName ?? ""
++    }
++
++    var body: some View {
++        HStack {
++            NavigationLink {
++                LCRepoAppDetailView(app: app, source: source, onInstallVersion: onInstallVersion, downloader: downloader)
++            } label: {
++                HStack(alignment: .center, spacing: 12) {
++                    LCRepoIconView(url: app.iconURL)
++                        .frame(width: 60, height: 60)
++                        .clipShape(RoundedRectangle(cornerRadius: 12))
++                    VStack(alignment: .leading, spacing: 6) {
++                        HStack(spacing: 6) {
++                            Text(app.name).font(.system(size: 16)).bold().foregroundColor(.primary)
++                            if app.isBeta {
++                                Text("BETA")
++                                    .font(.system(size: 9, weight: .heavy))
++                                    .foregroundColor(.white)
++                                    .padding(.horizontal, 6).padding(.vertical, 3)
++                                    .background(Capsule().fill(Color.orange))
++                            }
++                        }
++                        Text(metadataText).font(.system(size: 12)).foregroundColor(textColor).lineLimit(1)
++                        if !subtitleText.isEmpty {
++                            Text(subtitleText).font(.system(size: 11)).foregroundColor(textColor).lineLimit(1)
++                        }
++                    }
++                }
++            }
++            .buttonStyle(.plain)
++
++            Spacer()
++
++            if let latest = app.latestVersion {
++                let blocked: Bool = { if case .invalid = latest.declaredSHA256 { return true }; return false }()
++                Button { onInstallVersion(latest) } label: {
++                    Text(blocked ? "Blocked" : "Get")
++                        .bold().foregroundColor(.white).lineLimit(1)
++                        .frame(height: 32).minimumScaleFactor(0.5)
++                }
++                .buttonStyle(BasicButtonStyle())
++                .disabled(downloader.isDownloading || blocked)
++                .padding(.horizontal, 14)
++                .frame(minWidth: 64).frame(height: 32).fixedSize()
++                .background(Capsule().fill(blocked ? Color.gray : (dynamicColors ? primaryColor : Color("FontColor"))))
++                .clipShape(Capsule())
++            }
++        }
++        .padding()
++        .frame(height: 88)
++        .background(RoundedRectangle(cornerSize: CGSize(width: 22, height: 22)).fill(backgroundColor))
++    }
++}
++
++private struct LCRepoIconView: View {
++    let url: URL?
++
++    var body: some View {
++        if let url {
++            AsyncImage(url: url) { phase in
++                switch phase {
++                case .success(let image): image.resizable().scaledToFill()
++                default: Image("DefaultIcon").resizable().scaledToFill()
++                }
++            }
++        } else {
++            Image("DefaultIcon").resizable().scaledToFill()
++        }
++    }
++}
