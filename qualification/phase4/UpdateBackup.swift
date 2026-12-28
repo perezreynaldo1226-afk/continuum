@@ -31,15 +31,13 @@ struct UpdateBackup: Codable, Equatable {
     }
 
     struct Item: Codable, Equatable {
-        enum Kind: String, Codable { case file, folder, link }
+        enum Kind: String, Codable { case file, folder }
         // Starts with the source name.
         let path: String
         let kind: Kind
         let size: Int
         let sha256: String
         let mode: Int
-        // Of a link.
-        var target: String?
     }
 
     let schema: Int
@@ -49,7 +47,7 @@ struct UpdateBackup: Codable, Equatable {
     let owner: CopyIdentity
     let sources: [String]
     let items: [Item]
-    // Left out, so the user can be told: secrets, and things that are not files.
+    // Left out, so the user can be told: secrets, links, and things that are not files.
     let skipped: [String]
 
     static let maxListBytes = 64 * 1024 * 1024
@@ -79,9 +77,6 @@ struct UpdateBackup: Codable, Equatable {
             guard UpdateFile.isRealFolder(source.url.deletingLastPathComponent()) else { throw UpdateBackupError.unreadable(source.name) }
             try walk(source.url, source.name, root: source.name, &items, &skipped, &origins)
         }
-        let links = Set(items.filter { $0.kind == .link }.map(\.path))
-        skipped += items.filter { !$0.isSafeLink(links) }.map(\.path)
-        items.removeAll { !$0.isSafeLink(links) }
         let total = items.reduce(0) { $0 + $1.size }
         guard total <= available - spareBytes else { throw UpdateBackupError.notEnoughSpace }
 
@@ -90,12 +85,11 @@ struct UpdateBackup: Codable, Equatable {
             let target = folder.appendingPathComponent(data)
             try makeFolder(target, mode: 0o700)
             for (index, item) in items.enumerated() {
-                let copy = target.appendingPathComponent(item.path), origin = origins[item.path]!
+                let copy = target.appendingPathComponent(item.path)
                 switch item.kind {
                 case .folder: try makeFolder(copy, mode: 0o700)
-                case .link: try copyLink(origin, copy, item)
                 case .file:
-                    let hash = try copyFile(origin, copy, item.path, mode: 0o600, expected: item.size)
+                    let hash = try copyFile(origins[item.path]!, copy, item.path, mode: 0o600, expected: item.size)
                     items[index] = Item(path: item.path, kind: .file, size: item.size, sha256: hash, mode: item.mode)
                 }
             }
@@ -118,8 +112,8 @@ struct UpdateBackup: Codable, Equatable {
         var info = stat()
         errno = 0
         if lstat(url.path, &info) != 0 {
-            // A source that does not exist has no data. Anything else is an error.
-            if errno == ENOENT, path == root { return }
+            // A source that does not exist is the same as an empty one. Anything else is an error.
+            if errno == ENOENT, path == root { return items.append(Item(path: path, kind: .folder, size: 0, sha256: "", mode: 0o700)) }
             throw UpdateBackupError.unreadable(path)
         }
         let mode = Int(info.st_mode) & 0o777
@@ -137,10 +131,6 @@ struct UpdateBackup: Codable, Equatable {
             }
         case S_IFREG where path != root:
             items.append(Item(path: path, kind: .file, size: Int(info.st_size), sha256: "", mode: mode))
-            origins[path] = url
-        case S_IFLNK where path != root:
-            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else { throw UpdateBackupError.unreadable(path) }
-            items.append(Item(path: path, kind: .link, size: 0, sha256: "", mode: 0, target: target))
             origins[path] = url
         default:
             guard path != root else { throw UpdateBackupError.unreadable(path) }
@@ -172,19 +162,18 @@ struct UpdateBackup: Codable, Equatable {
 
     private var hasSafePaths: Bool {
         var folders = Set<String>(), seen = Set<String>()
-        let links = Set(items.filter { $0.kind == .link }.map(\.path))
         guard sources.allSatisfy(UpdatePackage.isSafe), Set(sources.map { $0.lowercased() }).count == sources.count else { return false }
         for item in items {
             let parts = item.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-            guard seen.insert(item.path).inserted, item.size >= 0, (0...0o777).contains(item.mode), (item.kind == .link) == (item.target != nil), item.isSafeLink(links), sources.contains(parts[0]),
+            guard seen.insert(item.path).inserted, item.size >= 0, (0...0o777).contains(item.mode), sources.contains(parts[0]),
                   parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return false }
-            // Parents come first and are folders, so nothing is written through a link.
+            // Parents come first and are folders.
             if parts.count > 1 {
                 guard folders.contains(parts.dropLast().joined(separator: "/")) else { return false }
             } else if item.kind != .folder { return false }
             if item.kind == .folder { folders.insert(item.path) }
         }
-        return true
+        return folders.isSuperset(of: sources)
     }
 
     // `places` says where each source is now.
@@ -194,11 +183,10 @@ struct UpdateBackup: Codable, Equatable {
         guard other.isEmpty else { throw UpdateBackupError.damaged(other[0]) }
         for item in listed { found[item.path] = item }
         for item in items {
-            guard let actual = found.removeValue(forKey: item.path), actual.kind == item.kind, actual.size == item.size,
-                  actual.target.map({ Array($0.utf8) }) == item.target.map({ Array($0.utf8) }) else {
+            guard let actual = found.removeValue(forKey: item.path), actual.kind == item.kind, actual.size == item.size else {
                 throw UpdateBackupError.damaged(item.path)
             }
-            if restored, item.kind != .link, actual.mode != item.mode { throw UpdateBackupError.damaged(item.path) }
+            if restored, actual.mode != item.mode { throw UpdateBackupError.damaged(item.path) }
             let hash = item.kind == .file ? try Self.copyFile(origins[item.path]!, nil, item.path, mode: 0, expected: item.size) : ""
             guard hash == item.sha256 else { throw UpdateBackupError.damaged(item.path) }
         }
@@ -213,7 +201,6 @@ struct UpdateBackup: Codable, Equatable {
             let from = origin.appendingPathComponent(item.path), to = target.appendingPathComponent(item.path)
             switch item.kind {
             case .folder: try Self.makeFolder(to, mode: 0o700)
-            case .link: try Self.copyLink(from, to, item)
             case .file:
                 let hash = try Self.copyFile(from, to, item.path, mode: item.mode, expected: item.size)
                 guard hash == item.sha256 else { throw UpdateBackupError.damaged(item.path) }
@@ -236,12 +223,6 @@ struct UpdateBackup: Codable, Equatable {
     private static func flushFolders(_ items: [Item], in root: URL) throws {
         for path in items.filter({ $0.kind == .folder }).map(\.path).reversed() { try UpdateFile.flushFolder(root.appendingPathComponent(path)) }
         try UpdateFile.flushFolder(root)
-    }
-
-    private static func copyLink(_ from: URL, _ to: URL, _ item: Item) throws {
-        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: from.path),
-              target == item.target else { throw UpdateBackupError.changedWhileCopying(item.path) }
-        guard symlink(target, to.path) == 0 else { throw UpdateBackupError.unreadable(item.path) }
     }
 
     // Copies and hashes the same bytes. Without a target it only hashes.
@@ -282,28 +263,6 @@ struct UpdateBackup: Codable, Equatable {
     }
 }
 
-private extension UpdateBackup.Item {
-    // A link may only lead to somewhere in the same source, and not by way of
-    // another link, because ".." after a link leads out of where that link
-    // points to. Its last step may be a link: that one is checked as well.
-    func isSafeLink(_ links: Set<String>) -> Bool {
-        guard let target else { return true }
-        guard !target.isEmpty, !target.hasPrefix("/") else { return false }
-        var place = path.split(separator: "/").dropLast().map(String.init)
-        let steps = target.split(separator: "/")
-        for (index, step) in steps.enumerated() where step != "." {
-            if step == ".." {
-                guard place.count > 1 else { return false }
-                place.removeLast()
-            } else {
-                place.append(String(step))
-                if index < steps.count - 1, links.contains(place.joined(separator: "/")) { return false }
-            }
-        }
-        return true
-    }
-}
-
 // Puts a backup in place of the current data. The current data is moved aside
 // first and stays there until `finish`, so a restore can be undone.
 final class UpdateRestore {
@@ -311,21 +270,22 @@ final class UpdateRestore {
 
     // Where one source is during a restore. Folders are recognized by their
     // number on the volume, which moving does not change, never by name alone.
+    // The full path is not used, because the system may move the app's storage.
     private struct Source: Codable {
         let name: String
-        // The folder that holds the live one.
+        // The live place: the folder that holds it, and its name in there.
         let parent: UInt64
-        let original: UInt64?
-        let restored: UInt64?
+        let leaf: String
+        let original: UInt64
+        let restored: UInt64
 
         struct State: Equatable { var live, old, new, discarded: UInt64? }
 
         // Every state there can be, in order: untouched, original moved aside,
         // restored data in place, taken out again, original back.
         var states: [State] {
-            [.init(live: original, old: nil, new: restored, discarded: nil), .init(live: nil, old: original, new: restored, discarded: nil),
-             .init(live: restored, old: original, new: nil, discarded: nil), .init(live: nil, old: original, new: nil, discarded: restored),
-             .init(live: original, old: nil, new: nil, discarded: restored)]
+            [.init(live: original, new: restored), .init(old: original, new: restored), .init(live: restored, old: original),
+             .init(old: original, discarded: restored), .init(live: original, discarded: restored)]
         }
     }
     private static let replaced = 2, undone = 4
@@ -335,8 +295,11 @@ final class UpdateRestore {
         let backup: BackupReceipt
         // The list of the backup, to check the result without the backup.
         let list: Data
+        let volume: String
         let sources: [Source]
         var phase: Phase
+        // Which of the states above stays, once the user has decided.
+        var kept: Int?
     }
 
     private let folder: URL
@@ -374,7 +337,11 @@ final class UpdateRestore {
         guard try number(url, anyKind: true) != nil else { return nil }
         guard let bytes = try? UpdateFile.read(url, maxBytes: 2 * UpdateBackup.maxListBytes), let saved = try? JSONDecoder().decode(Record.self, from: bytes),
               saved.schema == 1, updateHex(SHA256.hash(data: saved.list)) == saved.backup.digest,
-              Set(saved.sources.map(\.name)).isSubset(of: live.keys) else { throw UpdateBackupError.damaged("restore record") }
+              let backup = try? UpdateBackup.decode(saved.list), backup.id == saved.backup.id, backup.owner == saved.backup.owner,
+              backup.sources == saved.sources.map(\.name), Set(backup.sources).isSubset(of: live.keys),
+              (saved.phase == .finished) == (saved.kept != nil), saved.kept.map({ [replaced, undone].contains($0) }) ?? true else {
+            throw UpdateBackupError.damaged("restore record")
+        }
         return saved
     }
 
@@ -406,14 +373,42 @@ final class UpdateRestore {
         return number
     }
 
+    // Everything has to be on one volume, and on the same one as before.
+    private func volume() throws -> String {
+        var device: dev_t?
+        for url in [folder] + live.values.map({ $0.deletingLastPathComponent() }) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, device == nil || device == info.st_dev else { throw UpdateBackupError.unreadable("volume") }
+            device = info.st_dev
+        }
+        #if os(Linux)
+        return "\(device!)"
+        #else
+        // The device number can change with a restart, this does not.
+        guard let id = try folder.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString else { throw UpdateBackupError.unreadable("volume") }
+        return id
+        #endif
+    }
+
+    private func now(_ source: Source) throws -> Source.State {
+        let name = source.name, url = live[name]!
+        guard try volume() == record?.volume, try parent(name) == source.parent, Array(url.lastPathComponent.utf8) == Array(source.leaf.utf8) else {
+            throw UpdateBackupError.unexpected(name)
+        }
+        return try .init(live: Self.number(url), old: Self.number(place("old", name)), new: Self.number(place("new", name)),
+                         discarded: Self.number(place("discarded", name)))
+    }
+
     // Where a source is between two states. Anything else is refused, and
     // nothing is moved or deleted.
     private func state(_ source: Source, _ allowed: ClosedRange<Int>) throws -> Int {
-        let name = source.name
-        let now = try Source.State(live: Self.number(live[name]!), old: Self.number(place("old", name)), new: Self.number(place("new", name)),
-                                   discarded: Self.number(place("discarded", name)))
-        guard try parent(name) == source.parent, let index = allowed.last(where: { source.states[$0] == now }) else { throw UpdateBackupError.unexpected(name) }
+        let now = try now(source)
+        guard let index = allowed.first(where: { source.states[$0] == now }) else { throw UpdateBackupError.unexpected(source.name) }
         return index
+    }
+
+    private func require(_ index: Int) throws {
+        for source in record?.sources ?? [] { _ = try state(source, index...index) }
     }
 
     // Refuses instead of replacing anything that is already there.
@@ -431,14 +426,14 @@ final class UpdateRestore {
             let current = live[source.name]!, name = source.name
             for index in start..<last {
                 switch index {
-                case 0: if source.original != nil { try move(current, place("old", name)) }
-                case 1: if source.restored != nil { try move(place("new", name), current) }
-                case 2: if source.restored != nil { try move(current, place("discarded", name)) }
-                default: if source.original != nil { try move(place("old", name), current) }
+                case 0: try move(current, place("old", name))
+                case 1: try move(place("new", name), current)
+                case 2: try move(current, place("discarded", name))
+                default: try move(place("old", name), current)
                 }
             }
         }
-        for source in record.sources { _ = try state(source, last...last) }
+        try require(last)
     }
 
     // The caller keeps every app closed until this returns. `current` is the
@@ -462,15 +457,23 @@ final class UpdateRestore {
         let list = try UpdateFile.read(backupFolder.appendingPathComponent(UpdateBackup.list), maxBytes: UpdateBackup.maxListBytes)
         guard updateHex(SHA256.hash(data: list)) == receipt.digest else { throw UpdateBackupError.changedWhileCopying("list") }
         guard try isClosed() else { throw UpdateBackupError.inUse }
-        let sources = try backup.sources.map {
-            try Source(name: $0, parent: parent($0), original: Self.number(live[$0]!), restored: Self.number(place("new", $0)))
+        let sources = try backup.sources.map { name -> Source in
+            let url = live[name]!, parent = try parent(name)
+            // Missing is the same as empty. An app may create it before the user
+            // decides, and that must not look like a mistake.
+            if try Self.number(url) == nil {
+                guard mkdir(url.path, 0o700) == 0 else { throw UpdateBackupError.unreadable(name) }
+                try UpdateFile.flushFolder(url.deletingLastPathComponent())
+            }
+            guard let original = try Self.number(url), let restored = try Self.number(place("new", name)) else { throw UpdateBackupError.unexpected(name) }
+            return Source(name: name, parent: parent, leaf: url.lastPathComponent, original: original, restored: restored)
         }
-        try save(Record(backup: receipt, list: list, sources: sources, phase: .replacing))
+        try save(Record(backup: receipt, list: list, volume: volume(), sources: sources, phase: .replacing))
         try resume()
     }
 
-    // Finishes whatever was interrupted. Safe to call at any time, and must be
-    // called before any app opens.
+    // Finishes whatever was interrupted, and makes sure that the data is where
+    // it belongs. Must be called before any app opens. If it throws, none may.
     func resume() throws {
         guard let record else { return try clearUnused() }
         switch record.phase {
@@ -482,8 +485,9 @@ final class UpdateRestore {
         case .undoing:
             try move(record, from: Self.replaced, to: Self.undone)
             try change(.undone)
+        case .replaced: try require(Self.replaced)
+        case .undone: try require(Self.undone)
         case .finished: try clear()
-        case .replaced, .undone: break
         }
     }
 
@@ -497,7 +501,7 @@ final class UpdateRestore {
     func undo(isClosed: () throws -> Bool) throws {
         guard let record, record.phase == .replaced || record.phase == .replacing else { throw UpdateBackupError.wrongStep }
         guard try isClosed() else { throw UpdateBackupError.inUse }
-        for source in record.sources { _ = try state(source, Self.replaced...Self.replaced) }
+        try require(Self.replaced)
         try change(.undoing)
         try resume()
     }
@@ -506,18 +510,30 @@ final class UpdateRestore {
     // is deleted, but only if everything is exactly where it belongs.
     func finish() throws {
         guard let record, record.phase == .replaced || record.phase == .undone else { throw UpdateBackupError.wrongStep }
-        let last = record.phase == .replaced ? Self.replaced : Self.undone
-        for source in record.sources { _ = try state(source, last...last) }
-        try change(.finished)
+        let kept = record.phase == .replaced ? Self.replaced : Self.undone
+        try require(kept)
+        var next = record
+        next.phase = .finished
+        next.kept = kept
+        try save(next)
         try clear()
     }
 
     // The record goes last, so that copies without a record are never deleted.
+    // What stays is looked at once more, because this deletes the only other copy.
     private func clear() throws {
+        guard let record, let kept = record.kept else { throw UpdateBackupError.wrongStep }
+        for source in record.sources {
+            let now = try now(source), end = source.states[kept]
+            // An earlier try may have deleted some of the rest already.
+            guard now.live == end.live, now.old == nil || now.old == end.old, now.new == nil, now.discarded == nil || now.discarded == end.discarded else {
+                throw UpdateBackupError.unexpected(source.name)
+            }
+        }
         for kind in ["new", "old", "discarded"] { try delete(kind) }
         try UpdateFile.flushFolder(folder)
         guard unlink(place("restore.json").path) == 0 else { throw UpdateBackupError.unreadable("restore record") }
-        record = nil
+        self.record = nil
         try UpdateFile.flushFolder(folder)
         step("cleared")
     }

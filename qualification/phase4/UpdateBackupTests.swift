@@ -60,10 +60,10 @@ extension UpdateContractTests {
         let secrets = ["ALTCertificate.p12", "PairingFile_RemoteRP.plist", "PairingFile_Lockdown.plist", "ALTPairingFile.mobiledevicepairing", "embedded.mobileprovision"]
         for name in secrets { try write("secret", data.appendingPathComponent("A/" + name)) }
         let made = try back(root)
-        try require(Set(made.skipped) == Set((secrets + ["outside", "absolute", "pipe"]).map { "Data/A/" + $0 }), "left out and listed")
+        try require(Set(made.skipped) == Set((secrets + ["inside", "outside", "absolute", "pipe"]).map { "Data/A/" + $0 }), "left out and listed")
         let checked = try UpdateBackup.verify(root.appendingPathComponent("backup"))
         try require(checked.backup == made && checked.receipt.id == made.id && checked.receipt.owner == identity(11), "read back")
-        try require(made.items.contains { $0.path == "Data/A/inside" && $0.kind == .link } && made.sources == ["Data", "Groups", "Tweaks"], "content")
+        try require(!made.items.contains { $0.path.hasPrefix("Data/A/inside") } && made.sources == ["Data", "Groups", "Tweaks"], "content")
 
         func refuses(_ error: UpdateBackupError, _ name: String, _ body: () throws -> Void) throws { try rejects(error, name, body) }
         func gone(_ name: String) throws { try require(!FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path), "nothing left behind") }
@@ -86,21 +86,6 @@ extension UpdateContractTests {
             _ = try UpdateBackup.create([.init(name: "link", url: data.appendingPathComponent("A/inside"))], in: root.appendingPathComponent("b1"),
                                         owner: identity(11), now: now, available: plenty) { true }
         }
-        // Links: only within the source, and never by way of another link.
-        do {
-            let place = try folder(), a = place.appendingPathComponent("s/a/b")
-            try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
-            let safe = ["up": "../b", "far": "../../a/b/x", "dot": "./x", "last": "up", "loop1": "loop2", "loop2": "loop1", "missing": "none/../x"]
-            let unsafe = ["out": "../../../x", "etc": "/etc", "self": "../../../s", "chain": "last/../../x", "hop": "up/x", "end": "up/.", "round": "loop1/.."]
-            for (name, target) in safe.merging(unsafe, uniquingKeysWith: { $1 }) {
-                try FileManager.default.createSymbolicLink(atPath: a.appendingPathComponent(name).path, withDestinationPath: target)
-            }
-            let made = try UpdateBackup.create([.init(name: "s", url: place.appendingPathComponent("s"))], in: place.appendingPathComponent("b"),
-                                               owner: identity(11), now: now, available: plenty) { true }
-            try require(Set(made.skipped) == Set(unsafe.keys.map { "s/a/b/" + $0 }), "links left out: \(made.skipped.sorted())")
-            try require(Set(made.items.filter { $0.kind == .link }.map(\.path)) == Set(safe.keys.map { "s/a/b/" + $0 }), "links kept")
-        }
-
         // Damage of every kind is found.
         func edited(_ from: String, _ to: String) -> (URL) throws -> Void {
             { folder in
@@ -126,17 +111,18 @@ extension UpdateContractTests {
         try damaged("Data/extra") { try Data().write(to: $0.appendingPathComponent("data/Data/extra")) }
         try damaged("Extra") { try FileManager.default.createDirectory(at: $0.appendingPathComponent("data/Extra"), withIntermediateDirectories: false) }
         try damaged("Data/A/inside") {
-            try FileManager.default.removeItem(at: $0.appendingPathComponent("data/Data/A/inside"))
             try FileManager.default.createSymbolicLink(atPath: $0.appendingPathComponent("data/Data/A/inside").path, withDestinationPath: "../B/y")
         }
-        try damaged("list", edited("..\\/B\\/x", "..\\/..\\/x"))
-        try damaged("list", edited("..\\/B\\/x", "inside\\/x"))
+        // A backup never holds a link, whatever its list says.
+        try damaged("list", edited("\"kind\":\"file\"", "\"kind\":\"link\""))
+        try damaged("list", edited("[\"Data\",\"Groups\",\"Tweaks\"]", "[\"Data\",\"Groups\",\"Tweaks\",\"More\"]"))
         let empty = root.appendingPathComponent("empty")
         _ = try UpdateBackup.create([.init(name: "Data", url: root.appendingPathComponent("none"))], in: empty, owner: identity(11), now: now, available: plenty) { true }
-        try require(UpdateBackup.verify(empty).backup.items.isEmpty, "nothing to save")
+        try require(UpdateBackup.verify(empty).backup.items.map(\.path) == ["Data"], "nothing to save")
         for (name, change) in [("missing", { _ in }), ("a file", { try Data().write(to: $0) }), ("a link", { try FileManager.default.createSymbolicLink(at: $0, withDestinationURL: data) }),
                                ("unreadable", { mkdir($0.path, 0) })] as [(String, (URL) throws -> Void)] {
             let content = empty.appendingPathComponent("data")
+            if name == "missing" { try FileManager.default.removeItem(at: content.appendingPathComponent("Data")) }
             try require(rmdir(content.path) == 0 || unlink(content.path) == 0 || !FileManager.default.fileExists(atPath: content.path), "removed")
             try change(content)
             // An administrator can read it anyway.
@@ -197,7 +183,9 @@ extension UpdateContractTests {
         try write("old", locked.appendingPathComponent("file"), mode: 0o400)
         try require(chmod(locked.path, 0o500) == 0, "mode")
         _ = try back(root)
-        let saved = try picture(root)
+        var saved = try picture(root)
+        // Missing in the backup comes back as an empty folder.
+        saved["Tweaks"] = "700"
         try fill(root, "new")
         try FileManager.default.removeItem(at: root.appendingPathComponent("live/Groups"))
         try write("new", root.appendingPathComponent("live/Tweaks/added.dylib"))
@@ -205,6 +193,9 @@ extension UpdateContractTests {
         try FileManager.default.createDirectory(at: root.appendingPathComponent("restore"), withIntermediateDirectories: false)
         return (root, saved, try picture(root))
     }
+
+    // As before the restore. A folder that was missing is an empty one now.
+    static func undone(_ current: [String: String]) -> [String: String] { current.merging(["Groups": "700"], uniquingKeysWith: { old, _ in old }) }
 
     static func restoreChild(_ root: URL, action: String, killAt: Int) throws {
         var count = 0
@@ -254,7 +245,7 @@ extension UpdateContractTests {
             try rejects(UpdateBackupError.wrongStep, "restore over a restore") { try begin(restore, root) }
             try rejects(UpdateBackupError.inUse, "undo with an open app") { try restore.undo { false } }
             try restore.undo { true }
-            try require(try picture(root) == current && restore.phase == .undone, "undone")
+            try require(try picture(root) == undone(current) && restore.phase == .undone, "undone")
             try restore.finish()
             try begin(restore, root)
             try restore.finish()
@@ -349,6 +340,91 @@ extension UpdateContractTests {
             try manager.moveItem(at: root.appendingPathComponent("away"), to: root.appendingPathComponent("live/Data"))
             try restore.finish()
         }
+        // Decided, then killed before the other copy was deleted. What stays must
+        // still be there. The other copy may be gone in part.
+        for keepsRestored in [true, false] {
+            func killedWhileFinishing() throws -> (URL, [String: String]) {
+                let (root, saved, current) = try changed()
+                try require(!run(root, "start", killAt: -1) && (keepsRestored || !run(root, "undo", killAt: -1)) && run(root, "finish", killAt: 0), "killed while finishing")
+                return (root, keepsRestored ? saved : undone(current))
+            }
+            let other = keepsRestored ? "restore/old/Data" : "restore/discarded/Data"
+            for (name, change) in [
+                ("missing", { try manager.moveItem(at: $0.appendingPathComponent("live/Data"), to: $0.appendingPathComponent("away")) }),
+                ("replaced", {
+                    try manager.moveItem(at: $0.appendingPathComponent("live/Data"), to: $0.appendingPathComponent("away"))
+                    try manager.createDirectory(at: $0.appendingPathComponent("live/Data"), withIntermediateDirectories: false)
+                }),
+                ("swapped", {
+                    try manager.moveItem(at: $0.appendingPathComponent("live/Data"), to: $0.appendingPathComponent("away"))
+                    try manager.moveItem(at: $0.appendingPathComponent(other), to: $0.appendingPathComponent("live/Data"))
+                }),
+                ("other copy replaced", {
+                    try manager.moveItem(at: $0.appendingPathComponent(other), to: $0.appendingPathComponent("away"))
+                    try manager.createDirectory(at: $0.appendingPathComponent(other), withIntermediateDirectories: false)
+                })
+            ] as [(String, (URL) throws -> Void)] {
+                let (root, _) = try killedWhileFinishing()
+                try change(root)
+                let before = try tree(root), restore = try open(root)
+                try rejects(UpdateBackupError.unexpected("Data"), "kept data " + name) { try restore.resume() }
+                try require(try tree(root) == before && restore.phase == .finished, name + ": nothing deleted")
+            }
+            let (root, result) = try killedWhileFinishing()
+            chmod(root.appendingPathComponent(other + "/A/locked").path, 0o700)
+            try manager.removeItem(at: root.appendingPathComponent(other))
+            try open(root).resume()
+            try require(try picture(root) == result && left(root).isEmpty, "deleting goes on")
+        }
+        do {
+            // Before the decision the data is checked at every start as well.
+            let (root, saved, current) = try changed()
+            for action in ["start", "undo"] {
+                try require(!run(root, action, killAt: -1), "prepared")
+                try manager.moveItem(at: root.appendingPathComponent("live/Groups"), to: root.appendingPathComponent("away"))
+                try rejects(UpdateBackupError.unexpected("Groups"), "missing after " + action) { try open(root).resume() }
+                try manager.moveItem(at: root.appendingPathComponent("away"), to: root.appendingPathComponent("live/Groups"))
+                try open(root).resume()
+                try require(try picture(root) == (action == "start" ? saved : undone(current)), "in place after " + action)
+            }
+        }
+        do {
+            // The same folder under another name, next to where it was.
+            let (root, _, _) = try changed()
+            try require(run(root, "start", killAt: 1), "killed")
+            for name in ["Tweaks2", "tweaks"] {
+                try manager.moveItem(at: root.appendingPathComponent("live/Tweaks"), to: root.appendingPathComponent("live/" + name))
+                var places = live(root)
+                places["Tweaks"] = root.appendingPathComponent("live/" + name)
+                let before = try tree(root)
+                do {
+                    let restore = try UpdateRestore(folder: root.appendingPathComponent("restore"), live: places)
+                    try rejects(UpdateBackupError.unexpected("Tweaks"), "renamed to " + name) { try restore.resume() }
+                }
+                try require(try tree(root) == before, "nothing moved")
+                try manager.moveItem(at: root.appendingPathComponent("live/" + name), to: root.appendingPathComponent("live/Tweaks"))
+            }
+            // The app fills a folder that the backup did not have, before the user decides.
+            let restore = try open(root)
+            try restore.resume()
+            try write("made by the app", root.appendingPathComponent("live/Tweaks/new"))
+            try restore.resume()
+            try restore.finish()
+            try require(String(contentsOf: root.appendingPathComponent("live/Tweaks/new"), encoding: .utf8) == "made by the app" && left(root).isEmpty, "new data kept")
+        }
+        do {
+            // A record that leaves out a source, or has another decision than its step.
+            for (name, from, to) in [("source left out", "\"name\":\"Tweaks\"", "\"name\":\"Groups\""), ("no decision", "\"phase\":\"replacing\"", "\"phase\":\"finished\""),
+                                     ("early decision", "\"phase\":\"replacing\"", "\"phase\":\"replacing\",\"kept\":2"),
+                                     ("unknown decision", "\"phase\":\"replacing\"", "\"phase\":\"finished\",\"kept\":1")] {
+                let (root, _, _) = try changed(), file = root.appendingPathComponent("restore/restore.json")
+                try require(run(root, "start", killAt: 1), "killed")
+                let text = try String(contentsOf: file, encoding: .utf8)
+                try require(text.contains(from), from)
+                try Data(text.replacingOccurrences(of: from, with: to).utf8).write(to: file)
+                try rejects(UpdateBackupError.damaged("restore record"), name) { _ = try open(root) }
+            }
+        }
         do {
             // The restored data was damaged on the way. It never counts as restored, but can be undone.
             let (root, _, current) = try changed()
@@ -358,9 +434,9 @@ extension UpdateContractTests {
             try rejects(UpdateBackupError.damaged("Data/A/empty"), "damaged copy") { try restore.resume() }
             try rejects(UpdateBackupError.wrongStep, "finishing damaged data") { try restore.finish() }
             try restore.undo { true }
-            try require(try picture(root) == current, "damaged copy undone")
+            try require(try picture(root) == undone(current), "damaged copy undone")
             try restore.finish()
-            try require(try picture(root) == current && left(root).isEmpty, "original kept")
+            try require(try picture(root) == undone(current) && left(root).isEmpty, "original kept")
         }
         do {
             // The record is lost while the original is still aside.
@@ -430,7 +506,7 @@ extension UpdateContractTests {
                 let result = try picture(root), name = "\(action) killed after step \(step)"
                 switch restore.phase {
                 case .replaced: try require(result == saved && action != "finish", name + ": restored")
-                case .undone: try require(result == current && action == "undo", name + ": undone")
+                case .undone: try require(result == undone(current) && action == "undo", name + ": undone")
                 case nil:
                     try require(result == (action == "finish" ? saved : current), name + ": unchanged")
                     try require(try left(root).isEmpty, name + ": cleaned up")
