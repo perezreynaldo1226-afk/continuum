@@ -12,7 +12,10 @@ that an installation or repair worked. No computer is needed.
 - [ ] Developer Mode is on, and the loopback VPN is on.
 - [ ] a-Shell is installed, and has the program folder made by `materialize.py` from that commit.
 - [ ] A pairing that a-Shell can use is there already. **If not, pairing is a separate step that is not only a look:** the iPhone remembers
-      a-Shell until it is removed in Settings. The owner has to allow it by itself. Then: `python3 -m continuum_setup.probe pair`
+      a-Shell until it is removed in Settings. The owner has to allow it by itself. Prefer a remote pairing file that SideStore or StikDebug
+      already uses: `python3 -m continuum_setup.probe pair FILE`. It is checked and stays in the program's folder. Never send it to anyone.
+      A new pairing (`pair` without a file) was not tried yet: it needs Wi-Fi, takes at most 5 minutes, and a-Shell plays silence until it ends.
+      If it fails, stop and report. Don't repeat it.
 
 ## Steps
 

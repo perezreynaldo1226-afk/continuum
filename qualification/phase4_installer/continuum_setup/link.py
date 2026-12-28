@@ -1,11 +1,13 @@
 """Finds the phone: this one through its loopback VPN, or one on the same Wi-Fi as this computer."""
 
+from baristore import ashell, awake
 from baristore.device import session
 from baristore.pairing import flow, netinfo
 
-from . import Stop, phone
+from . import Stop, files, phone
 
 LOOK = 4
+PAIR = 5 * 60       # Seconds for all of it, also while a code is shown.
 
 
 def record():
@@ -13,6 +15,32 @@ def record():
     if found is None:
         raise Stop("This iPhone isn't paired yet. Run: continuum pair")
     return found
+
+
+class Limit:
+    """What `flow.run` asks once a second. By the clock, so that time in which iOS paused a-Shell counts, too."""
+
+    def __init__(self, seconds):
+        self.start, self.seconds = files.now(), seconds
+
+    def is_set(self):
+        return not 0 <= files.now() - self.start < self.seconds
+
+
+class Awake:
+    """Silent audio, so that iOS doesn't pause a-Shell while the user is in Settings. Only in a-Shell, only for this pairing,
+    and over before this ends, whatever happened inside."""
+
+    def __enter__(self):
+        self.release = awake.hold() if ashell.is_ashell() else None
+
+    def __exit__(self, *_):
+        if self.release:
+            playing = awake._thread
+            self.release()
+            playing.join(10)
+            if playing.is_alive():
+                raise Stop("The silent audio didn't stop. Close a-Shell in the app switcher.")
 
 
 def pair(say, version=None):
@@ -27,11 +55,17 @@ def pair(say, version=None):
             say("Type this code on your iPhone: " + value[0])
         elif kind == "wrong":
             say("That code was wrong. %d tries left." % value)
+        elif kind == "suspended":
+            say("iOS paused a-Shell. Open it for a moment, then go on in Settings.")
     flow.DISPLAY_NAME = "Continuum"
+    say("Stay on Wi-Fi. When Settings asks for a code, switch back here to read it. This stops by itself after %d minutes. Until then a-Shell plays "
+        "silence, so that it isn't paused." % (PAIR // 60) if ashell.is_ashell() else "This stops by itself after %d minutes." % (PAIR // 60))
+    limit = Limit(PAIR)
     try:
-        flow.run(event)
+        with Awake():
+            flow.run(event, limit)
     except flow.Failed as e:
-        raise Stop(str(e)) from e
+        raise Stop("The time for pairing is over. Nothing was paired. You can start again." if limit.is_set() else str(e)) from e
 
 
 def pair_with_file(data):

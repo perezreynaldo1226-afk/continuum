@@ -16,9 +16,10 @@ from http import client
 import world as w
 from world import BASE, DAY, TEAM, Clock, World
 
-from baristore import http, state
+from baristore import ashell, awake, http, state
 from baristore.apple import anisette, gsa, portal
 from baristore.device import services
+from baristore.pairing import flow
 from baristore.sign import bundle, codesign, p12
 from continuum_setup import __main__ as program
 import continuum_setup
@@ -1302,6 +1303,87 @@ class Probe(Case):
         self.assertEqual(len(made), 1)
         for words in (["install"], ["here", "x"], ["pair", "a", "b"]):
             self.stops("probe", probe.main, words)
+
+    def pairing(self, during, shell=True):
+        """link.pair with the real audio thread around a pairing that does `during`: (what was said, how it ended)."""
+        said, playing, closed = [], [], []
+
+        class Silence:
+            def check(self):
+                pass
+
+            def close(self):
+                closed.append(True)
+
+        def run(event, limit):
+            playing.append(awake._holders)
+            during(event, limit)
+        for thing, name, value in ((awake, "Silence", Silence), (flow, "run", run), (ashell, "is_ashell", lambda: shell)):
+            self.addCleanup(setattr, thing, name, getattr(thing, name))
+            setattr(thing, name, value)
+        try:
+            link.pair(said.append, "27.2")
+            end = None
+        except BaseException as e:
+            end = e
+        self.assertEqual(playing, [1 if shell else 0])
+        self.assertEqual((awake._holders, closed), (0, [True] if shell else []))
+        self.assertFalse(shell and awake._thread.is_alive())
+        return said, end
+
+    def test_silence_ends_with_the_pairing(self):
+        def fail(error):
+            def during(event, limit):
+                raise error
+            return during
+        said, end = self.pairing(lambda event, limit: event("suspended", None))
+        self.assertIsNone(end)
+        self.assertIn("paused a-Shell", said[-1])
+        self.assertIn("plays silence", said[0])
+        self.assertIsInstance(self.pairing(fail(flow.Failed("three tries")))[1], Stop)
+        self.assertIsInstance(self.pairing(fail(KeyboardInterrupt()))[1], KeyboardInterrupt)
+        self.assertIsInstance(self.pairing(fail(OSError("lost")))[1], OSError)
+        said, end = self.pairing(lambda event, limit: None, shell=False)
+        self.assertIsNone(end)
+        self.assertNotIn("silence", said[0])
+
+    def test_pairing_takes_no_longer_than_it_may(self):
+        def during(event, limit):
+            self.assertFalse(limit.is_set())
+            Clock.shift += link.PAIR - 5
+            self.assertFalse(limit.is_set())
+            Clock.shift += 6
+            self.assertTrue(limit.is_set())
+            raise flow.Failed(flow.CANCELLED)
+        self.assertIn("time for pairing is over", str(self.pairing(during)[1]))
+        limit = link.Limit(300)
+        Clock.shift -= 3600                 # The clock was set back.
+        self.assertTrue(limit.is_set())
+
+    def test_the_real_pairing_asks_for_the_limit(self):
+        """Also while a code is shown, where BariStore itself waits without an end."""
+        stopped = []
+
+        class Announcer:
+            state, error, record, ways, tries = "code", None, None, [], 1
+
+            def __init__(self, *_, **more):
+                self.tell = more["on_state"]
+
+            def start(self):
+                self.tell("code", "123456")
+                Clock.shift += link.PAIR
+                return True
+
+            def stop(self):
+                stopped.append(True)
+        self.addCleanup(setattr, flow.announcer, "Announcer", flow.announcer.Announcer)
+        flow.announcer.Announcer = Announcer
+        said = []
+        self.stops("time for pairing is over", link.pair, said.append, "27.2")
+        self.assertEqual(stopped, [True])
+        self.assertIn("123456", said[-1])
+        self.assertIsNone(flow.load_record())
 
     def test_off(self):
         continuum_setup.PROBE = False

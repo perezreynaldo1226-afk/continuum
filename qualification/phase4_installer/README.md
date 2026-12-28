@@ -43,6 +43,9 @@ The same program works in two places:
 - Only uploads of this program are removed from the iPhone, and only once no installation can use them.
 - The pairing goes into Continuum's Documents as a new file. The user chooses it in Continuum, which checks it. None of Continuum's files are changed.
 
+- Pairing on the iPhone ends by itself after 5 minutes. Until then a-Shell plays silence, so that iOS doesn't pause it while the user is in Settings.
+  The silence ends with the pairing, also after an error or Ctrl-C. The code is only shown, never logged.
+
 ## What stays closed
 
 - **Repairing** (`REPAIR_IS_DESIGNED`), until Continuum's own record of App ID requests and this one can't both ask. The rules for that are in
