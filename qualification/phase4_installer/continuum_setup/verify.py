@@ -3,12 +3,15 @@ Nothing here uses the code that signed it."""
 
 import hashlib
 import plistlib
+import unicodedata
 import struct
 import zipfile
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.serialization import Encoding, pkcs12
 
 from baristore import der
 
@@ -34,7 +37,17 @@ def slices(data):
         return [data]
     count = struct.unpack_from(">I", data, 4)[0]
     need(0 < count <= 16, "damaged program")
-    return [data[o:o + n] for _, _, o, n, _ in (struct.unpack_from(">5I", data, 8 + i * 20) for i in range(count))]
+    listed = sorted((struct.unpack_from(">5I", data, 8 + i * 20) for i in range(count)), key=lambda s: s[2])
+    need(len({s[:2] for s in listed}) == count, "the same kind of program twice")
+    at, out = 8 + count * 20, []
+    for kind, sub, start, size, _ in listed:
+        # Nothing between them, or after the last.
+        need(at <= start and start + size <= len(data) and not any(data[at:start]) and data[start + 4:start + 12] == struct.pack("<II", kind, sub),
+             "damaged program")
+        out.append(data[start:start + size])
+        at = start + size
+    need(at == len(data), "bytes after a program")
+    return out
 
 
 def is_program(head):
@@ -100,6 +113,7 @@ class Signed:
         self.seals = {n: cd[hashes_at - n * 32:hashes_at - n * 32 + 32] for n in range(1, special + 1)}
         for slot in (2, 5, 7):
             need(self.seals.get(slot, b"\0" * 32) == (sha(blobs[slot]) if slot in blobs else b"\0" * 32), "changed permissions")
+        self.cdhash = sha(cd)[:20].hex()
         self.entitlements = plistlib.loads(blobs[5][8:]) if 5 in blobs else None
         self.check_signer(blobs[0x10000][8:], cd, certificate)
 
@@ -123,6 +137,10 @@ class Signed:
         except InvalidSignature:
             raise Bad("wrong signature") from None
 
+    def is_same(self, other):
+        """Which of the slices is used depends on the phone, so they all have to say the same."""
+        return (self.name, self.team, self.seals, self.entitlements) == (other.name, other.team, other.seals, other.entitlements)
+
     def holds(self, slot, data):
         return self.seals.get(slot) == sha(data)
 
@@ -139,8 +157,28 @@ def covers(allowed, actual):
     return isinstance(allowed, dict) and isinstance(actual, dict) and all(k in allowed and fits(k, v) for k, v in actual.items())
 
 
+def files_of(z):
+    """{name: entry}. No name that is there twice, or that another file system could take for the same."""
+    entries = [i for i in z.infolist() if not i.is_dir()]
+    plain = {unicodedata.normalize("NFC", i.filename).casefold() for i in entries}
+    need(len(plain) == len(entries) == len(z.namelist()) - sum(i.is_dir() for i in z.infolist()), "a file twice")
+    for i in entries:
+        need(i.filename.startswith("Payload/") and not {"", ".", ".."} & set(i.filename.split("/")) and "\\" not in i.filename, "unexpected files")
+    return {i.filename: i for i in entries}
+
+
+def key_file(data, certificate):
+    """What Continuum will renew itself with: exactly this certificate and its key."""
+    try:
+        key, leaf, more = pkcs12.load_key_and_certificates(data, certificate["machine"].encode(), default_backend())
+    except Exception as e:
+        raise Bad("a key file that Continuum can't open") from e
+    need(key is not None and leaf is not None and leaf.public_bytes(Encoding.DER) == certificate["der"] and not more and
+         key.private_numbers() == certificate["key"].private_numbers(), "another key")
+
+
 def package(*args):
-    """{folder: Signed} of all bundles."""
+    """{folder: [Signed, one for each slice]} of all bundles."""
     try:
         return check(*args)
     except Stop:
@@ -153,24 +191,23 @@ def check(path, source, bundles, certificate, changed):
     """`bundles`: {folder: identifier}, all of them. `changed`: what signing had to change or add. Everything else is as in `source`."""
     out = {}
     with zipfile.ZipFile(path) as z, zipfile.ZipFile(source) as old:
-        names = [n for n in z.namelist() if not n.endswith("/")]
-        before = {i.filename: i for i in old.infolist() if not i.is_dir() and i.filename.startswith("Payload/")}
-        need(len(set(names)) == len(names) and all(n.startswith("Payload/") and ".." not in n.split("/") for n in names), "unexpected files")
+        names, before = files_of(z), files_of(old)
         need(set(names) == set(before) | {n for n in names if n in changed or n.endswith("/_CodeSignature/CodeResources")}, "unexpected files")
         digests, plists = {}, {}
         programs = {}
         for name in names:
-            info = z.getinfo(name)
-            link = (info.external_attr >> 16) & 0o170000 == 0o120000
+            mode = lambda info: info.external_attr >> 16
+            link = mode(names[name]) & 0o170000 == 0o120000
+            need(name not in before or mode(names[name]) == mode(before[name]), "another kind of file")
             data = z.read(name)
             if not link and is_program(data):
                 made, was = slices(data), slices(old.read(name)) if name in before else []
                 need(len(made) == len(was) and all(map(same_code, made, was)), "changed code")
                 found = [Signed(s, certificate) for s in made]
-                need(all(f.team == certificate["team"] for f in found), "another team")
-                programs[name] = found[0]
+                need(all(f.team == certificate["team"] and f.is_same(found[0]) for f in found), "another team")
+                programs[name] = found
             elif name not in changed and not name.endswith("/_CodeSignature/CodeResources"):
-                need((info.CRC, info.file_size) == (before[name].CRC, before[name].file_size), "a changed file")
+                need(data == old.read(name), "a changed file")
             digests[name] = {"symlink": data.decode()} if link else {"hash2": sha(data)}
             if name.endswith(("/Info.plist", "/_CodeSignature/CodeResources")):
                 plists[name] = data
@@ -179,8 +216,8 @@ def check(path, source, bundles, certificate, changed):
             need(info is not None and sealed is not None, "a part without a seal")
             values, own = plistlib.loads(info), folder + "/"
             program = programs.get(own + values["CFBundleExecutable"])
-            need(program is not None and values["CFBundleIdentifier"] == program.name == identifier, "another name")
-            need(program.holds(INFO, info) and program.holds(RESOURCES, sealed), "a changed part")
+            need(program is not None and values["CFBundleIdentifier"] == program[0].name == identifier, "another name")
+            need(program[0].holds(INFO, info) and program[0].holds(RESOURCES, sealed), "a changed part")
             skipped = {"Info.plist", "PkgInfo", values["CFBundleExecutable"]}
             wanted = {n[len(own):]: d for n, d in digests.items() if n.startswith(own) and n[len(own):] not in skipped and
                       not n[len(own):].startswith("_CodeSignature/") and not n.endswith((".DS_Store", ".lproj/locversion.plist"))}

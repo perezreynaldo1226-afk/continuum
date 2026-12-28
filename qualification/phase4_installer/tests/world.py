@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import plistlib
+import struct
 import tempfile
 import time
 import types
@@ -27,7 +28,7 @@ from continuum_setup import apple, files, phone, setup, trust
 
 continuum_setup.LIVE = True         # For the pretend world only: every way out of it is replaced below.
 BUILD = "24C100"
-setup.REPAIR_IS_DESIGNED, setup.QUALIFIED = True, frozenset({("27.2", BUILD)})
+setup.REPAIR_IS_DESIGNED, setup.SIGNER_CAN_BE_PROVEN, setup.QUALIFIED = True, True, frozenset({("27.2", BUILD)})
 BASE, TEAM, UDID = "com.example.continuum", "TEAM123456", "00008130-000A1B2C3D4E001E"
 PARTS = {"host": ("", ""), "launchApp": ("PlugIns/LaunchApp.appex", ".LaunchApp"), "liveProcess": ("PlugIns/LiveProcess.appex", ".LiveProcess"),
          "share": ("PlugIns/Share.appex", ".Share")}
@@ -92,14 +93,26 @@ def program(identifier, keychain, kept={}):
     return kept[identifier]
 
 
-def make_package(path, parts=PARTS, store=True, version="1.0", build="5", keychain=("host", "liveProcess"), more=()):
+def fat_program(*slices):
+    out, body = struct.pack(">II", 0xCAFEBABE, len(slices)), b""
+    for s in slices:
+        body += bytes(-len(body) % 0x4000)
+        out += struct.pack(">5I", *struct.unpack_from("<2I", s, 4), 0x4000 + len(body), len(s), 14)
+        body += s
+    return out.ljust(0x4000, b"\0") + body
+
+
+def make_package(path, parts=PARTS, store=True, version="1.0", build="5", keychain=("host", "liveProcess"), more=(), fat=()):
     root, inside = "Payload/Continuum.app", list(more)
 
     def part(folder, name, identifier, kind):
         info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": name, "CFBundlePackageType": kind, "CFBundleShortVersionString": version,
                 "CFBundleVersion": build, "MinimumOSVersion": "17.0"}
         inside.append((folder + "/Info.plist", plistlib.dumps(info), 0o644))
-        inside.append((folder + "/" + name, program(identifier, name in keychain), 0o755))
+        code = program(identifier, name in keychain)
+        if name in fat:
+            code = fat_program(code, code[:8] + b"\x02" + code[9:])      # arm64e, too.
+        inside.append((folder + "/" + name, code, 0o755))
     for role, (at, suffix) in parts.items():
         part(root + ("/" + at if at else ""), role, BASE + suffix, "APPL" if role == "host" else "XPC!")
     if store:
@@ -216,12 +229,21 @@ def profile(team, identifier, certs, devices, groups, days):
                                            "ExpirationDate": until, "Entitlements": entitlements}) + b"end"
 
 
+def cdhash(code):
+    """As iOS would: of the last slice, if there are more."""
+    if code[:4] == b"\xca\xfe\xba\xbe":
+        count = int.from_bytes(code[4:8], "big")
+        at, size = (int.from_bytes(code[8 + (count - 1) * 20 + n:][:4], "big") for n in (8, 12))
+        code = code[at:at + size]
+    return hashlib.sha256(helpers.blob_at(code, codesign.SLOT_CODEDIRECTORY)).hexdigest()[:40]
+
+
 class iPhone:
     """`faults`: {"upload" | "damage" | "open" | "lost" | "never" | "refuse": True}, each used once."""
 
     def __init__(self):
         self.boots, self.udid, self.os, self.build = 1, UDID, "27.2", BUILD
-        self.extensions, self.sent = [], []
+        self.extensions, self.sent, self.code = [], [], {}
         self.apps, self.profiles, self.files, self.installs, self.faults = {}, [], {}, 0, {}
         self.paths = 0
         self.staged = None
@@ -258,6 +280,8 @@ class iPhone:
                 leaf = plistlib.loads(ipa.files[b.dir + "/embedded.mobileprovision"].data[7:-3])["DeveloperCertificates"][-1]
                 app = dict(b.info, CFBundleIdentifier=b.id, Entitlements=e, Path=at + b.dir[len(main.dir):], Container="/data/" + b.id,
                            SignerIdentity=der.name_value(der.cert_info(leaf).subject, "2.5.4.3"), GroupContainers={g: "/shared" for g in e[apple.GROUPS]})
+                code = reader.read(b.dir + "/" + b.executable)
+                self.code[b.id] = {"certificate": hashlib.sha256(leaf).hexdigest(), "cdhash": cdhash(code)}
                 if b.dir == main.dir:
                     self.apps[b.id] = app
                 else:
@@ -352,6 +376,8 @@ def open_conn(s, names):
 session.Session = Session
 services.installed_profiles = lambda s: list(s.device.profiles) + [b"someone else's"]
 services.install_profile = lambda s, data: s.device.take(data)
+REAL_IDENTITIES = phone.code_identities
+phone.code_identities = lambda s: dict(s.device.code)       # What no iPhone is known to tell.
 services.Afc.open = lambda s: Afc(s.device, "")
 services.app_container = lambda s, host, documents: Afc(s.device, "/" + host)
 services.ServiceConn.open = open_conn

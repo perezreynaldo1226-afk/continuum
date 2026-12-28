@@ -16,7 +16,7 @@ The same program works in two places:
 | `continuum repair --full` | Installs over the copy, with the same team, identifiers and storage. |
 | `continuum continue` | Goes on after an interruption or a restart. |
 | `continuum check` | Looks for App IDs that Apple never confirmed. Sends nothing again. |
-| `continuum cancel` | Only before the iPhone was asked to install. |
+| `continuum cancel` | Before the iPhone was asked to install, or once everything it was asked for is settled. |
 | `continuum forget` | Deletes the signing key and the pairing here, once nothing is waiting. |
 
 `python3 -m continuum_setup.probe` only looks at a paired iPhone, and has a switch of its own (`PROBE`, off). See
@@ -32,13 +32,14 @@ The same program works in two places:
 - App IDs, certificates, devices and groups are asked for once. After that they are only looked for, whatever the answer was. The one exception is a
   connection that this very request wrote nothing to: that is counted, not guessed from the error.
 - The signed package is read again from the file by code that did not sign it (`verify.py`): every page, file, seal, signature, permission, and that
-  the programs are the ones of the release.
+  the programs are the ones of the release. All slices of a program have to say the same, and the key file inside has to be the approved one.
 - A failed upload can be repeated at once. The request to install is written down first and never sent again. What came of it is read from the iPhone
   after a restart.
-- What the app says about itself is only a hint. Its parts, team, signer, storage and permissions have to be what iOS says about each of them, and no
-  other app may use its storage. Otherwise it stops and changes nothing.
+- What the app says about itself is only a hint. Its parts, team, signing certificate, code, storage and permissions have to be what iOS says about
+  each of them, and no other app may use its storage. The name of the signer proves nothing. All of this is asked for again before the pairing is
+  given and before it is taken back.
 - `continuum repair` changes nothing in the Apple account. Each permission is written down before it is sent. If the iPhone doesn't list that very
-  one afterwards, it is not sent again. That it is still missing after a restart proves nothing.
+  one afterwards, it is not sent again. That it is still missing after a restart, or has run out, proves nothing.
 - Only uploads of this program are removed from the iPhone, and only once no installation can use them.
 - The pairing goes into Continuum's Documents as a new file. The user chooses it in Continuum, which checks it. None of Continuum's files are changed.
 
@@ -47,7 +48,10 @@ The same program works in two places:
 - **Repairing** (`REPAIR_IS_DESIGNED`), until Continuum's own record of App ID requests and this one can't both ask. The rules for that are in
   [AccountHandoff.swift](../phase4/AccountHandoff.swift), tested offline and not connected: the record has one owner. Setup can only take what
   Continuum had put down itself, so a copy that stopped in the middle of something stays closed. Open points: whether Continuum's file lock holds
-  against a lock that Setup asks for from outside, and what happens if Setup is lost while it is the owner.
+  against a lock that Setup asks for from outside (a separate test with an empty file, with its own permission), and a design for when Setup is lost
+  while it is the owner: until then nothing is given back. After all files were put back from an old backup, repair and requests have to stay closed.
+- **Everything that installs or repairs** (`SIGNER_CAN_BE_PROVEN`), with or without a computer. No way is known to ask an iPhone which certificate
+  signed an app and which code it is. The first look searches for one.
 - **Installing** needs the user's word that nothing else asks for App IDs meanwhile. An open request or unfinished update stops it.
 - **Without a computer**, on every iOS version and build that is not in `QUALIFIED`. None is.
 

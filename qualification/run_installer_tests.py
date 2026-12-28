@@ -15,7 +15,7 @@ if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=
 # It has no way to an account, to signing, or to change a phone.
 for word in ("sign_in","package","setup","Afc","app_container","install_profile","phone.Phone","upload"):
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
-if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
+if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
     if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")

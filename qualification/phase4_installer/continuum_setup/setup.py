@@ -11,6 +11,8 @@ from . import Stop, files, journal as j, ledger as l, package, phone as p, trust
 # Off until it is decided how Continuum's own record of requests and this one can never both ask. A first installation has
 # no other record to share with.
 REPAIR_IS_DESIGNED = False
+# Off until phone.code_identities can ask an iPhone: what can't be proven afterwards is not started, with or without a computer.
+SIGNER_CAN_BE_PROVEN = False
 # (iOS version, build) on which installing without a computer was tried from start to end. No other one is accepted.
 QUALIFIED = frozenset()
 
@@ -57,6 +59,8 @@ class Setup:
             raise l.WrongStep()
         if any(q["flow"] != l.Ledger.FLOW for q in self.ledger.record["plans"]):
             raise Stop("An update of Continuum is not finished yet. Finish it first.")
+        if not SIGNER_CAN_BE_PROVEN:
+            raise Stop("There is no way yet to prove who signed an app on an iPhone. So nothing can be installed or repaired.")
         reading = phone.read()
         if method == PHONE and (reading.os, reading.build) not in QUALIFIED:
             raise Stop("Installing without a computer was not tried on iOS %s (%s) yet. Use a computer." % (reading.os, reading.build))
@@ -87,8 +91,8 @@ class Setup:
             before = {"path": copy.path, "until": copy.until, "certificate": copy.certificate, "digest": copy.digest, "signer": copy.signer}
             if kind == RENEW:
                 certificate = copy.certificate
-                if not copy.signed_with(account.certificates(team)):
-                    raise Stop("It isn't certain that the certificate of this copy still works. Run: continuum repair --full")
+                if certificate not in account.certificates(team):
+                    raise Stop("The certificate of this copy doesn't work any more. Run: continuum repair --full")
                 if not account.has_device(team, reading.udid) or account.known_group(team, copy.group) is None:
                     raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Run: continuum repair --full")
             else:
@@ -145,8 +149,11 @@ class Setup:
         self.journal.begin(attempt)
 
     def cancel(self):
+        """The names of pairing files that may be left in Continuum's folder."""
+        a = self.journal.attempt
         self.journal.abandon()
         self.ledger.keep_plan(None)
+        return a["pairings"]
 
     # Afterwards. `run` goes on from wherever it stopped.
 
@@ -245,6 +252,10 @@ class Setup:
         """One permission for each part. Each is written down before it is sent, sent once, and settled only by the very
         same one being on the iPhone. That it is missing, also after a restart, does not prove that it was never taken."""
         a, now = self.attempt(), files.now()
+        if self.journal.waits():
+            for n, (role, q) in enumerate(a["profiles"].items(), 1):
+                if q["boot"] and not q["seen"] and not reading.has_profile(q["digest"]):
+                    self.unconfirmed(n, a["profiles"])      # Also if it ran out: no other one is sent while this is open.
         if not a["profiles"] or min(q["until"] for q in a["profiles"].values()) <= now:
             self.status("Getting permission from Apple")
             _, apps = account.app_ids(team)
@@ -255,8 +266,8 @@ class Setup:
                     raise Stop("App IDs of this copy ran out. Run: continuum cancel, then: continuum repair --full")
                 found = account.profile(team, app, a["target"]["group"])
                 # Nothing is changed in the account to make it fit.
-                if not package.fits(found, a["target"], identifier, a["certificate"], now, reading.udid) or not copy.signed_with(
-                        found["certificates"]) or not verify.covers(found["entitlements"], copy.entitlements[role]):
+                if not package.fits(found, a["target"], identifier, a["certificate"], now, reading.udid) or \
+                        not verify.covers(found["entitlements"], copy.entitlements[role]):
                     raise Stop("Apple's permission doesn't fit this copy any more. Run: continuum cancel, then: continuum repair --full")
                 new[role] = {"digest": found["digest"], "until": found["until"], "boot": None, "seen": False,
                              "data": base64.b64encode(found["data"]).decode()}
@@ -307,9 +318,10 @@ class Setup:
             r: {"digest": q["digest"], "until": q["until"], "boot": None, "seen": False} for r, q in profiles.items()})
         try:
             package.sign(path, signed, release, t, certificate, profiles, marker, self.status)
-            checked = package.check_signed(signed, path, release, t, certificate, profiles, marker, files.now())
+            checked, code = package.check_signed(signed, path, release, t, certificate, profiles, marker, files.now())
             # What was signed is the file that was checked.
             trust.check_package(path, release)
+            self.journal.update(code=code)
             remote = phone.upload(signed, name, checked, self.status)
         finally:
             self.journal.clear_staged()
@@ -338,7 +350,7 @@ class Setup:
             if reading.boot == a["boot"]:
                 raise Stop("The iPhone may still be working on it. " + RESTART)
             copy, unclear = self.copy_of(reading), reading.copies()[1]
-            if copy and self.is_target(copy, a) and all(reading.has_profile(q["digest"]) for q in a["profiles"].values()):
+            if copy and self.is_target(copy, a, reading):
                 self.journal.update(phase=j.PRESENT)
             elif not unclear and (copy is not None and self.is_before(copy, a) if a["before"] else
                                   not any(reading.app(i) for i in a["target"]["bundles"].values())):
@@ -346,29 +358,40 @@ class Setup:
                 self.tidy(phone)
                 raise Stop("Continuum was not installed%s. You can start again." % (", and the copy you had is unchanged" if a["before"] else ""))
             else:
-                raise Stop("What is on the iPhone now is neither the old nor the new copy. Nothing more is done. Don't delete it: your data may "
-                           "still be in it.")
+                raise Stop("It can't be proven whether what is on the iPhone now is the old or the new copy. Nothing more is done. Don't delete "
+                           "it: your data may still be in it.")
         self.tidy(phone)
-        copy = self.copy_of(reading)
-        if copy is None or not copy.same_identity(a["target"]):
-            raise Stop("The copy on this iPhone can't be proven to be the right one any more. Nothing more is done.")
-        return phone.give_pairing(host, a["id"])
+        self.prove(reading)
+        return phone.give_pairing(host, a["pairings"], self.journal.new_pairing)
 
-    @staticmethod
-    def is_target(copy, a):
+    def prove(self, reading):
+        """All of the evidence again, right before something is done with the copy."""
+        a, copy = self.attempt(), self.copy_of(reading)
+        if copy is None or not self.is_target(copy, a, reading):
+            raise Stop("The copy on this iPhone can't be proven to be the right one any more. Nothing more is done. To end this, run: continuum cancel")
+
+    def is_target(self, copy, a, reading):
+        """Who signed it, what code it is, and that it opens with the very permissions of this attempt."""
         b = a["before"]
-        return copy.same_identity(a["target"]) and copy.certificate == a["certificate"] and copy.digest == a["release"]["digest"] and \
-            copy.until > files.now() and (b is None or copy.path != b["path"] or copy.until > b["until"])
+        good = copy.same_identity(a["target"]) and copy.certificate == a["certificate"] and copy.until > files.now() and a["profiles"] and \
+            set(a["profiles"]) == set(copy.bundles) and all(reading.has_profile(q["digest"]) for q in a["profiles"].values())
+        if a["kind"] == RENEW:
+            return bool(good and self.is_before(copy, a))
+        return bool(good and copy.digest == a["release"]["digest"] and (b is None or copy.path != b["path"] or copy.until > b["until"]) and
+                    all(copy.code[r] in a["code"].get(r, []) for r in copy.bundles))
 
     def opened(self, works, phone):
         """The user's answer: Continuum opens, and has taken the pairing file."""
         a = self.attempt()
         if a["phase"] != j.PRESENT:
             raise Stop("Continuum is not on the iPhone yet. Run: continuum continue")
-        if phone.read().udid != a["udid"]:
+        reading = phone.read()
+        if reading.udid != a["udid"]:
             raise Stop("This is another iPhone than the one this was started with.")
-        phone.take_back_pairing(a["target"]["bundles"]["host"], a["id"])
+        self.prove(reading)
+        other = phone.take_back_pairing(a["target"]["bundles"]["host"], a["pairings"])
         self.finish(j.OPENED if works else j.NEEDS_REPAIR)
+        return other
 
     def finish(self, phase):
         self.journal.finish(phase)

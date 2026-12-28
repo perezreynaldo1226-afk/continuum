@@ -31,6 +31,14 @@ def allowed(app, team):
     return e
 
 
+def code_identities(session):
+    """{identifier: {"certificate": SHA-256 of the signer's, "cdhash": of the code}} as iOS itself checked them.
+
+    No way to ask an iPhone for this is known. SignerIdentity is only a name, that every certificate of the same person has.
+    So nothing is known here, and no copy counts as proven, until probe.py finds a way and it is reviewed."""
+    return {}
+
+
 class Copy:
     """A copy of Continuum. Its marker says what to look for. Each part, its team, signer, storage and permissions have to
     be what iOS itself says about them."""
@@ -45,12 +53,14 @@ class Copy:
                 self.team, self.group, self.certificate, self.digest)) and self.bundles["host"] == self.host and
                 "liveProcess" in self.bundles and set(self.bundles) <= set(trust.ROLES) and
                 all(trust.is_identifier(i) and (r == "host" or i.startswith(self.host + ".")) for r, i in self.bundles.items()))
-            self.signer = app["SignerIdentity"]
+            self.signer, code = app["SignerIdentity"], reading.code
             inside = [e for e in reading.extensions if self.path and str(e.get("Path")).startswith(self.path + "/")]
             parts = {e["CFBundleIdentifier"]: e for e in [app] + inside}
             good = good and isinstance(self.signer, str) and self.signer != "" and len(parts) == len(inside) + 1 and \
                 set(parts) == set(self.bundles.values()) and all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
+                all(code[i]["certificate"] == self.certificate for i in parts) and \
                 bool(app["Container"]) and self.group in app["GroupContainers"]
+            self.code = {r: code[i]["cdhash"] for r, i in self.bundles.items()} if good else {}
             self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items()} if good else {}
             # No other app has this storage.
             good = good and all(self.group in e[apple.GROUPS] for e in self.entitlements.values()) and \
@@ -64,10 +74,6 @@ class Copy:
         # Until when it opens: as long as every part has a profile.
         self.until = min(max([p["until"] for p in known if p["identifier"].lower() == i.lower()] or [0]) for i in self.bundles.values())
 
-    def signed_with(self, certificates):
-        """Whether it can only have been this certificate: iOS tells the signer's name, and no other one has it."""
-        return [f for f, name in certificates.items() if name == self.signer] == [self.certificate]
-
     def same_identity(self, other):
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])
 
@@ -75,9 +81,9 @@ class Copy:
 class Reading:
     """One whole look at the phone."""
 
-    def __init__(self, udid, boot, os, build, apps, extensions, profiles):
+    def __init__(self, udid, boot, os, build, apps, extensions, profiles, code):
         self.udid, self.boot, self.os, self.build = udid, boot, os, build
-        self.apps, self.extensions, self.profiles = apps, extensions, profiles
+        self.apps, self.extensions, self.profiles, self.code = apps, extensions, profiles, code
 
     def has_profile(self, digest):
         return any(p["digest"] == digest for p in self.profiles)
@@ -111,13 +117,15 @@ class Reading:
                 a["Entitlements"].get("get-task-allow") is True]
 
 
-def listed(session, kind):
+ATTRIBUTES = ("CFBundleIdentifier", "Path", "Container", "GroupContainers", "SignerIdentity", "Entitlements", MARKER)
+
+
+def listed(session, kind, attributes=ATTRIBUTES):
     """The apps or extensions, as iOS describes them. Extensions are asked for by the name MobileInstallation has for them.
-    Not proven on an iPhone: if it gives nothing, no copy counts as certain."""
+    Not proven on an iPhone: if it gives nothing, no copy counts as certain. Without `attributes` iOS gives all it has."""
     s = services.ServiceConn.open(session, services.INSTALL)
     try:
-        s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": kind, "ReturnAttributes": [
-            "CFBundleIdentifier", "Path", "Container", "GroupContainers", "SignerIdentity", "Entitlements", MARKER]}})
+        s.send({"Command": "Browse", "ClientOptions": dict({"ApplicationType": kind}, **({"ReturnAttributes": list(attributes)} if attributes else {}))})
         out = []
         while True:
             reply = s.recv()
@@ -150,7 +158,7 @@ class Phone:
                 profiles.append(apple.read_profile(data))
             except Exception:       # Someone else's broken profile is no profile of ours.
                 continue
-        return Reading(*said, apps, extensions, profiles)
+        return Reading(*said, apps, extensions, profiles, code_identities(self.session))
 
     @staticmethod
     def remote(name):
@@ -217,27 +225,37 @@ class Phone:
     # Continuum takes the pairing in by itself, checks it, and keeps the old one if it is not good. So it only gets a new file
     # in its own Documents, where the user chooses it. None of its own files are touched.
 
-    @staticmethod
-    def pairing_name(attempt):
-        return "Continuum-%s.mobiledevicepairing" % attempt[:8]
-
-    def give_pairing(self, host, attempt):
-        xml, name = self.record.remote_only_xml(), self.pairing_name(attempt)
+    def give_pairing(self, host, names, new):
+        """The name of a file that has it. `names`: those tried before. `new()`: another one. Nothing is ever written over."""
+        xml = self.record.remote_only_xml()
         afc = services.app_container(self.session, host, True)
         try:
-            if name not in afc.read_dir("/Documents"):
-                afc.write_file("/Documents/" + name, io.BytesIO(xml), len(xml))
+            there = afc.read_dir("/Documents")
+            for name in names:
+                if name in there and afc.read_file("/Documents/" + name, len(xml) + 1) == xml:
+                    return name
+            name = new()
+            if name in there:
+                raise Stop("A file with the name of the pairing file is there already. Nothing was changed. Run: continuum continue")
+            afc.write_file("/Documents/" + name, io.BytesIO(xml), len(xml))
             if afc.read_file("/Documents/" + name, len(xml) + 1) != xml:
-                afc.remove("/Documents/" + name)
                 raise Stop("The pairing file didn't arrive as it was sent. Run: continuum continue")
+            return name
         finally:
             afc.close()
-        return name
 
-    def take_back_pairing(self, host, attempt):
+    def take_back_pairing(self, host, names):
+        """Removes what was written, or the part of it that arrived. The names of files that have something else, and stay."""
+        xml, other = self.record.remote_only_xml(), []
         afc = services.app_container(self.session, host, True)
         try:
-            if self.pairing_name(attempt) in afc.read_dir("/Documents"):
-                afc.remove("/Documents/" + self.pairing_name(attempt))
+            there = afc.read_dir("/Documents")
+            for name in names:
+                if name in there:
+                    if xml.startswith(afc.read_file("/Documents/" + name, len(xml) + 1)):
+                        afc.remove("/Documents/" + name)
+                    else:
+                        other.append(name)
         finally:
             afc.close()
+        return other

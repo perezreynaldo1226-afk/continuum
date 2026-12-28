@@ -2,6 +2,7 @@
 
 import pkgutil
 import plistlib
+import zipfile
 
 from baristore import der
 from baristore.sign import bundle, codesign, p12
@@ -73,7 +74,7 @@ def sign(path, out, release, target, certificate, profiles, marker, status):
 
 
 def check_signed(path, source, release, target, certificate, profiles, marker, now):
-    """Reads the finished package from the file, and checks all of it (verify.py). Its size and SHA-256."""
+    """Reads the finished package from the file, and checks all of it (verify.py). (its size and SHA-256, {role: the cdhashes})"""
     before = trust.digest(path)
     old, main, parts, store = inspect(source, release)
     ipa = bundle.Ipa(path)
@@ -84,7 +85,7 @@ def check_signed(path, source, release, target, certificate, profiles, marker, n
     found = verify.package(path, source, names, certificate, changed)
     with bundle.archive(source) as reader:
         for part, role in roles.items():
-            allowed, asked = profiles[role], found[part].entitlements
+            allowed, asked = profiles[role], found[part][0].entitlements
             wanted = keychain(old.signed_entitlements(part + "/" + next(b.executable for b in parts.values() if b.dir == part), reader), target["team"])
             verify.need(ipa.files[part + "/embedded.mobileprovision"].data == allowed["data"], "another permission")
             verify.need(fits(allowed, target, names[part], certificate["fingerprint"], now) and verify.covers(allowed["entitlements"], asked) and
@@ -95,8 +96,10 @@ def check_signed(path, source, release, target, certificate, profiles, marker, n
         own = {"ALTCertificateID": certificate["serial"]} if part == store.dir else {
             "CFBundleIdentifier": names[part], "ALTAppGroups": [target["group"]], **({phone.MARKER: marker} if part == main.dir else {})}
         verify.need(now_is == dict(was, **own), "a changed description")
+    with zipfile.ZipFile(path) as z:
+        verify.key_file(z.read(store.dir + "/ALTCertificate.p12"), certificate)
     verify.need(trust.digest(path) == before, "a changed file")
-    return before
+    return before, {role: [s.cdhash for s in found[part]] for part, role in roles.items()}
 
 
 def fits(profile, target, identifier, fingerprint, now, udid=None):
