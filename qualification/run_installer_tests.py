@@ -1,0 +1,49 @@
+"""Test Continuum Setup against a pretend Apple account and iPhone. Nothing is signed for a real phone, sent or installed."""
+import argparse,ast,importlib.metadata,os,pathlib,platform,re,shutil,subprocess,sys,tempfile
+sys.dont_write_bytecode=True
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument("--baristore",type=pathlib.Path,help="a repository that has the pinned commit; fetched if missing")
+a=p.parse_args()
+here=pathlib.Path(__file__).resolve().parent;home=here/"phase4_installer"
+sys.path.insert(0,str(home))
+import materialize
+source={f.name:f.read_text() for f in sorted((home/"continuum_setup").glob("*.py"))}
+text="".join(source.values())
+# Off, and nothing can be trusted yet.
+if source["__init__.py"].count("LIVE = False\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = False\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
+if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
+for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
+    if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")
+# What it must never ask for, by itself or through BariStore.
+for word in (".revoke(","revokedevelopment",".uninstall(","remove_profile(","portal.certificate(","service.certificate(","ensure_device(",".group_id(","services.install(","deleteappid"):
+    if word in text.lower():raise RuntimeError("not allowed here: "+word)
+if text.count('"Command": "Install"')!=1 or text.count(".add_app_id(")!=1 or text.count('"submitDevelopmentCSR"')!=1:raise RuntimeError("more than one place asks")
+wanted=(home/"requirements.txt").read_text().split()[0].split("==")[1]
+try:python=sys.executable if importlib.metadata.version("cryptography")==wanted else None
+except importlib.metadata.PackageNotFoundError:python=None
+if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
+with tempfile.TemporaryDirectory() as t:
+    t=pathlib.Path(t);root=t/"setup"
+    contracts=[here/"phase4"/(n+".swift") for n in ("UpdateFile","UpdateKeys","UpdateRelease","UpdatePlan","AccountLedger")]
+    swift=subprocess.Popen(["swiftc","-parse-as-library",*map(str,contracts),str(home/"tests/Exchange.swift"),"-o",str(t/"exchange")])
+    try:
+        if python is None:
+            # The pinned version, for these tests only.
+            subprocess.run([sys.executable,"-m","venv",str(t/"venv")],check=True)
+            python=str(t/"venv/bin/python3")
+            subprocess.run([python,"-m","pip","install","-q","--disable-pip-version-check","--only-binary=:all:","--require-hashes","-r",str(home/"requirements.txt")],check=True)
+        materialize.materialize(root,a.baristore,tests=True)
+        # Only pinned files, and none that needs one that is not there.
+        for f in (root/"baristore").rglob("*.py"):
+            for n in ast.walk(ast.parse(f.read_text())):
+                if isinstance(n,(ast.Import,ast.ImportFrom)) and not getattr(n,"level",0):
+                    for m in [x.name for x in n.names] if isinstance(n,ast.Import) else [n.module]:
+                        if m.split(".")[0] not in sys.stdlib_module_names|{"cryptography","certifi"}:raise RuntimeError(f"{f.name} needs {m}")
+        shutil.copytree(home/"tests",root/"tests",dirs_exist_ok=True)
+    finally:
+        failed=swift.wait()
+    if failed:sys.exit("the Swift side did not compile")
+    for f in ("test_installer","test_exchange"):
+        print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
+        subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange")},check=True,timeout=300)
+print("All Continuum Setup tests passed.")

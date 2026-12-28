@@ -1,0 +1,128 @@
+"""continuum install | repair [--full] | continue | check | cancel | pair [FILE]"""
+
+import argparse
+import getpass
+import os
+import sys
+
+from baristore import ashell
+
+from . import Stop, check_live
+
+
+def folder():
+    base = os.path.expanduser("~")
+    documents = os.path.join(base, "Documents")
+    # In a-Shell only Documents can be written.
+    return os.path.join(documents if ashell.is_ashell() and os.path.isdir(documents) else base, ".continuum-setup")
+
+
+def options(arguments):
+    p = argparse.ArgumentParser(prog="continuum", description="Installs or repairs Continuum.")
+    p.add_argument("command", choices=("install", "repair", "continue", "check", "cancel", "pair"))
+    p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair")
+    p.add_argument("--full", action="store_true", help="install again over the copy that is there")
+    p.add_argument("--copy", help="which copy to repair, if there are more")
+    p.add_argument("--release", default=".", help="the folder with keys.json, release.json and Continuum.ipa")
+    return p.parse_args(arguments)
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def yes(question):
+    return input(question + " Type yes: ").strip().lower() == "yes"
+
+
+def status(text, percent=None):
+    print("\r%s%s   " % (text, "" if percent is None else " %d%%" % percent), end="" if percent is not None and percent < 100 else "\n", flush=True)
+
+
+def ask_code(message, ways):
+    say(message)
+    for n, (_, label) in enumerate(ways, 1):
+        say("  %d  %s" % (n, label))
+    typed = input("The code, or a number from the list: ").strip()
+    return ways[int(typed) - 1][0] if len(typed) < 6 and typed.isdigit() and 1 <= int(typed) <= len(ways) else typed
+
+
+def choose_team(teams):
+    for n, t in enumerate(teams, 1):
+        say("  %d  %s" % (n, t.name))
+    typed = input("Which team? ").strip()
+    if not typed.isdigit() or not 1 <= int(typed) <= len(teams):
+        raise Stop("Nothing was changed.")
+    return teams[int(typed) - 1]
+
+
+def sign_in():
+    from . import apple
+    say("Your password goes to Apple only, as a proof that you know it. It is not saved.")
+    return apple.sign_in(input("Apple ID: ").strip(), getpass.getpass("Password: "), ask_code, status)
+
+
+def read(path):
+    from . import files
+    data = files.read(path)
+    if data is None:
+        raise Stop("%s is missing. Download Continuum again." % os.path.basename(path))
+    return data
+
+
+def main(arguments=None):
+    o = options(arguments)
+    check_live()
+    os.umask(0o077)
+    home = folder()
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    os.environ["BARISTORE_HOME"] = os.path.join(home, "tools")
+    from baristore import crypto
+    from . import journal, link, setup
+    local = ashell.is_ashell()
+    if o.command == "pair":
+        link.pair_with_file(read(o.file)) if o.file else link.pair(say, ashell.ios_version())
+        return say("Paired. Next: continuum install")
+    s = setup.Setup(home, crypto.ed25519_valid, status)
+    phone = None
+    try:
+        if o.command == "cancel":
+            s.cancel()
+            return say("Cancelled. Nothing was installed.")
+        if o.command == "check":
+            found, still = s.check_again(sign_in())
+            for name in found:
+                say("Apple has it: " + name)
+            for name in still:
+                say("Not confirmed yet: " + name)
+            return say("Nothing was sent again." if found or still else "Nothing is waiting for Apple.")
+        phone = link.here(status) if local else link.on_wifi(status)
+        account = team = None
+        waiting = s.journal.attempt
+        if o.command != "continue" or (waiting and not waiting["dispatched"] and waiting["phase"] != journal.PRESENT):
+            account = sign_in()
+            team = account.team(choose_team)
+        if o.command != "continue":
+            kind = setup.INSTALL if o.command == "install" else setup.REPAIR if o.full else setup.RENEW
+            attempt, asked = s.plan(kind, setup.PHONE if local else setup.COMPUTER, read(os.path.join(o.release, "keys.json")),
+                                    read(os.path.join(o.release, "release.json")), account, team, phone, o.copy)
+            for _, text in asked:
+                say("- " + text)
+            s.begin(attempt, [code for code, _ in asked] if yes("Go on?") else [])
+        s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+        s.opened(yes("Open Continuum now, and look at Renewal. Does it open, and is it ready to renew?"))
+        return say("Done." if s.journal.record["attempt"]["phase"] == journal.INSTALLED else "Next: continuum repair --full")
+    finally:
+        if phone is not None:
+            phone.close()
+        s.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, KeyboardInterrupt, EOFError) as e:
+        sys.exit(str(e) or "Stopped. To go on: continuum continue")
+    except Exception as e:
+        # No details that could hold something private.
+        sys.exit("Something went wrong (%s). Nothing is repeated by itself. To go on: continuum continue" % type(e).__name__)
