@@ -285,7 +285,7 @@ def inventory(account, team, phone_, ledger, folder, now):
         "on_account": portal_.has(name), "certificates": len(certificates),
         "certificate": usable(own, team, now), "device": account.has_device(team, facts["udid"]),
         "phone": facts, "on_phone": on_phone is not None, "own_apps": phone_.own_apps(),
-        "setup_waits": bool(waiting.attempt or waiting.record["asked"] or waiting.record["uploads"] or journal.prerequisite_waits(folder)),
+        "setup_waits": bool(waiting.attempt or waiting.record["asked"] or waiting.record["uploads"] or journal.prerequisite_waits(folder, certificates=False)),
         "open": [r["identifier"] for r in ledger.open(team.id)], "plans": [p["flow"] for p in ledger.record["plans"] if p["team"] == team.id]}
 
 

@@ -55,7 +55,8 @@ class Setup:
         if self.journal.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
         if j.prerequisite_waits(self.journal.folder):
-            raise Stop("Apple hasn't confirmed a request of the prerequisites. Nothing was changed. Run: prerequisites look")
+            raise Stop("The prerequisites have a request Apple hasn't confirmed, or a refusal that needs a review. Nothing was changed. "
+                       "Run: prerequisites look")
         if kind != INSTALL and not REPAIR_IS_DESIGNED:
             raise Stop("Repairing is not available yet. Nothing was changed. Don't delete Continuum: your data is still in it.")
         if self.ledger.open(team.id):
@@ -160,7 +161,8 @@ class Setup:
     def import_certificate(self, account, team, p12_data, password):
         """apple.Account.import_certificate, under this Setup's lock (the account ledger's), and not while an installation is open:
         the key may not change under it. Not offered by any command yet."""
-        if self.journal.attempt is not None or self.journal.record["asked"] or self.ledger.open() or self.ledger.record["plans"]:
+        if self.journal.attempt is not None or self.journal.record["asked"] or self.ledger.open() or self.ledger.record["plans"] or \
+                j.prerequisite_waits(self.journal.folder):
             raise Stop("An installation isn't finished. The signing key isn't changed now. Nothing was changed.")
         return account.import_certificate(team, p12_data, password)
 

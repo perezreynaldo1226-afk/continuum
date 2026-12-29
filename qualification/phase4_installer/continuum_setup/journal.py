@@ -16,9 +16,23 @@ FINISHED = (OPENED, NOT_INSTALLED, NEEDS_REPAIR)
 PREREQUISITES_FOLDER = "prerequisites"     # prerequisites.py's own journal, in Setup's folder.
 
 
-def prerequisite_waits(folder):
-    """Whether prerequisites.py sent a request that Apple hasn't confirmed: then nothing else may ask the same."""
-    return bool(Journal(os.path.join(folder, PREREQUISITES_FOLDER)).record["asked"])
+def prerequisite_waits(folder, certificates=True):
+    """Whether prerequisites.py has something open: a request in its journal, or one its record says it asked for and that
+    isn't settled (a stop between the two saves leaves only one of them), or a record that can't be read. With
+    `certificates`, also Apple's refusal of a certificate, which only a reviewed decision settles: until then nothing else
+    asks for one either."""
+    try:
+        if Journal(os.path.join(folder, PREREQUISITES_FOLDER)).record["asked"]:
+            return True
+        data = files.read(os.path.join(folder, "prerequisites.json"))
+        if data is None:
+            return False
+        record = files.loads(data)
+        states = [r["state"] for r in (record["device"], record["certificate"]) if r is not None]
+        return any(s in ("asked", "unclear") for s in states) or certificates and record["certificate"] is not None and \
+            record["certificate"]["state"] == "full"
+    except (Stop, OSError, ValueError, KeyError, TypeError):
+        return True
 
 
 class Journal:

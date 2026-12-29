@@ -14,6 +14,7 @@ import json
 import os
 import sys
 
+from baristore import crypto, der
 from baristore.apple import gsa, portal
 
 from . import Stop, __main__ as program, apple, files, journal, ledger as l, setup, trial
@@ -65,9 +66,23 @@ def sign_in(email, password, ask, status):
 def bound(seen, what):
     """What the owner agrees to, as read. The same reading right before the request, or nothing is sent."""
     p, c = seen["phone"], seen["certificate"]
-    return {"what": what, "team": seen["team"], "free": seen["free"], "udid": p["udid"], "os": p["os"], "build": p["build"],
-            "boot": p["boot"], "device": seen["device"], "certificates": seen["certificates"],
-            "certificate": c["fingerprint"] if c else None}
+    return {"what": what, "team": seen["team"], "free": seen["free"], "udid": p["udid"], "model": p["model"], "os": p["os"],
+            "build": p["build"], "boot": p["boot"], "device": seen["device"], "certificates": seen["certificates"],
+            "listed": seen["listed"], "certificate": c["fingerprint"] if c else None}
+
+
+def listed(account, team):
+    """Every certificate the team lists, as [SHA-256, valid from, valid until], sorted: another one in place of one is another list."""
+    out = []
+    for c in account.service.certificates(team.id):
+        content = portal._content(c)
+        info = der.cert_info(content) if content else None
+        out.append([hashlib.sha256(content).hexdigest(), info.not_before, info.not_after] if info else ["unreadable", 0, 0])
+    return sorted(out)
+
+
+def fingerprint(key):
+    return hashlib.sha256(crypto.rsa_public_pkcs1(key)).hexdigest()
 
 
 def problems(seen, record):
@@ -122,7 +137,7 @@ class Prerequisites:
         self.ledger.close()
 
     def look(self, account, team, phone_):
-        return trial.inventory(account, team, phone_, self.ledger, self.folder, files.now())
+        return dict(trial.inventory(account, team, phone_, self.ledger, self.folder, files.now()), listed=listed(account, team))
 
     def plan(self, seen, what):
         """[(code, what the owner agrees to)]. Changes nothing."""
@@ -172,14 +187,16 @@ class Prerequisites:
         seen = self.look(account, team, phone_)
         if bound(seen, what) != agreed or problems(seen, self.record.ops()):
             raise Stop("Something changed since you agreed. Nothing was asked.")
+        intent = {"agreed": agreed, "state": "asked", "at": files.now()}
         if what == "certificate":
             key = self.key()
-            body = {"csrContent": portal.build_csr(key), "machineName": portal.MACHINE_NAME, "machineId": apple.state_machine()}
+            intent.update(key=fingerprint(key), machine=apple.state_machine())        # Which request it is: only that one settles it.
+            body = {"csrContent": portal.build_csr(key), "machineName": portal.MACHINE_NAME, "machineId": intent["machine"]}
             ask = lambda: account.certificate(team, self.journal)
         else:
             body = {"deviceNumber": agreed["udid"], "name": setup.DEVICE_NAME}
             ask = lambda: account.device(team, agreed["udid"], setup.DEVICE_NAME, self.journal)
-        self.record.save(what, {"agreed": agreed, "state": "asked", "at": files.now()})
+        self.record.save(what, intent)
         account.guard.allow(CHANGES[what], team.id, body)
         try:
             ask()
@@ -188,8 +205,8 @@ class Prerequisites:
             raise Stop("Apple couldn't be reached, and nothing was asked. It may be agreed to again.") from None
         except BaseException as e:
             full = isinstance(e.__cause__, portal.PortalError) and e.__cause__.code == portal.CERTS_FULL
-            if full:        # A certain refusal: nothing can still arrive.
-                self.journal._save(lambda record: record["asked"].clear())
+            if full:        # A certain refusal: nothing can still arrive. Only this request's entry is settled.
+                self.settle(self.entry(what, self.record.data[what]))
             self.record.save(what, dict(self.record.data[what], state="full" if full else "unclear"))
             if full:
                 raise Stop("Apple said this Apple ID has no room for another certificate. Nothing was revoked, and it is not asked again here.") from None
@@ -198,16 +215,49 @@ class Prerequisites:
             raise
         finally:
             account.guard.permit = None
+        if not self.there(account, team, what, self.record.data[what]):
+            self.record.save(what, dict(self.record.data[what], state="unclear"))
+            raise Stop("Apple's answer doesn't show exactly what was asked for. It is not sent again. Later: prerequisites look.")
         self.record.save(what, dict(self.record.data[what], state="done"))
         return {"done": what}
+
+    @staticmethod
+    def entry(what, r):
+        """The name of the request in the journal (Account.device's, Account.certificate's journal.once)."""
+        return ("device:" + hashlib.sha256(r["agreed"]["udid"].encode()).hexdigest()) if what == "device" else "certificate:" + r["key"]
+
+    def settle(self, name):
+        self.journal._save(lambda record: record["asked"].pop(name, None))
+
+    def there(self, account, team, what, r):
+        """Whether exactly what was asked for is there: this iPhone; or one certificate that works now, for the very key that was
+        asked for (still here, unchanged) and its machine. Anything else, also two, isn't proof."""
+        if what == "device":
+            return account.has_device(team, r["agreed"]["udid"])
+        key = portal.load_key()
+        if key is None or fingerprint(key) != r["key"]:
+            return False
+        found = [c for c in account.service.certificates(team.id) if portal._content(c) and portal._s(c, "machineId") == r["machine"]
+                 and (lambda f: f["has_key"] and f["from"] <= files.now() < f["until"] and f["serial"])(apple.certificate(portal._content(c), key))]
+        return len(found) == 1
 
     def key(self):
         """The key the request is for: the one here, or a new one. A file in its place that isn't a key is never written over."""
         path = apple.state.mine("signing-key.der")
         key = portal.load_key()
-        if key is None and os.path.lexists(path):
+        if key is not None:
+            return key
+        if os.path.lexists(path):
             raise Stop("Something that isn't a signing key is where Continuum keeps it. It is never replaced. Nothing was asked.")
-        return key or portal.load_or_create_key()
+        key = crypto.rsa_generate(2048)         # BariStore's load_or_create_key would write over what appears meanwhile.
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            files.publish(path, crypto.rsa_to_der(key))
+        except FileExistsError:
+            raise Stop("A signing key appeared here meanwhile. It is never replaced. Nothing was asked.") from None
+        if portal.load_key() is None or fingerprint(portal.load_key()) != fingerprint(key):
+            raise Stop("The new signing key can't be read back. Nothing was asked.")
+        return key
 
     def observe(self, account, team):
         """Only reads: whether what wasn't confirmed is there now."""
@@ -218,11 +268,10 @@ class Prerequisites:
             if state in OPEN:
                 if account is None or team is None or team.id != r["agreed"]["team"]:
                     raise Stop("Sign in with the Apple ID that was asked, to see what Apple did. Nothing is asked for.")
-                there = account.has_device(team, r["agreed"]["udid"]) if what == "device" else account.own_certificate(team) is not None
-                if there:
-                    name = ("device:" + hashlib.sha256(r["agreed"]["udid"].encode()).hexdigest()) if what == "device" else None
-                    self.journal._save(lambda record: [record["asked"].pop(k) for k in list(record["asked"])
-                                                       if k == name or (name is None and k.startswith("certificate:"))])
+                if what == "certificate" and not ("key" in r and "machine" in r):
+                    raise Stop("The record doesn't say which certificate was asked for. Nothing is settled. Send this message.")
+                if self.there(account, team, what, r):
+                    self.settle(self.entry(what, r))
                     self.record.save(what, dict(r, state="done"))
                     state = "done"
             out[what] = state

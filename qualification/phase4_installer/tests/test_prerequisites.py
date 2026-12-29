@@ -9,7 +9,7 @@ from test_trial import Place
 from world import UDID
 
 import continuum_setup
-from baristore import http
+from baristore import crypto, http
 from baristore.apple import portal
 from baristore.device import session
 from continuum_setup import Stop, apple, journal, prerequisites as pre, trial
@@ -133,7 +133,7 @@ class Device(Case):
         self.assertEqual(p.changes(), ["addDevice"])
 
     def test_a_change_after_the_yes_asks_nothing(self):
-        for change in ("restart", "registered", "certificate", "setup"):
+        for change in ("restart", "registered", "certificate", "setup", "model"):
             with self.subTest(change=change):
                 p = self.here()
                 f, account, _ = p.agree("device")
@@ -143,6 +143,9 @@ class Device(Case):
                     p.service.devices.append(UDID)
                 elif change == "certificate":
                     p.service.certs.append((w.issue(w.helpers_key().public_key()), "ELSEWHERE"))
+                elif change == "model":
+                    real = p.device.properties
+                    p.device.properties = lambda: dict(real(), ProductType="iPhone17,1")
                 else:
                     files_ = __import__("continuum_setup").files
                     files_.write(os.path.join(p.home, "attempt.json"), b'{"schema": 1, "attempt": null, "asked": {"device:x": 1}, "uploads": []}')
@@ -199,6 +202,51 @@ class Device(Case):
         self.assertEqual((p.device.installs, p.device.files, p.device.sent), (0, {}, []))
 
 
+class Interrupted(Case):
+    """Stopped between the two saves: the record says asked and the journal says nothing, or the other way round."""
+
+    def asked_in_the_record_only(self, p, registered_at_apple):
+        f, account, _ = p.agree("device")
+        f.record.save("device", {"agreed": f.mine, "state": "asked", "at": 1})
+        f.mine = None
+        if registered_at_apple:
+            p.service.devices.append(UDID)
+
+    def test_before_the_journal(self):
+        p = self.here()
+        self.asked_in_the_record_only(p, False)
+        self.assertTrue(p.waits() and journal.prerequisite_waits(p.home, certificates=False))
+        self.assertIn("setup_waits", trial.problems(p.open_flow().look(p.signed_in(), p.team, p.iphone)))
+        self.assertIn("never sent again", p.ask("device"))
+        self.assertEqual(p.open_flow().observe(p.signed_in(), p.team)["device"], "asked")      # Not there: stays open.
+        self.assertTrue(p.waits())
+        self.assertEqual(p.changes(), [])
+
+    def test_after_the_journal_settled(self):
+        p = self.here()
+        self.asked_in_the_record_only(p, True)
+        self.assertTrue(p.waits())
+        self.assertEqual(p.open_flow().observe(p.signed_in(), p.team)["device"], "done")
+        self.assertFalse(p.waits())
+
+    def test_a_record_that_cant_be_read_blocks(self):
+        p = self.here()
+        continuum_setup.files.write(os.path.join(p.home, pre.RECORD), b"{damaged")
+        self.assertTrue(p.waits() and journal.prerequisite_waits(p.home, certificates=False))
+
+    def test_import_waits_too(self):
+        p = self.here(registered=True)
+        p.service.faults["submitDevelopmentCSR"] = timeout()
+        p.ask("certificate")
+        from continuum_setup import setup
+        p.flow.close()
+        p.flow = None
+        s = setup.Setup(p.home, w.valid)
+        self.addCleanup(s.close)
+        with self.assertRaisesRegex(Stop, "isn't finished"):
+            s.import_certificate(p.signed_in(), p.team, b"x", "y")
+
+
 class Certificate(Case):
     def test_once_and_its_key_stays_here(self):
         p = self.here(registered=True)
@@ -219,7 +267,8 @@ class Certificate(Case):
         for _ in range(2):
             p.service.certs.append((w.issue(w.helpers_key().public_key()), "ELSEWHERE"))
         self.assertIn("no room for another certificate", p.ask("certificate"))
-        self.assertEqual((p.flow.record.data["certificate"]["state"], p.waits()), ("full", False))
+        self.assertEqual((p.flow.record.data["certificate"]["state"], p.waits(), journal.prerequisite_waits(p.home, certificates=False)),
+                         ("full", True, False))          # Setup's own certificate request waits for a reviewed decision too.
         self.assertIn("needs a new review", p.ask("certificate"))
         self.assertEqual((p.service.count("submitDevelopmentCSR"), len(p.service.certs)), (1, 2))
         self.assertNotIn("revokeDevelopmentCert", p.service.calls)
@@ -242,6 +291,73 @@ class Certificate(Case):
         self.assertIn("never replaced", p.ask("certificate"))
         self.assertEqual((open(path, "rb").read(), p.changes()), (b"not a key", []))
         self.assertIsNone(p.flow.record.data["certificate"])
+
+    def test_the_same_number_of_other_certificates_is_a_change(self):
+        p = self.here(registered=True)
+        p.service.certs.append((w.issue(w.helpers_key().public_key()), "ELSEWHERE"))
+        f, account, _ = p.agree("certificate")
+        p.service.certs[0] = (w.issue(w.helpers_key().public_key(), called="Another"), "ELSEWHERE")
+        with self.assertRaisesRegex(Stop, "Something changed"):
+            f.run(account, p.team, p.iphone)
+        self.assertEqual((p.changes(), f.record.data["certificate"]), ([], None))
+
+    def test_the_request_names_its_key_before_it_is_sent(self):
+        p = self.here(registered=True)
+        p.service.faults["submitDevelopmentCSR"] = timeout()
+        p.ask("certificate")
+        r = p.flow.record.data["certificate"]
+        self.assertEqual((r["state"], r["key"], r["machine"]), ("unclear", pre.fingerprint(portal.load_key()), apple.state_machine()))
+        self.assertEqual(list(p.flow.journal.record["asked"]), ["certificate:" + r["key"]])
+
+    def test_only_that_key_and_one_certificate_settle_it(self):
+        """Another key on disk, or two certificates that could be it: not done, and nothing is cleared."""
+        for case in ("other key", "two", "other machine"):
+            with self.subTest(case=case):
+                p = self.here(registered=True)
+                p.service.faults["submitDevelopmentCSR"] = "lost"          # Apple made it; the answer didn't arrive.
+                p.ask("certificate")
+                p.flow.journal._save(lambda record: record["asked"].update({"certificate:unrelated": 1}))
+                key_path = os.path.join(p.home, "tools", "signing-key.der")
+                if case == "other key":
+                    os.remove(key_path)
+                    other = crypto.rsa_generate(2048)       # With a certificate of its own, of the same machine: still not what was asked for.
+                    continuum_setup.files.write(key_path, crypto.rsa_to_der(other))
+                    from cryptography.hazmat.primitives.serialization import load_der_private_key
+                    p.service.certs.append((w.issue(load_der_private_key(crypto.rsa_to_der(other), None).public_key()), p.service.certs[-1][1]))
+                elif case == "two":
+                    cert, machine = p.service.certs[-1]
+                    p.service.certs.append((cert, machine))
+                else:
+                    p.service.certs[-1] = (p.service.certs[-1][0], "ANOTHER-MACHINE")
+                self.assertEqual(p.open_flow().observe(p.signed_in(), p.team)["certificate"], "unclear")
+                self.assertEqual(sorted(p.flow.journal.record["asked"]), sorted(["certificate:" + p.flow.record.data["certificate"]["key"],
+                                                                                "certificate:unrelated"]))
+                self.assertTrue(p.waits())
+                self.assertEqual(p.service.count("submitDevelopmentCSR"), 1)
+
+    def test_settling_clears_only_its_own_entry(self):
+        p = self.here(registered=True)
+        p.service.faults["submitDevelopmentCSR"] = "lost"
+        p.ask("certificate")
+        p.flow.journal._save(lambda record: record["asked"].update({"certificate:unrelated": 1}))
+        self.assertEqual(p.open_flow().observe(p.signed_in(), p.team)["certificate"], "done")
+        self.assertEqual(list(p.flow.journal.record["asked"]), ["certificate:unrelated"])
+
+    def test_a_key_that_appears_meanwhile_is_kept(self):
+        p = self.here(registered=True)
+        f, account, _ = p.agree("certificate")
+        path = os.path.join(p.home, "tools", "signing-key.der")
+        real = crypto.rsa_generate
+
+        def meanwhile(bits):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            continuum_setup.files.write(path, b"another")
+            return real(bits)
+        crypto.rsa_generate = meanwhile
+        self.addCleanup(setattr, crypto, "rsa_generate", real)
+        with self.assertRaisesRegex(Stop, "appeared here meanwhile"):
+            f.run(account, p.team, p.iphone)
+        self.assertEqual((open(path, "rb").read(), p.changes(), f.record.data["certificate"]), (b"another", [], None))
 
     def test_not_while_setup_or_a_plan_waits(self):
         p = self.here(registered=True)
