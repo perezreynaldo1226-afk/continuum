@@ -104,7 +104,9 @@ class Setup:
         if kind != RENEW:
             own = account.own_certificate(team)
             if own is None:
-                ask.append(("certificate", "Apple will be asked for a new signing certificate. Nothing you have is revoked."))
+                ask.append(("certificate", "Apple will be asked for one new signing certificate. This Apple ID has %d that still work. If "
+                                           "Apple has no room for another, it says so, and nothing else happens: no certificate is "
+                                           "ever revoked, and the request is never sent twice." % len(account.certificates(team))))
             elif before and own["fingerprint"] != before["certificate"]:
                 ask.append(("certificate", "Continuum will be signed with another certificate of the same Apple ID."))
             certificate = own["fingerprint"] if own else None

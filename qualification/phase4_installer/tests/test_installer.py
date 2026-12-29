@@ -342,6 +342,21 @@ class Install(Case):
         del s.apps[NAMES[1]]
         self.assertIn("ran out", self.w.run())
 
+    def test_one_certificate_request_also_after_a_cancel(self):
+        """Apple's answer to the request is lost and it doesn't list the certificate yet: a new attempt doesn't ask again."""
+        s = self.w.service
+        attempt, asked = self.w.plan()
+        self.assertIn("one new signing certificate. This Apple ID has 0 that still work", dict(asked)["certificate"])
+        self.w.setup.begin(attempt, [code for code, _ in asked])
+        s.faults["submitDevelopmentCSR"] = timeout()
+        with self.assertRaises(portal.PortalError):
+            self.w.run()
+        self.w.setup.cancel()
+        self.assertIn("certificate", self.w.begin())
+        self.assertIn("not sent again", self.w.run())
+        self.assertEqual(s.count("submitDevelopmentCSR"), 1)
+        self.assertNotIn("revokeDevelopmentCert", s.calls)
+
     def test_other_requests_are_asked_once(self):
         for endpoint in ("submitDevelopmentCSR", "addDevice", "addApplicationGroup"):
             for fault in ("lost", timeout()):
