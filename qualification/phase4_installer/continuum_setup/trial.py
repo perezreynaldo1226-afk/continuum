@@ -1,13 +1,18 @@
-"""python3 -m continuum_setup.trial inventory | run PACKAGE | show
+"""python3 -m continuum_setup.trial inventory | run PACKAGE | look | show
 
 One first installation of a separate test app, once, to see what iOS says about an app that was just signed
 (qualification/FIRST_INSTALL_TRIAL.md). It is not Continuum: no extension, no shared storage, no shared keychain, and a
 name that no other app has. It is switched off by its own switch, TRIAL, and nothing else opens it.
 
-`inventory` signs in and only reads: the account, its certificates, App IDs and devices, and on the iPhone only whether an
-app with the test name is there. `run` asks for at most one App ID and one profile, signs with a certificate whose key is
-here already, and asks the iPhone once to install. Every request is written down before it is sent, and none that wasn't
-answered is sent again. Then it reads back what iOS says about the test app, and keeps a report of words and numbers."""
+`inventory` signs in and only reads: the account, its certificates, App IDs and devices, and on the iPhone the number of
+developer-signed apps and whether an app with the test name is there. `run` shows exactly what will be asked, and after a
+yes asks for one App ID and one profile, signs with a certificate whose key is here already, and asks the iPhone once to
+install. Every request is written down before it is sent. If the iPhone restarts, or anything is interrupted, refused or
+unclear, the trial ends there. `look` only reads, ever: whether Apple has the App ID that wasn't confirmed, and after the
+request to install, what iOS says about the test app. The report has words and numbers only.
+
+It uses the pairing of the two diagnostics (Documents/.continuum-diagnostic/tools) and only reads it. Sign-in and signing key
+are Setup's (Documents/.continuum-setup/tools)."""
 
 import base64
 import json
@@ -21,9 +26,10 @@ import zipfile
 from baristore import der
 from baristore.apple import gsa, portal
 from baristore.device import session
+from baristore.pairing import identity
 from baristore.sign import bundle, codesign
 
-from . import Stop, __main__ as program, apple, files, journal, ledger as l, link, package, phone, probe, trust, verify
+from . import Stop, __main__ as program, apple, files, journal, ledger as l, package, phone, probe, trust, verify
 
 # The reviewed name of the test app (qualification/trial_app/build.py). It is signed as BASE + "." + the team.
 BASE = "continuum.qualification.trial1"
@@ -59,28 +65,50 @@ def entitlements(team, name):
 
 class Blocked(Stop):
     def __init__(self, what):
-        super().__init__("The trial stopped itself from asking Apple for %s. Nothing was sent." % what)
+        super().__init__("The trial stopped itself from asking for %s. Nothing was sent." % what)
+
+
+def app_id_body(name):
+    """What apple.Account.ask_app_id sends for the test app, exactly."""
+    return {"identifier": name, "name": portal.clean_name("Continuum " + name.rsplit(".", 1)[-1])}
 
 
 class Guard:
-    """Wraps the account's only way out. `allow(endpoint)` lets one change leave, once."""
+    """Wraps the account's only way out (portal.Portal.call: the team goes into the request there). Once a team is bound every request
+    has to be for it. Lists are let through without a body; a change only with the one permit `allow` gave, for exactly this
+    endpoint, team and body, once."""
 
     def __init__(self, service):
         if not hasattr(service, "unguarded"):
             service.unguarded = service.call
-        self.service, self.real, self.allowed, self.sent = service, service.unguarded, set(), []
+        self.service, self.real, self.team, self.permit, self.sent = service, service.unguarded, None, None, []
         service.call = self.call
 
-    def allow(self, endpoint):
-        if endpoint not in CHANGES:
+    def bind(self, team):
+        if self.team not in (None, team):
+            raise Blocked("another team")
+        self.team = team
+
+    def allow(self, endpoint, team, body):
+        if endpoint not in CHANGES or self.team is None or team != self.team:
             raise Blocked(endpoint)
-        self.allowed.add(endpoint)
+        self.permit = (endpoint, team, json.dumps(body, sort_keys=True))
 
     def call(self, endpoint, team=None, body=None, watch=False):
-        if endpoint not in READS:
-            if endpoint not in self.allowed:
+        if watch or not isinstance(endpoint, str):
+            raise Blocked("a watch")
+        if endpoint == "listTeams":
+            if team is not None or body:
                 raise Blocked(endpoint)
-            self.allowed.discard(endpoint)
+        elif self.team is None or team != self.team:
+            raise Blocked("another team")
+        elif endpoint in READS:
+            if body:
+                raise Blocked(endpoint)
+        elif self.permit != (endpoint, team, json.dumps(body, sort_keys=True)):
+            raise Blocked(endpoint)
+        else:
+            self.permit = None
         self.sent.append(endpoint)
         return self.real(endpoint, team, body, watch)
 
@@ -98,14 +126,47 @@ def guarded(account):
     return account
 
 
-class TrialPhone(phone.Phone):
-    """The iPhone this runs on, through the pairing that is there and that proves it. Behind the trial's switch, not LIVE."""
+def choose(account, pick):
+    """The team, and from then on only it."""
+    team = account.team(pick)
+    account.guard.bind(team.id)
+    return team
 
-    def __init__(self, record, where):
+
+# The pairing of the two diagnostics. Only read: it stays where it is, and nothing is written into its folder.
+
+def diagnostic():
+    return os.path.join(probe.folder(), "tools")
+
+
+class Pairing:
+    def __init__(self, tools):
+        try:
+            data, host = files.read(os.path.join(tools, "pairing.plist")), files.read(os.path.join(tools, "host-uuid"), 64)
+            self.record = identity.PairingRecord.from_bytes(data) if data else None
+            self.host = uuid.UUID(host.decode().strip()).bytes if host else None
+        except (OSError, ValueError, UnicodeDecodeError):
+            self.record = self.host = None
+        if self.record is None or self.host is None:
+            raise Stop("The pairing of the diagnostics isn't there or can't be read. The trial makes none. Nothing was asked.")
+        if not self.record.peer.public_key:
+            raise Stop("The pairing of the diagnostics can't prove that it is this iPhone. Nothing was asked.")
+
+
+class TrialPhone(phone.Phone):
+    """The iPhone this runs on, through the pairing of the diagnostics. Behind the trial's switch, not LIVE."""
+
+    def __init__(self, pairing, where):
         check_trial()
-        if where[0] != session.LOOPBACK or session.override_endpoint() or not record.peer.public_key:
+        if where[0] != session.LOOPBACK or session.override_endpoint() or not pairing.record.peer.public_key:
             raise Stop("The trial only uses this iPhone, through a pairing that proves it. Nothing was asked.")
-        self.record, self.session = record, session.Session(record, where, True)
+        # The handshake presents the host UUID of the diagnostics, as they did. BariStore would make a new one here otherwise.
+        real = session.host_uuid
+        session.host_uuid = lambda: pairing.host
+        try:
+            self.record, self.session = pairing.record, session.Session(pairing.record, where, True)
+        finally:
+            session.host_uuid = real
 
     # What Setup's phone can do beyond this: list everything, add a profile, write into an app's storage. Not the trial's.
     def read(self, *_):
@@ -127,14 +188,13 @@ class TrialPhone(phone.Phone):
         return said
 
     def test_app(self, name):
-        """What iOS says about the test app, and about nothing else."""
+        """What iOS says about the test app, and about nothing else. Also the proof that this connection, of this start of the iPhone, still works."""
         found = probe.looked_up(self.session, {"Command": "Lookup", "ClientOptions": {
             "ApplicationType": probe.EVERY, "BundleIDs": [name],
             "ReturnAttributes": ["CFBundleIdentifier", "ApplicationType", "Path", "SignerIdentity", "Entitlements", CONTROL, MARKER]}})
-        others = [i for i in found if i.lower() != name.lower()]
-        if others:
+        if any(i.lower() != name.lower() for i in found):
             raise probe.Malformed()
-        return found.get(name) or next((a for i, a in found.items() if i.lower() == name.lower()), None)
+        return next(iter(found.values()), None)
 
     def own_apps(self):
         """How many apps signed by a personal or paid Apple ID there are. Only the number is kept."""
@@ -145,24 +205,29 @@ class TrialPhone(phone.Phone):
 
 
 def connect(status):
-    record = link.record()
-    if not record.peer.public_key:
-        raise Stop("This pairing can't prove that it is this iPhone. The trial doesn't use it. Nothing was asked.")
-    return TrialPhone(record, session.endpoint(lambda percent: status("Looking for this iPhone", percent)))
+    """Through the loopback VPN, the way the diagnostics found the iPhone: no port is written down."""
+    pairing = Pairing(diagnostic())
+    limit = probe.Limit(60)
+    probe.loops(limit)
+    status("Looking for this iPhone")
+    return TrialPhone(pairing, probe.find(limit))
 
 
 # The trial's own record, in Setup's folder, under the lock of the account ledger.
+
+STEPS = (None, "asked", "notSent", "present")
+
 
 class Record:
     def __init__(self, folder):
         self.path = os.path.join(folder, RECORD)
         try:
             data = files.read(self.path)
-            self.data = files.loads(data) if data is not None else {"schema": 1, "trial": None}
+            self.data = files.loads(data) if data is not None else {"schema": 2, "trial": None}
             t = self.data["trial"]
-            if self.data["schema"] != 1 or t is not None and (not uuid.UUID(t["id"]) or t["identifier"] != identifier(t["team"]) or
-                                                               t["app_id"] not in (None, "asked", "notSent", "present") or
-                                                               type(t["dispatched"]) is not bool):
+            if self.data["schema"] != 2 or t is not None and (not uuid.UUID(t["id"]) or t["identifier"] != identifier(t["team"]) or
+                                                               t["app_id"] not in STEPS or type(t["dispatched"]) is not bool or
+                                                               not isinstance(t["uploads"], list) or not isinstance(t["agreed"], dict)):
                 raise ValueError("damaged")
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the trial is damaged. Nothing was changed.") from None
@@ -179,7 +244,7 @@ class Record:
 
     def begin(self, trial):
         if self.trial is not None:
-            raise Stop("The trial was started before. It is never started again. Run: trial show")
+            raise Stop("The trial was started before. It is never started again. Run: trial look")
         data = dict(self.data, trial=trial)
         files.write(self.path, json.dumps(data).encode())
         self.data = data
@@ -209,30 +274,29 @@ def usable(own, team, now):
     """The certificate whose key is here, if it is the team's and works now. Never a new one."""
     if own is None or own["team"] != team.id or not own["has_key"] or not own["from"] <= now < own["until"] or not own["serial"]:
         return None
-    return own
+    return dict(own, name=der.name_value(der.cert_info(own["der"]).subject, "2.5.4.3") or "")
 
 
-def problems(seen, trial=None):
-    """Why the trial can't go on, as words. Empty if it can."""
-    name, out = seen["identifier"], []
-    mine = trial is not None and trial["app_id"] in ("asked", "present")
+def problems(seen):
+    """Why the trial can't start, as words. Empty if it can."""
+    out = []
     if seen["setup_waits"]:
         out.append("setup_waits")
     if seen["plans"]:
         out.append("another_plan")
-    if [i for i in seen["open"] if not (mine and i.lower() == name.lower())]:
+    if seen["open"]:
         out.append("unconfirmed_request")
     if seen["certificate"] is None:
         out.append("no_usable_certificate")
     if not seen["device"]:
         out.append("device_not_registered")
-    if seen["on_phone"] and not (trial and trial["dispatched"]):
+    if seen["on_phone"]:
         out.append("name_on_phone")
-    if seen["on_account"] and not mine:
+    if seen["on_account"]:
         out.append("name_on_account")
-    if not seen["on_account"] and not mine and seen["app_ids_left"] < BUDGET["app_ids"]:
+    if seen["app_ids_left"] < BUDGET["app_ids"]:
         out.append("no_app_id_left")
-    if seen["free"] and seen["own_apps"] >= FREE_APPS and not (trial and trial["dispatched"]):
+    if seen["free"] and seen["own_apps"] >= FREE_APPS:
         out.append("three_apps")
     return out
 
@@ -365,10 +429,19 @@ def result(found):
 
 # The trial itself.
 
+def bound(seen):
+    """What the owner agrees to, as it was read. A mutation needs a fresh reading that is the same."""
+    c, p = seen["certificate"], seen["phone"]
+    return {"team": seen["team"], "identifier": seen["identifier"], "udid": p["udid"], "os": p["os"], "build": p["build"], "boot": p["boot"],
+            "certificate": c["fingerprint"] if c else None, "certificates": seen["certificates"], "app_ids_left": seen["app_ids_left"],
+            "own_apps": seen["own_apps"], "device": seen["device"], "free": seen["free"]}
+
+
 class Trial:
     def __init__(self, folder, status=lambda text, percent=None: None):
         check_trial()
         self.folder, self.status = folder, status
+        self.mine = None                        # The trial this very run began. Only for it, and only now, is anything asked.
         self.ledger = l.Ledger(folder)          # Setup's lock: neither runs while the other does.
         try:
             self.record = Record(folder)
@@ -385,111 +458,127 @@ class Trial:
     def plan(self, seen):
         """[what the owner agrees to]. Changes nothing."""
         if self.record.trial is not None:
-            raise Stop("The trial was started before. It is never started again. Run: trial show")
+            raise Stop("The trial was started before. It is never started again. Run: trial look")
         found = problems(seen)
         if found:
             raise Stop("The trial can't start: %s. Nothing was changed." % ", ".join(found))
-        name = seen["identifier"]
+        name, c = seen["identifier"], seen["certificate"]
+        left = "%d App IDs are left; afterwards %d." % (seen["app_ids_left"], seen["app_ids_left"] - 1) if seen["free"] else "It is a paid account."
         return [("identity", "A test app called %s is installed on this iPhone. It is not Continuum and shares nothing with your apps." % name),
-                ("app-id", "Apple is asked for the App ID %s, once. It stays used until Apple frees it." % name),
-                ("profile", "Apple is asked once for its profile, for this iPhone and the certificate you have. No certificate or device is added."),
-                ("install", "The iPhone is asked once to install it. Nothing is installed over an app, and nothing is deleted or renewed."),
+                ("app-id", "Apple is asked for the App ID %s, once. It stays used until Apple frees it. %s" % (name, left)),
+                ("certificate", "It is signed with the certificate %s (serial %s, valid until %s), whose key is here. No certificate is made, changed "
+                                "or revoked. The account has %d valid certificates." % (
+                                    c["name"], c["serial"], __import__("time").strftime("%Y-%m-%d", __import__("time").gmtime(c["until"])), seen["certificates"])),
+                ("profile", "Apple is asked once for its profile, for this iPhone. No device is added."),
+                ("install", "The iPhone is asked once to install it. Nothing is installed over an app, and nothing is deleted or renewed. "
+                            "There are %d developer-signed apps on it now." % seen["own_apps"]),
+                ("once", "If the iPhone restarts, or anything is interrupted, refused or unclear, the trial ends there. Later runs only look. "
+                         "Another attempt needs a new review."),
                 ("exclusive", "Until this is finished, nothing else may ask for App IDs with this Apple ID.")]
 
     def begin(self, seen, agreed):
         asked = sorted(code for code, _ in self.plan(seen))
         if sorted(agreed) != asked:
             raise Stop("Nothing was changed.")
-        p = seen["phone"]
-        self.record.begin({"id": str(uuid.uuid4()), "team": seen["team"], "identifier": seen["identifier"], "udid": p["udid"], "os": p["os"],
-                           "build": p["build"], "certificate": seen["certificate"]["fingerprint"], "agreed": asked, "app_id": None,
-                           "profile": None, "signed": None, "upload": None, "dispatched": False, "answer": None,
-                           "marker": "trial-" + uuid.uuid4().hex})
+        b = bound(seen)
+        self.record.begin({"id": str(uuid.uuid4()), "team": b["team"], "identifier": b["identifier"], "agreed": b, "codes": asked,
+                           "started": False, "app_id": None, "profile": None, "signed": None, "uploads": [], "remote": None,
+                           "dispatched": False, "answer": None, "ended": None, "marker": "trial-" + uuid.uuid4().hex})
+        self.mine = self.record.trial["id"]
 
-    def same_phone(self, facts):
+    def check(self, phone_, dispatched=False):
+        """Right before each request and before reading back: this iPhone, this iOS, this start, and a connection that still answers."""
         t = self.record.trial
-        if (facts["udid"], facts["os"], facts["build"]) != (t["udid"], t["os"], t["build"]):
+        a, f = t["agreed"], phone_.facts()
+        if (f["udid"], f["os"], f["build"]) != (a["udid"], a["os"], a["build"]):
             raise Stop("This is another iPhone or another iOS version than the trial was agreed for. Nothing more is done.")
+        if f["boot"] != a["boot"]:
+            raise Stop("The iPhone was restarted since the trial was agreed. Nothing more is asked or read.")
+        app = phone_.test_app(t["identifier"])     # Over this connection: it ends when the iPhone restarts.
+        if app is not None and not dispatched:
+            raise Stop("An app with the test name is on the iPhone. Nothing is installed over it.")
+        return app
+
+    def end(self, why):
+        self.record.save(ended=why)
 
     def run(self, account, team, phone_, path):
+        """Everything the trial asks for, in the run that the owner agreed to, once."""
         t = self.record.trial
-        if t is None:
-            raise Stop("The trial wasn't agreed to yet. Nothing was changed.")
-        if team.id != t["team"]:
-            raise Stop("This is another Apple ID than the trial was agreed for.")
-        self.same_phone(phone_.facts())
-        if t["dispatched"]:
-            return self.finish(phone_)
-        seen = self.look(account, team, phone_)
-        found = problems(seen, t)
-        if found:
-            raise Stop("The trial can't go on: %s. Nothing more was asked." % ", ".join(found))
-        certificate = seen["certificate"]
-        if certificate["fingerprint"] != t["certificate"]:
-            raise Stop("The certificate changed since the trial was agreed. Nothing more is done.")
-        check_package(path)                 # Before anything is asked for.
-        app = self.app_id(account, team, seen)
-        profile = self.profile(account, team, app, certificate)
-        return self.install(phone_, path, certificate, profile)
+        if t is None or self.mine != t["id"] or t["started"]:
+            raise Stop("Only the run that was agreed to asks for anything, and only once. Run: trial look")
+        self.mine = None                        # Whatever happens now, this run can't start it again either.
+        self.record.save(started=True)
+        try:
+            if team.id != t["team"] or account.guard.team != t["team"]:
+                raise Stop("This is another Apple ID than the trial was agreed for.")
+            self.check(phone_)
+            seen = self.look(account, team, phone_)
+            found = problems(seen)
+            if found or bound(seen) != t["agreed"]:
+                raise Stop("Something changed since you agreed (%s). Nothing was asked." % (", ".join(found) or "the account or the iPhone"))
+            check_package(path)             # Before anything is asked for.
+            self.check(phone_)
+            app = self.app_id(account, team, seen)
+            self.check(phone_)
+            profile = self.profile(account, team, app, seen["certificate"])
+            self.install(phone_, path, seen["certificate"], profile)
+        except BaseException as e:
+            if self.record.trial["ended"] is None:
+                self.end("dispatched" if self.record.trial["dispatched"] else "stopped")
+            if not self.record.trial["dispatched"] or not isinstance(e, Exception):
+                raise
+            raise Stop("The iPhone was asked to install. What happened is only read now: run trial look.") from None
+        self.end("dispatched")
+        return self.finish(phone_)
 
     def app_id(self, account, team, seen):
-        """The one App ID, through the account ledger: written down before it is asked, and never asked again without an answer."""
-        t, name, now = self.record.trial, self.record.trial["identifier"], files.now()
-        portal_ = seen["portal"]
-        if t["app_id"] == "asked" and self.ledger.is_open(name, team.id):
-            if name not in self.ledger.check_requests(portal_, now):
-                raise Stop("Apple hasn't confirmed the App ID yet. It is not asked for again. Try again later.")
-        elif not portal_.has(name):
-            if t["app_id"] not in (None, "notSent"):
-                raise Stop("The App ID that was asked for isn't there. It is not asked for again. Nothing more is done.")
-            if not portal_.is_current(team.id, now) or portal_.remaining < BUDGET["app_ids"] or self.ledger.reserved(team.id):
-                raise l.PortalUnusable()
-            taken = files.to_swift(portal_.taken)
-            if not all(r["team"] != team.id or taken > max(r["askedAt"], r.get("checkedAt", r["askedAt"])) for r in self.ledger.record["requests"]):
-                raise l.PortalUnusable()
-
-            def asked(record):
-                record["requests"] = [r for r in record["requests"] if not l._is(r, name, team.id)]
-                record["requests"].append({"team": team.id, "identifier": name, "askedAt": files.to_swift(now), "state": "unknown", "checks": 0})
-            self.ledger._save(asked)
-            self.record.save(app_id="asked")
-            account.guard.allow("addAppId")
-            try:
-                account.ask_app_id(team, name)
-            except l.NotSent:
-                def undo(record):
-                    for r in record["requests"]:
-                        if l._is(r, name, team.id):
-                            r["state"] = "notSent"
-                self.ledger._save(undo)
-                self.record.save(app_id="notSent")
-                raise
-            except Exception:
-                raise Stop("Apple didn't answer clearly about the App ID. It is not asked for again. Try again later: only its list is read.") from None
-            portal_, _ = account.app_ids(team)
-            if name not in self.ledger.check_requests(portal_, files.now()):
-                raise Stop("Apple hasn't confirmed the App ID yet. It is not asked for again. Try again later.")
-        self.record.save(app_id="present")
-        _, apps = account.app_ids(team)
-        if name.lower() not in apps:
+        """The one App ID, through the account ledger: written down before it is asked, and never asked again."""
+        name, now, portal_ = self.record.trial["identifier"], files.now(), seen["portal"]
+        if portal_.has(name) or not portal_.is_current(team.id, now) or portal_.remaining < BUDGET["app_ids"] or self.ledger.reserved(team.id):
             raise l.PortalUnusable()
-        return apps[name.lower()]
+        taken = files.to_swift(portal_.taken)
+        if not all(r["team"] != team.id or taken > max(r["askedAt"], r.get("checkedAt", r["askedAt"])) for r in self.ledger.record["requests"]):
+            raise l.PortalUnusable()
+
+        def asked(record):
+            record["requests"] = [r for r in record["requests"] if not l._is(r, name, team.id)]
+            record["requests"].append({"team": team.id, "identifier": name, "askedAt": files.to_swift(now), "state": "unknown", "checks": 0})
+        self.ledger._save(asked)
+        self.record.save(app_id="asked")
+        account.guard.allow("addAppId", team.id, app_id_body(name))
+        try:
+            account.ask_app_id(team, name)
+        except l.NotSent:
+            def undo(record):
+                for r in record["requests"]:
+                    if l._is(r, name, team.id):
+                        r["state"] = "notSent"
+            self.ledger._save(undo)
+            self.record.save(app_id="notSent")
+            raise Stop("Apple couldn't be reached, and nothing was asked. The trial ends here: another attempt needs a new review.") from None
+        except Exception:
+            raise Stop("Apple didn't answer clearly about the App ID. It is not asked for again. Later: trial look, which only reads.") from None
+        portal_, apps = account.app_ids(team)
+        if name not in self.ledger.check_requests(portal_, files.now()):
+            raise Stop("Apple hasn't confirmed the App ID yet. It is not asked for again. Later: trial look, which only reads.")
+        self.record.save(app_id="present")
+        app = apps.get(name.lower())
+        if app is None or app.identifier.lower() != name.lower():
+            raise l.PortalUnusable()
+        return app
 
     def profile(self, account, team, app, certificate):
-        t, now = self.record.trial, files.now()
-        if t["profile"] is None:
-            self.record.save(profile="asked")
-            account.guard.allow("downloadTeamProvisioningProfile")
-            try:
-                data = account.service.profile(team.id, app)
-            except Exception:
-                raise Stop("Apple didn't send the profile. It is not asked for again. Nothing more is done.") from None
-            found = apple.read_profile(data)
-            self.record.save(profile={"digest": found["digest"], "until": found["until"], "data": base64.b64encode(data).decode()})
-        elif t["profile"] == "asked":
-            raise Stop("A profile was asked for and its answer was lost. It is not asked for again. Nothing more is done.")
-        found = apple.read_profile(files.b64(self.record.trial["profile"]["data"]))
-        if not fits(found, t["team"], t["identifier"], certificate, t["udid"], now):
+        t = self.record.trial
+        self.record.save(profile="asked")
+        account.guard.allow("downloadTeamProvisioningProfile", team.id, {"appIdId": app.id})
+        try:
+            data = account.service.profile(team.id, app)
+        except Exception:
+            raise Stop("Apple didn't send the profile. It is not asked for again. The trial ends here.") from None
+        found = apple.read_profile(data)
+        self.record.save(profile={"digest": found["digest"], "until": found["until"], "data": base64.b64encode(data).decode()})
+        if not fits(found, t["team"], t["identifier"], certificate, t["agreed"]["udid"], files.now()):
             raise Stop("Apple's profile doesn't fit the test app alone. Nothing was installed.")
         return found
 
@@ -497,33 +586,25 @@ class Trial:
         return os.path.join(self.folder, "trial-staged-%s.ipa" % name)
 
     def install(self, phone_, path, certificate, profile):
-        t = self.record.trial
-        if t["upload"] is None:
-            self.record.save(upload=str(uuid.uuid4()))
-        name = self.record.trial["upload"]
+        """One upload under a name of its own, written down first, and one request to install it."""
+        t, name = self.record.trial, str(uuid.uuid4())
+        self.record.save(uploads=t["uploads"] + [name])
         signed = self.staged(name)
-        try:
-            sign(path, signed, t["identifier"], t["team"], certificate, profile, t["marker"], self.status)
-            done, code = check_signed(signed, path, t["identifier"], t["team"], certificate, profile, t["marker"], t["udid"], files.now())
-            if trust.digest(path) != (PACKAGE["size"], PACKAGE["sha256"]):
-                raise Stop("The test package changed while it was signed. Nothing was installed.")
-            self.record.save(signed={"size": done[0], "sha256": done[1], "cdhashes": code, "profile": profile["digest"],
-                                     "certificate": certificate["fingerprint"], "unsigned": PACKAGE["sha256"]})
-            remote = phone_.upload(signed, "trial-" + name, done, self.status)
-        finally:
-            try:
-                os.remove(signed)
-            except OSError:
-                pass
-        facts = phone_.facts()
-        self.same_phone(facts)
-        if phone_.test_app(t["identifier"]) is not None:
-            raise Stop("An app with the test name is on the iPhone now. Nothing is installed over it.")
+        sign(path, signed, t["identifier"], t["team"], certificate, profile, t["marker"], self.status)
+        done, code = check_signed(signed, path, t["identifier"], t["team"], certificate, profile, t["marker"], t["agreed"]["udid"], files.now())
+        if trust.digest(path) != (PACKAGE["size"], PACKAGE["sha256"]):
+            raise Stop("The test package changed while it was signed. Nothing was installed.")
+        self.record.save(signed={"size": done[0], "sha256": done[1], "cdhashes": code, "profile": profile["digest"],
+                                 "certificate": certificate["fingerprint"], "unsigned": PACKAGE["sha256"], "upload": name})
+        self.check(phone_)
+        remote = phone_.upload(signed, "trial-" + name, done, self.status)
+        self.record.save(remote=remote)
+        self.check(phone_)
         if profile["until"] <= files.now():
             raise Stop("The profile ran out in the meantime. Nothing was installed.")
         self.status("Installing")
         try:
-            answer = phone_.install(remote, lambda: self.record.save(dispatched=True, boot=facts["boot"], remote=remote))
+            answer = phone_.install(remote, lambda: self.record.save(dispatched=True))
         except phone.NotAsked:
             raise
         except Exception:
@@ -531,39 +612,68 @@ class Trial:
                 raise
             answer = None
         self.record.save(answer={True: "installed", False: "refused", None: "no_answer"}[answer])
-        return self.finish(phone_)
+        if answer is not None:
+            # Only when the answer is certain: then nothing can use the package any more.
+            os.remove(signed)
+            try:
+                phone_.remove(["trial-" + name])
+            except Exception:
+                pass
 
     def finish(self, phone_):
-        """The report: once, then only shown again."""
+        """The report: read once, at the same start of the iPhone, then only shown again."""
         path = os.path.join(self.folder, REPORT)
         kept = files.read(path)
         if kept is not None:
             return files.loads(kept)
         t = self.record.trial
+        self.check(phone_, dispatched=True)
         profile = apple.read_profile(files.b64(t["profile"]["data"]))
-        found = read_back(phone_, t, profile, profile["certificates"].get(t["certificate"]))
+        found = read_back(phone_, t, profile, profile["certificates"].get(t["agreed"]["certificate"]))
         commit, digest = probe.revision()
-        report = dict({"schema": 1, "revision": commit, "program": digest, "os": t["os"], "build": t["build"], "install_answer": t["answer"] or "no_answer"},
-                      **found)
+        report = dict({"schema": 1, "revision": commit, "program": digest, "os": t["agreed"]["os"], "build": t["agreed"]["build"],
+                       "install_answer": t["answer"] or "no_answer"}, **found)
         report["result"] = result(found)
         only_words(report)
         files.write(path, json.dumps(report, indent=1).encode())
-        if t["answer"] in ("installed", "refused") and t.get("remote"):
-            try:
-                phone_.remove(["trial-" + t["upload"]])
-            except Exception:
-                pass                        # Only the package without a key is left. iOS removes staged files by itself.
         return report
+
+    def needs_account(self):
+        t = self.record.trial
+        return t is not None and t["app_id"] == "asked" and self.ledger.is_open(t["identifier"], t["team"])
+
+    def observe(self, account=None, team=None, phone_=None):
+        """What a later run may do: read. The App ID that is not confirmed yet is looked for in Apple's list; after the request to install,
+        the iPhone is read back. Nothing is ever asked for again, and no step is taken that wasn't taken."""
+        t = self.record.trial
+        if t is None:
+            raise Stop("No trial was started.")
+        kept = files.read(os.path.join(self.folder, REPORT))
+        if kept is not None:
+            return files.loads(kept)
+        if self.needs_account():
+            if account is None or team is None or team.id != t["team"]:
+                raise Stop("Sign in with the Apple ID of the trial to see whether Apple has the App ID. Nothing is asked for.")
+            portal_, _ = account.app_ids(team)
+            if t["identifier"] in self.ledger.check_requests(portal_, files.now()):
+                self.record.save(app_id="present")
+        if t["dispatched"]:
+            if phone_ is None:
+                raise Stop("The iPhone is needed to read back what it did.")
+            return self.finish(phone_)
+        return {"state": "ended_before_install", "app_id": self.record.trial["app_id"] or "not_asked",
+                "profile": "received" if isinstance(t["profile"], dict) else t["profile"] or "not_asked", "uploads": len(t["uploads"])}
 
 
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     check_trial()
-    if not words or words[0] not in ("inventory", "run", "show") or len(words) > (2 if words[0] == "run" else 1):
+    if not words or words[0] not in ("inventory", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
     home = program.folder()
     os.makedirs(home, mode=0o700, exist_ok=True)
+    # Setup's own: the sign-in and the signing key. The pairing is read from the diagnostics' folder, and nothing is written there.
     os.environ["BARISTORE_HOME"] = os.path.join(home, "tools")
     if words[0] == "show":
         kept = files.read(os.path.join(home, REPORT))
@@ -571,22 +681,27 @@ def main(arguments=None):
             raise Stop("There is no report yet.")
         return program.say(kept.decode())
     t = Trial(home, program.status)
-    phone_ = None
+    phone_ = account = team = None
+    say = program.say
     try:
-        phone_ = connect(program.status)
-        say = program.say
-        say("Your password goes to Apple only. It is not saved.")
-        account = sign_in(input("Apple ID: ").strip(), __import__("getpass").getpass("Password: "), program.ask_code, program.status)
-        team = account.team(program.choose_team)
+        if words[0] == "run" and t.record.trial is not None:
+            raise Stop("The trial was started before. It is never started again. Run: trial look")
+        if words[0] != "look" or t.needs_account():
+            say("Your password goes to Apple only. It is not saved.")
+            account = sign_in(input("Apple ID: ").strip(), __import__("getpass").getpass("Password: "), program.ask_code, program.status)
+            team = choose(account, program.choose_team)
+        if words[0] != "look" or (t.record.trial and t.record.trial["dispatched"]):
+            phone_ = connect(program.status)
         if words[0] == "inventory":
             return say(json.dumps(summary(t.look(account, team, phone_)), indent=1))
-        if t.record.trial is None:
-            seen = t.look(account, team, phone_)
-            asked = t.plan(seen)
-            for _, line in asked:
-                say("- " + line)
-            t.begin(seen, [code for code, _ in asked] if program.yes("Go on?") else [])
-        say(json.dumps(t.run(account, team, phone_, words[1] if len(words) > 1 else "Trial-unsigned.ipa"), indent=1))
+        if words[0] == "look":
+            return say(json.dumps(t.observe(account, team, phone_), indent=1))
+        seen = t.look(account, team, phone_)
+        asked = t.plan(seen)
+        for _, line in asked:
+            say("- " + line)
+        t.begin(seen, [code for code, _ in asked] if program.yes("Go on?") else [])
+        say(json.dumps(t.run(account, team, phone_, words[1]), indent=1))
     finally:
         if phone_ is not None:
             phone_.close()

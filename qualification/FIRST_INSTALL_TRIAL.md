@@ -113,19 +113,33 @@ Delete the test app only with the owner's consent, and as its own step, read bac
   CI run with the pinned Xcode can give the value for `PACKAGE`, and that is set only after it is reviewed.
 - **Its own switch.** `TRIAL` opens only `trial.py`: its sign-in, its phone, its record. `LIVE` opens nothing of it, and `TRIAL` opens nothing of
   Setup. The runner checks that, and that `trial.py` has no way to certificates, devices, groups, profiles on the phone, pairing or app storage.
+- **The pairing of the diagnostics.** The trial reads `Documents/.continuum-diagnostic/tools/pairing.plist` and `host-uuid`, and nothing else
+  there. It writes nothing there: the handshake gets that host UUID handed to it, BariStore's home stays Setup's, so its log, sign-in and signing key
+  are in `Documents/.continuum-setup/tools`. The iPhone is found as the diagnostics found it: the loopback check, then the usual port and the ones iOS
+  names, with no port written down. No pairing is made, imported or exported. A pairing without the iPhone's key isn't used.
+- **No key is made.** The inventory looks for a certificate whose key is in Setup's folder. It makes none. Setup never signed on this iPhone, so the inventory is
+  expected to report `no_usable_certificate`. Then the trial stops until a certificate is decided separately.
 - **Two steps with separate consent.** `trial inventory` signs in and only reads: the account kind, App IDs left, certificates, whether the
   phone is registered, whether the test name is on the account or the phone, the number of developer-signed apps, and whether Setup or the ledger
-  has anything open. It shows only words and numbers. `trial run` reads all of it again, fresh, shows exactly what will be asked, and starts only after a
-  yes. A trial is started once.
-- **Only two changes can leave.** A guard wraps the account's only way out. It lets through the four lists, and `addAppId` and
-  `downloadTeamProvisioningProfile` once each, after they were written down. Anything else is refused before a byte leaves.
+  has anything open. It shows only words and numbers. `trial run` reads all of it again, shows the plan with what it rests on (App IDs left and after, the
+  certificate by name, serial and date, the number of certificates and developer-signed apps), and starts only after a yes.
+- **Bound to what was agreed.** The yes is bound to that reading: team, test name, iPhone, iOS, build, **start of the iPhone**, certificate, App IDs left,
+  certificates and apps. Right after the yes everything is read again, and has to be the same. Before each request, before the upload, before the install
+  and before reading back, the iPhone has to be the same, at the same start, and answer over the connection of that start.
+- **One run, once.** Only the run in which the owner said yes asks for anything, and only once. Whatever stops it, also an App ID request that provably
+  never left, ends the trial there. `trial look`, in any later run, only reads: it looks in Apple's list for an App ID that wasn't confirmed and
+  settles it in the ledger, and after the request to install it reads back. It never takes a step that wasn't taken. Another attempt needs a new
+  review. `trial run` refuses once a trial was started.
+- **Only the agreed requests can leave.** A guard wraps `portal.Portal.call`, the only way out, where BariStore puts the team into the request. Once
+  the team is chosen every request has to be for it. Lists go through without a body. A change goes through only with a permit for exactly that
+  endpoint, team and body, once: `addAppId` for the test name with the name that `apple.Account.ask_app_id` gives it, and
+  `downloadTeamProvisioningProfile` for the App ID that Apple's list has under the test name. Anything else is refused before a byte leaves.
+  BariStore's `call` repeats only lists, never a change.
 - **The shared ledger.** The trial holds the same lock as Setup, so the two never run at once. It doesn't start while Setup has an attempt, a request or an
   upload, while the ledger has a plan for the team, or has a request that isn't confirmed. Its App ID request is written into the ledger like any
-  other, so Setup and Continuum see it, and is settled only by Apple's list.
-- **Unclear answers.** An App ID request without an answer is never sent again: only the list is read. One that provably never left may be sent once
-  more. A profile request without an answer stops the trial for good. After the install request only reading is left.
-- **Before the install** the phone, iOS version and build are those agreed, and an app with the test name is not there. The upload has its own name.
-  The record has the unsigned and signed hashes, the cdhash, the profile and the certificate before the request leaves.
+  other, so Setup and Continuum see it, and it stays reserved until Apple's list shows it.
+- **Uploads.** Each upload gets a name of its own, written down before it is made. When the answer to the install is unclear, or the upload was cut off,
+  the signed package stays here and the upload stays on the iPhone. Both are removed only after a clear answer.
 - **The report** is about the test app only, and has words and numbers: no name, team, device or profile. It is made once.
 
 Results as above, plus `result`, which is `corroborated_by_ios_records` at best, and otherwise empty. A trial that went well qualifies neither extensions,
@@ -135,7 +149,8 @@ nor installing or repairing Continuum, and an empty list of profiles is evidence
 
 1. Review of this exact commit and its Mac CI run, which prints the size and SHA-256 of the test app.
 2. `PACKAGE` set to that value, on a separate disposable branch that also switches `TRIAL` on, with its own review and CI run.
-3. A way to get the unsigned package onto the iPhone. It is not in GitHub yet.
+3. A way to get the unsigned package onto the iPhone: the reviewed CI run's unsigned build, copied into a-Shell's Files, whose SHA-256 the trial
+   checks itself. Not set up yet.
 4. The owner's consent to the inventory (a sign-in), then separately to the trial with the identity and budget it shows.
 
 ## Local checks on the owner's Mac

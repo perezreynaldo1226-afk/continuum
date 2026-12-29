@@ -1,12 +1,14 @@
 """The trial against the pretend Apple account and iPhone of world.py. Nothing is signed for a real phone, sent or installed."""
 
-import json
+import hashlib
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 
 import helpers
 import world as w
@@ -20,6 +22,7 @@ from continuum_setup import Stop, apple, files, journal, ledger, probe, trial, t
 import trial_build                          # qualification/trial_app/build.py, copied here by run_installer_tests.py
 
 NAME = trial.identifier(TEAM)
+HOST_UUID = session.host_uuid
 REAL = os.environ.get("TRIAL_IPA")          # The real unsigned package, where it could be built.
 
 
@@ -31,37 +34,65 @@ def make_package(path, info=None, more=(), program=None):
     return path
 
 
+def snapshot(folder):
+    out = {}
+    for d, _, names in os.walk(folder):
+        for f in names:
+            with open(os.path.join(d, f), "rb") as data:
+                out[os.path.relpath(os.path.join(d, f), folder)] = hashlib.sha256(data.read()).hexdigest()
+    return out
+
+
 class Place(World):
-    """The world, with the trial switched on and a certificate whose key is here."""
+    """The world as a-Shell has it after the two diagnostics: Documents/.continuum-setup, which has nothing yet, and beside it
+    Documents/.continuum-diagnostic/tools with the pairing. The trial switched on, and a certificate whose key is here."""
 
     def __init__(self, certificate=True, registered=True, package=None):
         super().__init__()
+        self.setup.close()
+        self.setup = None
+        self.documents = tempfile.mkdtemp(prefix="documents-")
+        self.home = os.path.join(self.documents, ".continuum-setup")
+        os.makedirs(self.home)
+        os.environ["BARISTORE_HOME"] = os.path.join(self.home, "tools")
         continuum_setup.TRIAL = True
-        program_folder = self.home
-        trial.program.folder = lambda: program_folder
-        self.ipa = package or (REAL if REAL else make_package(os.path.join(self.home, "Trial-unsigned.ipa")))
+        home = self.home
+        self.real_folder, trial.program.folder = trial.program.folder, lambda: home
+        tools = os.path.join(self.documents, ".continuum-diagnostic", "tools")
+        os.makedirs(tools)
+        self.record.peer.public_key = b"k" * 32
+        self.host = uuid.uuid4()
+        files.write(os.path.join(tools, "pairing.plist"), self.record.to_xml())
+        files.write(os.path.join(tools, "host-uuid"), str(self.host).encode())
+        files.write(os.path.join(tools, "baristore.log"), b"the log of the diagnostics\n")
+        self.diagnostics = snapshot(os.path.dirname(tools))
+        self.ipa = package or (REAL if REAL else make_package(os.path.join(self.documents, "Trial-unsigned.ipa")))
         trial.PACKAGE = dict(zip(("size", "sha256"), trust.digest(self.ipa)))
         if certificate:
             key = portal.load_or_create_key()
             self.service.submitDevelopmentCSR({"csrContent": portal.build_csr(key), "machineId": "MACHINE"})
         if registered:
             self.service.devices.append(UDID)
-        self.real_session = session.Session
-        device = self.device
-        session.Session = lambda record, where, identified: w.Session(record, device, identified)
-        self.record.peer.public_key = b"k" * 32
-        self.trial = None
+        self.real_session, device, self.handshakes = session.Session, self.device, []
+
+        def opened(record, where, identified):
+            self.handshakes.append((record.to_xml(), where, identified, session.host_uuid()))
+            return w.Session(record, device, identified)
+        session.Session = opened
+        self.trial, self.signed = None, None
 
     def close(self):
         session.Session = self.real_session
+        trial.program.folder = self.real_folder
         continuum_setup.TRIAL = False
         if self.trial:
             self.trial.close()
-
-    def open(self):
         if self.setup:
             self.setup.close()
-            self.setup = None
+        shutil.rmtree(self.documents, ignore_errors=True)
+
+    def open(self):
+        """As if the program was started again."""
         if self.trial:
             self.trial.close()
         self.trial = trial.Trial(self.home)
@@ -69,25 +100,36 @@ class Place(World):
 
     @property
     def iphone(self):
-        return trial.TrialPhone(self.record, (session.LOOPBACK, session.PAIRING_PORT))
+        return trial.TrialPhone(trial.Pairing(trial.diagnostic()), (session.LOOPBACK, session.PAIRING_PORT))
 
-    @property
     def signed_in(self):
-        return trial.guarded(apple.Account(self.service))
+        account = trial.guarded(apple.Account(self.service))
+        trial.choose(account, lambda teams: teams[0])
+        return account
 
     def seen(self):
-        t = self.open()
-        return t.look(self.signed_in, self.team, self.iphone)
+        return self.open().look(self.signed_in(), self.team, self.iphone)
 
     def agree(self):
-        t, account = self.open(), self.signed_in
-        seen = t.look(account, self.team, self.iphone)
+        """`trial run` up to the yes."""
+        t, self.signed = self.open(), self.signed_in()
+        seen = t.look(self.signed, self.team, self.iphone)
         t.begin(seen, [code for code, _ in t.plan(seen)])
 
-    def go(self):
-        t, account = self.open(), self.signed_in
+    def go(self, phone_=None):
+        """The same run, after the yes."""
         try:
-            return t.run(account, self.team, self.iphone, self.ipa)
+            return self.trial.run(self.signed, self.team, phone_ or self.iphone, self.ipa)
+        except Stop as e:
+            return "stop: " + str(e)
+        except Exception as e:              # Whatever ended it: a later run only reads.
+            return "stop: %r" % e
+
+    def later(self, phone=True, account=True):
+        """`trial look`, in a new run."""
+        t = self.open()
+        try:
+            return t.observe(self.signed_in() if account else None, self.team, self.iphone if phone else None)
         except Stop as e:
             return "stop: " + str(e)
 
@@ -108,7 +150,7 @@ class Gate(unittest.TestCase):
         self.assertTrue(continuum_setup.LIVE)
         self.assertFalse(continuum_setup.TRIAL)
         for f, a in ((trial.Trial, ("/nowhere",)), (trial.TrialPhone, (None, None)), (trial.sign_in, ("a", "b", None, None)),
-                     (trial.main, (["inventory"],)), (trial.main, (["run", "x"],)), (trial.main, (["show"],))):
+                     (trial.main, (["inventory"],)), (trial.main, (["run", "x"],)), (trial.main, (["look"],)), (trial.main, (["show"],))):
             with self.assertRaisesRegex(Stop, "test build"):
                 f(*a)
 
@@ -143,24 +185,21 @@ class Trial(Case):
         self.assertEqual((p.device.installs, list(p.device.apps)), (1, [NAME]))
         app = p.device.apps[NAME]
         self.assertEqual(app["Entitlements"], trial.entitlements(TEAM, NAME))
-        self.assertNotIn(apple.GROUPS, app["Entitlements"])
         self.assertEqual(p.device.extensions, [])
-        # Nothing of it left here or in the staging folder, and the App ID is settled in the shared ledger.
+        # The answer was certain, so neither the signed package nor its upload is left. The App ID is settled in the shared ledger.
         self.assertFalse([n for n in os.listdir(p.home) if n.startswith("trial-staged-")])
         self.assertFalse([f for f in p.device.files if "trial-" in f])
         self.assertEqual(p.trial.ledger.open(), [])
         self.assertTrue(any(f["identifier"] == NAME for f in p.trial.ledger.record["found"]))
-        kept = json.loads(files.read(os.path.join(p.home, trial.REPORT)))
-        self.assertEqual(kept, report)
-        text = json.dumps(report)
+        self.assertEqual(files.loads(files.read(os.path.join(p.home, trial.REPORT))), report)
+        text = str(report)
         for private in (TEAM, UDID, NAME, "MACHINE"):
             self.assertNotIn(private, text)
-        # Again: only the report. Nothing is asked or installed.
-        calls = list(p.service.calls)
-        self.assertEqual(p.go(), report)
-        self.assertEqual((p.changes(), p.device.installs), (["addAppId", "downloadTeamProvisioningProfile"], 1))
-        self.assertEqual([c for c in p.service.calls[len(calls):] if c not in trial.READS], [])
-        # And it is never started a second time.
+        # Later: only the report. Nothing is asked or installed, and the trial is never started again.
+        calls = len(p.service.calls)
+        self.assertEqual(p.later(), report)
+        self.assertEqual((set(p.service.calls[calls:]), p.device.installs), ({"listTeams"}, 1))
+        self.assertIn("only once", p.go())
         with self.assertRaisesRegex(Stop, "never started again"):
             p.agree()
 
@@ -169,29 +208,66 @@ class Trial(Case):
         p.agree()
         p.go()
         t = p.trial.record.trial
-        self.assertEqual(t["signed"]["unsigned"], trial.PACKAGE["sha256"])
-        self.assertEqual(len(t["signed"]["cdhashes"]), 1)
-        self.assertEqual(t["dispatched"], True)
+        self.assertEqual((t["signed"]["unsigned"], len(t["signed"]["cdhashes"]), t["dispatched"], t["ended"]),
+                         (trial.PACKAGE["sha256"], 1, True, "dispatched"))
         info = p.device.apps[NAME]
         self.assertEqual((info["CFBundleIdentifier"], info[trial.MARKER], info[trial.CONTROL]), (NAME, t["marker"], "present"))
 
-    def test_only_two_changes_can_leave(self):
+
+class Pairing(Case):
+    """The one of the diagnostics, only read. Sign-in and key are Setup's."""
+
+    def test_the_pairing_of_the_diagnostics(self):
         p = self.place()
-        account = p.signed_in
-        for endpoint in ("submitDevelopmentCSR", "addDevice", "addApplicationGroup", "assignApplicationGroupToAppId", "updateAppId", "addAppId",
-                         "downloadTeamProvisioningProfile"):
-            with self.assertRaises(trial.Blocked):
-                account.service.call(endpoint, TEAM, {})
-        self.assertEqual(p.changes(), [])
-        with self.assertRaises(trial.Blocked):
-            account.guard.allow("addDevice")
-        account.guard.allow("addAppId")
-        account.service.call("addAppId", TEAM, {"identifier": "x.y", "name": "x"})
-        with self.assertRaises(trial.Blocked):
-            account.service.call("addAppId", TEAM, {"identifier": "x.z", "name": "x"})
+        p.agree()
+        p.go()
+        self.assertTrue(p.handshakes)
+        for xml, where, identified, host in p.handshakes:
+            self.assertEqual((xml, where, identified, host), (p.record.to_xml(), (session.LOOPBACK, session.PAIRING_PORT), True, p.host.bytes))
+        # Nothing was written, changed or added beside the diagnostics. Setup's folder has no pairing.
+        self.assertEqual(snapshot(os.path.join(p.documents, ".continuum-diagnostic")), p.diagnostics)
+        self.assertFalse(os.path.exists(os.path.join(p.home, "tools", "pairing.plist")))
+        self.assertIs(session.host_uuid, HOST_UUID)
 
+    def test_missing_or_unproven_pairing(self):
+        p = self.place()
+        tools = trial.diagnostic()
+        os.remove(os.path.join(tools, "host-uuid"))
+        with self.assertRaisesRegex(Stop, "isn't there"):
+            p.iphone
+        files.write(os.path.join(tools, "host-uuid"), str(p.host).encode())
+        p.record.peer.public_key = b""
+        files.write(os.path.join(tools, "pairing.plist"), p.record.to_xml())
+        with self.assertRaisesRegex(Stop, "can't prove"):
+            p.iphone
+        self.assertEqual(p.handshakes, [])
 
-class Phone(Case):
+    def test_only_loopback(self):
+        self.place()
+        with self.assertRaisesRegex(Stop, "proves it"):
+            trial.TrialPhone(trial.Pairing(trial.diagnostic()), ("192.168.1.2", session.PAIRING_PORT))
+
+    def test_found_as_the_diagnostics_did(self):
+        p = self.place()
+        asked = []
+        real = probe.loops, probe.find
+        probe.loops = lambda limit: asked.append("loops") or True
+        probe.find = lambda limit: asked.append("find") or (session.LOOPBACK, 49999)
+        try:
+            phone_ = trial.connect(lambda *a: None)
+        finally:
+            probe.loops, probe.find = real
+        self.assertEqual((asked, p.handshakes[-1][1]), (["loops", "find"], (session.LOOPBACK, 49999)))
+        self.assertIsInstance(phone_, trial.TrialPhone)
+
+    def test_no_key_is_made(self):
+        p = self.place(certificate=False)
+        tools = os.path.join(p.home, "tools")
+        before = snapshot(tools)
+        self.assertEqual(trial.summary(p.seen())["usable_certificate"], False)
+        self.assertEqual(snapshot(tools), before)
+        self.assertIsNone(portal.load_key())
+
     def test_only_the_trials_questions(self):
         p = self.place()
         iphone = p.iphone
@@ -200,14 +276,56 @@ class Phone(Case):
                 f()
         self.assertEqual((p.device.sent, p.device.files), ([], {}))
 
-    def test_only_a_pairing_that_proves_the_iphone(self):
-        p = self.place()
-        p.record.peer.public_key = None
-        with self.assertRaisesRegex(Stop, "proves it"):
-            p.iphone
-        p.record.peer.public_key = b"k" * 32
-        with self.assertRaisesRegex(Stop, "proves it"):
-            trial.TrialPhone(p.record, ("192.168.1.2", session.PAIRING_PORT))
+
+class Guard(Case):
+    """Before any byte leaves: the team that was chosen, the test app's App ID, and that one profile."""
+
+    def blocked(self, account, *call):
+        before = len(self.p.service.calls)
+        with self.assertRaises(trial.Blocked):
+            account.service.call(*call)
+        self.assertEqual(self.p.service.calls[before:], [])
+
+    def test_only_the_permitted_request(self):
+        self.p = p = self.place()
+        account = trial.guarded(apple.Account(p.service))
+        self.blocked(account, "listAppIds", TEAM)               # No team chosen yet.
+        trial.choose(account, lambda teams: teams[0])
+        for endpoint in ("submitDevelopmentCSR", "addDevice", "addApplicationGroup", "assignApplicationGroupToAppId", "updateAppId", "addAppId",
+                         "downloadTeamProvisioningProfile"):
+            self.blocked(account, endpoint, TEAM, {})
+        self.blocked(account, "listAppIds", "OTHERTEAM")
+        self.blocked(account, "listAppIds", TEAM, {"x": 1})
+        self.blocked(account, "listTeams", TEAM)
+        self.blocked(account, "listAppIds", TEAM, None, True)
+        for endpoint in ("addDevice", "submitDevelopmentCSR"):
+            with self.assertRaises(trial.Blocked):
+                account.guard.allow(endpoint, TEAM, {})
+        with self.assertRaises(trial.Blocked):
+            account.guard.allow("addAppId", "OTHERTEAM", trial.app_id_body(NAME))
+        account.guard.allow("addAppId", TEAM, trial.app_id_body(NAME))
+        self.blocked(account, "addAppId", TEAM, trial.app_id_body("com.other.app"))
+        account.guard.allow("addAppId", TEAM, trial.app_id_body(NAME))
+        self.blocked(account, "addAppId", "OTHERTEAM", trial.app_id_body(NAME))
+        account.guard.allow("addAppId", TEAM, trial.app_id_body(NAME))
+        self.blocked(account, "downloadTeamProvisioningProfile", TEAM, {"appIdId": "id-" + NAME})
+        # Through BariStore's own call, as the trial makes it: exactly the body that was permitted, once.
+        account.guard.allow("addAppId", TEAM, trial.app_id_body(NAME))
+        account.ask_app_id(p.team, NAME)
+        self.assertEqual(p.changes(), ["addAppId"])
+        with self.assertRaises(ledger.NotSent):             # The guard's refusal, as Setup's account names it: nothing left.
+            account.ask_app_id(p.team, NAME)
+        self.assertEqual(p.changes(), ["addAppId"])
+        account.guard.allow("downloadTeamProvisioningProfile", TEAM, {"appIdId": "id-" + NAME})
+        self.blocked(account, "downloadTeamProvisioningProfile", TEAM, {"appIdId": "id-com.other.app"})
+        with self.assertRaises(trial.Blocked):
+            account.guard.bind("OTHERTEAM")
+
+    def test_inventory_reads_only(self):
+        self.p = p = self.place()
+        p.seen()
+        self.assertEqual(set(p.service.calls), set(trial.READS))
+        self.assertEqual((p.device.installs, p.device.sent, p.device.files), (0, [], {}))
 
 
 class Before(Case):
@@ -223,7 +341,6 @@ class Before(Case):
     def test_no_certificate_with_its_key_here(self):
         p = self.place(certificate=False)
         self.stopped(p, "no_usable_certificate")
-        self.assertNotIn("submitDevelopmentCSR", p.service.calls)
 
     def test_a_certificate_without_its_key_here(self):
         p = self.place(certificate=False)
@@ -235,7 +352,6 @@ class Before(Case):
     def test_iphone_not_registered(self):
         p = self.place(registered=False)
         self.stopped(p, "device_not_registered")
-        self.assertNotIn("addDevice", p.service.calls)
 
     def test_name_on_the_iphone(self):
         p = self.place()
@@ -267,8 +383,7 @@ class Before(Case):
 
     def test_setup_has_an_attempt(self):
         p = self.place()
-        j = journal.Journal(p.home)
-        j._save(lambda r: r["asked"].update({"device:x": 1}))
+        journal.Journal(p.home)._save(lambda r: r["asked"].update({"device:x": 1}))
         self.stopped(p, "setup_waits")
 
     def test_an_update_plan(self):
@@ -279,12 +394,21 @@ class Before(Case):
 
     def test_not_agreed(self):
         p = self.place()
-        t, account = p.open(), p.signed_in
+        t, account = p.open(), p.signed_in()
         seen = t.look(account, p.team, p.iphone)
         with self.assertRaisesRegex(Stop, "Nothing was changed"):
             t.begin(seen, ["identity"])
-        self.assertIn("wasn't agreed", p.go())
+        self.assertEqual(t.record.trial, None)
         self.assertEqual(p.changes(), [])
+
+    def test_the_plan_shows_what_it_rests_on(self):
+        p = self.place()
+        seen = p.seen()
+        lines = dict(p.trial.plan(seen))
+        self.assertIn("10 App IDs are left; afterwards 9", lines["app-id"])
+        self.assertIn("1 valid certificates", lines["certificate"])
+        self.assertIn("whose key is here", lines["certificate"])
+        self.assertIn("0 developer-signed apps", lines["install"])
 
     def test_setup_and_trial_never_at_once(self):
         p = self.place()
@@ -296,6 +420,222 @@ class Before(Case):
         p.start()
         with self.assertRaisesRegex(Stop, "already running"):
             trial.Trial(p.home)
+
+
+class Changed(Case):
+    """After the yes, before anything is asked: what was agreed has to be what is there."""
+
+    def nothing_asked(self, p, answer, word):
+        self.assertIn(word, answer)
+        self.assertEqual((p.changes(), p.device.installs, p.trial.record.trial["ended"]), ([], 0, "stopped"))
+        self.assertIn("only once", p.go())
+
+    def test_restart_after_the_yes(self):
+        p = self.place()
+        p.agree()
+        p.device.restart()
+        self.nothing_asked(p, p.go(), "restarted")
+
+    def test_ios_updated_after_the_yes(self):
+        p = self.place()
+        p.agree()
+        p.device.build = "24C200"
+        self.nothing_asked(p, p.go(), "another iOS version")
+
+    def test_app_ids_used_up_after_the_yes(self):
+        p = self.place()
+        p.agree()
+        p.service.apps["some.other"] = set()
+        self.nothing_asked(p, p.go(), "Something changed")
+
+    def test_another_certificate_after_the_yes(self):
+        p = self.place()
+        p.agree()
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        p.service.certs.append((w.issue(rsa.generate_private_key(65537, 2048).public_key()), "OTHER"))
+        self.nothing_asked(p, p.go(), "Something changed")
+
+    def test_restart_after_the_app_id(self):
+        """The connection of one start ends with it: the next request to the iPhone, before the profile is asked for, fails."""
+        p = self.place()
+        p.agree()
+        real = p.service.addAppId
+
+        def made(body):
+            answer = real(body)
+            p.device.restart()
+            p.device.faults["open"] = 1
+            return answer
+        p.service.addAppId = made
+        self.assertIn("stop", p.go())
+        self.assertEqual((p.changes(), p.device.installs, p.trial.record.trial["ended"]), (["addAppId"], 0, "stopped"))
+        self.assertEqual(p.later()["app_id"], "present")
+        self.assertEqual((p.changes(), p.device.installs), (["addAppId"], 0))
+        self.assertIn("only once", p.go())
+
+    def test_restart_before_reading_back(self):
+        p = self.place()
+        p.agree()
+        p.device.faults["never"] = True
+        real = trial.Trial.finish
+        trial.Trial.finish = lambda self, phone_: "not read"        # As if the run ended right after the request.
+        try:
+            self.assertEqual(p.go(), "not read")
+        finally:
+            trial.Trial.finish = real
+        p.device.restart()
+        self.assertIn("restarted", p.later())
+        self.assertEqual(p.device.installs, 1)
+        self.assertFalse(os.path.exists(os.path.join(p.home, trial.REPORT)))
+
+
+class Once(Case):
+    """An interruption at any step ends the trial there: a later run only reads, and never takes the next step."""
+
+    def only_reading_later(self, p, installs=0):
+        changes = p.changes()
+        for _ in range(2):
+            p.later()
+            self.assertEqual((p.changes(), p.device.installs), (changes, installs))
+        self.assertIn("only once", p.go())
+        with self.assertRaisesRegex(Stop, "never started again"):
+            p.agree()
+
+    def test_app_id_answer_lost_after_it_was_made(self):
+        p = self.place()
+        p.agree()
+        p.service.faults["addAppId"] = "lost"
+        self.assertIn("didn't answer clearly", p.go())
+        self.assertEqual(p.trial.ledger.open()[0]["identifier"], NAME)
+        found = p.later()                   # Only Apple's list is read: it is there, and settled in the ledger.
+        self.assertEqual((found["state"], found["app_id"], found["profile"]), ("ended_before_install", "present", "not_asked"))
+        self.assertEqual(p.trial.ledger.open(), [])
+        self.only_reading_later(p)
+        self.assertNotIn("downloadTeamProvisioningProfile", p.service.calls)
+
+    def test_app_id_answer_lost_and_not_made(self):
+        p = self.place()
+        p.agree()
+        p.service.faults["addAppId"] = portal.PortalError("no answer")
+        self.assertIn("didn't answer clearly", p.go())
+        self.assertEqual(p.later()["app_id"], "asked")
+        self.assertEqual(p.trial.ledger.open()[0]["identifier"], NAME)       # Still reserved, for everyone.
+        self.only_reading_later(p)
+        self.assertEqual(p.service.calls.count("addAppId"), 1)
+
+    def test_a_look_needs_the_account_for_an_unconfirmed_app_id(self):
+        p = self.place()
+        p.agree()
+        p.service.faults["addAppId"] = portal.PortalError("no answer")
+        p.go()
+        self.assertIn("Sign in", p.later(account=False))
+
+    def test_app_id_request_that_never_left(self):
+        p = self.place()
+        p.agree()
+        p.service.faults["addAppId"] = w.NotWritten("refused before")
+        self.assertIn("ends here", p.go())
+        self.assertEqual(p.trial.record.trial["app_id"], "notSent")
+        self.only_reading_later(p)
+        self.assertEqual(p.service.apps, {})
+
+    def test_profile_answer_lost(self):
+        p = self.place()
+        p.agree()
+        p.service.faults["downloadTeamProvisioningProfile"] = "lost"
+        self.assertIn("didn't send the profile", p.go())
+        self.assertEqual(p.later()["profile"], "asked")
+        self.only_reading_later(p)
+        self.assertEqual(p.service.calls.count("downloadTeamProvisioningProfile"), 1)
+
+    def test_profile_with_shared_storage(self):
+        p = self.place()
+        p.agree()
+        p.service.downloadTeamProvisioningProfile = lambda body: {"provisioningProfile": {"encodedProfile": w.profile(
+            TEAM, NAME, [c for c, _ in p.service.certs], p.service.devices, ["group.x"], 7)}}
+        self.assertIn("doesn't fit the test app alone", p.go())
+        self.only_reading_later(p)
+
+    def test_upload_cut_off(self):
+        p = self.place()
+        p.agree()
+        p.device.faults["upload"] = True
+        self.assertIn("stop", p.go())
+        t = p.trial.record.trial
+        self.assertEqual((len(t["uploads"]), t["remote"], t["dispatched"]), (1, None, False))
+        # What may have arrived stays, here and on the iPhone: whether it is whole is not known.
+        self.assertTrue([f for f in p.device.files if t["uploads"][0] in f])
+        self.assertTrue(os.path.exists(p.trial.staged(t["uploads"][0])))
+        self.assertEqual(p.later()["uploads"], 1)
+        self.only_reading_later(p)
+
+    def test_install_without_an_answer(self):
+        p = self.place()
+        p.agree()
+        p.device.faults["never"] = True
+        report = p.go()
+        self.assertEqual((report["install_answer"], p.device.installs), ("no_answer", 1))
+        t = p.trial.record.trial
+        # Unclear: the package stays, here and on the iPhone.
+        self.assertTrue(os.path.exists(p.trial.staged(t["uploads"][0])))
+        self.assertTrue([f for f in p.device.files if t["uploads"][0] in f])
+        self.assertEqual(p.later(), report)
+        self.only_reading_later(p, installs=1)
+
+    def test_install_refused(self):
+        p = self.place()
+        p.agree()
+        p.device.faults["refuse"] = True
+        report = p.go()
+        self.assertEqual((report["install_answer"], report["app"], report["result"]), ("refused", "missing", None))
+        self.only_reading_later(p, installs=1)
+
+    def test_stopped_while_reading_back(self):
+        p = self.place()
+        p.agree()
+        real = trial.read_back
+
+        def cut(*a):
+            raise OSError("closed")
+        trial.read_back = cut
+        try:
+            self.assertIn("OSError", p.go())
+        finally:
+            trial.read_back = real
+        self.assertEqual(p.device.installs, 1)
+        self.assertEqual(p.later()["install_answer"], "installed")      # Read back later, at the same start.
+        self.only_reading_later(p, installs=1)
+
+    def test_the_name_comes_in_the_meantime(self):
+        p = self.place()
+        p.agree()
+        real = trial.TrialPhone.upload
+
+        def upload(self, *a):
+            p.device.apps[NAME] = {"CFBundleIdentifier": NAME}
+            return real(self, *a)
+        trial.TrialPhone.upload = upload
+        try:
+            self.assertIn("Nothing is installed over it", p.go())
+        finally:
+            trial.TrialPhone.upload = real
+        self.assertEqual((p.device.installs, p.trial.record.trial["dispatched"]), (0, False))
+        self.only_reading_later(p)
+
+    def test_no_profiles_listed(self):
+        """What the diagnostic saw. Evidence for this configuration only."""
+        p = self.place()
+        p.agree()
+        p.device.answers["CopyAll"] = {"Status": 0, "Payload": []}
+        report = p.go()
+        self.assertEqual((report["profile"], report["profiles_again"], report["result"]), ("not_listed", "same", None))
+
+    def test_a_profile_list_that_can_not_be_read(self):
+        p = self.place()
+        p.agree()
+        p.device.answers["CopyAll"] = {"Status": 0, "Payload": "?"}
+        report = p.go()
+        self.assertEqual((report["profile"], report["profiles_again"], report["result"]), ("unreadable", "unreadable", None))
 
 
 class Package(Case):
@@ -315,8 +655,7 @@ class Package(Case):
         self.refused(p, "No test package was reviewed")
 
     def test_package_with_an_extension(self):
-        home = tempfile.mkdtemp()
-        path = make_package(os.path.join(home, "x.ipa"), more=[
+        path = make_package(os.path.join(tempfile.mkdtemp(), "x.ipa"), more=[
             ("Payload/Trial.app/PlugIns/W.appex/Info.plist", plistlib.dumps({"CFBundleIdentifier": trial.BASE + ".W", "CFBundleExecutable": "W",
                                                                              "CFBundlePackageType": "XPC!"}), 0o644),
             ("Payload/Trial.app/PlugIns/W.appex/W", helpers.macho(0x4000), 0o755)])
@@ -329,112 +668,6 @@ class Package(Case):
     def test_package_that_asks_for_permissions(self):
         path = make_package(os.path.join(tempfile.mkdtemp(), "x.ipa"), program=w.program("x.y", True))
         self.refused(self.place(package=path), "asks for permissions")
-
-
-class Unclear(Case):
-    def test_app_id_answer_lost_after_it_was_made(self):
-        p = self.place()
-        p.agree()
-        p.service.faults["addAppId"] = "lost"
-        self.assertIn("didn't answer clearly", p.go())
-        self.assertEqual(p.trial.ledger.open()[0]["identifier"], NAME)
-        report = p.go()                     # Only its list is read: it is there.
-        self.assertEqual(report["result"], "corroborated_by_ios_records")
-        self.assertEqual(p.service.calls.count("addAppId"), 1)
-
-    def test_app_id_answer_lost_and_not_made(self):
-        p = self.place()
-        p.agree()
-        p.service.faults["addAppId"] = portal.PortalError("no answer")
-        self.assertIn("didn't answer clearly", p.go())
-        for _ in range(2):
-            self.assertIn("hasn't confirmed", p.go())
-        self.assertEqual((p.service.calls.count("addAppId"), p.device.installs), (1, 0))
-        self.assertNotIn("downloadTeamProvisioningProfile", p.service.calls)
-
-    def test_app_id_request_never_left(self):
-        p = self.place()
-        p.agree()
-        p.service.faults["addAppId"] = w.NotWritten("refused before")
-        self.assertIn("Nothing was asked", p.go())
-        self.assertEqual(p.trial.record.trial["app_id"], "notSent")
-        self.assertEqual(p.go()["result"], "corroborated_by_ios_records")
-        self.assertEqual(len(p.service.apps), 1)
-
-    def test_profile_answer_lost(self):
-        p = self.place()
-        p.agree()
-        p.service.faults["downloadTeamProvisioningProfile"] = "lost"
-        self.assertIn("didn't send the profile", p.go())
-        self.assertIn("answer was lost", p.go())
-        self.assertEqual((p.service.calls.count("downloadTeamProvisioningProfile"), p.device.installs), (1, 0))
-
-    def test_profile_with_shared_storage(self):
-        p = self.place()
-        p.agree()
-        real = p.service.downloadTeamProvisioningProfile
-        p.service.downloadTeamProvisioningProfile = lambda body: {"provisioningProfile": {"encodedProfile": w.profile(
-            TEAM, NAME, [c for c, _ in p.service.certs], p.service.devices, ["group.x"], 7)}}
-        self.assertIn("doesn't fit the test app alone", p.go())
-        p.service.downloadTeamProvisioningProfile = real
-        self.assertEqual(p.device.installs, 0)
-
-    def test_install_without_an_answer(self):
-        p = self.place()
-        p.agree()
-        p.device.faults["never"] = True
-        report = p.go()
-        self.assertEqual((report["install_answer"], p.device.installs), ("no_answer", 1))
-        self.assertTrue(p.trial.record.trial["dispatched"])
-        self.assertEqual(p.go(), report)
-        self.assertEqual(p.device.installs, 1)
-
-    def test_install_refused(self):
-        p = self.place()
-        p.agree()
-        p.device.faults["refuse"] = True
-        report = p.go()
-        self.assertEqual((report["install_answer"], report["app"], report["result"]), ("refused", "missing", None))
-        self.assertEqual(p.go(), report)
-        self.assertEqual(p.device.installs, 1)
-
-    def test_the_name_comes_in_the_meantime(self):
-        p = self.place()
-        p.agree()
-        real = trial.TrialPhone.upload
-
-        def upload(self, *a):
-            p.device.apps[NAME] = {"CFBundleIdentifier": NAME}
-            return real(self, *a)
-        trial.TrialPhone.upload = upload
-        try:
-            self.assertIn("Nothing is installed over it", p.go())
-        finally:
-            trial.TrialPhone.upload = real
-        self.assertEqual(p.device.installs, 0)
-        self.assertFalse(p.trial.record.trial["dispatched"])
-
-    def test_ios_updated_in_the_meantime(self):
-        p = self.place()
-        p.agree()
-        p.device.build = "24C200"
-        self.assertIn("another iOS version", p.go())
-        self.assertEqual(p.changes(), [])
-
-    def test_no_profiles_listed(self):
-        """What the diagnostic saw. Evidence for this configuration only."""
-        p = self.place()
-        p.agree()
-        p.device.answers["CopyAll"] = {"Status": 0, "Payload": []}
-        report = p.go()
-        self.assertEqual((report["profile"], report["profiles_again"], report["result"]), ("not_listed", "same", None))
-
-    def test_a_profile_list_that_can_not_be_read(self):
-        p = self.place()
-        p.agree()
-        p.device.answers["CopyAll"] = {"Status": 0, "Payload": "?"}
-        report = p.go()
-        self.assertEqual((report["profile"], report["profiles_again"], report["result"]), ("unreadable", "unreadable", None))
 
 
 @unittest.skipUnless(REAL, "the real unsigned package is built only where swiftc has the iOS SDK; run_installer_tests.py says which")
