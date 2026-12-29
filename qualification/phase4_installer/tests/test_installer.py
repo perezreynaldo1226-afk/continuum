@@ -1699,7 +1699,11 @@ class Probe(Case):
         self.assertEqual(probe.bounded(limit, lambda l: (ask(False)(l), free.wait(20)))[1], False)
         self.assertTrue(limit.over)
         # The work itself ends, but not the closing: that is not over either.
-        self.assertEqual(probe.bounded(probe.Limit(0.1), lambda l: (ask(False)(l), time.sleep(0.12)))[1], False)
+        def until_stopped(limit):
+            ask(False)(limit)
+            while not limit.over:
+                time.sleep(0.005)
+        self.assertEqual(probe.bounded(probe.Limit(0.1), until_stopped)[1], False)
         with self.assertRaises(KeyboardInterrupt):
             probe.bounded(probe.Limit(5), ask(True))
         self.assertLess(time.monotonic() - start, 3)
