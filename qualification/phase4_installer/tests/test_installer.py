@@ -1676,6 +1676,80 @@ class Probe(Case):
             probe.bounded(probe.Limit(5), ask)
         self.assertTrue(closed.is_set())
 
+    def test_closing_that_hangs(self):
+        """A connection that can't even be closed keeps nobody waiting: after its time, and after Ctrl-C."""
+        self.short(GRACE=0.1)
+        free, closed = threading.Event(), []
+        self.addCleanup(free.set)
+
+        def close():
+            free.wait(20)
+            closed.append(True)
+
+        def ask(interrupt):
+            def work(limit):
+                for _ in range(3):
+                    limit.hold(types.SimpleNamespace(close=close))
+                if interrupt:
+                    _thread.interrupt_main()
+                    time.sleep(0.3)
+                return "done"
+            return work
+        start, limit = time.monotonic(), probe.Limit(0.1)
+        self.assertEqual(probe.bounded(limit, lambda l: (ask(False)(l), free.wait(20)))[1], False)
+        self.assertTrue(limit.over)
+        # The work itself ends, but not the closing: that is not over either.
+        self.assertEqual(probe.bounded(probe.Limit(0.1), lambda l: (ask(False)(l), time.sleep(0.12)))[1], False)
+        with self.assertRaises(KeyboardInterrupt):
+            probe.bounded(probe.Limit(5), ask(True))
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(closed, [])
+        free.set()                                      # Late, but it is still done.
+        for _ in range(200):
+            if len(closed) == 9:
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(closed), 9)
+
+    def test_a_service_that_can_not_be_closed(self):
+        """The same in a whole look, also if the session hangs then: a report, no more questions, and what to do."""
+        kept, read, free = w.Bytes.close, w.Bytes.read_exact, threading.Event()
+        self.addCleanup(setattr, w.Bytes, "close", kept)
+        self.addCleanup(setattr, w.Bytes, "read_exact", read)
+        self.addCleanup(free.set)
+        w.Bytes.read_exact = lambda c, n, timeout: free.wait(20) and b"" if c.device.wire[-1][1] == probe.BROWSE[2] else read(c, n, timeout)
+        w.Bytes.close = lambda c: free.wait(20) if c.device.wire[-1][1] == probe.BROWSE[2] else None
+        w.Session.close = lambda s: free.wait(20)
+        self.short(EACH=0.2, GRACE=0.05, CLOSE=0.05)
+        start = time.monotonic()
+        r = self.report("here")
+        self.assertLess(time.monotonic() - start, 3)
+        states = self.states(r)
+        self.assertEqual((states["apps"][0], states["extensions"][2], states["app_fields"][2], states["profiles"][2]), ("PASS", "timeout", "not_reached", "not_reached"))
+        self.assertEqual((states["counts"][0], r["counts"]["apps"]["count"]), ("PASS", 1))
+        self.assertEqual(self.w.device.wire[-1][1], probe.BROWSE[2])
+        self.assertTrue([x for x in self.said if "Close a-Shell in the app switcher" in x])
+
+    def test_late_counts_change_nothing(self):
+        free, late, kept = threading.Event(), threading.Event(), probe.own_apps
+        self.addCleanup(free.set)
+        self.addCleanup(setattr, probe, "own_apps", kept)
+
+        def slow(*more):
+            free.wait(20)
+            late.set()
+            return kept(*more)
+        probe.own_apps = slow
+        self.short(EACH=0.3, GRACE=0.05)
+        r = probe.Report(self.said.append)
+        self.assertTrue(probe.connect(r))
+        told, _ = probe.look(r, "salt")
+        self.assertEqual((told["counts"], r.checks["counts"]["error"], r.checks["parts_and_permissions"]["error"]), (None, "timeout", "not_reached"))
+        free.set()
+        self.assertTrue(late.wait(5))
+        time.sleep(0.05)
+        self.assertEqual(told["counts"], None)
+
     def test_its_own_folder(self):
         program.folder = lambda: os.path.join(self.w.home, ".continuum-setup")
         probe.folder = FOLDER

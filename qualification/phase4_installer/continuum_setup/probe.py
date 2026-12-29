@@ -121,13 +121,20 @@ class Limit:
         return conn
 
     def cancel(self):
+        """Over from now on. Closing may hang, too, so each connection is closed beside this: the threads that do it."""
+        self.over = True
         with self.lock:
-            self.over, held, self.open = True, self.open, []
-        for conn in held:
+            held, self.open = self.open, []
+
+        def close(conn):
             try:
                 conn.close()
             except Exception:
                 pass
+        threads = [threading.Thread(target=close, args=(conn,), daemon=True) for conn in held]
+        for t in threads:
+            t.start()
+        return threads
 
 
 class Wire:
@@ -208,8 +215,17 @@ def category(e):
     return ("connection_lost" if type(e).__name__ == "TcpError" else "unexpected"), None
 
 
+def ended(threads):
+    """Whether all of them end within `GRACE` seconds, taken together."""
+    until = time.monotonic() + GRACE
+    for t in threads:
+        t.join(max(0, until - time.monotonic()))
+    return not any(t.is_alive() for t in threads)
+
+
 def bounded(limit, ask):
-    """(what `ask` gives, whether it ended). When the time is over its connections are closed, and it gets a moment to end."""
+    """(what `ask` gives, whether it ended). When the time is over its connections are closed. That and the work itself get
+    one moment to end, and are then left behind."""
     out = []
 
     def work():
@@ -222,12 +238,10 @@ def bounded(limit, ask):
         t.start()
         t.join(max(0, limit.until - time.monotonic()))
     except BaseException:
-        limit.cancel()          # Ctrl-C.
+        ended(limit.cancel())   # Ctrl-C.
         raise
     if t.is_alive():
-        limit.cancel()
-        t.join(GRACE)
-        return (False, TimeoutError()), not t.is_alive()
+        return (False, TimeoutError()), ended(limit.cancel() + [t])
     return out[0], True
 
 
@@ -240,8 +254,8 @@ class Report:
     def close(self):
         """The connection to the phone, for good. Whatever still waits for it ends with an error."""
         found, self.phone = self.phone, None
-        if found:
-            bounded(Limit(CLOSE), lambda limit: found.close())
+        if found and not bounded(Limit(CLOSE), lambda limit: found.close())[1]:
+            self.stuck = True
 
     def check(self, name, ask, enough=lambda found: True, local=False):
         """What `ask` found, or None. An error in one of them does not stop the others. Only one that doesn't end when it is
@@ -254,8 +268,8 @@ class Report:
             limit.left()
             if self.phone:
                 self.phone.limit = limit
-            (well, found), ended = bounded(limit, ask)
-            if not ended:
+            (well, found), over = bounded(limit, ask)
+            if not over:
                 self.stuck = True
                 self.close()
             if not well:
@@ -407,9 +421,10 @@ def look(r, salt, last=None):
 
     def version(limit):
         if re.fullmatch(r"\d{1,2}(\.\d{1,2}){1,2}", str(p.get("OSVersion"))) and re.fullmatch(r"\d{2}[A-Z]\d{1,5}[a-z]?", str(p.get("BuildVersion"))):
-            out.update(os=p["OSVersion"], build=p["BuildVersion"])
-        return out["build"]
-    r.check("ios_version", version, bool, local=True)
+            return {"os": p["OSVersion"], "build": p["BuildVersion"]}
+        return {}
+    # What a check finds is only used if it ended in time, so none of them writes into the report itself.
+    out.update(r.check("ios_version", version, bool, local=True) or {})
     r.check("device_identity", lambda limit: text(p.get("UniqueDeviceID")), bool, local=True)
     r.check("start_identity", lambda limit: text(p.get("BootSessionUUID")), bool, local=True)
     # Only to see whether it changes with a restart, and stays the same without one.
@@ -429,15 +444,14 @@ def look(r, salt, last=None):
 
     def counts(limit):
         profiles = read_profiles(found or [])
-        out["counts"] = {
+        return {
             "apps": describe(apps) if apps is not None else None, "extensions": describe(extensions) if extensions is not None else None,
             "app_fields": all_apps, "extension_fields": all_extensions,
             "profiles": None if found is None else {
                 "count": len(found), "readable": len(profiles), "expired": count(profiles, lambda q: q["until"] <= files.now()),
                 "same_twice": None if again is None else len(set(found) & set(again))},
             "own_apps": own_apps(apps, extensions or [], profiles) if apps is not None else None}
-        return True
-    r.check("counts", counts, local=True)
+    out["counts"] = r.check("counts", counts, local=True)
 
     for name, wanted in (("signer_name", SIGNER_FIELDS), ("signing_certificate", CERTIFICATE_FIELDS), ("code_identity", CODE_FIELDS)):
         # Of every app and every extension, or at least of every one that a personal or paid Apple ID signed.
@@ -446,7 +460,7 @@ def look(r, salt, last=None):
                 r.skip(check)
             else:
                 r.check(check, lambda limit: any(on_every(all_apps, n, whose) and on_every(all_extensions, n, whose) for n in wanted), bool, local=True)
-    if apps is None or extensions is None or found is None or not out.get("counts"):
+    if apps is None or extensions is None or found is None or out["counts"] is None:
         r.skip("parts_and_permissions")
     else:
         mine, every = out["counts"]["own_apps"], out["counts"]["extensions"]
@@ -575,6 +589,8 @@ def main(arguments=None):
     files.write(os.path.join(home, REPORT), shown.encode())
     for error in sorted({c["error"] for c in r.checks.values()} & set(HELP)):
         program.say(HELP[error])
+    if r.stuck:
+        program.say("Something still waits for the iPhone. Close a-Shell in the app switcher after you copied the report. Don't run this again.")
     program.say("Copy everything from here to the end and send it:")
     program.say(shown)
     program.say("Overall: %s. The iPhone was only asked, not changed." % report["overall"])
