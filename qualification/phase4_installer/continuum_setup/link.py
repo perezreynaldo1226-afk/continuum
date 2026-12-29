@@ -1,5 +1,7 @@
 """Finds the phone: this one through its loopback VPN, or one on the same Wi-Fi as this computer."""
 
+import os
+
 from baristore import ashell, awake
 from baristore.device import session
 from baristore.pairing import flow, netinfo
@@ -16,6 +18,11 @@ def record():
     if found is None:
         raise Stop("This iPhone isn't paired yet. Run: continuum pair")
     return found
+
+
+def is_paired():
+    """Whether there is a pairing, also one that can't be read."""
+    return os.path.lexists(flow.record_path())
 
 
 class Limit:

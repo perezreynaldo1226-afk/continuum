@@ -4,7 +4,7 @@ Runs in a-Shell and looks at the iPhone it is on, without changing it: whether i
 enough about apps, extensions and permissions to prove an installation later. No Apple ID, no signing, no upload.
 
 The report has only words from the lists below, numbers, and the iOS version and build. No names, identifiers or keys. It
-stays on this device: nothing sends it."""
+stays on this device: nothing sends it. It asks an iPhone once: after that it only shows its report again."""
 
 import hashlib
 import json
@@ -20,29 +20,42 @@ import time
 from baristore import ashell
 from baristore.device import rppairing, services, session
 
-from . import Stop, __main__ as program, apple, files, link, phone
+from . import Stop, __main__ as program, apple, files, link, phone, trust
 
-KEPT, REPORT = "probe.json", "continuum-report.json"        # The first one stays private: it can recognize a start.
+KEPT = "probe.json"         # From the first look, and only read: it can recognize a start of the iPhone.
+# Of this look. The report of the first one stays as it is.
+ONCE, REPORT = "look-2-started", "continuum-report-2.json"
 # Seconds: for one check, for a stopped one to end, for closing, and for everything, both of those included.
 EACH, GRACE, CLOSE, ALL = 45, 3, 5, 300
-APP, EXTENSION = "User", "PluginKitPlugin"
+# The first look asked for "PluginKitPlugin" and got an empty list without an error, for a phone full of apps. "Lookup" with "Any",
+# or with the names of what is wanted, is how pymobiledevice3 asks (services/installation_proxy.py, get_apps).
+APP, EVERY = "User", "Any"
+KINDS = ("User", "System", "Hidden", "Internal", "PluginKitPlugin")
+# The parts that LiveContainer can have, and an extension of iOS itself that others have seen listed: if not even that one is told
+# about, this question is no way to extensions.
+PARTS = ("LiveProcess", "LaunchAppExtension", "ShareExtension", "LiveWidget")
+CONTROL = "com.apple.stocks.widget"
+MOST = 12                   # Apps signed by the user whose parts are asked for.
 
 # What may be sent, byte for byte. One question for each connection.
 HELLO = {"Label": "BariStore", "ProtocolVersion": "2", "Request": "RSDCheckin"}
-BROWSE = [{"Command": "Browse", "ClientOptions": dict({"ApplicationType": kind}, **more)}
-          for kind in (APP, EXTENSION) for more in ({"ReturnAttributes": list(phone.ATTRIBUTES)}, {})]
-QUESTIONS = {services.INSTALL: BROWSE, services.MISAGENT: [{"MessageType": "CopyAll", "ProfileType": "Provisioning"}]}
+BROWSE = [{"Command": "Browse", "ClientOptions": dict({"ApplicationType": APP}, **more)} for more in ({"ReturnAttributes": list(phone.ATTRIBUTES)}, {})]
+LOOKUP = {"Command": "Lookup", "ClientOptions": {"ApplicationType": EVERY, "ReturnAttributes": ["CFBundleIdentifier", "ApplicationType", "Path"]}}
+QUESTIONS = {services.INSTALL: BROWSE + [LOOKUP], services.MISAGENT: [{"MessageType": "CopyAll", "ProfileType": "Provisioning"}]}
 
 # Settings of BariStore that would lead it elsewhere, or show its log.
 FOREIGN = ("BARISTORE_DEVICE", "BARISTORE_ECHO")
 
 # Fields that iOS may add by itself. Any other name is only counted.
+# INFO_FIELDS are none of these: Xcode writes them into an app's own Info.plist, and their names only look like evidence.
 SIGNER_FIELDS = ("SignerIdentity", "SignerOrganization")
 CERTIFICATE_FIELDS = ("SignerCertificate", "SigningCertificate", "SignerCertificateHash", "SigningCertificateHash", "CertificateHash")
 CODE_FIELDS = ("CDHash", "CodeDirectoryHash", "CodeSignatureHash", "UniqueCodeIdentifier")
 OTHER_FIELDS = ("Entitlements", "TeamIdentifier", "ProfileValidated", "UPPValidated", "FreeProfileValidated", "SignatureExpirationDate",
                 "SignatureVersion", "CodeInfoIdentifier")
-KNOWN = SIGNER_FIELDS + CERTIFICATE_FIELDS + CODE_FIELDS + OTHER_FIELDS
+INFO_FIELDS = ("DTXcode", "DTXcodeBuild", "CFBundleSignature", "ITSEncryptionExportComplianceCode")
+KNOWN = SIGNER_FIELDS + CERTIFICATE_FIELDS + CODE_FIELDS + OTHER_FIELDS + INFO_FIELDS
+TYPES = ((bool, "yes_or_no"), (int, "number"), (float, "number"), (str, "text"), (bytes, "data"), (list, "list"), (dict, "mapping"))
 EVIDENCE = re.compile("hash|sign|cert|profile|team|code|valid", re.I)
 
 # (check, service, operation)
@@ -50,13 +63,12 @@ CHECKS = (("pairing_file", "this_device", "read"), ("loopback", "loopback_vpn", 
           ("find_iphone", "remote_pairing", "find"), ("connect", "remote_pairing", "verify_pairing"),
           ("device_signature", "remote_pairing", "verify_device"),
           ("ios_version", "device_info", "read"), ("device_identity", "device_info", "read"), ("start_identity", "device_info", "read"),
-          ("apps", "installation_proxy", "list_apps"), ("extensions", "installation_proxy", "list_extensions"),
-          ("app_fields", "installation_proxy", "list_apps_with_all_fields"),
-          ("extension_fields", "installation_proxy", "list_extensions_with_all_fields"),
+          ("apps", "installation_proxy", "list_apps"), ("app_fields", "installation_proxy", "list_apps_with_all_fields"),
+          ("every_kind", "installation_proxy", "look_up_every_kind"), ("parts", "installation_proxy", "look_up_parts_by_name"),
           ("profiles", "misagent", "list_profiles"), ("profiles_again", "misagent", "list_profiles"),
-          ("counts", "report", "compare"), ("signer_name", "report", "compare"), ("signer_name_developer_signed", "report", "compare"),
-          ("signing_certificate", "report", "compare"), ("signing_certificate_developer_signed", "report", "compare"),
-          ("code_identity", "report", "compare"), ("code_identity_developer_signed", "report", "compare"),
+          ("counts", "report", "compare"), ("signer_name", "report", "compare"), ("signing_certificate", "report", "compare"),
+          ("code_identity", "report", "compare"), ("signer_name_of_parts", "report", "compare"),
+          ("signing_certificate_of_parts", "report", "compare"), ("code_identity_of_parts", "report", "compare"),
           ("parts_and_permissions", "report", "compare"))
 STAGES = {"this_device": "prepare", "loopback_vpn": "connection", "remote_pairing": "connection", "device_info": "read", "installation_proxy": "read", "misagent": "read",
           "report": "compare"}
@@ -64,13 +76,14 @@ PASS, FAIL, UNAVAILABLE = "PASS", "FAIL", "UNAVAILABLE"
 HELP = {
     "not_paired": "This iPhone isn't paired with this program, or no longer. Don't pair again by yourself. Send the report.",
     "wrong_device": "What answered did not prove that it is the paired iPhone. Don't run this again. Send the report.",
-    "no_loopback_vpn": "Turn Wi-Fi and the loopback VPN on. Then run this once more.",
-    "no_answer": "Unlock the iPhone, and check that Developer Mode, Wi-Fi and the loopback VPN are on. Then run this once more.",
+    "no_loopback_vpn": "Wi-Fi or the loopback VPN is off, or stopped. Send the report.",
+    "no_answer": "The iPhone didn't answer. Send the report.",
     "timeout": "The iPhone took too long. Send the report.",
     "not_offered": "This iOS doesn't offer this, or Developer Mode is off. Send the report.",
     "refused": "The iPhone refused a question. Nothing was changed. Send the report.",
     "connection_lost": "The connection ended early. Keep a-Shell open and in front. Send the report.",
     "blocked": "This program stopped itself from sending something. Don't run it again. Send the report.",
+    "malformed": "The iPhone answered in a form that this program doesn't know. Send the report.",
     "unexpected": "Something unplanned happened. Send the report.",
 }
 ERRORS = tuple(HELP) + ("not_reached",)
@@ -84,6 +97,10 @@ class Blocked(Exception):
 
 class NotOffered(Exception):
     pass
+
+
+class Malformed(Exception):
+    """An answer, but not in the form that is known. That is something else than an empty one."""
 
 
 def check_probe():
@@ -176,7 +193,7 @@ class Look(session.Session):
             raise Blocked()
         limit.left()
         # Whether the phone proved who it is. A pairing file from elsewhere often has no key to check that with.
-        self.proven, self.limit = bool(record.peer.public_key), limit
+        self.proven, self.limit, self.named = bool(record.peer.public_key), limit, []
         try:
             super().__init__(record, where, self.proven)
         except BaseException:
@@ -194,7 +211,16 @@ class Look(session.Session):
             raise NotOffered()
         limit = self.limit
         limit.left()
-        return Wire(limit.hold(super().connect(names)), QUESTIONS[names], limit)
+        return Wire(limit.hold(super().connect(names)), QUESTIONS[names] + (self.named if names == services.INSTALL else []), limit)
+
+    def ask_for_parts(self, hosts):
+        """The one question that is not fixed: by name, for the parts that these apps can have. Its form is fixed, it is made
+        once, and the names come from this phone and go only to it."""
+        if self.named or len(hosts) > MOST or not all(trust.is_identifier(h) for h in hosts):
+            raise Blocked()
+        names = ["%s.%s" % (h, p) for h in sorted(hosts) for p in PARTS]
+        self.named = [{"Command": "Lookup", "ClientOptions": {"ApplicationType": EVERY, "BundleIDs": names + [CONTROL]}}]
+        return names
 
 
 def category(e):
@@ -208,7 +234,7 @@ def category(e):
         return "connection_lost", e.errno if type(e.errno) is int else None
     if isinstance(e, session.OpenError) and isinstance(e.__context__, rppairing.Stranger):
         return "wrong_device", None
-    for kind, name in ((Blocked, "blocked"), (NotOffered, "not_offered"), (TimeoutError, "timeout"), (session.NotPaired, "not_paired"),
+    for kind, name in ((Blocked, "blocked"), (NotOffered, "not_offered"), (Malformed, "malformed"), (TimeoutError, "timeout"), (session.NotPaired, "not_paired"),
                        (session.NoRoute, "no_loopback_vpn"), (session.OpenError, "no_answer"), (Stop, "no_answer")):
         if isinstance(e, kind):
             return name, None
@@ -314,6 +340,11 @@ def describe(items):
             "team": count(items, entitled("com.apple.developer.team-identifier")), "groups": count(items, entitled(apple.GROUPS))}
 
 
+def kind(value):
+    """What sort of thing it is, and nothing about what it says."""
+    return next((name for t, name in TYPES if isinstance(value, t)), "other")
+
+
 def fields(items, own):
     """How many of them iOS tells each known thing about: of all, and of those that a personal or paid Apple ID signed (`own`:
     their identifiers, only used here). Unknown names are never shown, as an app could have made them up, but counted."""
@@ -321,17 +352,70 @@ def fields(items, own):
     names = lambda some, join: join(*(set(a) for a in some)) if some else set()
     unknown = lambda some, join: count(names(some, join) - set(KNOWN), EVIDENCE.search)
     return {"count": len(items), "developer_signed": len(signed),
-            "known": [{"field": k, "all": count(items, lambda a: k in a), "developer_signed": count(signed, lambda a: k in a)}
+            "known": [{"field": k, "all": count(items, lambda a: k in a), "developer_signed": count(signed, lambda a: k in a),
+                       "types": sorted({kind(a[k]) for a in items if k in a})}
                       for k in KNOWN if any(k in a for a in items)],
             "unknown_that_could_matter": {
                 "on_every_one": unknown(items, set.intersection), "on_any": unknown(items, set.union),
                 "on_every_developer_signed": unknown(signed, set.intersection), "on_any_developer_signed": unknown(signed, set.union)}}
 
 
-def on_every(f, name, whose):
-    """Whether iOS tells this about every one of them, and there is at least one. `whose`: "count" for all of them."""
-    total = f[whose]
-    return total > 0 and any(k["field"] == name and k["all" if whose == "count" else whose] == total for k in f["known"])
+def on_every(f, name):
+    """Whether iOS tells this about every one of them, and there is at least one."""
+    return f["count"] > 0 and any(k["field"] == name and k["all"] == f["count"] for k in f["known"])
+
+
+def looked_up(session, question):
+    """{identifier: what iOS says about it}."""
+    s = services.ServiceConn.open(session, services.INSTALL)
+    try:
+        s.send(question)
+        reply = s.recv()
+    finally:
+        s.close()
+    if "Error" in reply:
+        raise phone.Refused(reply["Error"])
+    found = reply.get("LookupResult")
+    if not isinstance(found, dict) or not all(text(i) and isinstance(a, dict) for i, a in found.items()):
+        raise Malformed()
+    return found
+
+
+def every_kind(found, apps):
+    """What an answer to `LOOKUP` has: how many of each kind, and how many lie inside an app."""
+    kinds = [a.get("ApplicationType") for a in found.values()]
+    roots = [a["Path"] + "/" for a in apps if text(a.get("Path"))]
+    return {"count": len(found), "kinds": [{"kind": k, "count": kinds.count(k)} for k in KINDS if k in kinds],
+            "other_kinds": count(kinds, lambda k: k not in KINDS), "inside_an_app": count(found.values(), lambda a: any(str(a.get("Path")).startswith(r) for r in roots))}
+
+
+def named_parts(found, names, apps):
+    """What iOS says about each part that was asked for by name, with everything it has about it."""
+    parts = [dict(a, CFBundleIdentifier=i) for i, a in found.items() if i in names]
+    host = {a["CFBundleIdentifier"]: a for a in apps}
+    of = lambda p: host[p["CFBundleIdentifier"].rsplit(".", 1)[0]]
+    return {"asked": len(names), "control_was_told": CONTROL in found, "not_asked_for": count(found, lambda i: i not in names and i != CONTROL),
+            "inside_their_app": count(parts, lambda p: p in inside(of(p), parts)),
+            "same_signer": count(parts, lambda p: text(p.get("SignerIdentity")) and p["SignerIdentity"] == of(p).get("SignerIdentity")),
+            "told": describe(parts), "fields": fields(parts, {p["CFBundleIdentifier"] for p in parts})}, parts
+
+
+class Answer:
+    """The iPhone's list of permissions, as it came: BariStore's reader leaves out what it doesn't know without saying so."""
+
+    def __init__(self, session):
+        s = services.ServiceConn.open(session, services.MISAGENT)
+        try:
+            reply = s.request(QUESTIONS[services.MISAGENT][0])
+        finally:
+            s.close()
+        if not isinstance(reply, dict) or type(reply.get("Status")) is not int:
+            raise Malformed()
+        if reply["Status"] != 0:
+            raise services.ServiceError("(status %d)" % reply["Status"])
+        self.form = kind(reply["Payload"]) if "Payload" in reply else "missing"
+        items = reply["Payload"] if self.form == "list" else []
+        self.kinds, self.found = [kind(i) for i in items], [i for i in items if isinstance(i, bytes)]
 
 
 def read_profiles(found):
@@ -391,8 +475,8 @@ def loops(limit):
     raise session.NoRoute("")
 
 
-def connect(r):
-    """Whether there is a connection, in `r.phone`."""
+def connect(r, once):
+    """Whether there is a connection, in `r.phone`. `once()`: right before the iPhone is contacted for the first time."""
     after = lambda name: [n for n, _, _ in CHECKS][[n for n, _, _ in CHECKS].index(name) + 1:]
 
     def paired(limit):
@@ -407,6 +491,8 @@ def connect(r):
         if found is None:
             r.skip(*after(name))
             return False
+        if name == "loopback":
+            once()              # From here on the iPhone is asked.
         if name == "find_iphone":
             where = found
     r.phone = found
@@ -415,7 +501,7 @@ def connect(r):
 
 
 def look(r, salt, last=None):
-    """(the parts of the report, the private mark of this start). Changes nothing."""
+    """The parts of the report. Changes nothing."""
     phone_, own = r.phone, set()
     p, out = phone_.properties, {"os": None, "build": None}
 
@@ -427,57 +513,61 @@ def look(r, salt, last=None):
     out.update(r.check("ios_version", version, bool, local=True) or {})
     r.check("device_identity", lambda limit: text(p.get("UniqueDeviceID")), bool, local=True)
     r.check("start_identity", lambda limit: text(p.get("BootSessionUUID")), bool, local=True)
-    # Only to see whether it changes with a restart, and stays the same without one.
+    # Only to see whether it is another start than the one of the first look.
     start = hashlib.sha256((salt + p["BootSessionUUID"]).encode()).hexdigest() if r.passed("start_identity") else None
     out["same_start_as_before"] = start == last if start and last else None
 
     apps = r.check("apps", lambda limit: phone.listed(phone_, APP), bool)
-    extensions = r.check("extensions", lambda limit: phone.listed(phone_, EXTENSION), bool)
     own = {a["CFBundleIdentifier"] for a in apps or [] if is_own(a)}
-    parts = {e["CFBundleIdentifier"] for a in apps or [] if is_own(a) for e in inside(a, extensions or [])}
     some = lambda f: f["count"] > 0
     all_apps = r.check("app_fields", lambda limit: fields(phone.listed(phone_, APP, None), own), some)
-    all_extensions = r.check("extension_fields", lambda limit: fields(phone.listed(phone_, EXTENSION, None), parts), some)
-    found = r.check("profiles", lambda limit: services.installed_profiles(phone_), bool)
-    again = r.check("profiles_again", lambda limit: services.installed_profiles(phone_), lambda more: bool(found) and set(found) == set(more))
+    every = r.check("every_kind", lambda limit: every_kind(looked_up(phone_, LOOKUP), apps or []), lambda f: f["inside_an_app"] > 0)
+
+    def ask_parts(limit):
+        names = phone_.ask_for_parts(own)
+        return named_parts(looked_up(phone_, phone_.named[0]), set(names), apps or [])
+    told, parts = r.check("parts", ask_parts, lambda f: bool(f[1])) or (None, None)
+    listed = r.check("profiles", lambda limit: Answer(phone_), lambda a: bool(a.found))
+    again = r.check("profiles_again", lambda limit: Answer(phone_), lambda more: bool(listed and listed.found) and set(listed.found) == set(more.found))
     r.close()                   # Nothing more is asked.
 
     def counts(limit):
-        profiles = read_profiles(found or [])
+        profiles = read_profiles(listed.found if listed else [])
         return {
-            "apps": describe(apps) if apps is not None else None, "extensions": describe(extensions) if extensions is not None else None,
-            "app_fields": all_apps, "extension_fields": all_extensions,
-            "profiles": None if found is None else {
-                "count": len(found), "readable": len(profiles), "expired": count(profiles, lambda q: q["until"] <= files.now()),
-                "same_twice": None if again is None else len(set(found) & set(again))},
-            "own_apps": own_apps(apps, extensions or [], profiles) if apps is not None else None}
+            "apps": describe(apps) if apps is not None else None, "app_fields": all_apps, "every_kind": every, "parts": told,
+            "profiles": None if listed is None else {
+                "answer": listed.form, "entries": [{"kind": k, "count": listed.kinds.count(k)} for k in sorted(set(listed.kinds))],
+                "count": len(listed.found), "left_out": len(listed.kinds) - len(listed.found), "readable": len(profiles),
+                "expired": count(profiles, lambda q: q["until"] <= files.now()),
+                "same_twice": None if again is None else len(set(listed.found) & set(again.found))},
+            "own_apps": own_apps(apps, parts or [], profiles) if apps is not None else None}
     out["counts"] = r.check("counts", counts, local=True)
 
-    for name, wanted in (("signer_name", SIGNER_FIELDS), ("signing_certificate", CERTIFICATE_FIELDS), ("code_identity", CODE_FIELDS)):
-        # Of every app and every extension, or at least of every one that a personal or paid Apple ID signed.
-        for check, whose in ((name, "count"), (name + "_developer_signed", "developer_signed")):
-            if all_apps is None or all_extensions is None:
-                r.skip(check)
+    # Of every app, and of every part that iOS told about.
+    for of, where in (("", all_apps), ("_of_parts", told and told["fields"])):
+        for name, wanted in (("signer_name", SIGNER_FIELDS), ("signing_certificate", CERTIFICATE_FIELDS), ("code_identity", CODE_FIELDS)):
+            if where is None:
+                r.skip(name + of)
             else:
-                r.check(check, lambda limit: any(on_every(all_apps, n, whose) and on_every(all_extensions, n, whose) for n in wanted), bool, local=True)
-    if apps is None or extensions is None or found is None or out["counts"] is None:
+                r.check(name + of, lambda limit: any(on_every(where, n) for n in wanted), bool, local=True)
+    if told is None or listed is None or out["counts"] is None:
         r.skip("parts_and_permissions")
     else:
-        mine, every = out["counts"]["own_apps"], out["counts"]["extensions"]
+        mine, t = out["counts"]["own_apps"], told["told"]
         r.check("parts_and_permissions", lambda limit: mine["count"] > 0 and mine["with_profile"] == mine["count"] and mine["with_extensions"] > 0 and
-                len({every[k] for k in ("count", "path", "signer", "entitlements", "name", "team")}) == 1, bool, local=True)
-    return out, start
+                told["inside_their_app"] == told["same_signer"] == t["count"] and
+                len({t[k] for k in ("count", "path", "signer", "entitlements", "name", "team")}) == 1, bool, local=True)
+    return out
 
 
 def capabilities(r):
     """What a later installation could rely on. That a field is there is not yet a proof: it has to be reviewed."""
     return {"can_be_reached": r.passed("connect"), "proved_its_identity": r.passed("device_signature"), "tells_version_and_build": r.passed("ios_version"),
-            "tells_device_and_start": r.passed("device_identity", "start_identity"), "lists_apps_and_extensions": r.passed("apps", "extensions"),
+            "tells_device_and_start": r.passed("device_identity", "start_identity"), "lists_apps": r.passed("apps"), "tells_parts_by_name": r.passed("parts"),
             "tells_parts_and_permissions": r.passed("parts_and_permissions"), "lists_the_same_profiles_twice": r.passed("profiles", "profiles_again"),
             "tells_signer_name": r.passed("signer_name"), "may_prove_certificate": r.passed("signing_certificate"),
             "may_prove_code": r.passed("code_identity"),
-            "may_prove_certificate_developer_signed": r.passed("signing_certificate_developer_signed"),
-            "may_prove_code_developer_signed": r.passed("code_identity_developer_signed")}
+            "may_prove_certificate_of_parts": r.passed("signing_certificate_of_parts"), "may_prove_code_of_parts": r.passed("code_identity_of_parts")}
 
 
 def revision():
@@ -490,14 +580,16 @@ def revision():
     return said if re.fullmatch("[0-9a-f]{40}", said) else None, all_.hexdigest()
 
 
-WORDS = {w for c in CHECKS for w in c} | set(STAGES.values()) | {PASS, FAIL, UNAVAILABLE, "here"} | set(ERRORS) | set(EVIDENCES) | set(ANSWERS) | set(KNOWN)
+WORDS = {w for c in CHECKS for w in c} | set(STAGES.values()) | {PASS, FAIL, UNAVAILABLE, "here"} | set(ERRORS) | set(EVIDENCES) | set(ANSWERS) | set(KNOWN) | set(KINDS) | {name for _, name in TYPES} | {"other", "missing"}
 # Every name in the report, also inside its parts.
 KEYS = set("""schema revision program way os build same_start_as_before counts checks capabilities overall totals status count
     check service operation stage evidence error code ms
-    can_be_reached proved_its_identity tells_version_and_build tells_device_and_start lists_apps_and_extensions tells_parts_and_permissions
-    lists_the_same_profiles_twice tells_signer_name may_prove_certificate may_prove_code may_prove_certificate_developer_signed
-    may_prove_code_developer_signed
-    apps extensions app_fields extension_fields profiles own_apps
+    can_be_reached proved_its_identity tells_version_and_build tells_device_and_start lists_apps tells_parts_by_name tells_parts_and_permissions
+    lists_the_same_profiles_twice tells_signer_name may_prove_certificate may_prove_code may_prove_certificate_of_parts
+    may_prove_code_of_parts
+    apps app_fields every_kind parts profiles own_apps
+    kinds kind other_kinds inside_an_app asked control_was_told not_asked_for inside_their_app same_signer told fields types
+    answer entries left_out
     path container group_containers signer entitlements name team groups
     developer_signed known field all unknown_that_could_matter on_every_one on_any on_every_developer_signed on_any_developer_signed
     readable expired same_twice
@@ -519,6 +611,8 @@ def only_words(value, key=None):
 
 
 def pair(name):
+    if link.is_paired():
+        raise Stop("A pairing is there already, and it stays. Nothing was changed.")
     if name:
         print("This copies the pairing file, which is a secret key for your iPhone, into this program's own folder. Nothing on the iPhone changes.")
     else:
@@ -535,7 +629,7 @@ def pair(name):
 
 
 def before(path):
-    """(the salt, the mark of the start) of the last look."""
+    """(the salt, the mark of the start) of the first look."""
     try:
         d = files.loads(files.read(path))
         if text(d["salt"]) and (d["start"] is None or text(d["start"])):
@@ -566,16 +660,16 @@ def main(arguments=None):
     os.environ["BARISTORE_HOME"] = os.path.join(home, "tools")
     if command == "pair":
         return pair(words[1] if len(words) == 2 else None)
-    program.say("Looking. The iPhone is asked for at most five minutes. Keep a-Shell open and in front.")
-    kept = os.path.join(home, KEPT)
-    (salt, last), r = before(kept), Report(program.say)
+    once, path = os.path.join(home, ONCE), os.path.join(home, REPORT)
+    if os.path.lexists(once):
+        return again(path)
+    program.say("Looking. The iPhone is asked for at most five minutes, and only this once. Keep a-Shell open and in front.")
+    (salt, last), r = before(os.path.join(home, KEPT)), Report(program.say)
     commit, digest = revision()
-    report = {"schema": 2, "revision": commit, "program": digest, "way": command, "os": None, "build": None, "same_start_as_before": None, "counts": None}
-    start = None
+    report = {"schema": 3, "revision": commit, "program": digest, "way": command, "os": None, "build": None, "same_start_as_before": None, "counts": None}
     try:
-        if connect(r):
-            told, start = look(r, salt, last)
-            report.update(told)
+        if connect(r, lambda: begin(once)):
+            report.update(look(r, salt, last))
     finally:
         r.close()
     states = [c["status"] for c in r.checks.values()]
@@ -583,16 +677,49 @@ def main(arguments=None):
                   overall=FAIL if FAIL in states else UNAVAILABLE if UNAVAILABLE in states else PASS,
                   totals=[{"status": s, "count": states.count(s)} for s in (PASS, FAIL, UNAVAILABLE)])
     only_words(report)
-    if start:
-        files.write(kept, json.dumps({"salt": salt, "start": start}).encode())
-    shown = json.dumps(report, indent=1)
-    files.write(os.path.join(home, REPORT), shown.encode())
+    asked = os.path.lexists(once)
+    if asked:
+        files.write(path, json.dumps(report, indent=1).encode())
     for error in sorted({c["error"] for c in r.checks.values()} & set(HELP)):
         program.say(HELP[error])
     if r.stuck:
-        program.say("Something still waits for the iPhone. Close a-Shell in the app switcher after you copied the report. Don't run this again.")
+        program.say("Something still waits for the iPhone. Close a-Shell in the app switcher after you copied the report.")
+    if not asked:
+        program.say("The iPhone was not contacted, so this doesn't count as the one look.")
+    show(report)
+
+
+def begin(path):
+    """On disk before the iPhone is contacted. Whatever happens after that, there is no second look."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Stop("It could not be written down that the look begins. The iPhone was not asked.") from None
+
+
+def again(path):
+    """Shows what the one look found. The iPhone is not contacted."""
+    try:
+        report = files.loads(files.read(path) or b"")
+    except ValueError:
+        raise Stop("The look was started before and did not finish. It is not started again. Send this line.") from None
+    only_words(report)
+    program.say("The look was made already. The iPhone is not asked again. This is its report.")
+    show(report)
+
+
+def show(report):
     program.say("Copy everything from here to the end and send it:")
-    program.say(shown)
+    program.say(json.dumps(report, indent=1))
     program.say("Overall: %s. The iPhone was only asked, not changed." % report["overall"])
 
 

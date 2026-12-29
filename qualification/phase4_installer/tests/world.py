@@ -374,10 +374,18 @@ class Bytes:
             found = {"User": list(d.apps.values()), "PluginKitPlugin": d.extensions}[kind]
             found = [{k: v for k, v in a.items() if wanted is None or k in wanted} for a in found]
             answers = [{"Status": "BrowsingApplications", "CurrentList": found}, {"Status": "Complete"}]
+        elif q.get("Command") == "Lookup":
+            options = q["ClientOptions"]
+            assert options["ApplicationType"] == "Any"
+            found = {a["CFBundleIdentifier"]: dict(a, ApplicationType=t) for t, some in (("User", d.apps.values()), ("PluginKitPlugin", d.extensions)) for a in some}
+            found["com.apple.stocks.widget"] = {"ApplicationType": "PluginKitPlugin", "Path": "/Stocks.app/PlugIns/w.appex"}
+            wanted, names = options.get("ReturnAttributes"), options.get("BundleIDs")
+            answers = [{"Status": "Complete", "LookupResult": {i: {k: v for k, v in a.items() if wanted is None or k in wanted}
+                                                               for i, a in found.items() if names is None or i in names}}]
         else:
             assert q == {"MessageType": "CopyAll", "ProfileType": "Provisioning"}
             answers = [{"Status": 0, "Payload": d.profiles + [b"someone else's"]}]
-        for a in answers if "Request" in q else d.answers.get(self.name, answers):
+        for a in answers if "Request" in q else d.answers.get(q.get("Command"), d.answers.get(self.name, answers)):
             body = plistlib.dumps(a)
             self.out += struct.pack(">I", len(body)) + body
 
