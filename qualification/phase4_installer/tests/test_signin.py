@@ -211,7 +211,7 @@ class Ends(Page):
         self.ended("failed", "wrong", "Don't try again now")
 
     def test_locked_or_throttled(self):
-        self.open(Pretend(error=gsa.Stop("Too many attempts for %s; %s" % (EMAIL, DUMMY))))
+        self.open(Pretend(error=gsa.Stop("Too many attempts for %s; %s" % (EMAIL, DUMMY))))  # Apple's words never pass
         self.submit()
         self.ended("failed", "refused", "Don't try again now")
 
@@ -233,6 +233,187 @@ class Ends(Page):
         self.submit()
         self.ended("failed", "stopped after", "isn't known")
         self.assertLess(len(steps), 5)                                  # At its next step.
+
+
+class Final(Page):
+    """How it ended is said once. A cancel wins over a sign-in that succeeds late."""
+
+    def test_a_late_success_after_cancel_hands_on_nothing(self):
+        release, chosen = threading.Event(), []
+
+        def late(email, password, ask, status):
+            status("Signing in to Apple")
+            release.wait(5)
+            return "account"                        # Apple answered after the cancel.
+        self.open(late, lambda account, pick: chosen.append(account))
+        self.submit()
+        self.until("working")
+        self.request("POST", "cancel", {})
+        release.set()
+        s = self.until("cancelled")
+        self.assertIn("isn't known", s["message"])
+        time.sleep(0.2)
+        self.assertEqual((chosen, self.page.result, self.page.phase), ([], None, "cancelled"))     # No team asked of Apple.
+
+    def test_a_late_success_without_a_team_step(self):
+        release = threading.Event()
+
+        def late(email, password, ask, status):
+            release.wait(5)
+            return "account"
+        self.open(late)
+        self.submit()
+        self.page.cancel()
+        release.set()
+        self.until("cancelled")
+        time.sleep(0.2)
+        self.assertIsNone(self.page.result)
+
+    def test_no_step_after_the_cancel(self):
+        release, after = threading.Event(), []
+
+        def steps(email, password, ask, status):
+            status("Signing in to Apple")
+            release.wait(5)
+            status("Signing in to Apple (attempt 2)")       # The next request would follow: it never does.
+            after.append("asked Apple again")
+            return "account"
+        self.open(steps)
+        self.submit()
+        self.until("working")
+        self.page.cancel()
+        release.set()
+        self.until("cancelled")
+        time.sleep(0.2)
+        self.assertEqual(after, [])
+
+    def test_the_terminals_end_stays(self):
+        release = threading.Event()
+
+        def slow(email, password, ask, status):
+            release.wait(5)
+            return "account"
+        self.open(slow)
+        self.submit()
+        with self.page.lock:
+            self.assertTrue(self.page._end("cancelled", signin.CANCELLED))     # As run() does after ctrl-c and 5 s.
+        release.set()
+        time.sleep(0.3)
+        self.assertEqual((self.page.phase, self.page.result, self.page.message), ("cancelled", None, signin.CANCELLED))
+        with self.page.lock:
+            self.assertFalse(self.page._end("done", "x", ("a", None)))
+        self.page.cancel()
+        self.assertEqual(self.page.message, signin.CANCELLED)
+
+
+class Replies(Page):
+    def test_one_reply_and_only_an_allowed_one(self):
+        signer = Pretend(code=True)
+        self.open(signer)
+        self.submit()
+        q = self.until("question")["question"]
+        for value in ("12345", "1234567", "abc", "12 3456", "again!", "", 123456):
+            self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": value})[0], 409, value)
+        self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": "123456"})[0], 200)
+        self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": "654321"})[0], 409)       # A second reply.
+        self.until("done")
+        self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": "123456"})[0], 409)       # A late one.
+        self.assertEqual(signer.asked, ["123456"])
+
+    def test_a_second_reply_before_the_first_is_taken(self):
+        """The worker hasn't taken the first reply yet: the second is refused, the first stays."""
+        self.open(Pretend())
+        p, event = self.page, threading.Event()
+        with p.lock:
+            p.phase, p.question = "question", {"id": 1, "kind": "code", "message": "", "options": []}
+            p.answers[1] = [event, None, False, {"again"}, True]
+        self.assertTrue(p.answer(1, "123456"))
+        self.assertFalse(p.answer(1, "654321"))
+        self.assertFalse(p.answer(1, "again"))
+        self.assertEqual(p.answers[1][1], "123456")
+
+    def test_an_offered_way(self):
+        signer = Pretend(code=True)
+        self.open(signer)
+        self.submit()
+        q = self.until("question")["question"]
+        self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": "again"})[0], 200)
+        self.until("done")
+        self.assertEqual(signer.asked, ["again"])
+
+    def test_a_team_is_one_of_the_teams(self):
+        teams = [Team("One"), Team("Two")]
+        self.open(Pretend(), lambda account, pick: pick(teams))
+        self.submit()
+        q = self.until("question")["question"]
+        for value in ("2", "-1", "123456", "One"):
+            self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": value})[0], 409, value)
+        self.assertEqual(self.request("POST", "answer", {"id": q["id"], "value": "0"})[0], 200)
+        self.until("done")
+        self.assertIs(self.page.result[1], teams[0])
+
+
+class Words(Page):
+    """Only the module's own words, never an error's, never what was typed."""
+
+    def test_no_error_speaks_for_itself(self):
+        class Other(Stop):
+            pass
+        for error in (Stop("Typed: %s" % DUMMY), Other(signin.CANCELLED), signin.Ended("a %s" % DUMMY), gsa.Other(DUMMY)):
+            self.open(Pretend(error=error))
+            self.submit()
+            s = self.until("failed")
+            self.assertNotIn(DUMMY, s["message"])
+            self.assertIn(type(error).__name__, s["message"])
+            self.page.close()
+
+    def test_own_words_pass(self):
+        self.open(Pretend(error=Stop(signin.TOO_LONG)))
+        self.submit()
+        self.assertEqual(self.until("failed")["message"], signin.TOO_LONG)
+
+    def test_what_was_typed_never_reaches_the_page(self):
+        def says(email, password, ask, status):
+            status("Signing in as %s with %s" % (email, password))
+            ask("Code for %s (%s)?" % (email, password), [("again", "Again for %s" % password)])
+            return "account"
+        self.open(says)
+        self.submit()
+        q = self.until("question")
+        text = json.dumps(q) + json.dumps(self.state())
+        for typed in (DUMMY, EMAIL):
+            self.assertNotIn(typed, text)
+        self.assertIn("your Apple ID", text)
+
+
+class RehearsalPage(Page):
+    def test_marked_and_offering_nothing_saved(self):
+        self.open(signin.rehearsal, rehearsal=True)
+        page = self.request("GET", "")[1].decode()
+        self.assertIn("<title>REHEARSAL: nothing is sent</title>", page)
+        self.assertIn('class="banner"', page)
+        for word in ('type="password"', "current-password", "one-time-code", 'autocomplete="username"'):
+            self.assertNotIn(word, page)
+        self.assertIn('class="masked" autocomplete="off"', page)
+        self.assertIn("REHEARSAL = true", page)
+
+    def test_the_real_page_is_no_rehearsal(self):
+        self.open(Pretend())
+        page = self.request("GET", "")[1].decode()
+        self.assertNotIn("REHEARSAL", page.replace("REHEARSAL ? ", "").replace("REHEARSAL)", "").replace("REHEARSAL = false", ""))
+        self.assertIn('type="password" autocomplete="current-password"', page)
+
+    def test_the_pretend_code_has_six_digits(self):
+        asked = []
+
+        def ask(message, ways):
+            asked.append(message)
+            return ["12", "again", "123456"][len(asked) - 1]
+        self.addCleanup(setattr, signin.time, "sleep", signin.time.sleep)
+        signin.time.sleep = lambda s: None
+        self.assertEqual(signin.rehearsal("x", "y", ask, lambda *a: None), "rehearsal")
+        self.assertEqual(len(asked), 3)
+        self.assertIn("6 digits", asked[1])
 
 
 class Gatekeeping(Page):
@@ -322,13 +503,18 @@ class Run(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "Nothing was sent to Apple"):
             s.run()
 
-    def test_no_page_then_the_address(self):
+    def test_no_page_and_the_address_stays_private(self):
         said = []
         s = signin.SignIn(Pretend(), show=lambda url: False, say=said.append)
+        with self.assertRaisesRegex(Stop, "couldn't be shown. Nothing was sent"):
+            s.run()
+        self.assertFalse(any(s.key in line for line in said))
+        said.clear()
+        s = signin.SignIn(Pretend(), show=lambda url: False, say=said.append, print_url=True)
         s.cancel()
         with self.assertRaises(Stop):
             s.run()
-        self.assertTrue(any(line.startswith("http://127.0.0.1:") for line in said))
+        self.assertTrue(any(line == s.url for line in said))            # Only when asked for: a computer's own browser.
 
     def test_setup_and_the_trial_sign_in_here(self):
         got = []
@@ -377,6 +563,11 @@ class Source(unittest.TestCase):
             for word in ("getpass", "/dev/tty", "pbpaste", "pbcopy", "interrupt_main", "localStorage", "sessionStorage",
                          "log(password", "print(password", "say(password"):
                 self.assertNotIn(word, text, f.name)
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(pathlib.Path(signin.__file__).read_text(), "signin.py", "exec")      # No escape Python would read itself.
+        self.assertIn(r'replace(/\s+/g, "")', signin.PAGE)
         page = signin.PAGE
         self.assertNotIn("<form", page)                  # Nothing a browser could send elsewhere by itself.
         self.assertNotIn("http", page.split("<script")[1].split("</script>")[0])
