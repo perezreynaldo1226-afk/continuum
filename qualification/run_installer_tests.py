@@ -17,6 +17,14 @@ for word in ("sign_in","package","setup","Afc","AFC","HOUSE_ARREST","LOCKDOWN","
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
 if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
+# The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
+trial=source["trial.py"].split('"""',2)[2]
+if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or trial.count("PACKAGE = None\n")!=1 or "check_live" in trial or \
+        trial.count('CHANGES = frozenset({"addAppId", "downloadTeamProvisioningProfile"})\n')!=1 or "TRIAL" in source["setup.py"]+source["phone.py"]+source["apple.py"]:
+    raise RuntimeError("the trial is not switched off by itself")
+for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApplicationGroup","install_profile",".add_profile(",".give_pairing(",".take_back_pairing(","app_container",
+             "HOUSE_ARREST","pair_with_file","link.pair","updateAppId","account.certificate(","account.device(","account.group(","p12"):
+    if word in trial:raise RuntimeError("trial.py uses "+word)
 for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
     if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")
 # What it must never ask for, by itself or through BariStore.
@@ -45,10 +53,23 @@ with tempfile.TemporaryDirectory() as t:
                     for m in [x.name for x in n.names] if isinstance(n,ast.Import) else [n.module]:
                         if m.split(".")[0] not in sys.stdlib_module_names|{"cryptography","certifi"}:raise RuntimeError(f"{f.name} needs {m}")
         shutil.copytree(home/"tests",root/"tests",dirs_exist_ok=True)
+        shutil.copy(here/"trial_app/build.py",root/"tests/trial_build.py")
+        # The real test app, where swiftc has the iOS SDK: twice, in two folders, and the same bytes both times.
+        real=None
+        if platform.system()=="Darwin" and subprocess.run(["xcrun","--sdk","iphoneos","--show-sdk-path"],capture_output=True).returncode==0:
+            sys.path.insert(0,str(here/"trial_app"))
+            import build as trial_app
+            built=[trial_app.build(t/("trial-%d"%n)) for n in (1,2)]
+            if built[0][1:]!=built[1][1:]:sys.exit("the test app is not the same twice")
+            real=str(built[0][0])
+            print("Test app, unsigned: size=%d sha256=%s"%built[0][1:],flush=True)
+        else:
+            print("Test app not built here: no iOS SDK. test_trial uses a pretend package.",flush=True)
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
-    for f in ("test_installer","test_exchange"):
+    for f in ("test_installer","test_exchange","test_trial"):
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
-        subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange")},check=True,timeout=300)
+        subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
+                       **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)
 print("All Continuum Setup tests passed.")

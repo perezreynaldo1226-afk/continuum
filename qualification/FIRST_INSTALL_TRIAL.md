@@ -1,6 +1,7 @@
-# A first installation of a test app, to see what can be checked (proposal, not run)
+# A first installation of a test app, to see what can be checked (switched off, not run)
 
-A proposal for review. Nothing in this branch installs, signs, asks Apple for anything, or contacts an iPhone. It opens no gate:
+The design was accepted for a switched-off implementation (#49). `continuum_setup/trial.py` has its own switch, `TRIAL = False`, and
+`PACKAGE = None`, so it accepts no package. Nothing in this branch installs, signs, asks Apple for anything or contacts an iPhone.
 `LIVE`, `PROBE`, `SIGNER_CAN_BE_PROVEN`, `REPAIR_IS_DESIGNED`, `QUALIFIED` and `ROOT_KEYS` stay as they are.
 
 ## Where we are
@@ -42,10 +43,10 @@ certificate. `SIGNER_CAN_BE_PROVEN` stays `False` whatever comes out.
 One first installation of a separate test app, run once, with its own consent. Not Continuum, not LiveContainer, not SideStore.
 
 ### The test app
-- **Its own name:** `<prefix>.qualification.trial1`. It shares no name, group or keychain with an app on the phone, so it can't install over one,
+- **Its own name:** `continuum.qualification.trial1.` and the team. It shares no name, group or keychain with an app on the phone, so it can't install over one,
   renew one or share data with one.
 - **One part only:** no extensions, no app group, no special permissions. One App ID on the account.
-- **Source in this repository, built unsigned on CI:** pinned Xcode 27.2, `CODE_SIGNING_ALLOWED=NO`. The size and SHA-256 of the unsigned package
+- **Source in this repository, built unsigned on CI** with the pinned Xcode 27.2, by `swiftc` alone. The size and SHA-256 of the unsigned package
   are recorded. An unsigned package can't be installed. No signed file goes into the repository or CI.
 - In its `Info.plist`: the attempt's marker of #47, and a second, harmless custom key as a control for B.
 
@@ -95,15 +96,47 @@ After a stop, the program only shows what it knows. Nothing is deleted, revoked 
 ### Afterwards
 Delete the test app only with the owner's consent, and as its own step, read back the same way. The App ID stays used until Apple frees it.
 
-## Decisions for the coordinator
+## Decided (#49)
 
-1. **Certificate.** Setup can ask for a new development certificate (`submitDevelopmentCSR`) and never revokes one. A new one could leave a
-   later renewal by the embedded SideStore with the wrong certificate. Should the trial use only a certificate whose key Setup already has, and
-   otherwise stop? Or may it ask for one new certificate, which counts toward the account's limit?
-2. **Mac pairing for D/E.** Is a separate, later consent to have the iPhone trust the owner's Mac worth it for a second profile list? It is a new
-   pairing, and maybe Developer Mode with a restart. This proposal works without it.
-3. **Test app source.** Should a minimal app be added under `qualification/` and built unsigned only on CI?
-4. **Logs (G).** Out of scope, or a separate review with an allowlist?
+| Question | Decision | In the code |
+| --- | --- | --- |
+| Certificate | Only one that is already there, whose key is here, of the agreed team, valid now. Otherwise stop after the inventory. A new one needs its own consent, after its capacity and effect on SideStore and LiveContainer are shown | `usable`, `no_usable_certificate`. The trial can't ask for a certificate: the guard refuses it |
+| Mac pairing and CoreDevice | Not now | Not used |
+| Test app | Minimal source under `qualification/trial_app`, built unsigned. No signed package and no secret in GitHub | `trial_app/main.swift`, `trial_app/build.py` |
+| Device logs | Out of scope | Not read |
+
+## How it is built
+
+- **The test app** is `main.swift` and nothing else, compiled by `swiftc` for `arm64-apple-ios17.0`, without an Xcode project. `build.py` writes
+  `Info.plist` and the archive with fixed dates, modes and order. The runner builds it twice in two folders where the iOS SDK is there, and stops if
+  the bytes differ. On the owner's Mac (Xcode 27.3, local only) two builds were the same: 12106 bytes, `e55482c3…6e5b`. Only the
+  CI run with the pinned Xcode can give the value for `PACKAGE`, and that is set only after it is reviewed.
+- **Its own switch.** `TRIAL` opens only `trial.py`: its sign-in, its phone, its record. `LIVE` opens nothing of it, and `TRIAL` opens nothing of
+  Setup. The runner checks that, and that `trial.py` has no way to certificates, devices, groups, profiles on the phone, pairing or app storage.
+- **Two steps with separate consent.** `trial inventory` signs in and only reads: the account kind, App IDs left, certificates, whether the
+  phone is registered, whether the test name is on the account or the phone, the number of developer-signed apps, and whether Setup or the ledger
+  has anything open. It shows only words and numbers. `trial run` reads all of it again, fresh, shows exactly what will be asked, and starts only after a
+  yes. A trial is started once.
+- **Only two changes can leave.** A guard wraps the account's only way out. It lets through the four lists, and `addAppId` and
+  `downloadTeamProvisioningProfile` once each, after they were written down. Anything else is refused before a byte leaves.
+- **The shared ledger.** The trial holds the same lock as Setup, so the two never run at once. It doesn't start while Setup has an attempt, a request or an
+  upload, while the ledger has a plan for the team, or has a request that isn't confirmed. Its App ID request is written into the ledger like any
+  other, so Setup and Continuum see it, and is settled only by Apple's list.
+- **Unclear answers.** An App ID request without an answer is never sent again: only the list is read. One that provably never left may be sent once
+  more. A profile request without an answer stops the trial for good. After the install request only reading is left.
+- **Before the install** the phone, iOS version and build are those agreed, and an app with the test name is not there. The upload has its own name.
+  The record has the unsigned and signed hashes, the cdhash, the profile and the certificate before the request leaves.
+- **The report** is about the test app only, and has words and numbers: no name, team, device or profile. It is made once.
+
+Results as above, plus `result`, which is `corroborated_by_ios_records` at best, and otherwise empty. A trial that went well qualifies neither extensions,
+nor installing or repairing Continuum, and an empty list of profiles is evidence for this configuration only.
+
+## Before a live trial
+
+1. Review of this exact commit and its Mac CI run, which prints the size and SHA-256 of the test app.
+2. `PACKAGE` set to that value, on a separate disposable branch that also switches `TRIAL` on, with its own review and CI run.
+3. A way to get the unsigned package onto the iPhone. It is not in GitHub yet.
+4. The owner's consent to the inventory (a sign-in), then separately to the trial with the identity and budget it shows.
 
 ## Local checks on the owner's Mac
 

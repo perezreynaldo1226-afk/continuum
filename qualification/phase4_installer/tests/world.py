@@ -280,7 +280,7 @@ class iPhone:
                 e = ipa.signed_entitlements(b.dir + "/" + b.executable, reader)
                 leaf = plistlib.loads(ipa.files[b.dir + "/embedded.mobileprovision"].data[7:-3])["DeveloperCertificates"][-1]
                 app = dict(b.info, CFBundleIdentifier=b.id, Entitlements=e, Path=at + b.dir[len(main.dir):], Container="/data/" + b.id,
-                           SignerIdentity=der.name_value(der.cert_info(leaf).subject, "2.5.4.3"), GroupContainers={g: "/shared" for g in e[apple.GROUPS]})
+                           SignerIdentity=der.name_value(der.cert_info(leaf).subject, "2.5.4.3"), GroupContainers={g: "/shared" for g in e.get(apple.GROUPS, [])})
                 code = reader.read(b.dir + "/" + b.executable)
                 self.code[b.id] = {"certificate": hashlib.sha256(leaf).hexdigest(), "cdhash": cdhash(code)}
                 if b.dir == main.dir:
@@ -338,6 +338,13 @@ class Conn:
             kind = request["ClientOptions"]["ApplicationType"]
             self.answer = {"Status": "Complete", "CurrentList": {"User": list(d.apps.values()), "PluginKitPlugin": d.extensions}[kind]}
             return
+        if request["Command"] == "Lookup":
+            o = request["ClientOptions"]
+            assert o["ApplicationType"] == "Any" and set(o) == {"ApplicationType", "BundleIDs", "ReturnAttributes"}
+            found = {a["CFBundleIdentifier"]: a for a in list(d.apps.values()) + d.extensions}
+            self.answer = {"Status": "Complete", "LookupResult": {i: {k: v for k, v in a.items() if k in o["ReturnAttributes"]}
+                                                                  for i, a in found.items() if i in o["BundleIDs"]}}
+            return
         assert request["Command"] == "Install" and request["ClientOptions"] == {"PackageType": "Developer"}
         d.installs += 1
         if d.fault("never"):
@@ -352,9 +359,13 @@ class Conn:
         self.answer = {"Status": "Complete"}
 
     def recv(self, timeout=60):
-        if "CurrentList" not in self.answer and self.device.fault("lost"):
+        if "CurrentList" not in self.answer and "LookupResult" not in self.answer and self.device.fault("lost"):
             raise OSError("the connection closed")
         return self.answer
+
+    def request(self, question):
+        assert question == {"MessageType": "CopyAll", "ProfileType": "Provisioning"}
+        return self.device.answers.get("CopyAll", {"Status": 0, "Payload": list(self.device.profiles)})
 
 
 class Bytes:
