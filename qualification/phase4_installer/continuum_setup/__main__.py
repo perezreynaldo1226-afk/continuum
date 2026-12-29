@@ -1,13 +1,12 @@
 """continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]"""
 
 import argparse
-import getpass
 import os
 import sys
 
 from baristore import ashell
 
-from . import Stop, check_live
+from . import Stop, check_live, prompt
 
 
 def folder():
@@ -56,10 +55,41 @@ def choose_team(teams):
     return teams[int(typed) - 1]
 
 
-def sign_in():
-    from . import apple
-    say("Your password goes to Apple only, as a proof that you know it. It is not saved.")
-    return apple.sign_in(input("Apple ID: ").strip(), getpass.getpass("Password: "), ask_code, status)
+READING_TOO_LONG = ("Reading was stopped after %d minutes. It only reads: nothing was changed on your account or iPhone. Don't run it "
+                    "again for now. Send this message, and wait." % (prompt.READING // 60))
+CHANGING_TOO_LONG = ("This takes longer than usual. Keep a-Shell in front and wait: every request ends by itself. If you have to stop, "
+                     "run continuum continue later: it checks with Apple and the iPhone before anything is asked again.")
+
+
+def sign_in(signer=None, choose=None, purpose=None):
+    """Signing in on a page in a-Shell's web view (signin.py): the account, or (account, team) with `choose(account, pick)`.
+    `signer`: apple.sign_in."""
+    if signer is None:
+        from .apple import sign_in as signer
+    from . import apple, signin
+    apple.record = apple.Attempts()
+    try:
+        result = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE).run()
+    except Stop:
+        for line in apple.record.lines():       # Here only, not on the page: the terminal's line to send.
+            say(line)
+        raise
+    return result if choose is not None else result[0]
+
+
+def reading(what, f, *a, watch=()):
+    """`f(*a, status)` that only reads: signs of life, and stopped at its next step past the limit. `watch`: (object, names), whose
+    calls keep the limit too."""
+    with prompt.Waiting(status, what, prompt.READING, True, READING_TOO_LONG) as w:
+        for thing, *names in watch:
+            w.watch(thing, *names)
+        return f(*a, w.status)
+
+
+def changing(what, f, *a):
+    """`f(*a, status)` that may change something: signs of life, advice at the limit, never stopped."""
+    with prompt.Waiting(status, what, prompt.CHANGING, False, CHANGING_TOO_LONG) as w:
+        return f(*a, w.status)
 
 
 def read(path):
@@ -106,14 +136,13 @@ def main(arguments=None):
             for name in still:
                 say("Not confirmed yet: " + name)
             return say("Nothing was sent again." if found or still else "Nothing is waiting for Apple.")
-        phone = link.here(status) if local else link.on_wifi(status)
+        phone = changing("Connecting to the iPhone", link.here if local else link.on_wifi)
         account = team = None
         waiting = s.journal.attempt
         if waiting is None:
             s.tidy(phone)
         if o.command != "continue" or (waiting and not waiting["dispatched"] and waiting["phase"] != journal.PRESENT):
-            account = sign_in()
-            team = account.team(choose_team)
+            account, team = sign_in(choose=lambda account, pick: account.team(pick))
         if o.command != "continue":
             kind = setup.INSTALL if o.command == "install" else setup.REPAIR if o.full else setup.RENEW
             attempt, asked = s.plan(kind, setup.PHONE if local else setup.COMPUTER, read(os.path.join(o.release, "keys.json")),
@@ -121,7 +150,12 @@ def main(arguments=None):
             for _, text in asked:
                 say("- " + text)
             s.begin(attempt, [code for code, _ in asked] if yes("Go on?") else [])
-        file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+        with prompt.Waiting(status, "Working", prompt.CHANGING, False, CHANGING_TOO_LONG) as w:
+            s.status = w.status
+            try:
+                file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+            finally:
+                s.status = status
         say("Open Continuum. In Settings, Pairing File, choose the file %s in its own folder. It is deleted afterwards." % file)
         works = yes("Does Continuum open, and did it take the file?")
         for name in s.opened(works, phone):

@@ -1,4 +1,4 @@
-"""python3 -m continuum_setup.trial inventory | run PACKAGE | look | show
+"""python3 -m continuum_setup.trial inventory [--anisette=new,io] | run PACKAGE | look | show
 
 One first installation of a separate test app, once, to see what iOS says about an app that was just signed
 (qualification/FIRST_INSTALL_TRIAL.md). It is not Continuum: no extension, no shared storage, no shared keychain, and a
@@ -119,7 +119,7 @@ def sign_in(email, password, ask, status):
     """Like apple.sign_in, behind the trial's own switch."""
     check_trial(reading=True)
     apple.restrict()
-    gs, account = gsa.login(email, password, lambda p: ask(p.message, p.options), status)
+    gs, account = gsa.login(email, password, lambda p: ask(*apple.question(p)), status)
     return guarded(apple.Account(portal.Portal(gs, account)))
 
 
@@ -689,6 +689,9 @@ class Trial:
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     check_trial(reading=words[:1] == ["inventory"])
+    if words[:1] == ["inventory"] and len(words) == 2 and words[1].startswith("--anisette="):
+        apple.choose_servers(words[1].split("=", 1)[1])         # Only from apple.SERVERS, one or two.
+        words = words[:1]
     if not words or words[0] not in ("inventory", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
@@ -708,13 +711,13 @@ def main(arguments=None):
         if words[0] == "run" and t.record.trial is not None:
             raise Stop("The trial was started before. It is never started again. Run: trial look")
         if words[0] != "look" or t.needs_account():
-            say("Your password goes to Apple only. It is not saved.")
-            account = sign_in(input("Apple ID: ").strip(), __import__("getpass").getpass("Password: "), program.ask_code, program.status)
-            team = choose(account, program.choose_team)
+            account, team = program.sign_in(sign_in, choose, "Continuum's inventory only reads your developer account: it changes nothing.")
         if words[0] != "look" or (t.record.trial and t.record.trial["dispatched"]):
-            phone_ = connect(program.status)
+            phone_ = program.reading("Looking for this iPhone", connect)
         if words[0] == "inventory":
-            return say(json.dumps(summary(t.look(account, team, phone_)), indent=1))
+            seen = program.reading("Reading the account and the iPhone", lambda status: t.look(account, team, phone_),
+                                   watch=[(account.service, "call"), (phone_, "facts", "test_app", "own_apps", "profiles")])
+            return say(json.dumps(summary(seen), indent=1))
         if words[0] == "look":
             return say(json.dumps(t.observe(account, team, phone_), indent=1))
         seen = t.look(account, team, phone_)

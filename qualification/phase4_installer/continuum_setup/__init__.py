@@ -19,6 +19,16 @@ class Stop(Exception):
     """Nothing more happens. The message is for the user."""
 
 
+# What may let a new request go out. Each gate raises when none may: a sign-in cancelled or past its limit (signin.py). apple.Client
+# asks them before each request, and every connection BariStore opens (anisette's too) before it is opened.
+GATES = []
+
+
+def admit():
+    for gate in list(GATES):
+        gate()
+
+
 def check_live():
     if not LIVE:
         raise Stop("This is a test build. It can't sign in, sign apps or change a phone yet.")
