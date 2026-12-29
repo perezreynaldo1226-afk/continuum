@@ -29,35 +29,49 @@ error. What a certificate for the trial would be is decided separately.
 
 ## In a-Shell
 
-With the accepted commit in place of `COMMIT` (40 characters):
+### 1. Get the accepted commit, in a new folder
+
+With the accepted commit in place of `COMMIT` (40 characters). The folder name is new, `inventory-4`: `materialize.py` never writes
+into a folder that is there, and earlier tries made `inventory`. If `inventory-4` is there too, take another new name.
 
 ```
 cd ~/Documents
-curl -L -o continuum-inventory.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
-tar -xzf continuum-inventory.tgz
-python3 continuum-COMMIT/qualification/phase4_installer/materialize.py inventory
-cd inventory
-python3 -m continuum_setup.trial inventory
+curl -L -o continuum-inventory-4.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
+tar -xzf continuum-inventory-4.tgz
+python3 continuum-COMMIT/qualification/phase4_installer/materialize.py inventory-4
+cd inventory-4
 ```
 
-### First, a rehearsal: nothing is sent anywhere
+If any of these says anything, stop and send it.
+
+### 2. The rehearsal: nothing is sent anywhere
 
 ```
 python3 -m continuum_setup.signin
 ```
 
-a-Shell shows a page marked REHEARSAL. Type **made-up words**, not your Apple ID or password, tap Show and Hide once, then Sign in.
-It asks for a pretend code: type any 6 digits. It ends with "Signed in" on the page; in a-Shell's terminal it says "The rehearsal
-worked". Nothing is sent anywhere. If the page doesn't show, doesn't react, or it ends otherwise, stop there and send what you saw.
+a-Shell shows a page titled **REHEARSAL: nothing is sent**, with a yellow banner. Type **made-up words**, not your Apple ID or
+password. The page offers no saved password there. Tap Show and Hide once, then Sign in. It asks for a pretend code: type any 6
+digits. It ends with "Signed in" on the page; in a-Shell's terminal it says "The rehearsal worked". If the page doesn't show, doesn't
+react, or it ends otherwise, stop there and send what you saw.
+
+Passed once already, on iOS 27.3.1 (24C101), with an earlier commit. Do it again with this one: it is what you will sign in with.
+
+### 3. Only after the rehearsal worked, and the inventory is allowed: the inventory
+
+In the same folder, `inventory-4`:
+
+```
+python3 -m continuum_setup.trial inventory
+```
 
 ### Signing in
 
-Only after the rehearsal worked, and the inventory is allowed:
-
-1. Run `python3 -m continuum_setup.trial inventory`. a-Shell shows the sign-in page.
+1. a-Shell shows the sign-in page, titled **Sign in to Apple**, without a banner.
 2. **Apple ID and password** on the page. The password shows as dots; **Show** shows it while you check it, **Hide** hides it again.
    Tap **Sign in** once. The page empties the password field as soon as it is sent.
-3. **Waiting:** it shows what it is doing, the seconds so far, and that it stops by itself after 300 s.
+3. **Waiting:** it shows what it is doing and the seconds so far. After 300 s it stops at its next step. That isn't to the second:
+   a request already on its way first ends by itself, which can take longer.
 4. **The code**, if Apple asks: type it, or choose another way. The clock stands while it waits for you.
 5. **The team**, if there is more than one.
 6. The page says "Signed in". Go back to a-Shell's terminal: the inventory goes on there, and prints the summary.
@@ -74,7 +88,7 @@ App ID or device was made or changed.
 | --- | --- | --- |
 | "Cancelled before anything was sent" | Nothing was sent | Send that line |
 | "No answer from a-Shell" on the page | a-Shell was in the background, or stopped | Bring a-Shell to the front. If it stays, go back to the terminal and send what it says |
-| The seconds keep counting | Apple or a sign-in server answers slowly | Wait. At 300 s it stops at its next step and says so |
+| The seconds keep counting | Apple or a sign-in server answers slowly | Wait. After 300 s it stops at its next step and says so; that can take a while longer |
 | "The sign-in was stopped …" or "… was cancelled" | How far Apple got isn't known | **Don't sign in again.** Send that message and wait |
 | "Apple says the Apple ID or the password is wrong", or "refused … for now" | Apple's answer | **Don't try again.** Send that message: more attempts can lock the Apple ID |
 | "Reading was stopped …" in the terminal | It had signed in, and only read. Nothing changed | Don't run it again. Send that message |
