@@ -40,40 +40,44 @@ cd inventory
 python3 -m continuum_setup.trial inventory
 ```
 
-### First, without signing in: can a-Shell hide typing?
+### First, a rehearsal: nothing is sent anywhere
 
 ```
-python3 -m continuum_setup.prompt
+python3 -m continuum_setup.signin
 ```
 
-It asks you to type the word `hidden`, then whether any letters showed. It signs in nowhere and sends nothing. Only if it ends with
-"Hidden typing works here" go on. Otherwise send the line it ends with: then the password can't be typed safely in a-Shell, and
-nothing will ask for it.
+a-Shell shows a page marked REHEARSAL. Type **made-up words**, not your Apple ID or password, tap Show and Hide once, then Sign in.
+It asks for a pretend code: type any 6 digits. It ends with "Signed in" on the page; in a-Shell's terminal it says "The rehearsal
+worked". Nothing is sent anywhere. If the page doesn't show, doesn't react, or it ends otherwise, stop there and send what you saw.
 
 ### Signing in
 
-1. **Apple ID:** type it and press return.
-2. **The same test again,** right before the password: type `hidden`, then answer `no` if no letters showed. Anything else, and
-   the password isn't asked.
-3. **Password:** nothing shows while you type, not even dots. Press return. It says `Got it.`
-4. **Waiting:** every 5 seconds without news it shows what it is doing, with the time so far: `Signing in to Apple … 25 s`.
-5. **The code**, if Apple asks: type it, or the number of another way from the list. The clock stops while it waits for you.
-6. **The team**, if there is more than one.
+Only after the rehearsal worked, and the inventory is allowed:
+
+1. Run `python3 -m continuum_setup.trial inventory`. a-Shell shows the sign-in page.
+2. **Apple ID and password** on the page. The password shows as dots; **Show** shows it while you check it, **Hide** hides it again.
+   Tap **Sign in** once. The page empties the password field as soon as it is sent.
+3. **Waiting:** it shows what it is doing, the seconds so far, and that it stops by itself after 300 s.
+4. **The code**, if Apple asks: type it, or choose another way. The clock stands while it waits for you.
+5. **The team**, if there is more than one.
+6. The page says "Signed in". Go back to a-Shell's terminal: the inventory goes on there, and prints the summary.
+
+The page signs in once. It never tries again by itself and has no button to: after an error or a cancel, run nothing again.
 
 ### If it stops or seems stuck
 
-Before the password was sent, a stop changes nothing anywhere. After it, how far Apple got may not be known: Apple may have
-counted the attempt, sent a code, or told your other devices about a sign-in. In no case was anything asked of your developer
-account: no certificate, App ID or device was made or changed.
+Before **Sign in** was tapped, nothing was sent. After it, how far Apple got may not be known: Apple may have counted the attempt,
+sent a code, or told your other devices about a sign-in. In no case was anything asked of your developer account: no certificate,
+App ID or device was made or changed.
 
 | What you see | What it means | What to do |
 | --- | --- | --- |
-| A message ending "nothing was sent to Apple" | Stopped before the password was sent | Send that line |
-| No reaction for a long time, no counting | The program waits for input | Press **ctrl**, then **c** (a-Shell's ctrl key is above the keyboard). Send what it says |
-| `Signing in to Apple … 120 s` and counting | Apple or a sign-in server answers slowly | Wait. After 5 minutes it stops at its next step, at most a minute later, and says so |
-| "The sign-in was stopped here …" | How far Apple got isn't known | **Don't sign in again.** Send that message and wait |
-| "Reading was stopped …" | It had signed in, and only read. Nothing changed | Don't run it again. Send that message |
-| "Wrong password", "locked", "too many" | Apple's answer | **Don't try again.** Send that line: more attempts can lock the Apple ID |
+| "Cancelled before anything was sent" | Nothing was sent | Send that line |
+| "No answer from a-Shell" on the page | a-Shell was in the background, or stopped | Bring a-Shell to the front. If it stays, go back to the terminal and send what it says |
+| The seconds keep counting | Apple or a sign-in server answers slowly | Wait. At 300 s it stops at its next step and says so |
+| "The sign-in was stopped …" or "… was cancelled" | How far Apple got isn't known | **Don't sign in again.** Send that message and wait |
+| "Apple says the Apple ID or the password is wrong", or "refused … for now" | Apple's answer | **Don't try again.** Send that message: more attempts can lock the Apple ID |
+| "Reading was stopped …" in the terminal | It had signed in, and only read. Nothing changed | Don't run it again. Send that message |
 | Anything else | | Send that line. Don't run it again by yourself |
 
 Afterwards, copy the summary it prints and send only that. Then turn the VPN off.
