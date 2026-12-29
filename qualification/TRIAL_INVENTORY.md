@@ -31,15 +31,16 @@ error. What a certificate for the trial would be is decided separately.
 
 ### 1. Get the accepted commit, in a new folder
 
-With the accepted commit in place of `COMMIT` (40 characters). The folder name is new, `inventory-4`: `materialize.py` never writes
-into a folder that is there, and earlier tries made `inventory`. If `inventory-4` is there too, take another new name.
+With the accepted commit in place of `COMMIT` (40 characters). The folder name is new, `inventory-6`: `materialize.py` never writes
+into a folder that is there, and earlier tries made `inventory` to `inventory-5` (keep those as they are). If `inventory-6` is there
+too, take another new name.
 
 ```
 cd ~/Documents
-curl -L -o continuum-inventory-4.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
-tar -xzf continuum-inventory-4.tgz
-python3 continuum-COMMIT/qualification/phase4_installer/materialize.py inventory-4
-cd inventory-4
+curl -L -o continuum-inventory-6.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
+tar -xzf continuum-inventory-6.tgz
+python3 continuum-COMMIT/qualification/phase4_installer/materialize.py inventory-6
+cd inventory-6
 ```
 
 If any of these says anything, stop and send it.
@@ -55,11 +56,12 @@ password. The page offers no saved password there. Tap Show and Hide once, then 
 digits. It ends with "Signed in" on the page; in a-Shell's terminal it says "The rehearsal worked". If the page doesn't show, doesn't
 react, or it ends otherwise, stop there and send what you saw.
 
-Passed once already, on iOS 27.3.1 (24C101), with an earlier commit. Do it again with this one: it is what you will sign in with.
+Passed on the iPhone, iOS 27.3.1 (24C101), on `b5151d6`: password field, code, and the way back to the terminal. The page hasn't
+changed since (only what happens behind it), so it needn't be done again; do it again only if the page changes.
 
 ### 3. Only after the rehearsal worked, and the inventory is allowed: the inventory
 
-In the same folder, `inventory-4`:
+In the same folder, `inventory-6`:
 
 ```
 python3 -m continuum_setup.trial inventory
