@@ -17,11 +17,18 @@ for one sign-in, with stricter checks on what may talk to it:
   sign-in, but stops at once when Apple says the password is wrong: gsa.login's docstring.)
 * The password goes from the page to gsa.login and nowhere else: not to the log, a file, the clipboard, a message or the page
   again. The page empties its field once it is sent.
+* How it ended is said once and stays: a cancel wins over a sign-in that ends later, which then hands on no account and asks
+  Apple for nothing more. A question takes one reply, and only one it allows. What reaches the page is only this module's own
+  words, BariStore's fixed steps and Apple's question, with the Apple ID and password taken out should they be in them.
+* The page's address is its key: given to a-Shell's web view only, never printed (unless `print_url`, for a computer).
+* The rehearsal (python3 -m continuum_setup.signin, iPhone iOS 27.3.1 24C101: passed, owner, 2026-12-29) is marked as one on the
+  page and offers no saved Apple ID, password or code.
 
 The terminal says where to look and how to stop: Cancel on the page, or ctrl-c in a-Shell."""
 
 import html
 import json
+import re
 import secrets
 import threading
 import time
@@ -46,7 +53,11 @@ WRONG = ("Apple says the Apple ID or the password is wrong. Don't try again now:
 REFUSED = ("Apple refused the sign-in for now (too many attempts, or the Apple ID is locked). Don't try again now. Nothing was asked "
            "of your developer account. Send this message.")
 FAILED = "The sign-in didn't work (%s). " + UNSURE
-NO_PAGE = ("The sign-in page couldn't be shown. Nothing was sent to Apple. Send this message.")
+NO_PAGE = "The sign-in page couldn't be shown. Nothing was sent to Apple. Send this message."
+DONE = "Signed in. Go back to a-Shell's terminal: the rest shows there."
+OWN = {NOT_SENT, TOO_LONG, CANCELLED}
+FINAL = ("done", "failed", "cancelled")
+CODE = re.compile(r"[0-9]{6}")
 
 
 class Ended(Exception):
@@ -57,7 +68,8 @@ class SignIn:
     """One sign-in through the page. `signer(email, password, ask, status)` is apple.sign_in (or trial.sign_in); `choose(account,
     pick)` chooses the team, `pick(teams)` asking the page. `show(url)` opens the page (ashell.show_page)."""
 
-    def __init__(self, signer, choose=None, show=None, say=print, limit=None, clock=time.monotonic, purpose=PURPOSE):
+    def __init__(self, signer, choose=None, show=None, say=print, limit=None, clock=time.monotonic, purpose=PURPOSE, rehearsal=False,
+                 print_url=False):
         self.signer, self.choose, self.say, self.clock, self.purpose = signer, choose, say, clock, purpose
         self.show = show
         self.limit = prompt.SIGN_IN if limit is None else limit
@@ -65,6 +77,7 @@ class SignIn:
         self.lock, self.finished, self.cancelled = threading.Lock(), threading.Event(), threading.Event()
         self.phase, self.text, self.message, self.question, self.answers = "form", "", "", None, {}
         self.waiting, self.result, self.sent, self.next_id, self.seen_end = None, None, False, 0, threading.Event()
+        self.secrets, self.rehearsal, self.print_url = [], rehearsal, print_url
 
     # The server.
 
@@ -115,46 +128,59 @@ class SignIn:
         return True
 
     def answer(self, qid, value):
+        """The page's reply to question `qid`: taken once, and only one the question allows (one of its options, or a code of 6
+        digits). False for anything else: a second or late reply, another question's, another value."""
         with self.lock:
             slot = self.answers.get(qid)
-            if slot is None or not isinstance(value, str) or len(value) > 64:
+            if slot is None or slot[2] or self.phase != "question" or not self.question or self.question["id"] != qid:
                 return False
-            slot[1] = value
+            if not isinstance(value, str) or not (value in slot[3] or slot[4] and CODE.fullmatch(value)):
+                return False
+            slot[1], slot[2] = value, True
             slot[0].set()
             return True
 
     def cancel(self):
         """Before sending: nothing was sent. After: stops at its next step; a question waiting is answered with nothing."""
         with self.lock:
-            if self.phase in ("done", "failed", "cancelled"):
+            if self.phase in FINAL:
                 return
             self.cancelled.set()
             if not self.sent:
                 self._end("cancelled", NOT_SENT)
-            for event, _ in self.answers.values():
-                event.set()
+            for slot in self.answers.values():
+                slot[0].set()
 
     # The sign-in, on its own thread.
 
     def _end(self, phase, message, result=None):
-        """Under the lock."""
+        """Under the lock. How it ended is said once: a later end (a worker after a cancel, a cancel after the end) changes nothing."""
+        if self.phase in FINAL:
+            return False
         self.phase, self.message, self.result, self.question = phase, message, result, None
         self.finished.set()
+        return True
 
     def _status(self, text, percent=None):
         if self.cancelled.is_set():
             raise Ended(CANCELLED)
         with self.lock:
-            self.text = text
+            if self.phase not in FINAL:
+                self.text = self._scrub(text)[:200]
 
     def _ask(self, kind, message, options):
         """The page's answer, or None when cancelled. The clock stands meanwhile (prompt.Waiting.asking)."""
+        if self.cancelled.is_set():
+            return None
         event = threading.Event()
+        options = [[str(v)[:64], self._scrub(str(label))[:80]] for v, label in options]
         with self.lock:
+            if self.phase in FINAL:
+                return None
             self.next_id += 1
             qid = self.next_id
-            self.answers[qid] = [event, None]
-            self.question = {"id": qid, "kind": kind, "message": message, "options": [list(o) for o in options]}
+            self.answers[qid] = [event, None, False, {v for v, _ in options}, kind == "code"]
+            self.question = {"id": qid, "kind": kind, "message": self._scrub(message)[:300], "options": options}
             self.phase = "question"
             if self.cancelled.is_set():
                 event.set()
@@ -166,7 +192,16 @@ class SignIn:
                 self.phase = "working"
         return None if self.cancelled.is_set() else value
 
+    def _scrub(self, text):
+        """What BariStore says on its way (its steps, Apple's question and the ways to get a code) without the Apple ID or the
+        password, should they ever be in it. Its steps are fixed words (gsa.login); a question names Apple's masked numbers."""
+        for secret, instead in self.secrets:
+            if secret:
+                text = text.replace(secret, instead)
+        return text
+
     def _work(self, email, password):
+        self.secrets = [(password, "•••"), (email, "your Apple ID")]
         w = prompt.Waiting(self._status, "Signing in to Apple", self.limit, True, TOO_LONG, clock=self.clock, threaded=False)
         with self.lock:
             self.waiting = w
@@ -175,47 +210,51 @@ class SignIn:
                 def ask(message, ways):         # The shape of __main__.ask_code: what apple.sign_in passes on.
                     return w.asking(self._ask)("code", message, ways)
                 account = self.signer(email, password, ask, w.status)
+                self.secrets = [("", ""), (email, "your Apple ID")]
                 del password
                 team = None
                 if self.choose is not None:
-                    w.status("Loading your team")
+                    w.status("Loading your team")           # Stops here, before any further request, if cancelled.
                     team = self.choose(account, self._pick(w))
                 w.check()
             with self.lock:
-                self._end("done", "Signed in. Go back to a-Shell's terminal: the rest shows there.", (account, team))
+                # A cancel that came meanwhile wins: no account is handed on, and nothing more is asked of Apple.
+                if self.cancelled.is_set():
+                    self._end("cancelled", CANCELLED)
+                else:
+                    self._end("done", DONE, (account, team))
         except BaseException as e:
-            message = self.explain(e, email)
+            message = self.explain(e)
             with self.lock:
                 self._end("cancelled" if self.cancelled.is_set() else "failed", message)
+        finally:
+            self.secrets = []
 
     def _pick(self, w):
         def pick(teams):
             if len(teams) == 1:
                 return teams[0]
-            labels = [t.name for t in teams]
-            chosen = w.asking(self._ask)("team", "Which team?", [[str(n), label] for n, label in enumerate(labels)])
+            chosen = w.asking(self._ask)("team", "Which team?", [[str(n), t.name] for n, t in enumerate(teams)])
             if chosen is None or not chosen.isdigit() or not 0 <= int(chosen) < len(teams):
                 raise Ended(CANCELLED)
             return teams[int(chosen)]
         return pick
 
-    def explain(self, e, email):
-        """The words for how it ended: only this module's own texts and an error's type, never what an error says (it could hold
-        what was typed), never the password or the Apple ID."""
+    def explain(self, e):
+        """The words for how it ended: only this module's own texts and an error's type. Never what an error says, from BariStore,
+        Apple or this program (a Stop of any kind could carry other words): it could hold what was typed."""
         from baristore.apple import gsa
-        if isinstance(e, Ended):
-            text = str(e)
-        elif isinstance(e, Stop):
-            text = str(e)
-        elif self.cancelled.is_set() or isinstance(e, (gsa.Cancelled, KeyboardInterrupt)):
-            text = CANCELLED
-        elif isinstance(e, gsa.WrongPassword):
-            text = WRONG
-        elif isinstance(e, gsa.Stop):
-            text = REFUSED                  # Apple's own words aren't passed on: they could hold what was typed.
-        else:
-            text = FAILED % type(e).__name__
-        return text.replace(email, "your Apple ID") if email else text
+        if isinstance(e, Ended) and str(e) in OWN:
+            return str(e)
+        if type(e) is Stop and str(e) in OWN:
+            return str(e)
+        if self.cancelled.is_set() or isinstance(e, (gsa.Cancelled, KeyboardInterrupt)):
+            return CANCELLED
+        if isinstance(e, gsa.WrongPassword):
+            return WRONG
+        if isinstance(e, gsa.Stop):
+            return REFUSED
+        return FAILED % type(e).__name__
 
     # The terminal's part.
 
@@ -225,7 +264,10 @@ class SignIn:
         try:
             shown = (self.show or _show)(self.url)
             if not shown:
-                self.say("Open this address in a browser on this device, and sign in there:")
+                # The address is the page's key: it is never printed, unless asked for (a computer, with its own browser).
+                if not self.print_url:
+                    raise Stop(NO_PAGE)
+                self.say("Open this address in a browser on this computer, and sign in there. Don't share it:")
                 self.say(self.url)
             self.say("Sign in on the page. To stop: Cancel on the page, or ctrl, then c, here.")
             here = False
@@ -307,7 +349,10 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server.signin
         if route == "":
             nonce = secrets.token_urlsafe(16)
-            page = PAGE.replace("{PURPOSE}", html.escape(s.purpose)).replace("{NONCE}", nonce).replace("{TOKEN}", s.token) \
+            page = PAGE
+            for name, value in ((REHEARSAL if s.rehearsal else REAL).items()):
+                page = page.replace("{%s}" % name, value)
+            page = page.replace("{PURPOSE}", html.escape(s.purpose)).replace("{NONCE}", nonce).replace("{TOKEN}", s.token) \
                 .replace("{POLL}", str(int(POLL * 1000)))
             return self._send(200, page, "text/html; charset=utf-8", nonce)
         if route == "state":
@@ -349,13 +394,26 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404)
 
 
+# What differs on the rehearsal's page: marked as one everywhere, and nothing that would offer the person's saved Apple ID,
+# password or a code from a message (a text field shown as dots instead of a password field, no autocomplete).
+REAL = {"TITLE": "Sign in to Apple", "BANNER": "", "IS_REHEARSAL": "false",
+        "EMAIL": 'type="email" inputmode="email" autocomplete="username"',
+        "PASSWORD": 'type="password" autocomplete="current-password"',
+        "CODE": 'autocomplete="one-time-code"'}
+REHEARSAL = {"TITLE": "REHEARSAL: nothing is sent", "IS_REHEARSAL": "true",
+             "BANNER": '<p class="banner" role="note">Rehearsal. Nothing is sent anywhere. Type made-up words, not your Apple ID or '
+                       'password, and any 6 digits as the code.</p>',
+             "EMAIL": 'type="text" autocomplete="off" name="rehearsal-name"',
+             "PASSWORD": 'type="text" class="masked" autocomplete="off" name="rehearsal-word"',
+             "CODE": 'autocomplete="off"'}
+
 PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Sign in to Apple</title>
+<title>{TITLE}</title>
 <style nonce="{NONCE}">
 :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #f5f5f7; --card: #fff; --line: #d2d2d7; --accent: #0071e3;
         --bad: #c9252d; }
@@ -383,21 +441,24 @@ button:disabled { opacity: .5; }
 @keyframes turn { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
 .bad { color: var(--bad); }
+.banner { background: #ffd60a; color: #1d1d1f; border-radius: 10px; padding: .6rem .8rem; font-weight: 600; }
+.masked { -webkit-text-security: disc; }
 [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
-<h1>Sign in to Apple</h1>
+<h1>{TITLE}</h1>
+{BANNER}
 <p class="muted">{PURPOSE} Your password goes to Apple only, as a proof that you know it. It is not saved, and this page forgets it
 once it is sent.</p>
 
 <section id="form" class="card">
   <label for="email">Apple ID</label>
-  <input id="email" type="email" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="email">
+  <input id="email" {EMAIL} autocapitalize="off" autocorrect="off" spellcheck="false">
   <label for="password">Password</label>
   <div class="row">
-    <input id="password" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <input id="password" {PASSWORD} autocapitalize="off" autocorrect="off" spellcheck="false">
     <button id="toggle" type="button" aria-controls="password" aria-pressed="false">Show</button>
   </div>
   <p id="formerror" class="bad" role="alert" hidden></p>
@@ -408,7 +469,7 @@ once it is sent.</p>
 
 <section id="working" class="card" hidden aria-live="polite">
   <p><span class="spin" aria-hidden="true"></span><span id="text">Signing in to Apple</span></p>
-  <p class="muted"><span id="seconds">0</span> s. It stops by itself after <span id="limit">300</span> s.</p>
+  <p class="muted"><span id="seconds">0</span> s. After <span id="limit">300</span> s it stops at its next step.</p>
   <button id="cancel1" class="plain" type="button">Cancel</button>
 </section>
 
@@ -416,7 +477,8 @@ once it is sent.</p>
   <p id="qmessage"></p>
   <div id="code" hidden>
     <label for="codefield">Code</label>
-    <input id="codefield" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*">
+    <input id="codefield" inputmode="numeric" {CODE} maxlength="6" pattern="[0-9]*">
+    <p id="codehint" class="bad" role="alert" hidden>The code has 6 digits.</p>
     <button id="sendcode" class="main" type="button">Send the code</button>
   </div>
   <div id="options" class="options"></div>
@@ -433,7 +495,7 @@ once it is sent.</p>
 </main>
 <script nonce="{NONCE}">
 "use strict";
-const TOKEN = "{TOKEN}", POLL = {POLL};
+const TOKEN = "{TOKEN}", POLL = {POLL}, REHEARSAL = {IS_REHEARSAL};
 const $ = id => document.getElementById(id);
 let phase = "form", qid = null, seconds = null, at = 0, stopped = false;
 
@@ -447,9 +509,16 @@ function show(id) {
   for (const s of ["form", "working", "question", "end"]) $(s).hidden = s !== id;
 }
 
+function masked() {
+  return REHEARSAL ? $("password").classList.contains("masked") : $("password").type === "password";
+}
+function mask(on) {
+  if (REHEARSAL) $("password").classList.toggle("masked", on);
+  else $("password").type = on ? "password" : "text";
+}
 $("toggle").addEventListener("click", () => {
-  const hidden = $("password").type === "password";
-  $("password").type = hidden ? "text" : "password";
+  const hidden = masked();
+  mask(!hidden);
   $("toggle").textContent = hidden ? "Hide" : "Show";
   $("toggle").setAttribute("aria-pressed", String(hidden));
 });
@@ -463,7 +532,7 @@ $("send").addEventListener("click", async () => {
   }
   $("send").disabled = true;
   $("password").value = "";
-  $("password").type = "password";
+  mask(true);
   show("working");
   try { await post("submit", {email, password}); } catch (e) {}
   look();
@@ -486,7 +555,15 @@ async function reply(value) {
   try { await post("answer", {id, value}); } catch (e) {}
   look();
 }
-$("sendcode").addEventListener("click", () => reply($("codefield").value));
+$("sendcode").addEventListener("click", () => {
+  const code = $("codefield").value.replace(/\\s+/g, "");
+  if (!/^[0-9]{6}$/.test(code)) {
+    $("codehint").hidden = false;
+    return;
+  }
+  $("codehint").hidden = true;
+  reply(code);
+});
 
 function render(s) {
   phase = s.phase;
@@ -547,26 +624,30 @@ look();
 
 
 def rehearsal(email, password, ask, status):
-    """A sign-in that only pretends: the page, the progress, a code and the end, with nothing sent anywhere. Use made-up words."""
+    """A sign-in that only pretends: the page, the progress, a code and the end, with nothing sent anywhere. Made-up words; the
+    pretend code has 6 digits, like Apple's."""
     status("Pretending to sign in (nothing is sent)")
     time.sleep(2)
-    code = ask("Pretend code: type any 6 digits. Nothing is sent.", [("again", "Send the code again (pretend)")])
-    while code == "again":
-        code = ask("Pretend code, sent again: type any 6 digits.", [("again", "Send the code again (pretend)")])
-    if code is None:
-        from baristore.apple import gsa
-        raise gsa.Cancelled()
-    status("Pretending to check the code")
-    time.sleep(2)
-    return "rehearsal"
+    message = "Pretend code: type any 6 digits. Nothing is sent."
+    for _ in range(8):
+        code = ask(message, [("again", "Send the code again (pretend)")])
+        if code is None:
+            from baristore.apple import gsa
+            raise gsa.Cancelled()
+        if CODE.fullmatch(code):
+            status("Pretending to check the code")
+            time.sleep(2)
+            return "rehearsal"
+        message = "Pretend code, sent again: type any 6 digits." if code == "again" else "A code has 6 digits. Type any 6 digits."
+    raise Ended(CANCELLED)
 
 
 if __name__ == "__main__":
     import sys
     # The page alone, with a pretend sign-in: no account, no phone, nothing sent anywhere. Type made-up words, not your own.
     try:
-        SignIn(rehearsal, say=lambda text: print(text, flush=True),
-               purpose="REHEARSAL: nothing is sent anywhere. Type made-up words, not your Apple ID or password.").run()
+        SignIn(rehearsal, say=lambda text: print(text, flush=True), rehearsal=True,
+               purpose="This page only rehearses the sign-in.").run()
         print("The rehearsal worked: the page showed, took the words and the code, and ended. Nothing was sent anywhere.")
     except Stop as e:
         sys.exit("The rehearsal ended: " + str(e).split(" Whether Apple")[0] + " (A rehearsal sends nothing anywhere.)")

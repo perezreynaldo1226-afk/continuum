@@ -12,7 +12,9 @@ TICK = 5                # seconds without a word before a sign of life
 SIGN_IN = 300           # seconds, after which signing in stops at its next step
 READING = 180           # the same, for steps that only read
 CHANGING = 180          # seconds after which a step that may change something gets advice; it is never stopped
-REQUEST = 60            # the longest silence BariStore waits for before a request ends by itself (http.Client, tcp.read_exact)
+# The limits are kept by the program itself, where the work comes back to it (Waiting): they are no strict deadline. A request
+# already on its way first ends by itself, by its own timeouts (BariStore: 60 s of silence for most); a step of several requests,
+# an answer that trickles in, or output that is held up can take longer.
 
 
 _ABSENT = object()
@@ -24,8 +26,8 @@ class Waiting:
     `status` is what BariStore and Setup report through; whenever it says nothing for TICK seconds, this says the last text again
     with the time so far. The limit is kept where the work comes back to the program: at each status, and at each call given to
     `watch`. With `cut` (only for steps that change nothing on the developer account: signing in, reading), past the limit the
-    next of these stops the work; a request already on its way isn't broken off, it ends by itself after at most REQUEST seconds
-    of silence. Without `cut` (a step that may change something), `advice` is said once and nothing is stopped. While the person
+    next of these stops the work; a request already on its way isn't broken off, but first ends by itself. So it is no strict
+    deadline. Without `cut` (a step that may change something), `advice` is said once and nothing is stopped. While the person
     is asked something (`asking`), the clock stands still.
 
     Nothing comes from another thread into the work: the one thread here only prints, and has finished before the `with` ends."""
@@ -91,7 +93,7 @@ class Waiting:
                 self.advised = True
                 self.quiet_since = now
                 self.real(self.advice if not self.cut else
-                          "%s … %d s. It stops at its next step, at most %d s from now." % (self.last_text, spent, REQUEST), None)
+                          "%s … %d s. It stops at its next step." % (self.last_text, spent), None)
             elif now - self.quiet_since >= self.tick:
                 self.quiet_since = now
                 self.real("%s … %d s" % (self.last_text, spent), None)

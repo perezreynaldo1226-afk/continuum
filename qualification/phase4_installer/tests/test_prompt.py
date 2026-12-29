@@ -44,7 +44,8 @@ class Waiting(unittest.TestCase):
         w.check()
         self.clock.now = 61
         w.beat()
-        self.assertIn("It stops at its next step, at most 60 s from now", self.said[-1])
+        self.assertIn("It stops at its next step.", self.said[-1])
+        self.assertNotIn("at most", self.said[-1])                      # No strict bound is promised.
         with self.assertRaisesRegex(Stop, "advice"):
             w.status("Signing in to Apple (attempt 2)")
         w.__exit__(None, None, None)
