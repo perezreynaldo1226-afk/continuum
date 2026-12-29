@@ -55,33 +55,20 @@ def choose_team(teams):
     return teams[int(typed) - 1]
 
 
-# After the password was sent, how a sign-in ended isn't always known here: Apple may have counted it, sent a code or told the
-# person's other devices. What is known: no certificate, App ID or device is asked for while signing in.
-UNSURE = ("Whether Apple finished its part isn't known: it may have counted the attempt, sent a code, or told your other devices "
-          "about a sign-in. Nothing was asked of your developer account: no certificate, App ID or device was made or changed. "
-          "Don't sign in again for now. Send this message, and wait.")
-SIGN_IN_TOO_LONG = "The sign-in was stopped here after %d minutes. " % (prompt.SIGN_IN // 60) + UNSURE
-SIGN_IN_STOPPED = "The sign-in was stopped here. " + UNSURE
 READING_TOO_LONG = ("Reading was stopped after %d minutes. It only reads: nothing was changed on your account or iPhone. Don't run it "
                     "again for now. Send this message, and wait." % (prompt.READING // 60))
 CHANGING_TOO_LONG = ("This takes longer than usual. Keep a-Shell in front and wait: every request ends by itself. If you have to stop, "
                      "run continuum continue later: it checks with Apple and the iPhone before anything is asked again.")
 
 
-def sign_in(signer=None):
-    """The Apple ID, the password (prompt.secret), and the sign-in, with signs of life and a limit. `signer`: apple.sign_in."""
+def sign_in(signer=None, choose=None, purpose=None):
+    """Signing in on a page in a-Shell's web view (signin.py): the account, or (account, team) with `choose(account, pick)`.
+    `signer`: apple.sign_in."""
     if signer is None:
         from .apple import sign_in as signer
-    say("Signing in to Apple. Your password goes to Apple only, as a proof that you know it. It is not saved.")
-    email = input("Apple ID: ").strip()
-    if not email:
-        raise Stop("No Apple ID was given. Nothing was sent to Apple.")
-    password = prompt.secret("Password: ", say)
-    try:
-        with prompt.Waiting(status, "Signing in to Apple", prompt.SIGN_IN, True, SIGN_IN_TOO_LONG) as w:
-            return signer(email, password, w.asking(ask_code), w.status)
-    except KeyboardInterrupt:
-        raise Stop(SIGN_IN_STOPPED) from None
+    from . import signin
+    result = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE).run()
+    return result if choose is not None else result[0]
 
 
 def reading(what, f, *a, watch=()):
@@ -149,8 +136,7 @@ def main(arguments=None):
         if waiting is None:
             s.tidy(phone)
         if o.command != "continue" or (waiting and not waiting["dispatched"] and waiting["phase"] != journal.PRESENT):
-            account = sign_in()
-            team = account.team(choose_team)
+            account, team = sign_in(choose=lambda account, pick: account.team(pick))
         if o.command != "continue":
             kind = setup.INSTALL if o.command == "install" else setup.REPAIR if o.full else setup.RENEW
             attempt, asked = s.plan(kind, setup.PHONE if local else setup.COMPUTER, read(os.path.join(o.release, "keys.json")),

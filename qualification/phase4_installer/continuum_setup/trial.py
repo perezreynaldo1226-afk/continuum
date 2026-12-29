@@ -708,8 +708,7 @@ def main(arguments=None):
         if words[0] == "run" and t.record.trial is not None:
             raise Stop("The trial was started before. It is never started again. Run: trial look")
         if words[0] != "look" or t.needs_account():
-            account = program.sign_in(sign_in)
-            team = choose(account, program.choose_team)
+            account, team = program.sign_in(sign_in, choose, "Continuum's inventory only reads your developer account: it changes nothing.")
         if words[0] != "look" or (t.record.trial and t.record.trial["dispatched"]):
             phone_ = program.reading("Looking for this iPhone", connect)
         if words[0] == "inventory":
