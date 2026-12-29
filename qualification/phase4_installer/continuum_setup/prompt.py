@@ -3,142 +3,182 @@
 Python's getpass is not used. In a-Shell its password prompt didn't respond, twice (owner, inventory, 2026-12-29), while the
 Apple ID before it, read with input(), arrived. getpass reads /dev/tty whenever it can open it, not the input that input() reads;
 that a-Shell's keyboard doesn't reach /dev/tty is the likely reason, not yet seen on the iPhone itself. So the password is read
-from the same input as the Apple ID. Echo is switched off where the terminal allows it, and since a-Shell's screen may show
-typing by itself, a test word is typed first: only if it stayed hidden is the password typed. Otherwise it is taken from the
-clipboard, and the clipboard is emptied right after.
+from the same input as the Apple ID, on the program's own thread, with echo switched off.
 
-The password is never printed, logged, saved or put in an error message. Only Apple's sign-in gets it."""
+The password is asked only once hidden typing is shown to work, right before it: echo is off and reads back as off, the test word
+`hidden` arrives exactly as typed, and the person says it didn't show (a-Shell's screen may show typing by itself, which no
+terminal setting reveals). Anything else, and the password isn't asked: nothing is sent. There is no other way in, the clipboard
+included. `python3 -m continuum_setup.prompt` makes the same test alone, before anything signs in.
 
-import subprocess
+The password is never printed, counted, logged, saved or put into an error message. Only Apple's sign-in gets it."""
+
 import sys
 import threading
 import time
-import _thread
 
 from . import Stop
 
+WORD = "hidden"
 TICK = 5                # seconds without a word before a sign of life
-SIGN_IN = 300           # seconds for the whole sign-in; each request is bounded by BariStore (60 s)
-READING = 180           # seconds for a step that only reads
-CHANGING = 180          # seconds after which a step that changes something gets advice; it is never cut off
+SIGN_IN = 300           # seconds, after which signing in stops at its next step
+READING = 180           # the same, for steps that only read
+CHANGING = 180          # seconds after which a step that may change something gets advice; it is never stopped
+REQUEST = 60            # the longest silence BariStore waits for before a request ends by itself (http.Client, tcp.read_exact)
 
-NOTHING_TYPED = "No password was given. Nothing was sent to Apple."
-NO_PASTE = ("The clipboard couldn't be read, or was empty. Nothing was sent to Apple. Copy the password, then run the same "
-            "command again.")
+NOT_ASKED = "The password wasn't asked, and nothing was sent to Apple."
+CANT_HIDE = "Typing can't be hidden here. " + NOT_ASKED
+SHOWED = "The test word showed on the screen, so the password would too. " + NOT_ASKED
+NOT_THE_WORD = "The test word didn't arrive as typed, so the input can't be trusted. " + NOT_ASKED
+NOT_ANSWERED = "No clear answer. " + NOT_ASKED
+STOPPED_HERE = "Stopped before the password was sent. Nothing was sent to Apple."
+ECHO_STUCK = ("Typing couldn't be switched back on. Close a-Shell in the app switcher and open it again. The password wasn't "
+              "used: nothing was sent to Apple.")
 
 
 def _quiet(stream):
-    """Echo off on `stream`, if it is a terminal that allows it: (how to put it back) or None."""
+    """Echo off on `stream`, and read back as off: (how to put it back), or None if that can't be had."""
     try:
         import termios
-        fd = stream.fileno()
         if not stream.isatty():
             return None
+        fd = stream.fileno()
         old = termios.tcgetattr(fd)
         new = list(old)
         new[3] &= ~termios.ECHO
         termios.tcsetattr(fd, termios.TCSADRAIN, new)
-        back = list(old)
-        return lambda: termios.tcsetattr(fd, termios.TCSADRAIN, back)
-    except Exception:           # Not a terminal, no termios (a-Shell's input can be either): then not typed at all.
+    except Exception:           # Not a terminal, or no termios: a-Shell's input may be either.
         return None
+    back = list(old)
 
-
-def _line(stream):
-    """One line from `stream`, read here, on the program's own thread: the way the Apple ID reached the program in a-Shell. No
-    limit: the person can take their time, and stops with control-C (a-Shell's ctrl key, then c), which sends nothing."""
-    return stream.readline()
-
-
-def _clipboard():
-    """(the clipboard's text, whether it was emptied after). a-Shell has pbpaste and pbcopy (baristore/ashell.py); a Mac too."""
+    def restore():
+        termios.tcsetattr(fd, termios.TCSADRAIN, back)
+        if back[3] & termios.ECHO and not termios.tcgetattr(fd)[3] & termios.ECHO:
+            raise OSError("echo stays off")
     try:
-        text = subprocess.run(["pbpaste"], capture_output=True, timeout=10).stdout.decode("utf-8", "replace")
+        if termios.tcgetattr(fd)[3] & termios.ECHO:
+            raise OSError("echo stays on")
     except Exception:
-        text = ""
-    try:
-        emptied = subprocess.run(["pbcopy"], input=b"", timeout=10).returncode == 0
-    except Exception:
-        emptied = False
-    return text.rstrip("\r\n"), emptied
+        try:
+            restore()
+        except Exception:
+            pass
+        return None
+    return restore
 
 
-def secret(label, say, stream=None, hide=None, paste=None):
-    """The password. Never shown, never kept here."""
-    stream = stream or sys.stdin
-    back = (hide or _quiet)(stream)
+def _hidden_line(stream, label, hide):
+    """One line typed with echo off. Echo is put back afterwards; if it can't be, Stop, and the line is dropped."""
+    back = hide(stream)
     if back is None:
-        say("The letters of a password would show on this screen. So don't type it: copy it (in the Passwords app, for example),")
-        say("then come back here, type the word paste and press return. It is read from the clipboard, which is emptied right after.")
-        say("Or type stop.")
-        typed = _ask(label.replace("Password", "Type paste"), stream)
-        if typed.strip().lower() != "paste":
-            raise Stop(NOTHING_TYPED)
-        password, emptied = (paste or _clipboard)()
-        say("Taken from the clipboard, which is empty again." if emptied else
-            "Taken from the clipboard. It couldn't be emptied: copy something else over it now.")
-        if not password:
-            raise Stop(NO_PASTE)
-        return password
-    say("First a test, so that the password can't show: type the word hidden and press return.")
-    try:
-        sys.stdout.write("Test: ")
-        sys.stdout.flush()
-        tried = _line(stream)
-    finally:
-        back()
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-    if not tried:
-        raise Stop(NOTHING_TYPED)
-    if _ask("Did the letters of the test show on the screen? Type yes or no: ", stream).strip().lower() != "no":
-        return secret(label, say, stream, lambda stream: None, paste)
-    back = (hide or _quiet)(stream)
-    if back is None:
-        return secret(label, say, stream, lambda stream: None, paste)
-    say("Now the password. Nothing shows while you type. Press return at the end.")
+        raise Stop(CANT_HIDE)
+    line, error = None, None
     try:
         sys.stdout.write(label)
         sys.stdout.flush()
-        line = _line(stream)
-    finally:
+        line = stream.readline()
+    except BaseException as e:
+        error = e
+    try:
         back()
+    except Exception:
+        line = None
+        raise Stop(ECHO_STUCK) from None
+    finally:
         sys.stdout.write("\n")
         sys.stdout.flush()
-    password = line.rstrip("\r\n")
+    if isinstance(error, KeyboardInterrupt):
+        raise Stop(STOPPED_HERE) from None
+    if error is not None:
+        raise Stop(CANT_HIDE) from None
+    return line
+
+
+def _line(stream, label):
+    sys.stdout.write(label)
+    sys.stdout.flush()
+    try:
+        return stream.readline()
+    except KeyboardInterrupt:
+        raise Stop(STOPPED_HERE) from None
+
+
+def hidden_typing_works(say, stream=None, hide=None):
+    """The test, alone: True, or Stop with why not. Nothing is sent anywhere."""
+    stream, hide = stream or sys.stdin, hide or _quiet
+    say("A test, so that a password can't show: type the word %s and press return. It shouldn't show while you type." % WORD)
+    typed = _hidden_line(stream, "Test: ", hide)
+    if not typed:
+        raise Stop(NOT_ANSWERED)
+    if typed.rstrip("\r\n").strip() != WORD:
+        raise Stop(NOT_THE_WORD)
+    answer = _line(stream, "Did any letters show on the screen? Type yes or no: ")
+    answer = answer.strip().lower() if answer else ""
+    if answer == "yes":
+        raise Stop(SHOWED)
+    if answer != "no":
+        raise Stop(NOT_ANSWERED)
+    return True
+
+
+def secret(label, say, stream=None, hide=None):
+    """The password, typed hidden, right after the test showed that hiding works. Never shown, never kept here."""
+    stream, hide = stream or sys.stdin, hide or _quiet
+    hidden_typing_works(say, stream, hide)
+    say("Now the password. Nothing shows while you type, not even dots. Press return at the end. To stop instead: ctrl, then c.")
+    line = _hidden_line(stream, label, hide)
+    password = line.rstrip("\r\n") if line else ""
     if not password:
-        raise Stop(NOTHING_TYPED)
+        raise Stop("No password was given. Nothing was sent to Apple.")
     say("Got it.")
     return password
 
 
-def _ask(label, stream):
-    sys.stdout.write(label)
-    sys.stdout.flush()
-    line = _line(stream)
-    if not line:
-        raise Stop(NOTHING_TYPED)          # The end of the input: nothing more will come.
-    return line
+_ABSENT = object()
 
 
 class Waiting:
-    """Signs of life while something takes time, and a limit.
+    """Signs of life while something takes time, and a limit, kept by the program itself.
 
     `status` is what BariStore and Setup report through; whenever it says nothing for TICK seconds, this says the last text again
-    with the time so far. With `cut`, at `limit` the program is stopped (only for steps that change nothing: signing in, reading);
-    otherwise `advice` is said once and it goes on waiting, since cutting off a request that changes something makes its outcome
-    unclear. While the person is asked something (`asking`), the clock stops."""
+    with the time so far. The limit is kept where the work comes back to the program: at each status, and at each call given to
+    `watch`. With `cut` (only for steps that change nothing on the developer account: signing in, reading), past the limit the
+    next of these stops the work; a request already on its way isn't broken off, it ends by itself after at most REQUEST seconds
+    of silence. Without `cut` (a step that may change something), `advice` is said once and nothing is stopped. While the person
+    is asked something (`asking`), the clock stands still.
 
-    def __init__(self, status, what, limit, cut, advice, clock=time.monotonic, tick=TICK, interrupt=_thread.interrupt_main):
+    Nothing comes from another thread into the work: the one thread here only prints, and has finished before the `with` ends."""
+
+    def __init__(self, status, what, limit, cut, advice, clock=time.monotonic, tick=TICK, threaded=True):
         self.real, self.what, self.limit, self.cut, self.advice = status, what, limit, cut, advice
-        self.clock, self.tick, self.interrupt = clock, tick, interrupt
-        self.last_text, self.fired, self.advised, self.paused = what, False, False, 0
-        self.lock, self.stop = threading.Lock(), threading.Event()
+        self.clock, self.tick, self.threaded = clock, tick, threaded
+        self.last_text, self.advised, self.paused, self.open = what, False, 0, False
+        self.lock, self.stop, self.watched = threading.Lock(), threading.Event(), []
+
+    def over(self):
+        with self.lock:
+            return self.open and not self.paused and self.clock() - self.started >= self.limit
+
+    def check(self):
+        """Where the work comes back to the program: past the limit, a cut step stops here."""
+        if self.cut and self.over():
+            raise Stop(self.advice)
 
     def status(self, text, percent=None):
         with self.lock:
             self.last_text, self.quiet_since = text, self.clock()
         self.real(text, percent)
+        self.check()
+
+    def watch(self, thing, *names):
+        """Each of these calls keeps the limit first. Put back when the `with` ends."""
+        for name in names:
+            real = getattr(thing, name)
+            self.watched.append((thing, name, thing.__dict__.get(name, _ABSENT)))
+
+            def kept(*a, _real=real, **k):
+                self.check()
+                return _real(*a, **k)
+            setattr(thing, name, kept)
 
     def asking(self, f):
         """`f`, for something the person answers: the clock stands still meanwhile."""
@@ -159,30 +199,28 @@ class Waiting:
         return asked
 
     def beat(self):
-        """One look at the clock: every second from the thread, and directly from the tests."""
+        """One look at the clock: every second from the thread, and directly from the tests. It only ever prints."""
         with self.lock:
-            if self.paused:
+            if not self.open or self.paused:
                 return
             now = self.clock()
             spent = now - self.started
-            if spent >= self.limit:
-                if self.cut:
-                    if not self.fired:
-                        self.fired = True
-                        self.interrupt()
-                    return
-                if not self.advised:
-                    self.advised = True
-                    self.real(self.advice, None)
-            if now - self.quiet_since >= self.tick:
+            if spent >= self.limit and not self.advised:
+                self.advised = True
+                self.quiet_since = now
+                self.real(self.advice if not self.cut else
+                          "%s … %d s. It stops at its next step, at most %d s from now." % (self.last_text, spent, REQUEST), None)
+            elif now - self.quiet_since >= self.tick:
                 self.quiet_since = now
                 self.real("%s … %d s" % (self.last_text, spent), None)
 
     def __enter__(self):
         self.started = self.quiet_since = self.clock()
+        self.open = True
         self.real(self.what, None)
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        if self.threaded:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
         return self
 
     def _run(self):
@@ -193,7 +231,24 @@ class Waiting:
                 pass
 
     def __exit__(self, kind, error, trace):
+        with self.lock:
+            self.open = False       # From here on no beat says anything.
         self.stop.set()
-        if self.fired and kind is KeyboardInterrupt:
-            raise Stop(self.advice) from None
+        if self.threaded:
+            self.thread.join()
+        for thing, name, before in reversed(self.watched):
+            if before is _ABSENT:
+                delattr(thing, name)
+            else:
+                setattr(thing, name, before)
+        self.watched = []
         return False
+
+
+if __name__ == "__main__":
+    # The test alone: no account, no phone, nothing sent.
+    try:
+        hidden_typing_works(lambda text: print(text, flush=True))
+        print("Hidden typing works here. Nothing was sent anywhere.")
+    except Stop as e:
+        sys.exit(str(e).replace("The password wasn't asked, and nothing was sent to Apple.", "Nothing was sent anywhere."))
