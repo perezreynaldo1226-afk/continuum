@@ -9,9 +9,9 @@ called directly.
 
 | Where | What | What it doesn't do |
 | --- | --- | --- |
-| Apple | Sign-in with your Apple ID: the password goes to Apple only, as in the diagnostics' design. Anisette data comes from `ani.sidestore.io` or `ani.sidestore.app`, which see that someone signs in, but not who. Apple may ask for a code, and may tell your other devices about a new sign-in. Then four lists: teams, development certificates, App IDs and devices | Nothing is created, changed or revoked. Any other request is refused before it leaves |
+| Apple | Sign-in with your Apple ID: the password goes to Apple only, as in the diagnostics' design. Anisette data comes from SideStore's own servers, `new.ani.sidestore.io` and then `ani.sidestore.io` (two at most), which see that someone signs in, but not who. Apple may ask for a code, and may tell your other devices about a new sign-in. Then four lists: teams, development certificates, App IDs and devices | Nothing is created, changed or revoked. Any other request is refused before it leaves |
 | iPhone | Through the pairing of the diagnostics, read only, over the loopback VPN: whether an app with the test name is there, and how many apps signed by a personal or paid Apple ID there are | No upload, no install, nothing removed. Nothing is written into `.continuum-diagnostic` |
-| Here | In `Documents/.continuum-setup/tools`: the sign-in's own files and BariStore's log. In `Documents/.continuum-setup`: the lock of the account ledger | No signing key is made. No trial is started: `trial.json` is not written |
+| Here | In `Documents/.continuum-setup/tools`: the sign-in's own files (BariStore may replace its anisette identity there by itself after Apple refuses one; nothing else is cleared). No log of the sign-in. In `Documents/.continuum-setup`: the lock of the account ledger | No signing key is made. No trial is started: `trial.json` is not written |
 
 It shows a summary with words and numbers only: account kind, App IDs left, the number of valid certificates, whether one of them has its key here,
 whether the iPhone is registered, whether the test name is on the account or the iPhone, the number of developer-signed apps, and whether Setup or the
@@ -31,16 +31,16 @@ error. What a certificate for the trial would be is decided separately.
 
 ### 1. Get the accepted commit, in a new folder
 
-With the accepted commit in place of `COMMIT` (40 characters). The folder name is new, `inventory-6`: `materialize.py` never writes
-into a folder that is there, and earlier tries made `inventory` to `inventory-5` (keep those as they are). If `inventory-6` is there
+With the accepted commit in place of `COMMIT` (40 characters). The folder name is new, `inventory-7`: `materialize.py` never writes
+into a folder that is there, and earlier tries made `inventory` to `inventory-6` (keep those as they are). If `inventory-7` is there
 too, take another new name.
 
 ```
 cd ~/Documents
-curl -L -o continuum-inventory-6.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
-tar -xzf continuum-inventory-6.tgz
-python3 continuum-COMMIT/qualification/phase4_installer/materialize.py inventory-6
-cd inventory-6
+curl -L -o continuum-inventory-7.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
+tar -xzf continuum-inventory-7.tgz
+python3 continuum-COMMIT/qualification/phase4_installer/materialize.py inventory-7
+cd inventory-7
 ```
 
 If any of these says anything, stop and send it.
@@ -61,11 +61,17 @@ changed since (only what happens behind it), so it needn't be done again; do it 
 
 ### 3. Only after the rehearsal worked, and the inventory is allowed: the inventory
 
-In the same folder, `inventory-6`:
+In the same folder, `inventory-7`:
 
 ```
 python3 -m continuum_setup.trial inventory
 ```
+
+It uses `new`, then `io`. Another pair is chosen only when the coordinator names it, from `new`, `io` and `app`, for example
+`python3 -m continuum_setup.trial inventory --anisette=io,app`. Nothing else is accepted.
+
+On hold: no new real sign-in until the coordinator has reviewed this exact commit and you have agreed again. The one on `383d4a2`
+stopped with `IdentityRefused` (2026-12-29); this commit is the correction for it.
 
 ### Signing in
 
@@ -94,6 +100,8 @@ App ID or device was made or changed.
 | "The sign-in was stopped …" or "… was cancelled" | How far Apple got isn't known | **Don't sign in again.** Send that message and wait |
 | "Apple says the Apple ID or the password is wrong", or "refused … for now" | Apple's answer | **Don't try again.** Send that message: more attempts can lock the Apple ID |
 | "Reading was stopped …" in the terminal | It had signed in, and only read. Nothing changed | Don't run it again. Send that message |
+| "Sign-in diagnostic …" in the terminal, after the page stopped | Continuum's own summary: attempts, the servers' names (`new`, `io`), Apple's code if it is a known one, where it stopped. No password, Apple ID, phone number or server words | Send those lines as they are, with the message below them. **Don't sign in again**, also not with another server |
+| "… IdentityRefused …", "Apple turned down the sign-in identity" | Apple refused the anisette server's identity, not your password | **Don't sign in again.** Send the lines and wait |
 | Anything else | | Send that line. Don't run it again by yourself |
 
 Afterwards, copy the summary it prints and send only that. Then turn the VPN off.
