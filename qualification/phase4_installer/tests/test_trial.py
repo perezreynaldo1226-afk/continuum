@@ -177,7 +177,12 @@ class Gate(unittest.TestCase):
                      (account.guard.allow, ("addAppId", TEAM, trial.app_id_body(NAME))), (trial.main, (["run", "x"],)), (trial.main, (["look"],))):
             with self.assertRaisesRegex(Stop, "test build"):
                 f(*a)
-        self.assertEqual((p.changes(), p.device.installs, t.record.trial), ([], 0, None))
+        iphone = p.iphone
+        for f, a in ((iphone.upload, (p.ipa, "x", trust.digest(p.ipa), lambda *a: None)), (iphone.install, ("/PublicStaging/x.ipa", lambda: None)),
+                     (iphone.remove, (["x"],))):
+            with self.assertRaisesRegex(Stop, "test build"):
+                f(*a)
+        self.assertEqual((p.changes(), p.device.installs, p.device.files, p.device.sent, t.record.trial), ([], 0, {}, [], None))
         self.assertFalse(os.path.exists(os.path.join(p.home, trial.RECORD)))
 
     def test_same_name_as_the_build(self):

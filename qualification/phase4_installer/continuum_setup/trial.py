@@ -182,6 +182,19 @@ class TrialPhone(phone.Phone):
 
     take_back_pairing = give_pairing
 
+    # The three that write to the iPhone: only with TRIAL, also when called directly. The inventory alone can't reach them.
+    def upload(self, *a):
+        check_trial()
+        return super().upload(*a)
+
+    def install(self, *a):
+        check_trial()
+        return super().install(*a)
+
+    def remove(self, *a):
+        check_trial()
+        return super().remove(*a)
+
     def facts(self):
         p = self.session.properties
         said = {"udid": p.get("UniqueDeviceID"), "boot": p.get("BootSessionUUID"), "os": p.get("OSVersion"), "build": p.get("BuildVersion")}
