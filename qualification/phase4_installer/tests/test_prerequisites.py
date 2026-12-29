@@ -1,4 +1,5 @@
 """prerequisites.py against the pretend account and iPhone: one request per run, each agreed to alone, never sent twice."""
+import json
 import os
 import subprocess
 import sys
@@ -26,11 +27,12 @@ class Here(Place):
 
     def __init__(self, **more):
         super().__init__(**dict({"certificate": False, "registered": False}, **more))
-        continuum_setup.TRIAL, continuum_setup.PREREQUISITES = False, True
+        continuum_setup.TRIAL = False
+        continuum_setup.PREREQUISITE_DEVICE = continuum_setup.PREREQUISITE_CERTIFICATE = True
         self.flow = None
 
     def close(self):
-        continuum_setup.PREREQUISITES = False
+        continuum_setup.PREREQUISITE_DEVICE = continuum_setup.PREREQUISITE_CERTIFICATE = False
         if self.flow:
             self.flow.close()
         super().close()
@@ -83,7 +85,7 @@ class Case(unittest.TestCase):
 class Gate(unittest.TestCase):
     def test_off_in_a_fresh_process(self):
         """Off by itself: LIVE, TRIAL and TRIAL_INVENTORY open nothing of it."""
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\nassert continuum_setup.PREREQUISITES is False\n"
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\nassert continuum_setup.PREREQUISITE_DEVICE is continuum_setup.PREREQUISITE_CERTIFICATE is False\n"
                 "continuum_setup.LIVE = continuum_setup.TRIAL = continuum_setup.TRIAL_INVENTORY = True\n"
                 "for f, a in ((pre.Prerequisites, ('/x',)), (pre.sign_in, ('a', 'b', None, None)), (pre.main, (['look'],)), (pre.main, (['device'],)),\n"
                 "             (pre.main, (['certificate'],))):\n"
@@ -91,6 +93,68 @@ class Gate(unittest.TestCase):
                 "assert pre.CHANGES == {'device': 'addDevice', 'certificate': 'submitDevelopmentCSR'}\nprint('closed')\n")
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
         self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
+
+
+class Gates(Case):
+    """Each request has its own switch, and the other one opens nothing of it: at the command, the plan, the run and the permit."""
+
+    def test_device_alone_never_asks_for_a_certificate(self):
+        p = self.here(registered=True)
+        continuum_setup.PREREQUISITE_CERTIFICATE = False
+        with self.assertRaisesRegex(Stop, "can't ask for a certificate"):
+            pre.main(["certificate"])
+        f, account = p.open_flow(), p.signed_in()
+        seen = f.look(account, p.team, p.iphone)
+        with self.assertRaisesRegex(Stop, "can't ask for a certificate"):
+            f.plan(seen, "certificate")
+        f.mine = pre.bound(seen, "certificate")             # As if a plan had been let through anyway.
+        with self.assertRaisesRegex(Stop, "can't ask for a certificate"):
+            f.run(account, p.team, p.iphone)
+        with self.assertRaisesRegex(Stop, "can't ask for a certificate"):
+            account.guard.allow("submitDevelopmentCSR", p.team.id, {})
+        self.assertEqual((p.changes(), f.record.data["certificate"]), ([], None))
+        self.assertFalse(os.path.lexists(os.path.join(p.home, "tools", "signing-key.der")))
+
+    def test_certificate_alone_never_registers(self):
+        p = self.here()
+        continuum_setup.PREREQUISITE_DEVICE = False
+        f, account = p.open_flow(), p.signed_in()
+        seen = f.look(account, p.team, p.iphone)
+        with self.assertRaisesRegex(Stop, "can't register an iPhone"):
+            f.plan(seen, "device")
+        with self.assertRaisesRegex(Stop, "can't register an iPhone"):
+            account.guard.allow("addDevice", p.team.id, {})
+        self.assertEqual(p.changes(), [])
+
+
+class Records(Case):
+    """prerequisites.json is read the same way everywhere: whole, or it blocks."""
+
+    def test_valid_json_that_isnt_a_record_blocks(self):
+        good = {"agreed": {"what": "device", "team": w.TEAM, "udid": UDID}, "state": "done", "at": 1}
+        for record in ({"schema": 2, "device": None, "certificate": None}, {"schema": 1, "device": None},
+                       {"schema": 1, "device": dict(good, state="settled"), "certificate": None},
+                       {"schema": 1, "device": dict(good, agreed=dict(good["agreed"], udid="")), "certificate": None},
+                       {"schema": 1, "device": dict(good, agreed=dict(good["agreed"], what="certificate")), "certificate": None},
+                       {"schema": 1, "device": None, "certificate": dict(good, agreed=dict(good["agreed"], what="certificate"))},
+                       {"schema": 1, "device": dict(good, at=True), "certificate": None}, [], "x"):
+            with self.subTest(record=record):
+                p = self.here()
+                continuum_setup.files.write(os.path.join(p.home, pre.RECORD), json.dumps(record).encode())
+                self.assertTrue(journal.prerequisite_waits(p.home, certificates=False))
+                with self.assertRaisesRegex(Stop, "damaged"):
+                    p.open_flow()
+        p = self.here()
+        continuum_setup.files.write(os.path.join(p.home, pre.RECORD), json.dumps({"schema": 1, "device": good, "certificate": None}).encode())
+        self.assertFalse(journal.prerequisite_waits(p.home))
+
+    def test_an_unreadable_listed_certificate_stops_before_anything(self):
+        p = self.here()
+        real = p.service.listAllDevelopmentCerts
+        p.service.listAllDevelopmentCerts = lambda body: (lambda r: dict(r, certificates=r["certificates"] + [{"certContent": b"junk", "machineId": "M"}]))(real(body))
+        with self.assertRaisesRegex(Stop, "can't be read"):
+            p.agree("device")
+        self.assertEqual(p.changes(), [])
 
 
 class Device(Case):

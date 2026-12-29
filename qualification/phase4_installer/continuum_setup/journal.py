@@ -16,6 +16,27 @@ FINISHED = (OPENED, NOT_INSTALLED, NEEDS_REPAIR)
 PREREQUISITES_FOLDER = "prerequisites"     # prerequisites.py's own journal, in Setup's folder.
 
 
+PREREQUISITE_STATES = ("asked", "notSent", "done", "unclear", "full")
+
+
+def check_prerequisites(record):
+    """prerequisites.json, whole: the schema, a known state, and who and what was asked for (for a certificate also its key and
+    machine). Else ValueError, KeyError or TypeError."""
+    if not isinstance(record, dict) or record["schema"] != 1 or set(record) != {"schema", "device", "certificate"}:
+        raise ValueError("damaged")
+    for what in ("device", "certificate"):
+        r = record[what]
+        if r is None:
+            continue
+        a = r["agreed"]
+        if r["state"] not in PREREQUISITE_STATES or a["what"] != what or not all(isinstance(a[k], str) and a[k] for k in ("team", "udid")) or \
+                isinstance(r["at"], bool) or not isinstance(r["at"], (int, float)):
+            raise ValueError("damaged")
+        if what == "certificate" and not (isinstance(r["key"], str) and len(r["key"]) == 64 and isinstance(r["machine"], str) and r["machine"]):
+            raise ValueError("damaged")
+    return record
+
+
 def prerequisite_waits(folder, certificates=True):
     """Whether prerequisites.py has something open: a request in its journal, or one its record says it asked for and that
     isn't settled (a stop between the two saves leaves only one of them), or a record that can't be read. With
@@ -27,7 +48,7 @@ def prerequisite_waits(folder, certificates=True):
         data = files.read(os.path.join(folder, "prerequisites.json"))
         if data is None:
             return False
-        record = files.loads(data)
+        record = check_prerequisites(files.loads(data))
         states = [r["state"] for r in (record["device"], record["certificate"]) if r is not None]
         return any(s in ("asked", "unclear") for s in states) or certificates and record["certificate"] is not None and \
             record["certificate"]["state"] == "full"

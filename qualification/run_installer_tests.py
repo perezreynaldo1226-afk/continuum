@@ -28,8 +28,8 @@ for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApp
     if word in trial:raise RuntimeError("trial.py uses "+word)
 # The prerequisites: their own switch, off; only the two requests they were designed for, through Continuum's one way to each.
 pre=source["prerequisites.py"].split('"""',2)[2]
-if source["__init__.py"].count("PREREQUISITES = False\n")!=1 or text.count("PREREQUISITES = ")!=1 or "check_live" in pre or \
-        pre.count('CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}\n')!=1 or "PREREQUISITES" in source["trial.py"]+source["phone.py"]+source["apple.py"]+source["setup.py"].replace("prerequisite_waits",""):
+if any(source["__init__.py"].count(s+" = False\n")!=1 or text.count(s+" = ")!=1 for s in ("PREREQUISITE_DEVICE","PREREQUISITE_CERTIFICATE")) or "check_live" in pre or \
+        pre.count('CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}\n')!=1 or "PREREQUISITE_" in source["trial.py"]+source["phone.py"]+source["apple.py"]+source["setup.py"]+source["journal.py"].replace("PREREQUISITE_STATES","").replace("PREREQUISITES_FOLDER",""):
     raise RuntimeError("the prerequisites are not switched off by themselves")
 for word in ("addAppId","downloadTeamProvisioningProfile","addApplicationGroup","assignApplicationGroup","updateAppId","install_profile",".add_profile(",
              ".give_pairing(",".take_back_pairing(",".upload(",".install(","app_container","HOUSE_ARREST","pair_with_file","link.pair","p12","import_certificate",

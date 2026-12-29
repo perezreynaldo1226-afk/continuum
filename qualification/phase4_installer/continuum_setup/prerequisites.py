@@ -7,7 +7,8 @@ kept here. Nothing else: no App ID, profile, app group, upload or installation, 
 Before the question the account and the iPhone are read again (the trial's inventory), and what is agreed to is bound to that
 reading: the request goes out only if a fresh reading right before it is the same. The request is written down before it is
 sent (journal.once, in a journal of its own), sent once, and after an unclear answer only looked for, never sent again. If
-Apple says it has no room for a certificate, that is the end of it here. `look` only reads. Switched off by PREREQUISITES."""
+Apple says it has no room for a certificate, that is the end of it here. `look` only reads.
+Switched off by PREREQUISITE_DEVICE and PREREQUISITE_CERTIFICATE, one for each."""
 
 import hashlib
 import json
@@ -22,23 +23,27 @@ from . import Stop, __main__ as program, apple, files, journal, ledger as l, set
 RECORD = "prerequisites.json"
 # The two requests, and the reads around them (the trial's). Everything else is refused before it leaves.
 CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}
-STATES = ("asked", "notSent", "done", "unclear", "full")
+STATES = journal.PREREQUISITE_STATES
 OPEN = ("asked", "unclear")
 
 
-def check():
-    from . import PREREQUISITES
-    if not PREREQUISITES:
-        raise Stop("This is a test build. It can't register an iPhone or ask for a certificate yet.")
+def check(what=None):
+    """`what`: only its own switch opens it. None: reading, which either opens."""
+    from . import PREREQUISITE_CERTIFICATE, PREREQUISITE_DEVICE
+    opened = {"device": PREREQUISITE_DEVICE is True, "certificate": PREREQUISITE_CERTIFICATE is True}
+    if not (opened[what] if what is not None else any(opened.values())):
+        raise Stop("This is a test build. It can't %s yet." % {"device": "register an iPhone", "certificate": "ask for a certificate"}.get(
+            what, "register an iPhone or ask for a certificate"))
 
 
 class Guard(trial.Guard):
     """The trial's: lists only, bound to one team, and a change only with the one permit for exactly this endpoint, team and body."""
 
     def allow(self, endpoint, team, body):
-        check()
-        if endpoint not in CHANGES.values() or self.team is None or team != self.team:
+        what = {e: w for w, e in CHANGES.items()}.get(endpoint)
+        if what is None or self.team is None or team != self.team:
             raise trial.Blocked(endpoint)
+        check(what)
         self.permit = (endpoint, team, json.dumps(body, sort_keys=True))
 
 
@@ -76,8 +81,13 @@ def listed(account, team):
     out = []
     for c in account.service.certificates(team.id):
         content = portal._content(c)
-        info = der.cert_info(content) if content else None
-        out.append([hashlib.sha256(content).hexdigest(), info.not_before, info.not_after] if info else ["unreadable", 0, 0])
+        try:
+            info = der.cert_info(content) if content else None
+        except (ValueError, IndexError, TypeError):
+            info = None
+        if info is None:
+            raise Stop("Apple lists a certificate that can't be read, so what you agree to couldn't be checked again. Nothing was asked.")
+        out.append([hashlib.sha256(content).hexdigest(), info.not_before, info.not_after])
     return sorted(out)
 
 
@@ -103,10 +113,7 @@ class Record:
         self.path = os.path.join(folder, RECORD)
         try:
             data = files.read(self.path)
-            self.data = files.loads(data) if data is not None else {"schema": 1, "device": None, "certificate": None}
-            if self.data["schema"] != 1 or set(self.data) != {"schema", "device", "certificate"} or any(
-                    r is not None and (r["state"] not in STATES or r["agreed"]["what"] != w) for w, r in self.ops().items()):
-                raise ValueError("damaged")
+            self.data = journal.check_prerequisites(files.loads(data) if data is not None else {"schema": 1, "device": None, "certificate": None})
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the prerequisites is damaged. Nothing was changed.") from None
 
@@ -137,13 +144,14 @@ class Prerequisites:
         self.ledger.close()
 
     def look(self, account, team, phone_):
-        return dict(trial.inventory(account, team, phone_, self.ledger, self.folder, files.now()), listed=listed(account, team))
+        every = listed(account, team)            # First: one that can't be read stops it here, before anything else reads it.
+        return dict(trial.inventory(account, team, phone_, self.ledger, self.folder, files.now()), listed=every)
 
     def plan(self, seen, what):
         """[(code, what the owner agrees to)]. Changes nothing."""
-        check()
         if what not in CHANGES:
             raise Stop(__doc__.split("\n")[0])
+        check(what)
         r = self.record.data[what]
         if r is not None and r["state"] != "notSent":
             raise Stop({"done": "That was done already.", "full": "Apple said it has no room for another certificate. It is not asked again here: "
@@ -182,6 +190,7 @@ class Prerequisites:
         if agreed is None:
             raise Stop("Only the run that was agreed to asks, and only once.")
         what = agreed["what"]
+        check(what)
         if team.id != agreed["team"] or account.guard.team != agreed["team"]:
             raise Stop("This is another Apple ID than was agreed to. Nothing was asked.")
         seen = self.look(account, team, phone_)
@@ -286,6 +295,7 @@ def main(arguments=None):
         words = words[:1]
     if len(words) != 1 or words[0] not in ("look", "device", "certificate"):
         raise Stop(__doc__.split("\n")[0])
+    check(words[0] if words[0] in CHANGES else None)
     os.umask(0o077)
     home = program.folder()
     os.makedirs(home, mode=0o700, exist_ok=True)
