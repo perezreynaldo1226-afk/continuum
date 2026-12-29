@@ -78,6 +78,11 @@ class Copy:
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])
 
 
+def model_name(value):
+    """"iPhone16,2", as the phone says it: Apple's kind of name only, nothing of the owner's. Else ""."""
+    return value if isinstance(value, str) and value.isascii() and value.replace(",", "").isalnum() and len(value) <= 32 else ""
+
+
 class Reading:
     """One whole look at the phone."""
 
@@ -168,8 +173,7 @@ class Phone:
             except Exception:       # Someone else's broken profile is no profile of ours.
                 continue
         reading = Reading(*said, apps, extensions, profiles, code_identities(self.session))
-        model = p.get("ProductType")
-        reading.model = model if isinstance(model, str) and model.isascii() and model.replace(",", "").isalnum() and len(model) <= 32 else ""
+        reading.model = model_name(p.get("ProductType"))
         return reading
 
     @staticmethod

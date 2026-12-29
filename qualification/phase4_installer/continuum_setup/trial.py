@@ -159,7 +159,7 @@ class TrialPhone(phone.Phone):
     """The iPhone this runs on, through the pairing of the diagnostics. Behind the trial's switch, not LIVE."""
 
     def __init__(self, pairing, where):
-        check_trial(reading=True)
+        self.opens()
         if where[0] != session.LOOPBACK or session.override_endpoint() or not pairing.record.peer.public_key:
             raise Stop("The trial only uses this iPhone, through a pairing that proves it. Nothing was asked.")
         # The handshake presents the host UUID of the diagnostics, as they did. BariStore would make a new one here otherwise.
@@ -169,6 +169,9 @@ class TrialPhone(phone.Phone):
             self.record, self.session = pairing.record, session.Session(pairing.record, where, True)
         finally:
             session.host_uuid = real
+
+    def opens(self):
+        check_trial(reading=True)
 
     # What Setup's phone can do beyond this: list everything, add a profile, write into an app's storage. Not the trial's.
     def read(self, *_):
@@ -200,7 +203,7 @@ class TrialPhone(phone.Phone):
         said = {"udid": p.get("UniqueDeviceID"), "boot": p.get("BootSessionUUID"), "os": p.get("OSVersion"), "build": p.get("BuildVersion")}
         if not all(isinstance(v, str) and v for v in said.values()):
             raise Stop("The iPhone doesn't say which start or iOS version this is. Nothing was changed.")
-        return said
+        return dict(said, model=phone.model_name(p.get("ProductType")))
 
     def test_app(self, name):
         """What iOS says about the test app, and about nothing else. Also the proof that this connection, of this start of the iPhone, still works."""
@@ -219,13 +222,14 @@ class TrialPhone(phone.Phone):
         return probe.Answer(self.session)
 
 
-def connect(status):
+def connect(status, kind=None):
     """Through the loopback VPN, the way the diagnostics found the iPhone: no port is written down."""
+    kind = kind or TrialPhone
     pairing = Pairing(diagnostic())
     limit = probe.Limit(60)
     probe.loops(limit)
     status("Looking for this iPhone")
-    return TrialPhone(pairing, probe.find(limit))
+    return kind(pairing, probe.find(limit))
 
 
 # The trial's own record, in Setup's folder, under the lock of the account ledger.
@@ -281,7 +285,7 @@ def inventory(account, team, phone_, ledger, folder, now):
         "on_account": portal_.has(name), "certificates": len(certificates),
         "certificate": usable(own, team, now), "device": account.has_device(team, facts["udid"]),
         "phone": facts, "on_phone": on_phone is not None, "own_apps": phone_.own_apps(),
-        "setup_waits": bool(waiting.attempt or waiting.record["asked"] or waiting.record["uploads"]),
+        "setup_waits": bool(waiting.attempt or waiting.record["asked"] or waiting.record["uploads"] or journal.prerequisite_waits(folder)),
         "open": [r["identifier"] for r in ledger.open(team.id)], "plans": [p["flow"] for p in ledger.record["plans"] if p["team"] == team.id]}
 
 

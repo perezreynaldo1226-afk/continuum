@@ -457,6 +457,14 @@ class Install(Case):
         del s.apps[NAMES[1]]
         self.assertIn("ran out", self.w.run())
 
+    def test_not_while_a_prerequisite_waits(self):
+        """prerequisites.py asked Apple and has no answer: Setup asks for nothing that could be the same."""
+        folder = os.path.join(self.w.setup.journal.folder, journal.PREREQUISITES_FOLDER)
+        os.makedirs(folder)
+        files.write(os.path.join(folder, "attempt.json"), b'{"schema": 1, "attempt": null, "asked": {"device:x": 1}, "uploads": []}')
+        self.stops("prerequisites look", self.w.plan)
+        self.assertEqual([c for c in self.w.service.calls if c not in ("listTeams", "listAllDevelopmentCerts", "listAppIds", "listDevices")], [])
+
     def test_one_certificate_request_also_after_a_cancel(self):
         """Apple's answer to the request is lost and it doesn't list the certificate yet: a new attempt doesn't ask again."""
         s = self.w.service

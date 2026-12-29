@@ -13,6 +13,14 @@ OPENED, NOT_INSTALLED, NEEDS_REPAIR = "opened", "notInstalled", "needsRepair"
 FINISHED = (OPENED, NOT_INSTALLED, NEEDS_REPAIR)
 
 
+PREREQUISITES_FOLDER = "prerequisites"     # prerequisites.py's own journal, in Setup's folder.
+
+
+def prerequisite_waits(folder):
+    """Whether prerequisites.py sent a request that Apple hasn't confirmed: then nothing else may ask the same."""
+    return bool(Journal(os.path.join(folder, PREREQUISITES_FOLDER)).record["asked"])
+
+
 class Journal:
     def __init__(self, folder):
         self.folder, self.path = folder, os.path.join(folder, "attempt.json")

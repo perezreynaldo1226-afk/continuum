@@ -54,6 +54,8 @@ class Setup:
         """(the attempt, [what the user has to agree to]). Changes nothing."""
         if self.journal.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
+        if j.prerequisite_waits(self.journal.folder):
+            raise Stop("Apple hasn't confirmed a request of the prerequisites. Nothing was changed. Run: prerequisites look")
         if kind != INSTALL and not REPAIR_IS_DESIGNED:
             raise Stop("Repairing is not available yet. Nothing was changed. Don't delete Continuum: your data is still in it.")
         if self.ledger.open(team.id):

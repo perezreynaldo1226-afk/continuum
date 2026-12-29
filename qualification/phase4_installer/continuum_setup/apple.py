@@ -31,6 +31,7 @@ def choose_servers(text):
     CHOSEN, ANISETTE = names, tuple(SERVERS[n] for n in names)
     return CHOSEN
 GROUPS = "com.apple.security.application-groups"
+CERTIFICATE_REQUEST = "submitDevelopmentCSR"     # The one place a certificate is asked for (Account.certificate).
 APP_GROUPS = "APG3427HIY"           # The App ID feature that lets it have app groups (BariStore's assign_groups).
 
 
@@ -355,7 +356,7 @@ class Account:
         name = "certificate:" + hashlib.sha256(crypto.rsa_public_pkcs1(key)).hexdigest()
 
         def ask():
-            self.change("submitDevelopmentCSR", team, {
+            self.change(CERTIFICATE_REQUEST, team, {
                 "csrContent": portal.build_csr(key), "machineName": portal.MACHINE_NAME, "machineId": state_machine()})
         try:
             return journal.once(name, lambda: self.own_certificate(team), ask)
