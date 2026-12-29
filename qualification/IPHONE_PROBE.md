@@ -53,6 +53,9 @@ never uses this folder. After the last report the whole folder can be deleted.
 
 If the restart is allowed: restart, turn the VPN on, and run the same line again. Send that report, too.
 
+If it says that something still waits, or if it hangs: close a-Shell in the app switcher and send what it showed. Don't start it again, and don't restart
+the iPhone for it.
+
 **Stop** if it asks for an Apple ID or a password, if the iPhone asks for anything that is not in this list, or if an app is missing.
 
 ## The report
