@@ -6,7 +6,9 @@ installed over an app that is there.
 **Why:** the diagnostic on iOS 27.3.1 (24C101) showed no way to ask the iPhone which certificate signed an app and which code it is, and got no list of
 extensions or permissions. So after a first installation Setup can't be certain. Continuum can look at itself once it is opened, and say what it finds.
 
-**What it is worth:** it corroborates. It does not prove who signed the app. There is no result called "proven".
+**What it is worth:** it corroborates. It is **no proof of who signed the app, and no proof that it was installed as asked.** There is no result called
+"proven". The coordinator decided that `corroborated` is only information for the user: it doesn't settle the attempt, allows no second try, and
+opens neither a first installation nor a repair.
 
 ## Steps
 
@@ -48,6 +50,8 @@ None of them installs again, deletes something, asks for an App ID, settles the 
 | An old answer is sent again, or one for an earlier question | Not counted: each question is used once, and the answer has the hash of the exact question |
 | Someone else asks Continuum | It answers only the key in its own signed `Info.plist` |
 | Another app or person writes a file there that is no answer | Ignored. It neither uses the question up nor speaks against the app |
+| Two copies of Setup use the same record | The second one can't open it: it has one owner, by the lock that Setup's other records have, from opening to closing. One that was closed can't do anything any more |
+| A signed question has impossible times | Refused, also at the ends of the number range |
 | Someone who can read and write Continuum's Documents (the user in Files, or a paired computer) makes up a perfect answer | **Not noticed.** That is why the result is never proof |
 | They make up a wrong answer | `contradicted`. Nothing is lost, but it can't be cleared |
 | The app was changed and signed by someone else | iOS shows another team or signer name, or there is no marker. If it was signed for the same person with another certificate, only the app's own word shows it, and a changed app can lie |
@@ -60,10 +64,10 @@ No secret is put into the app for this, and the files have names, dates and hash
 ## Before it could be connected
 
 1. This threat model and the evidence are reviewed.
-2. A decision what `corroborated` may do for a first installation, if anything. My proposal: only words to the user, with the attempt still open.
+2. A way for the user to see the result that can't be mistaken for "installed and checked".
 3. The part that reads the running app: its own signature, cdhash, certificate and `embedded.mobileprovision`, and those of its extensions. It doesn't exist yet.
 4. The marker needs one more entry (`firstLaunch`), and Setup and a tested iPhone the way for the two files.
 5. That iOS tells the marker from `Info.plist` has to be seen on an iPhone.
 
-An idea that is **not** in it: Continuum has the user's signing key, because it renews itself with it. It could sign the answer with that, so that a file from
-someone else would be noticed. That would use the key for something new, so it needs its own decision.
+**Not used, by decision:** the user's signing key, which Continuum has to renew itself. An answer signed with it would show who has the key, not that this
+very build is running. The key of the question stays separate. Anything stronger needs its own threat model and review.

@@ -83,7 +83,8 @@ enum FirstLaunch {
         guard let asked = try? JSONDecoder().decode(Challenge.self, from: signed.payload), asked.schema == 1, asked.nonce.count == 32 else { throw FirstLaunchError.unreadable }
         guard asked.attempt == marker.attempt, asked.identifier == observed.identifier else { throw FirstLaunchError.otherCopy }
         let time = now.timeIntervalSince1970
-        guard asked.issued < asked.until, asked.until - asked.issued <= longest, Double(asked.issued) <= time + Double(skew), time < Double(asked.until) else {
+        // Neither is below zero before they are subtracted, so that can't overflow.
+        guard asked.issued >= 0, asked.issued < asked.until, asked.until - asked.issued <= longest, Double(asked.issued) <= time + Double(skew), time < Double(asked.until) else {
             throw FirstLaunchError.expired
         }
         let encoder = JSONEncoder()

@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import unittest
 
 import world as w
@@ -29,6 +31,8 @@ class Launched:
 
     def fresh(self):
         self.count += 1
+        if self.count > 1:
+            self.launch.close()
         self.path = os.path.join(self.world.home, "first-launch-%d.json" % self.count)
         self.launch, before = witness.FirstLaunch(self.path), dict(self.attempt, dispatched=False)
         self.marker = dict(self.plain, firstLaunch=self.launch.prepare(before))
@@ -37,6 +41,8 @@ class Launched:
         self.device.apps[HOST][phone.MARKER] = self.marker
 
     def again(self):
+        """As if the program was opened again."""
+        self.launch.close()
         self.launch = witness.FirstLaunch(self.path)
 
     def reading(self):
@@ -68,7 +74,7 @@ class Launched:
 class Witness(unittest.TestCase):
     def setUp(self):
         self.x = Launched()
-        self.addCleanup(lambda: self.x.world.setup.close())
+        self.addCleanup(lambda: (self.x.world.setup.close(), self.x.launch.close()))
 
     def stops(self, text, what, *args):
         with self.assertRaises(Stop) as e:
@@ -246,6 +252,7 @@ class Witness(unittest.TestCase):
         self.stops("another iPhone", x.accept, None)
         self.assertEqual((x.launch.record["open"], x.launch.record["verdict"]), (question, None))
         new = witness.FirstLaunch(os.path.join(x.world.home, "new.json"))
+        self.addCleanup(new.close)
         for attempt in (dict(before, kind="repair"), dict(before, kind="renew"), x.attempt):
             self.stops("only for a first installation", new.prepare, attempt)
         self.stops("could be asked", new.challenge, x.attempt)
@@ -262,6 +269,66 @@ class Witness(unittest.TestCase):
         new.bind(before, (3, "b" * 64), marker, x.signer)
         self.stops("can't be prepared", new.bind, before, (3, "b" * 64), marker, x.signer)
         self.stops("prepared already", new.prepare, before)
+
+    def test_one_owner(self):
+        """At every step: no second one while it is open, also from another program, and nothing by one that was closed."""
+        x, path = self.x, os.path.join(self.x.world.home, "owned.json")
+        before = dict(x.attempt, dispatched=False)
+        other = "import sys; from continuum_setup import witness, Stop\ntry:\n    witness.FirstLaunch(sys.argv[1])\nexcept Stop as e:\n    print('stopped' if 'already running' in str(e) else e)"
+
+        def alone(kept):
+            self.stops("already running", witness.FirstLaunch, path)
+            r = subprocess.run([sys.executable, "-B", "-c", other, path], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.stdout, "stopped\n", r.stderr[-300:])
+            self.assertEqual(files.read(path), kept)
+
+        def closed(old):
+            """The one before can't do anything with what it knew."""
+            kept = files.read(path)
+            for step in (lambda: old.prepare(before), lambda: old.bind(before, (3, "b" * 64), x.marker, x.signer), lambda: old.challenge(x.attempt),
+                         lambda: old.accept(x.attempt, None, x.reading()), lambda: old._save(verdict=None)):
+                self.stops("not open any more", step)
+            self.assertEqual(files.read(path), kept)
+        one = witness.FirstLaunch(path)
+        alone(None)
+        marker = dict(x.plain, firstLaunch=one.prepare(before))
+        alone(files.read(path))
+        one.close()
+        two = witness.FirstLaunch(path)                     # It has the same key, and goes on.
+        self.assertEqual(two.prepare(before), marker["firstLaunch"])
+        closed(one)
+        two.bind(before, (3, "b" * 64), marker, x.signer)
+        alone(files.read(path))
+        two.close()
+        three = witness.FirstLaunch(path)
+        self.stops("can't be prepared", three.bind, before, (3, "b" * 64), marker, x.signer)
+        x.device.apps[HOST][phone.MARKER] = marker
+        question = three.challenge(x.attempt)
+        good, bad = x.answer(question), x.answer(question, release="0" * 64)
+        three.close()
+        four = witness.FirstLaunch(path)
+        self.assertEqual(four.accept(x.attempt, json.dumps(bad).encode(), x.reading())[0], CONTRADICTED)
+        closed(three)                                       # It still has the question as open.
+        self.assertIsNotNone(three.record["open"])
+        self.stops("not open any more", three.accept, x.attempt, json.dumps(good).encode(), x.reading())
+        four.close()
+        five = witness.FirstLaunch(path)
+        self.assertEqual(five.accept(x.attempt, json.dumps(good).encode(), x.reading())[0], CONTRADICTED)
+        five.close()
+        # It is read only once the lock is held: what was written right before that is seen.
+        ended, kept = files.read(path), files.Lock
+        files.write(path, json.dumps(dict(json.loads(ended), verdict=None)).encode())
+        files.Lock = lambda name: (kept(name), files.write(path, ended))[0]
+        try:
+            six = witness.FirstLaunch(path)
+        finally:
+            files.Lock = kept
+        self.assertEqual(six.record["verdict"], CONTRADICTED)
+        six.close()
+        # A damaged record doesn't keep the lock.
+        files.write(path, b"{")
+        for _ in range(2):
+            self.stops("damaged", witness.FirstLaunch, path)
 
     def test_no_secret_leaves(self):
         """The question and the marker have the public half only, and say nothing about what is expected."""

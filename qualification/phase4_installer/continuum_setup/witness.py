@@ -38,10 +38,25 @@ def now_seconds():
 
 
 class FirstLaunch:
-    """The questions and answers of one attempt, each on disk before it is used. `path`: a file of Setup's own."""
+    """The questions and answers of one attempt, each on disk before it is used. `path`: a file of Setup's own.
+
+    It has one owner from the time it is opened until `close`: a second one can't be opened meanwhile, in this program or another. The file is only
+    read while the lock is held, and nothing is done after `close`, so nobody acts or writes on an older state."""
 
     def __init__(self, path):
-        self.path = path
+        self.path, self.record = path, None
+        self.lock = files.Lock(path + ".lock")
+        try:
+            self._load()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.lock.close()
+
+    def _load(self):
+        path = self.path
         try:
             data = files.read(path)
             self.record = files.loads(data) if data is not None else None
@@ -55,7 +70,12 @@ class FirstLaunch:
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the first launch is damaged. Nothing was changed.") from None
 
+    def _owned(self):
+        if self.lock.fd is None:
+            raise Stop("This record is not open any more. Nothing was changed.")
+
     def _save(self, **changes):
+        self._owned()
         record = dict(self.record or {}, **changes)
         files.write(self.path, json.dumps(record).encode())
         self.record = record
@@ -70,6 +90,7 @@ class FirstLaunch:
     def prepare(self, attempt):
         """What goes into the app's signed Info.plist: the attempt, and the public half of a key that is made for it alone. The other
         half never leaves this file."""
+        self._owned()
         if attempt["kind"] != "install" or attempt["dispatched"]:
             raise Stop("This is only for a first installation that was not asked for yet.")
         if self.record is None:
@@ -84,6 +105,7 @@ class FirstLaunch:
     def bind(self, attempt, artifact, marker, signer):
         """Everything that is expected, right before the iPhone is asked to install, and never changed after that. `artifact`: size and SHA-256 of the
         package that was checked. `marker`: all of what is in its Info.plist. `signer`: the name in the certificate."""
+        self._owned()
         if self.record is None or self.record["intent"] or self.record["attempt"] != attempt["id"] or attempt["dispatched"]:
             raise Stop("The first launch can't be prepared now.")
         roles, parts = attempt["target"]["bundles"], {}
@@ -101,6 +123,7 @@ class FirstLaunch:
     def challenge(self, attempt):
         """The question for the app, as a file. The same one while it is open; after that a new one, and the old one counts no more. Asking again never
         touches the installation."""
+        self._owned()
         r = self.record
         if r is None or not r["intent"] or r["attempt"] != attempt["id"] or not attempt["dispatched"]:
             raise Stop("Nothing was installed that could be asked.")
@@ -120,7 +143,8 @@ class FirstLaunch:
 
     def accept(self, attempt, data, reading):
         """(the verdict, {what: "fits" | "differs" | "missing"}). `data`: the app's file, or None. `reading`: a look at the iPhone after that file was read.
-        A question is used up on disk before its answer is judged, so an answer counts once, also after a crash."""
+        A question is used up on disk before its answer is judged, so an answer counts once, also after a crash. The verdict is only for the user: it settles nothing and allows nothing."""
+        self._owned()
         r = self.record
         if r is None or not r["intent"] or r["attempt"] != attempt["id"] or not attempt["dispatched"]:
             raise Stop("Nothing was installed that could be asked.")

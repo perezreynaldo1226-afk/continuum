@@ -54,6 +54,10 @@ extension UpdateContractTests {
         try refused(.expired, "from the future", file { $0["issued"] = start + 301 })
         try refused(.expired, "open for too long", file { $0["until"] = start + 3700 })
         try refused(.expired, "backwards", file { $0["issued"] = start + 100; $0["until"] = start + 50 })
+        for (from, to) in [(Int.min, Int.max), (Int.min, start + 600), (-1, start), (-1, Int.max), (Int.max, Int.min), (Int.max, Int.max), (0, Int.max), (start, Int.max), (Int.max - 1, Int.max)] {
+            try refused(.expired, "times at the edge: \(from), \(to)", file { $0["issued"] = from; $0["until"] = to })
+        }
+        try refused(.unreadable, "a time that is no whole number", file { $0["until"] = 1e30 })
         print("PASS: first launch")
     }
 }
