@@ -146,17 +146,20 @@ class Case(unittest.TestCase):
 
 class Gate(unittest.TestCase):
     def test_off_even_when_live(self):
-        """world.py switches LIVE on. The trial has its own switch."""
+        """world.py switches LIVE on. The trial has its own switch. On this branch only the inventory is on."""
         self.assertTrue(continuum_setup.LIVE)
-        self.assertFalse(continuum_setup.TRIAL)
-        for f, a in ((trial.Trial, ("/nowhere",)), (trial.TrialPhone, (None, None)), (trial.sign_in, ("a", "b", None, None)),
-                     (trial.main, (["inventory"],)), (trial.main, (["run", "x"],)), (trial.main, (["look"],)), (trial.main, (["show"],))):
+        self.assertEqual((continuum_setup.TRIAL, continuum_setup.TRIAL_INVENTORY), (False, True))
+        for f, a in ((trial.main, (["run", "x"],)), (trial.main, (["look"],)), (trial.main, (["show"],)),
+                     (trial.Trial.plan, (None, None)), (trial.Trial.begin, (None, None, None)), (trial.Trial.run, (None, None, None, None, None)),
+                     (trial.Trial.observe, (None,)), (trial.Guard.allow, (None, "addAppId", "T", {})), (trial.TrialPhone.upload, (None,)),
+                     (trial.TrialPhone.install, (None,)), (trial.TrialPhone.remove, (None,))):
             with self.assertRaisesRegex(Stop, "test build"):
                 f(*a)
 
     def test_off_in_a_fresh_process(self):
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, trial\nassert continuum_setup.TRIAL is continuum_setup.TRIAL_INVENTORY is False and trial.PACKAGE is None\n"
-                "for f, a in ((trial.Trial, ('/x',)), (trial.TrialPhone, (None, None)), (trial.sign_in, ('a', 'b', None, None)), (trial.main, (['inventory'],))):\n"
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, trial\nassert continuum_setup.TRIAL is False and continuum_setup.TRIAL_INVENTORY is True and trial.PACKAGE is None\n"
+                "for f, a in ((trial.main, (['run', 'x'],)), (trial.main, (['look'],)), (trial.Trial.run, (None,) * 5), (trial.Trial.begin, (None,) * 3),\n"
+                "             (trial.Guard.allow, (None, 'addAppId', 'T', {})), (trial.TrialPhone.upload, (None,)), (trial.TrialPhone.install, (None,))):\n"
                 "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e)\n        continue\n    raise SystemExit('open')\n"
                 "assert trial.CHANGES == {'addAppId', 'downloadTeamProvisioningProfile'} and trial.BUDGET == {'app_ids': 1, 'devices': 0, 'certificates': 0}\n"
                 "print('closed')\n")
@@ -167,8 +170,9 @@ class Gate(unittest.TestCase):
         """TRIAL_INVENTORY opens the reading, and nothing that leads to a change, even with a certificate that could be used."""
         p = Place()
         self.addCleanup(p.close)
+        kept = continuum_setup.TRIAL_INVENTORY
         continuum_setup.TRIAL, continuum_setup.TRIAL_INVENTORY = False, True
-        self.addCleanup(setattr, continuum_setup, "TRIAL_INVENTORY", False)
+        self.addCleanup(setattr, continuum_setup, "TRIAL_INVENTORY", kept)
         seen = p.seen()
         self.assertEqual(trial.summary(seen)["problems"], [])
         self.assertEqual(set(p.service.calls), set(trial.READS))
