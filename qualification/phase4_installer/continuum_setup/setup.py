@@ -20,6 +20,7 @@ INSTALL, RENEW, REPAIR = "install", "renew", "repair"
 PHONE, COMPUTER = "phone", "computer"
 GROUP = "group.com.SideStore.SideStore."      # The one Continuum looks for (LCSharedUtils.m).
 FREE_APPS = 3
+DEVICE_NAME = "iPhone"                         # What Apple lists it as: no name of the owner's.
 RESTART = "Restart your iPhone, then run: continuum continue"
 
 
@@ -107,6 +108,9 @@ class Setup:
             elif before and own["fingerprint"] != before["certificate"]:
                 ask.append(("certificate", "Continuum will be signed with another certificate of the same Apple ID."))
             certificate = own["fingerprint"] if own else None
+        if kind != RENEW and not account.has_device(team, reading.udid):
+            ask.append(("device", "Apple will be asked to register this iPhone (%s, iOS %s, its number ending in %s) to this Apple ID. "
+                                  "It can't be taken off again before the membership year ends." % (DEVICE_NAME, reading.os, reading.udid[-8:])))
         portal, _ = account.app_ids(team)
         missing = [i for i in target["bundles"].values() if not portal.has(i)]
         if missing and kind == RENEW:
@@ -180,7 +184,10 @@ class Setup:
         trust.check_package(path, release)
         package.inspect(path, release)              # Before anything is asked for.
         certificate = self.certificate(account, team)
-        account.device(team, reading.udid, "iPhone", self.journal)
+        if "device" in a["agreed"]:
+            account.device(team, reading.udid, DEVICE_NAME, self.journal)
+        elif not account.has_device(team, reading.udid):
+            raise Stop("Apple doesn't know this iPhone any more, and registering it wasn't agreed to. Run: continuum cancel")
         group = account.group(team, a["target"]["group"], self.journal)
         apps = self.register(account, team)
         self.status("Getting permission from Apple")

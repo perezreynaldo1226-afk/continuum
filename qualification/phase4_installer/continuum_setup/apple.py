@@ -8,7 +8,7 @@ import urllib.parse
 
 from baristore import crypto, der, http, state
 from baristore.apple import anisette, gsa, portal
-from baristore.sign import bundle
+from baristore.sign import bundle, p12
 
 from . import Stop, admit, check_live, files, ledger
 
@@ -310,6 +310,8 @@ class Account:
         remaining = max(0, portal.FREE_APP_IDS - len(listed)) if team.free else 1 << 30
         return ledger.Portal(team.id, taken, [a.identifier for a in listed], remaining), {a.identifier.lower(): a for a in listed}
 
+    # BariStore's add_app_id and ensure_device send the same requests, but by themselves: run_installer_tests.py refuses them, so
+    # every change goes through change() and the journal or ledger, once.
     def ask_app_id(self, team, identifier):
         self.change("addAppId", team, {"identifier": identifier, "name": portal.clean_name("Continuum " + identifier.rsplit(".", 1)[-1])})
 
@@ -355,6 +357,8 @@ class Account:
             raise
 
     def device(self, team, udid, name, journal):
+        """Registers this iPhone, once, if the team doesn't have it. journal.once reads the team's list right before (another
+        device or tool may have registered it meanwhile), and after an unclear answer reads it again instead of asking again."""
         journal.once("device:" + hashlib.sha256(udid.encode()).hexdigest(), lambda: self.has_device(team, udid) or None,
                      lambda: self.change("addDevice", team, {"deviceNumber": udid, "name": name}))
 
@@ -363,8 +367,12 @@ class Account:
             "addApplicationGroup", team, {"identifier": identifier, "name": "Continuum"}))
 
     def known_group(self, team, identifier):
-        return next((portal._s(g, "applicationGroup") for g in portal._list(self.service.call(
-            "listApplicationGroups", team.id), "applicationGroupList") if portal._s(g, "identifier") == identifier), None) or None
+        return self.listed_groups(team).get(identifier)
+
+    def listed_groups(self, team):
+        """{identifier: the portal's id} of the team's app groups. Only reads (BariStore's group_ids would make missing ones)."""
+        return {portal._s(g, "identifier"): portal._s(g, "applicationGroup") for g in portal._list(self.service.call(
+            "listApplicationGroups", team.id), "applicationGroupList") if portal._s(g, "identifier") and portal._s(g, "applicationGroup")}
 
     def has_device(self, team, udid):
         return has([portal._s(d, "deviceNumber") for d in portal._list(self.service.call("listDevices", team.id), "devices")], udid)
@@ -373,11 +381,33 @@ class Account:
         """The profile of an App ID that may use the group. With `group_id` that may be changed: twice changes nothing more."""
         found = read_profile(self.service.profile(team.id, app))
         if group not in found["groups"] and group_id is not None:
-            # BariStore 1.7.4 gives an App ID the groups listed, in place of those it has: Continuum's own App ID has only this one.
-            if not self.service.assign_groups(team.id, app, [group_id]):
+            # BariStore's assign_groups gives the App ID the groups listed in place of those it has (1.7.4): so every group it has
+            # now is listed too, by the portal's id. One that can't be named for sure stops it before anything is sent.
+            had, known = list(found["groups"]), self.listed_groups(team)
+            if not all(isinstance(g, str) and known.get(g) for g in had) or len(set(had)) != len(had):
+                raise Stop("This App ID has app groups that can't be matched for sure, and Apple would replace them. Nothing was changed.")
+            if not self.service.assign_groups(team.id, app, [known[g] for g in had] + [group_id]):
                 raise Stop("Apple didn't allow the shared storage that Continuum needs.")
             found = read_profile(self.service.profile(team.id, app))
+            if not set(had) | {group} <= set(found["groups"]):
+                raise Stop("Apple's answer lost an app group of this App ID. Nothing else is asked. Send this message.")
         return found
+
+    def import_certificate(self, team, p12_data, password):
+        """A certificate the team still lists, from a .p12 exported where it was made (BariStore's Options › Apple ID ›
+        Certificates › Export), becomes the one Continuum signs with: BariStore's open_p12 and Portal.adopt. Only reads at Apple.
+        Never over a key that is here already. The key stays on this device; the file is the user's, and isn't kept."""
+        check_live()
+        if portal.load_key() is not None:
+            raise Stop("Continuum has a signing key here already. It is never replaced. Nothing was changed.")
+        if not p12.is_p12(p12_data):
+            raise Stop("That isn't a certificate file (.p12). Nothing was changed.")
+        try:
+            der_bytes, key = p12.open_p12(p12_data, password)
+            serial = self.service.adopt(team.id, der_bytes, key)
+        except (p12.P12Error, portal.PortalError) as e:
+            raise Stop("The certificate couldn't be taken over (%s). Nothing was changed." % type(e).__name__) from e
+        return serial
 
 
 def has(devices, udid):

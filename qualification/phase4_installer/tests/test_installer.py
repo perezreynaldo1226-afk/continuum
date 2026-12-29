@@ -108,10 +108,113 @@ class Trust(Case):
             self.stops(text, package.inspect, self.w.package, release)
 
 
+class ImportCertificate(Case):
+    """A certificate the account still lists, from a .p12 exported where it was made: BariStore's open_p12 and Portal.adopt."""
+
+    def p12(self, listed=True, password="made-up-7"):
+        from baristore import crypto
+        from cryptography.hazmat.primitives.serialization import load_der_private_key
+        key = crypto.rsa_generate()
+        cert = w.issue(load_der_private_key(crypto.rsa_to_der(key), None).public_key())
+        if listed:
+            self.w.service.certs.append((cert, "MACHINE-1"))
+        return p12.pkcs12(cert, key, password, "Exported"), cert
+
+    def key_file(self):
+        return os.path.join(os.environ["BARISTORE_HOME"], "signing-key.der")
+
+    def test_a_listed_one_becomes_continuums(self):
+        data, cert = self.p12()
+        team, before = self.w.team, len(self.w.service.calls)
+        self.w.account.import_certificate(team, data, "made-up-7")
+        self.assertEqual(self.w.service.calls[before:], ["listAllDevelopmentCerts"])          # Only read at Apple.
+        found = self.w.account.own_certificate(team)
+        self.assertEqual((found["der"], found["machine"]), (cert, "MACHINE-1"))
+        self.assertEqual(oct(os.stat(self.key_file()).st_mode & 0o777), "0o600")
+
+    def test_never_over_a_key_that_is_here(self):
+        portal.load_or_create_key()
+        kept = open(self.key_file(), "rb").read()
+        data, _ = self.p12()
+        team, before = self.w.team, len(self.w.service.calls)
+        self.stops("never replaced", self.w.account.import_certificate, team, data, "made-up-7")
+        self.assertEqual(open(self.key_file(), "rb").read(), kept)
+        self.assertEqual(self.w.service.calls[before:], [])
+
+    def test_refusals_change_nothing_and_say_no_password(self):
+        for data, password, text in ((self.p12(listed=False)[0], "made-up-7", "PortalError"), (self.p12()[0], "wrong-one-9", "P12Error"),
+                                     (b"not a certificate", "made-up-7", "isn't a certificate file")):
+            with self.assertRaises(Stop) as e:
+                self.w.account.import_certificate(self.w.team, data, password)
+            self.assertIn(text, str(e.exception))
+            self.assertNotIn(password, str(e.exception))
+            self.assertFalse(os.path.exists(self.key_file()))
+
+    def test_behind_the_switch(self):
+        data, _ = self.p12()
+        continuum_setup.LIVE = False
+        try:
+            self.stops("test build", self.w.account.import_certificate, self.w.team, data, "made-up-7")
+        finally:
+            continuum_setup.LIVE = True
+        self.assertFalse(os.path.exists(self.key_file()))
+
+
 class Install(Case):
+    def test_registering_the_iphone_is_its_own_agreement(self):
+        attempt, asked = self.w.plan()
+        said = dict(asked)["device"]
+        self.assertIn("register this iPhone (iPhone, iOS 27.2, its number ending in %s)" % w.UDID[-8:], said)
+        self.assertNotIn(w.UDID[:-8], said)
+        self.stops("Nothing was changed", self.w.setup.begin, attempt, [code for code, _ in asked if code != "device"])
+        self.assertEqual(self.w.service.count("addDevice"), 0)
+
+    def test_an_iphone_apple_forgot_after_the_plan_isnt_registered(self):
+        self.w.service.devices.append(w.UDID)
+        self.assertNotIn("device", self.w.begin())
+        self.w.service.devices.clear()
+        self.assertIn("registering it wasn't agreed to", self.w.run())
+        self.assertEqual(self.w.service.count("addDevice"), 0)
+
+    def test_an_iphone_apple_knows_is_not_asked_about(self):
+        self.w.service.devices.append(w.UDID)
+        self.assertNotIn("device", self.w.begin())
+        self.w.run()
+        self.assertEqual(self.w.service.count("addDevice"), 0)
+
+    def test_an_app_ids_other_group_is_kept(self):
+        """BariStore's assign_groups replaces an App ID's groups: the one it had already is listed with Continuum's."""
+        s = self.w.service
+        s.groups["group.example.other"] = "group-other"
+        made = s.addAppId
+
+        def with_a_group(body):
+            r = made(body)
+            if body["identifier"] == NAMES[0]:
+                s.apps[NAMES[0]] = {"group.example.other"}
+            return r
+        s.addAppId = with_a_group
+        self.w.begin()
+        self.w.run()
+        self.assertEqual(s.apps[NAMES[0]], {"group.example.other", "group.com.SideStore.SideStore." + TEAM})
+
+    def test_a_group_that_cant_be_named_stops_first(self):
+        s = self.w.service
+        made = s.addAppId
+
+        def with_an_unknown_group(body):
+            r = made(body)
+            s.apps[body["identifier"]] = {"group.listed.nowhere"}
+            return r
+        s.addAppId = with_an_unknown_group
+        self.w.begin()
+        self.assertIn("can't be matched for sure", self.w.run())
+        self.assertEqual(s.count("assignApplicationGroupToAppId"), 0)
+        self.assertEqual(s.apps[NAMES[0]], {"group.listed.nowhere"})
+
     def test_from_nothing(self):
         asked = self.w.begin()
-        self.assertEqual(asked, ["certificate"] + ["app-id:" + n for n in NAMES] + ["exclusive", "method"])
+        self.assertEqual(asked, ["certificate", "device"] + ["app-id:" + n for n in NAMES] + ["exclusive", "method"])
         self.assertIn("Restart your iPhone", self.w.run())
         self.assertIn("still be working", self.w.run())
         self.w.device.restart()
