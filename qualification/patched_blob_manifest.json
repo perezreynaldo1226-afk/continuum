@@ -4,6 +4,7 @@
     "LiveContainer/LCBootstrap.m": "ed47d595fae1693ebb434cae707380102f14171e173626b25e2faa49ff7c8007",
     "LiveContainer/LCSharedUtils.h": "f07813f314737ed5ec8d882a5550eee6c560169bcb472156bd497804b33f5e72",
     "LiveContainer/LCSharedUtils.m": "f9cc728f57681068a74673dc623f469d1f122239cdb58b1276b88549809266c4",
+    "LiveContainer/utils.h": "93084db22810597dad2d4b2f1ea2fc2b28bb1444a1569e5dda67298efcf0f54b",
     "LiveContainerSwiftUI/Models/LCAppFileChange.swift": "550d07cf38b73957ceb6fe69f75baed7a0ed2364b9267e294d448e6926fb7fff",
     "LiveContainerSwiftUI/Models/LCAppModel.swift": "d163078fdbca4081db62400b232792484132602df6856b05558580f000c02009",
     "LiveContainerSwiftUI/Models/LCRenewalSummary.swift": "04da653aa2bcdc819aeca4bf91ce1888dc93359e30e859ddceadd8075c1aac37",
