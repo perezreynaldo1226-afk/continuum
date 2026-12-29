@@ -7,7 +7,7 @@ them apart. It installs nothing, changes nothing on the iPhone, and needs no App
 
 | Open question | What it asks |
 | --- | --- |
-| Is the list of profiles empty, or does the reader leave something out? | The same question as before. The report says whether the answer was a list, how many entries of each type it had, and how many were left out |
+| Is the list of profiles empty, or does the reader leave something out? | The same question as before. The report says whether the answer was a list, how many entries of each type it had, how many were left out, and how many could not be read |
 | Can the iPhone tell about extensions at all? | `Lookup` for every kind of app, and `Lookup` by name for the parts that LiveContainer can have, in the apps that a personal or paid Apple ID signed. That is what Setup needs: it knows the names of what it signed |
 | Were the unknown fields evidence? | Three names that Xcode writes into every app (`DTXcode`, `DTXcodeBuild`, `CFBundleSignature`) match the pattern for evidence and were only counted. They are named now, with the type of what is in them |
 
@@ -24,7 +24,8 @@ connection can also start and stop programs, and it isn't known to tell who sign
 
 - [ ] The coordinator accepted this exact commit: `________________`, and its Mac run passed: `________________`
 - [ ] The owner allowed this one look. The permission for the first one is used up.
-- [ ] The pairing of the first look is still there. **No new pairing:** the program refuses one while there is a pairing.
+- [ ] The pairing of the first look is still there. **No new pairing:** this program can't make one or take in a file. If the pairing is missing or
+      damaged, it stops before the iPhone is contacted.
 - [ ] LocalDevVPN and Wi-Fi are on, and the iPhone is unlocked. No restart is needed.
 
 ## 1. Get the program
@@ -51,7 +52,8 @@ Keep a-Shell open and in front, for at most five minutes. At the end is the repo
 
 - Running it again only shows the same report again. The iPhone is not asked. So that is the way to copy it later.
 - If it was interrupted, it says so and doesn't start again. Send that line.
-- If the VPN was off, it says that the iPhone was not contacted and that this doesn't count. Turn it on and run it again.
+- If the VPN was off, it says that the iPhone was not contacted and that this doesn't count. That report is not kept. Turn the VPN on and run it again.
+- Don't start it in two windows. If it happens, only the one that began asks the iPhone and keeps its report.
 
 The report is also in `Documents/.continuum-diagnostic/continuum-report-2.json`. The first report stays as it is. **Send nothing else from that folder:** it has
 the pairing key and a private log.
@@ -66,6 +68,9 @@ If it says that something still waits, or if it hangs: close a-Shell in the app 
 | --- | --- |
 | `PASS` | The iPhone told it. |
 | `UNAVAILABLE`, `missing` | It was asked and answered, but this wasn't in the answer. |
+| `UNAVAILABLE`, `empty` | It answered with a list that has nothing in it. |
+| `UNAVAILABLE`, `partial` | It answered, but a part of that could not be read. The counts say how much. |
+| `UNAVAILABLE`, `different` | The second answer was not the same as the first. |
 | `UNAVAILABLE`, `unsupported` | This iOS doesn't offer the service. |
 | `UNAVAILABLE`, `not_reached` | Not asked, because something before it failed. |
 | `FAIL`, `malformed` | It answered in a form that this program doesn't know. |
@@ -79,7 +84,7 @@ It has only words from a fixed list, numbers, and the iOS version and build: no 
 | `proved_its_identity` | any installation | a new pairing is needed first |
 | `can_be_reached`, `tells_version_and_build`, `tells_device_and_start`, `lists_apps` | any installation | stays closed |
 | `tells_parts_by_name`, `tells_parts_and_permissions` | proving every part | another proof is needed first |
-| `lists_the_same_profiles_twice` | recognizing the very permission that was sent | another proof is needed first |
+| `lists_the_same_profiles_twice`: both answers whole, every entry readable, and the same | recognizing the very permission that was sent | another proof is needed first |
 | `may_prove_certificate`, `may_prove_code`, and `_of_parts` | any installation or repair. Only the name of a field: what is in it has to be reviewed | another proof is needed first |
 | `tells_signer_name` | only a hint: a name is not a certificate | nothing changes |
 

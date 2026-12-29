@@ -19,7 +19,7 @@ The same program works in two places:
 | `continuum cancel` | Before the iPhone was asked to install, or once everything it was asked for is settled. |
 | `continuum forget` | Deletes the signing key and the pairing here, once nothing is waiting. |
 
-`python3 -m continuum_setup.probe` only looks at a paired iPhone, and has a switch of its own (`PROBE`, off). See
+`python3 -m continuum_setup.probe` only looks at an iPhone that is paired already, and has a switch of its own (`PROBE`, off). See
 [IPHONE_PROBE.md](../IPHONE_PROBE.md).
 
 `continuum` stands for `python3 -m continuum_setup` in the folder that `materialize.py` makes. That folder gets only the BariStore files listed in

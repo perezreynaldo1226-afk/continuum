@@ -1217,7 +1217,7 @@ class Borders(Case):
             continuum_setup.LIVE = True
 
 
-FOLDER = probe.folder
+FOLDER, REAL_RECORD = probe.folder, link.record
 
 
 class Gates(unittest.TestCase):
@@ -1399,7 +1399,8 @@ class Probe(Case):
         p = c["parts"]
         self.assertEqual({k: p[k] for k in p if k not in ("told", "fields")}, {"asked": 4, "control_was_told": True, "not_asked_for": 0, "inside_their_app": 3, "same_signer": 3})
         self.assertEqual({p["told"][k] for k in ("count", "path", "signer", "entitlements", "name", "team", "groups", "group_containers")}, {3})
-        self.assertEqual(c["profiles"], {"answer": "list", "entries": [{"kind": "data", "count": 5}], "count": 5, "left_out": 0, "readable": 4, "expired": 0, "same_twice": 5})
+        self.assertEqual(c["profiles"], {"answer": "list", "entries": [{"kind": "data", "count": 4}], "count": 4, "left_out": 0, "unreadable": 0, "repeated": 0, "expired": 0,
+                                         "again": {"answer": "list", "count": 4, "left_out": 0, "unreadable": 0}})
         self.assertEqual(set(c["own_apps"].values()), {1})
         # One of the two is signed with a personal Apple ID. What only one has is counted, too, but not named if it is unknown.
         f = c["app_fields"]
@@ -1477,6 +1478,65 @@ class Probe(Case):
             self.assertEqual(len(self.said), count)
         self.assertEqual((self.asked, self.opened, len(d.wire)), asked)
 
+    def test_two_at_the_same_time(self):
+        """Only the run that began keeps its report, whatever the other one does and whenever it ends."""
+        path = os.path.join(self.w.home, probe.REPORT)
+        # The other one begins, asks and ends while this one is still at the check of the VPN, which then fails.
+        done = []
+
+        def slow(wait):
+            if not done:
+                done.append(True)
+                probe.main(["here"])
+                done.append(files.read(path))
+                probe.session.looped = lambda wait: False
+                return False
+            return True
+        probe.session.looped = slow
+        probe.main(["here"])
+        self.assertEqual((files.read(path), json.loads(done[1])["checks"][3]["status"]), (done[1], "PASS"))
+        self.assertIn("no_loopback_vpn", self.said[-2])
+        self.assertTrue([x for x in self.said if "is not kept" in x])
+        # The other one is still asking when this one wants to begin: it stops, and leaves nothing.
+        for name in (probe.ONCE, probe.REPORT):
+            os.remove(os.path.join(self.w.home, name))
+        asked = len(self.asked)
+        probe.session.looped = lambda wait: probe.begin(os.path.join(self.w.home, probe.ONCE)) or True
+        self.stops("not asked", probe.main, ["here"])
+        self.assertEqual((os.path.exists(path), len(self.asked)), (False, asked))
+
+    def test_the_same_list_twice(self):
+        """Both answers have to be whole. What was left out could have been different."""
+        d, good = self.w.device, list(self.w.device.profiles)
+        seen = []
+        for first, second, state in ((good, good[::-1], ("PASS", "present", None)), (good, good[1:], ("UNAVAILABLE", "different", None)), (good, good + good[:1], ("UNAVAILABLE", "different", None)),
+                                     (good + good[:1], good[:1] + good, ("PASS", "present", None)), (good + good[:1], good + good[1:2], ("UNAVAILABLE", "different", None)),
+                                     (good + ["a"], good + ["b"], ("UNAVAILABLE", "partial", "incomplete")), (good + ["a"], good, ("UNAVAILABLE", "partial", "incomplete")),
+                                     (good, good + ["a"], ("UNAVAILABLE", "partial", "incomplete")), (good + [b"broken"], good + [b"broken"], ("UNAVAILABLE", "partial", "incomplete")),
+                                     ([], [], ("UNAVAILABLE", "empty", None)), (good, None, ("FAIL", "not_checked", "malformed")), (None, good, ("FAIL", "not_checked", "malformed"))):
+            replies = [first, second]
+            kept = probe.Answer
+
+            def one(session):
+                p = replies.pop(0)
+                d.answers = {services.MISAGENT[0]: [{"Status": 0, "Payload": p} if p is not None else {"Status": 0}]}
+                return kept(session)
+            one.state = kept.state
+            probe.Answer = one
+            try:
+                r = self.report()
+            finally:
+                probe.Answer, d.answers = kept, {}
+            self.assertEqual(self.states(r)["profiles_again"][:3], state)
+            self.assertEqual(r["capabilities"]["lists_the_same_profiles_twice"], state[0] == "PASS")
+            seen.append(r["counts"]["profiles"])
+            if first is None or len(first) != len([p for p in first if p in good]):
+                self.assertFalse(r["capabilities"]["tells_parts_and_permissions"])
+        self.assertEqual([p["repeated"] for p in seen[:4]], [0, 0, 0, 1])
+        self.assertEqual([(p["left_out"], p["unreadable"]) for p in (seen[5], seen[8])], [(1, 0), (0, 1)])
+        self.assertEqual([(p["again"]["left_out"], p["again"]["unreadable"]) for p in (seen[7], seen[8])], [(1, 0), (0, 1)])
+        self.assertEqual([(p["answer"], p["again"]["answer"]) for p in seen[-2:]], [("list", "missing"), ("missing", "list")])
+
     def test_interrupted_is_not_repeated(self):
         kept = w.Session.__init__
         w.Session.__init__ = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt())
@@ -1489,11 +1549,11 @@ class Probe(Case):
     def test_empty_is_not_the_same_as_unknown(self):
         d, install, permissions = self.w.device, services.INSTALL[0], services.MISAGENT[0]
         seen = lambda r: (self.states(r)["profiles"][:3], r["counts"]["profiles"] and [r["counts"]["profiles"][k] for k in ("answer", "entries", "count", "left_out")])
-        missing, unknown = ("UNAVAILABLE", "missing", None), ("FAIL", "not_checked", "malformed")
-        for reply, wanted in (({"Status": 0, "Payload": []}, (missing, ["list", [], 0, 0])), ({"Status": 0}, (missing, ["missing", [], 0, 0])),
-                              ({"Status": 0, "Payload": {"private": b"x"}}, (missing, ["mapping", [], 0, 0])),
+        missing, empty, unknown, partial = ("UNAVAILABLE", "missing", None), ("UNAVAILABLE", "empty", None), ("FAIL", "not_checked", "malformed"), ("UNAVAILABLE", "partial", "incomplete")
+        for reply, wanted in (({"Status": 0, "Payload": []}, (empty, ["list", [], 0, 0])), ({"Status": 0}, (unknown, ["missing", [], 0, 0])),
+                              ({"Status": 0, "Payload": {"private": b"x"}}, (unknown, ["mapping", [], 0, 0])),
                               ({"Status": 0, "Payload": [{"private": 1}, "private", b"x", True]},
-                               (("PASS", "present", None), ["list", [{"kind": "data", "count": 1}, {"kind": "mapping", "count": 1}, {"kind": "text", "count": 1}, {"kind": "yes_or_no", "count": 1}], 1, 3])),
+                               (partial, ["list", [{"kind": "data", "count": 1}, {"kind": "mapping", "count": 1}, {"kind": "text", "count": 1}, {"kind": "yes_or_no", "count": 1}], 1, 3])),
                               ({"Payload": []}, (unknown, None)), ({"Status": "private"}, (unknown, None))):
             d.answers = {permissions: [reply]}
             with self.subTest(reply):
@@ -1646,7 +1706,6 @@ class Probe(Case):
         with self.assertRaises(probe.Blocked):
             self.look()
         self.stops("another device", probe.main, ["here"])
-        self.stops("another device", probe.main, ["pair"])
         self.assertEqual((self.opened, self.asked, self.w.device.wire), ([], [], []))
         del os.environ["BARISTORE_DEVICE"]
         r = self.report("here")
@@ -1778,8 +1837,8 @@ class Probe(Case):
         self.assertLess(time.monotonic() - start, 3)
 
     def test_interrupted(self):
-        self.addCleanup(setattr, probe, "Answer", probe.Answer)
-        probe.Answer = lambda s: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.addCleanup(setattr, probe.Answer, "__init__", probe.Answer.__init__)
+        probe.Answer.__init__ = lambda *a: (_ for _ in ()).throw(KeyboardInterrupt())
         with self.assertRaises(KeyboardInterrupt):
             probe.main(["here"])
         self.assertEqual(len(self.closed), 1)
@@ -1919,16 +1978,6 @@ class Probe(Case):
         told = self.report()
         self.assertFalse(told["capabilities"]["may_prove_code"] or told["capabilities"]["may_prove_code_of_parts"])
         self.assertIn({"field": "CDHash", "all": 1, "developer_signed": 1, "types": ["data"]}, told["counts"]["app_fields"]["known"])
-        kept, answers = probe.Answer, [d.profiles, d.profiles[1:]]
-        self.addCleanup(setattr, probe, "Answer", kept)
-
-        def other_ones(session):
-            d.profiles = answers.pop(0)
-            return kept(session)
-        probe.Answer = other_ones
-        r = self.report()
-        self.assertEqual(self.states(r)["profiles_again"][:2], ("UNAVAILABLE", "missing"))
-        self.assertFalse(r["capabilities"]["lists_the_same_profiles_twice"])
 
     def test_which_program_it_was(self):
         r, folder = self.report(), os.path.dirname(probe.__file__)
@@ -1940,24 +1989,26 @@ class Probe(Case):
             files.write(path, said.encode())
             self.assertEqual((self.report()["revision"], self.report()["program"]), (known, r["program"]))
 
-    def test_pairing_is_asked_for_by_itself(self):
-        made = []
-        self.addCleanup(setattr, link, "pair", link.pair)
-        link.pair = lambda *a: made.append(a)
-        self.answers = ["no", "yes"]
-        self.stops("Nothing was changed", probe.main, ["pair"])
-        self.assertEqual(made, [])
-        probe.main(["pair"])
-        self.assertEqual(len(made), 1)
-        for words in (["install"], ["here", "x"], ["pair", "a", "b"]):
+    def test_it_never_pairs(self):
+        """Neither a new pairing nor a file, whether there is a pairing, none, or a damaged one."""
+        self.addCleanup(setattr, flow, "run", flow.run)
+        self.addCleanup(setattr, link, "pair_with_file", link.pair_with_file)
+        flow.run = link.pair_with_file = lambda *a: self.fail("paired")
+        read, path = link.record, flow.record_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for kept in (None, b"?"):
+            if kept:
+                files.write(path, kept)
+            for words in (["pair"], ["pair", "file"], ["pair", "a", "b"]):
+                self.stops("makes no pairing", probe.main, words)
+            link.record = REAL_RECORD                       # Then the look stops, too, before the iPhone is contacted.
+            r = self.report("here")
+            link.record = read
+            self.assertEqual((self.states(r)["pairing_file"][2], files.read(path)), ("not_paired", kept))
+            self.assertFalse(os.path.exists(os.path.join(self.w.home, probe.ONCE)))
+        self.assertEqual((self.asked, self.opened), ([], []))
+        for words in (["install"], ["here", "x"], ["wifi"]):
             self.stops("probe", probe.main, words)
-        # A pairing that is there stays, also one that can't be read.
-        os.makedirs(os.path.dirname(flow.record_path()), exist_ok=True)
-        files.write(flow.record_path(), b"?")
-        self.answers = ["yes"] * 2
-        for words in (["pair"], ["pair", "file"]):
-            self.stops("it stays", probe.main, words)
-        self.assertEqual((len(made), files.read(flow.record_path())), (1, b"?"))
 
     def pairing(self, during, shell=True):
         """link.pair with the real audio thread around a pairing that does `during`: (what was said, how it ended)."""

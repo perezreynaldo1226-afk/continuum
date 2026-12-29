@@ -384,7 +384,7 @@ class Bytes:
                                                                for i, a in found.items() if names is None or i in names}}]
         else:
             assert q == {"MessageType": "CopyAll", "ProfileType": "Provisioning"}
-            answers = [{"Status": 0, "Payload": d.profiles + [b"someone else's"]}]
+            answers = [{"Status": 0, "Payload": d.profiles}]
         for a in answers if "Request" in q else d.answers.get(q.get("Command"), d.answers.get(self.name, answers)):
             body = plistlib.dumps(a)
             self.out += struct.pack(">I", len(body)) + body

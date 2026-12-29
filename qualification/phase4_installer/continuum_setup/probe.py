@@ -1,10 +1,10 @@
-"""python3 -m continuum_setup.probe [here | pair [FILE]]
+"""python3 -m continuum_setup.probe
 
 Runs in a-Shell and looks at the iPhone it is on, without changing it: whether it can be reached, which iOS it has, and whether it tells
 enough about apps, extensions and permissions to prove an installation later. No Apple ID, no signing, no upload.
 
 The report has only words from the lists below, numbers, and the iOS version and build. No names, identifiers or keys. It
-stays on this device: nothing sends it. It asks an iPhone once: after that it only shows its report again."""
+stays on this device: nothing sends it. It asks an iPhone once: after that it only shows its report again. It uses the pairing that is there, and never makes or takes in another one."""
 
 import hashlib
 import json
@@ -83,11 +83,13 @@ HELP = {
     "refused": "The iPhone refused a question. Nothing was changed. Send the report.",
     "connection_lost": "The connection ended early. Keep a-Shell open and in front. Send the report.",
     "blocked": "This program stopped itself from sending something. Don't run it again. Send the report.",
+    "incomplete": "A part of the iPhone's answer could not be read. Send the report.",
     "malformed": "The iPhone answered in a form that this program doesn't know. Send the report.",
     "unexpected": "Something unplanned happened. Send the report.",
 }
 ERRORS = tuple(HELP) + ("not_reached",)
-EVIDENCES = ("present", "missing", "unsupported", "not_checked")
+# "empty": iOS said that there are none. "missing": it said nothing about it. "partial": some of it could not be read.
+EVIDENCES = ("present", "missing", "empty", "partial", "different", "unsupported", "not_checked")
 ANSWERS = ("ApplicationVerificationFailed", "APIInternalError", "APIEndpointError", "InvalidArgument", "Unsupported", "PermissionDenied")
 
 
@@ -284,7 +286,7 @@ class Report:
             self.stuck = True
 
     def check(self, name, ask, enough=lambda found: True, local=False):
-        """What `ask` found, or None. An error in one of them does not stop the others. Only one that doesn't end when it is
+        """What `ask` found, or None. `enough` says whether that is good, or gives (status, evidence, error) if it is neither good nor nothing. An error in one of them does not stop the others. Only one that doesn't end when it is
         stopped does: then the phone isn't asked anything more."""
         if self.stuck and not local:
             return self.skip(name)
@@ -301,7 +303,7 @@ class Report:
             if not well:
                 raise found
             good = enough(found)
-            status, evidence = (PASS, "present") if good else (UNAVAILABLE, "missing")
+            status, evidence, error = good if isinstance(good, tuple) else (PASS, "present", None) if good else (UNAVAILABLE, "missing", None)
         except Exception as e:
             found, (error, code) = None, category(e)
             status, evidence = (UNAVAILABLE, "unsupported") if error == "not_offered" else (FAIL, "not_checked")
@@ -416,6 +418,23 @@ class Answer:
         self.form = kind(reply["Payload"]) if "Payload" in reply else "missing"
         items = reply["Payload"] if self.form == "list" else []
         self.kinds, self.found = [kind(i) for i in items], [i for i in items if isinstance(i, bytes)]
+        self.profiles = read_profiles(self.found)
+
+    def state(self):
+        """Good only if it is a list with something in it, and every single entry could be read."""
+        if self.form != "list":
+            return FAIL, "not_checked", "malformed"
+        if not self.kinds:
+            return UNAVAILABLE, "empty", None
+        if len(self.profiles) != len(self.kinds):
+            return UNAVAILABLE, "partial", "incomplete"
+        return PASS, "present", None
+
+    def same(self, other):
+        """Whether this is the same answer as another one, and both are good. In any order, but each as often."""
+        if self.state()[0] != PASS or other is None:
+            return self.state() if self.state()[0] != PASS else (UNAVAILABLE, "not_checked", None)
+        return other.state() if other.state()[0] != PASS else (PASS, "present", None) if sorted(self.found) == sorted(other.found) else (UNAVAILABLE, "different", None)
 
 
 def read_profiles(found):
@@ -527,19 +546,20 @@ def look(r, salt, last=None):
         names = phone_.ask_for_parts(own)
         return named_parts(looked_up(phone_, phone_.named[0]), set(names), apps or [])
     told, parts = r.check("parts", ask_parts, lambda f: bool(f[1])) or (None, None)
-    listed = r.check("profiles", lambda limit: Answer(phone_), lambda a: bool(a.found))
-    again = r.check("profiles_again", lambda limit: Answer(phone_), lambda more: bool(listed and listed.found) and set(listed.found) == set(more.found))
+    listed = r.check("profiles", lambda limit: Answer(phone_), Answer.state)
+    again = r.check("profiles_again", lambda limit: Answer(phone_), lambda more: more.same(listed))
     r.close()                   # Nothing more is asked.
 
     def counts(limit):
-        profiles = read_profiles(listed.found if listed else [])
+        profiles = listed.profiles if listed else []
         return {
             "apps": describe(apps) if apps is not None else None, "app_fields": all_apps, "every_kind": every, "parts": told,
             "profiles": None if listed is None else {
                 "answer": listed.form, "entries": [{"kind": k, "count": listed.kinds.count(k)} for k in sorted(set(listed.kinds))],
-                "count": len(listed.found), "left_out": len(listed.kinds) - len(listed.found), "readable": len(profiles),
+                "count": len(listed.found), "left_out": len(listed.kinds) - len(listed.found), "unreadable": len(listed.found) - len(profiles), "repeated": len(listed.found) - len(set(listed.found)),
                 "expired": count(profiles, lambda q: q["until"] <= files.now()),
-                "same_twice": None if again is None else len(set(listed.found) & set(again.found))},
+                "again": None if again is None else {"answer": again.form, "count": len(again.found), "left_out": len(again.kinds) - len(again.found),
+                                                     "unreadable": len(again.found) - len(again.profiles)}},
             "own_apps": own_apps(apps, parts or [], profiles) if apps is not None else None}
     out["counts"] = r.check("counts", counts, local=True)
 
@@ -554,7 +574,7 @@ def look(r, salt, last=None):
         r.skip("parts_and_permissions")
     else:
         mine, t = out["counts"]["own_apps"], told["told"]
-        r.check("parts_and_permissions", lambda limit: mine["count"] > 0 and mine["with_profile"] == mine["count"] and mine["with_extensions"] > 0 and
+        r.check("parts_and_permissions", lambda limit: r.passed("profiles") and mine["count"] > 0 and mine["with_profile"] == mine["count"] and mine["with_extensions"] > 0 and
                 told["inside_their_app"] == told["same_signer"] == t["count"] and
                 len({t[k] for k in ("count", "path", "signer", "entitlements", "name", "team")}) == 1, bool, local=True)
     return out
@@ -592,7 +612,7 @@ KEYS = set("""schema revision program way os build same_start_as_before counts c
     answer entries left_out
     path container group_containers signer entitlements name team groups
     developer_signed known field all unknown_that_could_matter on_every_one on_any on_every_developer_signed on_any_developer_signed
-    readable expired same_twice
+    unreadable repeated expired again
     with_profile signer_is_in_profile signer_is_one_certificate with_extensions extensions_have_same_signer""".split())
 SHAPES = {"os": r"[\d.]{3,8}", "build": r"\d{2}[A-Z]\d{1,5}[a-z]?", "revision": "[0-9a-f]{40}", "program": "[0-9a-f]{64}"}
 
@@ -608,24 +628,6 @@ def only_words(value, key=None):
     elif not (value is None or type(value) in (bool, int) or
               isinstance(value, str) and (re.fullmatch(SHAPES[key], value) if key in SHAPES else value in WORDS)):
         raise Stop("The report had something in it that doesn't belong there. It was not kept.")
-
-
-def pair(name):
-    if link.is_paired():
-        raise Stop("A pairing is there already, and it stays. Nothing was changed.")
-    if name:
-        print("This copies the pairing file, which is a secret key for your iPhone, into this program's own folder. Nothing on the iPhone changes.")
-    else:
-        print("Pairing is not only a look. It changes something that stays: your iPhone will remember this program until you remove it in "
-              "Settings, and this program keeps a secret key for it in its own folder.")
-    if not program.yes("Use this pairing file?" if name else "Pair now?"):
-        raise Stop("Nothing was changed.")
-    if name:
-        link.pair_with_file(program.read(name))
-        program.say("The pairing file can be read, and was copied. Whether your iPhone accepts it shows in the look.")
-    else:
-        link.pair(program.say, ashell.ios_version())
-    program.say("Next: python3 -m continuum_setup.probe")
 
 
 def before(path):
@@ -647,9 +649,11 @@ def folder():
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     command = words[0] if words else "here"
-    if command not in ("here", "pair") or len(words) > (2 if command == "pair" else 1):
-        raise Stop(__doc__.split("\n")[0])
     check_probe()
+    if command == "pair":
+        raise Stop("This look makes no pairing and takes none in. The one that is there stays. Nothing was changed.")
+    if command != "here" or len(words) > 1:
+        raise Stop(__doc__.split("\n")[0])
     if os.environ.get("BARISTORE_DEVICE"):
         raise Stop("BARISTORE_DEVICE is set, which leads to another device. Nothing was asked.")
     for name in FOREIGN:
@@ -658,8 +662,6 @@ def main(arguments=None):
     home = folder()
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.environ["BARISTORE_HOME"] = os.path.join(home, "tools")
-    if command == "pair":
-        return pair(words[1] if len(words) == 2 else None)
     once, path = os.path.join(home, ONCE), os.path.join(home, REPORT)
     if os.path.lexists(once):
         return again(path)
@@ -667,8 +669,9 @@ def main(arguments=None):
     (salt, last), r = before(os.path.join(home, KEPT)), Report(program.say)
     commit, digest = revision()
     report = {"schema": 3, "revision": commit, "program": digest, "way": command, "os": None, "build": None, "same_start_as_before": None, "counts": None}
+    ours = []                   # Whether this very run is the one look. Another one may begin at the same time.
     try:
-        if connect(r, lambda: begin(once)):
+        if connect(r, lambda: ours.append(begin(once))):
             report.update(look(r, salt, last))
     finally:
         r.close()
@@ -677,15 +680,14 @@ def main(arguments=None):
                   overall=FAIL if FAIL in states else UNAVAILABLE if UNAVAILABLE in states else PASS,
                   totals=[{"status": s, "count": states.count(s)} for s in (PASS, FAIL, UNAVAILABLE)])
     only_words(report)
-    asked = os.path.lexists(once)
-    if asked:
+    if ours:
         files.write(path, json.dumps(report, indent=1).encode())
     for error in sorted({c["error"] for c in r.checks.values()} & set(HELP)):
         program.say(HELP[error])
     if r.stuck:
         program.say("Something still waits for the iPhone. Close a-Shell in the app switcher after you copied the report.")
-    if not asked:
-        program.say("The iPhone was not contacted, so this doesn't count as the one look.")
+    if not ours:
+        program.say("The iPhone was not contacted, so this doesn't count as the one look. This report is not kept.")
     show(report)
 
 
