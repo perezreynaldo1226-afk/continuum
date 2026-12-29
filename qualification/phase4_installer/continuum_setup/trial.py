@@ -713,7 +713,8 @@ def main(arguments=None):
         if words[0] != "look" or (t.record.trial and t.record.trial["dispatched"]):
             phone_ = program.reading("Looking for this iPhone", connect)
         if words[0] == "inventory":
-            seen = program.reading("Reading the account and the iPhone", lambda status: t.look(account, team, phone_))
+            seen = program.reading("Reading the account and the iPhone", lambda status: t.look(account, team, phone_),
+                                   watch=[(account.service, "call"), (phone_, "facts", "test_app", "own_apps", "profiles")])
             return say(json.dumps(summary(seen), indent=1))
         if words[0] == "look":
             return say(json.dumps(t.observe(account, team, phone_), indent=1))

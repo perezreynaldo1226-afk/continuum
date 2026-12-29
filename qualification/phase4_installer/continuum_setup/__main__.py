@@ -55,11 +55,15 @@ def choose_team(teams):
     return teams[int(typed) - 1]
 
 
-SIGN_IN_TOO_LONG = ("The sign-in didn't finish in %d minutes, so it was stopped. Nothing was changed on your Apple account. Check that "
-                    "Wi-Fi works, then run the same command again. A code that Apple sent meanwhile isn't needed any more."
-                    % (prompt.SIGN_IN // 60))
-READING_TOO_LONG = ("This didn't finish in %d minutes, so it was stopped. It only reads, so nothing was changed. Check Wi-Fi and "
-                    "LocalDevVPN, keep a-Shell in front, then run the same command again." % (prompt.READING // 60))
+# After the password was sent, how a sign-in ended isn't always known here: Apple may have counted it, sent a code or told the
+# person's other devices. What is known: no certificate, App ID or device is asked for while signing in.
+UNSURE = ("Whether Apple finished its part isn't known: it may have counted the attempt, sent a code, or told your other devices "
+          "about a sign-in. Nothing was asked of your developer account: no certificate, App ID or device was made or changed. "
+          "Don't sign in again for now. Send this message, and wait.")
+SIGN_IN_TOO_LONG = "The sign-in was stopped here after %d minutes. " % (prompt.SIGN_IN // 60) + UNSURE
+SIGN_IN_STOPPED = "The sign-in was stopped here. " + UNSURE
+READING_TOO_LONG = ("Reading was stopped after %d minutes. It only reads: nothing was changed on your account or iPhone. Don't run it "
+                    "again for now. Send this message, and wait." % (prompt.READING // 60))
 CHANGING_TOO_LONG = ("This takes longer than usual. Keep a-Shell in front and wait: every request ends by itself. If you have to stop, "
                      "run continuum continue later: it checks with Apple and the iPhone before anything is asked again.")
 
@@ -73,18 +77,24 @@ def sign_in(signer=None):
     if not email:
         raise Stop("No Apple ID was given. Nothing was sent to Apple.")
     password = prompt.secret("Password: ", say)
-    with prompt.Waiting(status, "Signing in to Apple", prompt.SIGN_IN, True, SIGN_IN_TOO_LONG) as w:
-        return signer(email, password, w.asking(ask_code), w.status)
+    try:
+        with prompt.Waiting(status, "Signing in to Apple", prompt.SIGN_IN, True, SIGN_IN_TOO_LONG) as w:
+            return signer(email, password, w.asking(ask_code), w.status)
+    except KeyboardInterrupt:
+        raise Stop(SIGN_IN_STOPPED) from None
 
 
-def reading(what, f, *a):
-    """`f(*a, status)` that only reads: signs of life, and stopped at the limit."""
+def reading(what, f, *a, watch=()):
+    """`f(*a, status)` that only reads: signs of life, and stopped at its next step past the limit. `watch`: (object, names), whose
+    calls keep the limit too."""
     with prompt.Waiting(status, what, prompt.READING, True, READING_TOO_LONG) as w:
+        for thing, *names in watch:
+            w.watch(thing, *names)
         return f(*a, w.status)
 
 
 def changing(what, f, *a):
-    """`f(*a, status)` that may change something: signs of life, advice at the limit, never cut off."""
+    """`f(*a, status)` that may change something: signs of life, advice at the limit, never stopped."""
     with prompt.Waiting(status, what, prompt.CHANGING, False, CHANGING_TOO_LONG) as w:
         return f(*a, w.status)
 
