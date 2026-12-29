@@ -247,6 +247,7 @@ class iPhone:
         self.apps, self.profiles, self.files, self.installs, self.faults = {}, [], {}, 0, {}
         self.paths = 0
         self.staged = None
+        self.wire, self.answers = [], {}        # {service: what it says instead}
 
     def properties(self):
         return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os, "BuildVersion": self.build, "UniqueDeviceID": self.udid}
@@ -356,9 +357,55 @@ class Conn:
         return self.answer
 
 
+class Bytes:
+    """A service of the phone, down to the bytes, for the look."""
+
+    def __init__(self, device, name):
+        self.device, self.name, self.out = device, name, b""
+        device.wire.append((name, None))
+
+    def write_all(self, data, timeout):
+        d, q = self.device, plistlib.loads(data[4:])
+        d.wire.append((self.name, q))
+        if q.get("Request") == "RSDCheckin":
+            answers = [{"Request": "RSDCheckin"}, {"Request": "StartService"}]
+        elif q.get("Command") == "Browse":
+            kind, wanted = q["ClientOptions"]["ApplicationType"], q["ClientOptions"].get("ReturnAttributes")
+            found = {"User": list(d.apps.values()), "PluginKitPlugin": d.extensions}[kind]
+            found = [{k: v for k, v in a.items() if wanted is None or k in wanted} for a in found]
+            answers = [{"Status": "BrowsingApplications", "CurrentList": found}, {"Status": "Complete"}]
+        elif q.get("Command") == "Lookup":
+            options = q["ClientOptions"]
+            assert options["ApplicationType"] == "Any"
+            found = {a["CFBundleIdentifier"]: dict(a, ApplicationType=t) for t, some in (("User", d.apps.values()), ("PluginKitPlugin", d.extensions)) for a in some}
+            found["com.apple.stocks.widget"] = {"ApplicationType": "PluginKitPlugin", "Path": "/Stocks.app/PlugIns/w.appex"}
+            wanted, names = options.get("ReturnAttributes"), options.get("BundleIDs")
+            answers = [{"Status": "Complete", "LookupResult": {i: {k: v for k, v in a.items() if wanted is None or k in wanted}
+                                                               for i, a in found.items() if names is None or i in names}}]
+        else:
+            assert q == {"MessageType": "CopyAll", "ProfileType": "Provisioning"}
+            answers = [{"Status": 0, "Payload": d.profiles}]
+        for a in answers if "Request" in q else d.answers.get(q.get("Command"), d.answers.get(self.name, answers)):
+            body = plistlib.dumps(a)
+            self.out += struct.pack(">I", len(body)) + body
+
+    def read_exact(self, n, timeout):
+        if len(self.out) < n:
+            raise TimeoutError()
+        data, self.out = self.out[:n], self.out[n:]
+        return data
+
+    def close(self):
+        pass
+
+
 class Session:
     def __init__(self, device, where, identified=False):
         self.device, self.udid, self.properties = where, where.udid, where.properties()
+        self.services = {n: n for names in (services.INSTALL, services.MISAGENT, services.AFC, services.HOUSE_ARREST) for n in names}
+
+    def connect(self, names):
+        return Bytes(self.device, names[0])
 
     def close(self):
         pass
@@ -374,6 +421,7 @@ def open_conn(s, names):
 
 
 session.Session = Session
+REAL_OPEN, REAL_PROFILES = services.ServiceConn.open, services.installed_profiles
 services.installed_profiles = lambda s: list(s.device.profiles) + [b"someone else's"]
 services.install_profile = lambda s, data: s.device.take(data)
 REAL_IDENTITIES = phone.code_identities

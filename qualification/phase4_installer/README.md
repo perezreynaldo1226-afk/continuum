@@ -19,7 +19,7 @@ The same program works in two places:
 | `continuum cancel` | Before the iPhone was asked to install, or once everything it was asked for is settled. |
 | `continuum forget` | Deletes the signing key and the pairing here, once nothing is waiting. |
 
-`python3 -m continuum_setup.probe` only looks at a paired iPhone, and has a switch of its own (`PROBE`, off). See
+`python3 -m continuum_setup.probe` only looks at an iPhone that is paired already, and has a switch of its own (`PROBE`, off). See
 [IPHONE_PROBE.md](../IPHONE_PROBE.md).
 
 `continuum` stands for `python3 -m continuum_setup` in the folder that `materialize.py` makes. That folder gets only the BariStore files listed in
@@ -65,9 +65,10 @@ modules, enterprise and update parts are not included, nor are its functions tha
 
 ## Limits
 
-- Pairing, installing, the restart check, and handing over the pairing file are not proven on any iPhone.
-- It is not known whether an iPhone lists extensions with their permissions and signer when asked as `phone.py` does. If not, no copy counts as certain:
-  an installation can't be confirmed, and repairing stops.
+- Pairing on the phone and reaching it from itself worked once, on one iPhone. Installing, the restart check, and handing over the pairing file are not proven
+  on any.
+- An iPhone with iOS 27.3.1 gave an empty list, without an error, when asked for extensions as `phone.py` does, and an empty list of permissions. So no
+  copy would count as certain there: an installation can't be confirmed, and repairing stops.
 - That Continuum opens is the user's answer. That it can renew itself shows only at its first renewal.
 - A refusal by Apple (no room for an App ID or certificate) also counts as unknown, so that request stays blocked until it shows up.
 - Copies installed another way have no `ContinuumInstallation` entry, and are not repaired. Updates inside Continuum have to keep that entry.
