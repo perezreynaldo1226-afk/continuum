@@ -12,11 +12,21 @@ PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.
 TRIAL = False
 # Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
-TRIAL_INVENTORY = False
+TRIAL_INVENTORY = True
 
 
 class Stop(Exception):
     """Nothing more happens. The message is for the user."""
+
+
+# What may let a new request go out. Each gate raises when none may: a sign-in cancelled or past its limit (signin.py). apple.Client
+# asks them before each request, and every connection BariStore opens (anisette's too) before it is opened.
+GATES = []
+
+
+def admit():
+    for gate in list(GATES):
+        gate()
 
 
 def check_live():

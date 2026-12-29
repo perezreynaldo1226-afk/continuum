@@ -11,7 +11,7 @@ are supplied under the same license. Third-party dependencies retain their
 respective licenses. Native compilation and device behavior are unverified.
 No Apple account credentials, signing, packaging or release steps are supplied.
 
-Continuum Setup (`phase4_installer`) uses files of BariStore 1.7.3, https://github.com/barismd/BariStore, commit
-`78c9da13c9dd1d37738a907e8a50e9ebcc921f5d`, MIT License, Copyright (c) 2026 BariStore contributors. They are not in this repository. They are fetched
+Continuum Setup (`phase4_installer`) uses files of BariStore 1.7.5, https://github.com/barismd/BariStore, commit
+`068828d45fb95052b9afba6e83bc3da55b6a2e5e`, MIT License, Copyright (c) 2026 BariStore contributors. They are not in this repository. They are fetched
 unchanged, and their license is put next to them.
 The code here that signs in, signs and installs is switched off.

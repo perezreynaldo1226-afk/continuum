@@ -1068,8 +1068,9 @@ class Program(Case):
         os.umask(umask)
         self.addCleanup(os.umask, umask)
         for where, name, value in ((program, "folder", lambda: self.w.home), (program, "say", self.said.append), (program, "status", lambda *a: None),
-                                   (link, "on_wifi", lambda status: self.w.phone), (apple, "sign_in", lambda *a: self.w.account),
-                                   (trust, "ROOT_KEYS", w.ROOTS), (builtins, "input", lambda text: self.answers.pop(0)), (program.getpass, "getpass", lambda text: "")):
+                                   (link, "on_wifi", lambda status: self.w.phone), (program, "sign_in", lambda signer=None, choose=None:
+                                       (self.w.account, choose(self.w.account, program.choose_team)) if choose else self.w.account),
+                                   (trust, "ROOT_KEYS", w.ROOTS), (builtins, "input", lambda text: self.answers.pop(0))):
             self.addCleanup(setattr, where, name, getattr(where, name))
             setattr(where, name, value)
 
@@ -1086,7 +1087,7 @@ class Program(Case):
         self.command("repair")
         self.assertIn("only at its first renewal", self.said[-1])
         self.assertEqual(self.w.device.installs, 1)
-        self.answers = ["x", "yes", "no"]
+        self.answers = ["yes", "no"]                 # Go on? Does Continuum open? (The Apple ID is asked on the sign-in page now.)
         self.command("repair")
         self.assertIn("Don't remove Continuum", self.said[-1])
         self.answers = ["yes"] * 9
