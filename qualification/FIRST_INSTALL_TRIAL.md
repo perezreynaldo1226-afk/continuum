@@ -111,8 +111,10 @@ Delete the test app only with the owner's consent, and as its own step, read bac
   `Info.plist` and the archive with fixed dates, modes and order. The runner builds it twice in two folders where the iOS SDK is there, and stops if
   the bytes differ. On the owner's Mac (Xcode 27.3, local only) two builds were the same: 12106 bytes, `e55482c3…6e5b`. Only the
   CI run with the pinned Xcode can give the value for `PACKAGE`, and that is set only after it is reviewed.
-- **Its own switch.** `TRIAL` opens only `trial.py`: its sign-in, its phone, its record. `LIVE` opens nothing of it, and `TRIAL` opens nothing of
-  Setup. The runner checks that, and that `trial.py` has no way to certificates, devices, groups, profiles on the phone, pairing or app storage.
+- **Its own switches.** `TRIAL` opens only `trial.py`: its sign-in, its phone, its record. `TRIAL_INVENTORY` opens only `trial inventory`: the sign-in,
+  the phone and the reading. With it alone there is no plan, no `run`, no `look` and no permit for a change, also when a usable certificate is found.
+  `LIVE` opens nothing of either, and neither opens anything of Setup. The runner checks that, and that `trial.py` has no way to certificates,
+  devices, groups, profiles on the phone, pairing or app storage.
 - **The pairing of the diagnostics.** The trial reads `Documents/.continuum-diagnostic/tools/pairing.plist` and `host-uuid`, and nothing else
   there. It writes nothing there: the handshake gets that host UUID handed to it, BariStore's home stays Setup's, so its log, sign-in and signing key
   are in `Documents/.continuum-setup/tools`. The iPhone is found as the diagnostics found it: the loopback check, then the usual port and the ones iOS
@@ -142,7 +144,8 @@ Delete the test app only with the owner's consent, and as its own step, read bac
   the signed package stays here and the upload stays on the iPhone. Both are removed only after a clear answer.
 - **The report** is about the test app only, and has words and numbers: no name, team, device or profile. It is made once.
 
-Results as above, plus `result`, which is `corroborated_by_ios_records` at best, and otherwise empty. A trial that went well qualifies neither extensions,
+Results as above, plus `result`, which is `corroborated_by_ios_records` at best, and otherwise empty. A marker or control key that iOS tells
+with another value rules it out. One it doesn't tell is reported as `missing` and leaves it open. A trial that went well qualifies neither extensions,
 nor installing or repairing Continuum, and an empty list of profiles is evidence for this configuration only.
 
 ## Before a live trial

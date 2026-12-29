@@ -48,9 +48,10 @@ CHANGES = frozenset({"addAppId", "downloadTeamProvisioningProfile"})
 FREE_APPS = 3
 
 
-def check_trial():
-    from . import TRIAL
-    if not TRIAL:
+def check_trial(reading=False):
+    """TRIAL opens all of it. TRIAL_INVENTORY opens only what `inventory` needs, which reads: no permit, no plan, no run."""
+    from . import TRIAL, TRIAL_INVENTORY
+    if not (TRIAL or reading and TRIAL_INVENTORY):
         raise Stop("This is a test build. The trial can't sign in, sign or change an iPhone yet.")
 
 
@@ -90,6 +91,7 @@ class Guard:
         self.team = team
 
     def allow(self, endpoint, team, body):
+        check_trial()
         if endpoint not in CHANGES or self.team is None or team != self.team:
             raise Blocked(endpoint)
         self.permit = (endpoint, team, json.dumps(body, sort_keys=True))
@@ -115,7 +117,7 @@ class Guard:
 
 def sign_in(email, password, ask, status):
     """Like apple.sign_in, behind the trial's own switch."""
-    check_trial()
+    check_trial(reading=True)
     apple.restrict()
     gs, account = gsa.login(email, password, lambda p: ask(p.message, p.options), status)
     return guarded(apple.Account(portal.Portal(gs, account)))
@@ -157,7 +159,7 @@ class TrialPhone(phone.Phone):
     """The iPhone this runs on, through the pairing of the diagnostics. Behind the trial's switch, not LIVE."""
 
     def __init__(self, pairing, where):
-        check_trial()
+        check_trial(reading=True)
         if where[0] != session.LOOPBACK or session.override_endpoint() or not pairing.record.peer.public_key:
             raise Stop("The trial only uses this iPhone, through a pairing that proves it. Nothing was asked.")
         # The handshake presents the host UUID of the diagnostics, as they did. BariStore would make a new one here otherwise.
@@ -421,9 +423,11 @@ def only_words(report):
 
 
 def result(found):
-    """At best that iOS's records agree with what was signed. Never that the signer is proven."""
+    """At best that iOS's records agree with what was signed. Never that the signer is proven. A key that iOS doesn't tell leaves
+    that open; one that it tells otherwise speaks against it."""
     agrees = found["app"] == "present" and all(found[k] == "same" for k in ("name_and_team", "permissions", "signer_name")) and \
-        found["profile"] == "listed_and_same" and found["profiles_again"] == "same"
+        found["profile"] == "listed_and_same" and found["profiles_again"] == "same" and \
+        all(found[k] in ("returned", "missing") for k in ("marker", "control_key"))
     return "corroborated_by_ios_records" if agrees else None
 
 
@@ -439,7 +443,7 @@ def bound(seen):
 
 class Trial:
     def __init__(self, folder, status=lambda text, percent=None: None):
-        check_trial()
+        check_trial(reading=True)
         self.folder, self.status = folder, status
         self.mine = None                        # The trial this very run began. Only for it, and only now, is anything asked.
         self.ledger = l.Ledger(folder)          # Setup's lock: neither runs while the other does.
@@ -457,6 +461,7 @@ class Trial:
 
     def plan(self, seen):
         """[what the owner agrees to]. Changes nothing."""
+        check_trial()
         if self.record.trial is not None:
             raise Stop("The trial was started before. It is never started again. Run: trial look")
         found = problems(seen)
@@ -477,6 +482,7 @@ class Trial:
                 ("exclusive", "Until this is finished, nothing else may ask for App IDs with this Apple ID.")]
 
     def begin(self, seen, agreed):
+        check_trial()
         asked = sorted(code for code, _ in self.plan(seen))
         if sorted(agreed) != asked:
             raise Stop("Nothing was changed.")
@@ -504,6 +510,7 @@ class Trial:
 
     def run(self, account, team, phone_, path):
         """Everything the trial asks for, in the run that the owner agreed to, once."""
+        check_trial()
         t = self.record.trial
         if t is None or self.mine != t["id"] or t["started"]:
             raise Stop("Only the run that was agreed to asks for anything, and only once. Run: trial look")
@@ -645,6 +652,7 @@ class Trial:
     def observe(self, account=None, team=None, phone_=None):
         """What a later run may do: read. The App ID that is not confirmed yet is looked for in Apple's list; after the request to install,
         the iPhone is read back. Nothing is ever asked for again, and no step is taken that wasn't taken."""
+        check_trial()
         t = self.record.trial
         if t is None:
             raise Stop("No trial was started.")
@@ -667,7 +675,7 @@ class Trial:
 
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
-    check_trial()
+    check_trial(reading=words[:1] == ["inventory"])
     if not words or words[0] not in ("inventory", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)

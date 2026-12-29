@@ -155,13 +155,30 @@ class Gate(unittest.TestCase):
                 f(*a)
 
     def test_off_in_a_fresh_process(self):
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, trial\nassert continuum_setup.TRIAL is False and trial.PACKAGE is None\n"
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, trial\nassert continuum_setup.TRIAL is continuum_setup.TRIAL_INVENTORY is False and trial.PACKAGE is None\n"
                 "for f, a in ((trial.Trial, ('/x',)), (trial.TrialPhone, (None, None)), (trial.sign_in, ('a', 'b', None, None)), (trial.main, (['inventory'],))):\n"
                 "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e)\n        continue\n    raise SystemExit('open')\n"
                 "assert trial.CHANGES == {'addAppId', 'downloadTeamProvisioningProfile'} and trial.BUDGET == {'app_ids': 1, 'devices': 0, 'certificates': 0}\n"
                 "print('closed')\n")
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
         self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
+
+    def test_inventory_alone(self):
+        """TRIAL_INVENTORY opens the reading, and nothing that leads to a change, even with a certificate that could be used."""
+        p = Place()
+        self.addCleanup(p.close)
+        continuum_setup.TRIAL, continuum_setup.TRIAL_INVENTORY = False, True
+        self.addCleanup(setattr, continuum_setup, "TRIAL_INVENTORY", False)
+        seen = p.seen()
+        self.assertEqual(trial.summary(seen)["problems"], [])
+        self.assertEqual(set(p.service.calls), set(trial.READS))
+        t, account = p.trial, p.signed_in()
+        for f, a in ((t.plan, (seen,)), (t.begin, (seen, [])), (t.run, (account, p.team, p.iphone, p.ipa)), (t.observe, ()),
+                     (account.guard.allow, ("addAppId", TEAM, trial.app_id_body(NAME))), (trial.main, (["run", "x"],)), (trial.main, (["look"],))):
+            with self.assertRaisesRegex(Stop, "test build"):
+                f(*a)
+        self.assertEqual((p.changes(), p.device.installs, t.record.trial), ([], 0, None))
+        self.assertFalse(os.path.exists(os.path.join(p.home, trial.RECORD)))
 
     def test_same_name_as_the_build(self):
         self.assertEqual((trial.BASE, trial.CONTROL, trial.EXECUTABLE), (trial_build.IDENTIFIER, trial_build.CONTROL, trial_build.NAME))
@@ -629,6 +646,30 @@ class Once(Case):
         p.device.answers["CopyAll"] = {"Status": 0, "Payload": []}
         report = p.go()
         self.assertEqual((report["profile"], report["profiles_again"], report["result"]), ("not_listed", "same", None))
+
+    def test_markers_that_say_otherwise(self):
+        """A key that iOS tells, but with another value, speaks against the installation. One it doesn't tell leaves it open."""
+        for key, value, word in ((trial.MARKER, "trial-someone-else", "different"), (trial.CONTROL, "absent", "different"),
+                                 (trial.MARKER, None, "missing"), (trial.CONTROL, None, "missing")):
+            p = self.place()
+            p.agree()
+            real = trial.TrialPhone.test_app
+
+            def told(self, name, key=key, value=value):
+                app = real(self, name)
+                if app is not None:
+                    app = {k: v for k, v in app.items() if k != key}
+                    if value is not None:
+                        app[key] = value
+                return app
+            trial.TrialPhone.test_app = told
+            try:
+                report = p.go()
+            finally:
+                trial.TrialPhone.test_app = real
+            field = "marker" if key == trial.MARKER else "control_key"
+            self.assertEqual((report[field], report["result"]), (word, None if word == "different" else "corroborated_by_ios_records"), key)
+            p.close()
 
     def test_a_profile_list_that_can_not_be_read(self):
         p = self.place()

@@ -11,6 +11,8 @@ LIVE = False
 PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.
 TRIAL = False
+# Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
+TRIAL_INVENTORY = False
 
 
 class Stop(Exception):
