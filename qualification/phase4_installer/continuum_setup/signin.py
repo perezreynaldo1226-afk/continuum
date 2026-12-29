@@ -34,7 +34,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import Stop, prompt
+from . import GATES, Stop, prompt
 
 PURPOSE = "Continuum Setup signs in to your Apple developer account."
 BODY = 4096             # bytes, the most a request may send
@@ -62,6 +62,11 @@ CODE = re.compile(r"[0-9]{6}")
 
 class Ended(Exception):
     """The sign-in stopped where the page said so. The message is for the person."""
+
+
+class Refused(BaseException):
+    """No new request after a cancel or past the limit: raised where one would go out (continuum_setup.GATES). Not an Exception, so
+    BariStore's `except Exception` doesn't take it for a failed request and try another. The message is for the person."""
 
 
 class SignIn:
@@ -200,11 +205,27 @@ class SignIn:
                 text = text.replace(secret, instead)
         return text
 
+    def _admit(self):
+        """The gate of this sign-in's requests (continuum_setup.GATES): none after a cancel or past the limit. A request already on
+        its way isn't broken off: it ends by itself, and what Apple did with it isn't known (UNSURE)."""
+        if self.cancelled.is_set():
+            raise Refused(CANCELLED)
+        w = self.waiting
+        if w is not None and w.over():
+            raise Refused(TOO_LONG)
+
+    def _lift(self):
+        try:
+            GATES.remove(self._admit)
+        except ValueError:
+            pass
+
     def _work(self, email, password):
         self.secrets = [(password, "•••"), (email, "your Apple ID")]
         w = prompt.Waiting(self._status, "Signing in to Apple", self.limit, True, TOO_LONG, clock=self.clock, threaded=False)
         with self.lock:
             self.waiting = w
+        GATES.append(self._admit)       # Until it ends: a worker left after ctrl-c sends nothing more.
         try:
             with w:
                 def ask(message, ways):         # The shape of __main__.ask_code: what apple.sign_in passes on.
@@ -215,6 +236,7 @@ class SignIn:
                 team = None
                 if self.choose is not None:
                     w.status("Loading your team")           # Stops here, before any further request, if cancelled.
+                    self._admit()
                     team = self.choose(account, self._pick(w))
                 w.check()
             with self.lock:
@@ -222,6 +244,7 @@ class SignIn:
                 if self.cancelled.is_set():
                     self._end("cancelled", CANCELLED)
                 else:
+                    self._lift()                            # What comes next (the inventory) has its own limits.
                     self._end("done", DONE, (account, team))
         except BaseException as e:
             message = self.explain(e)
@@ -229,6 +252,7 @@ class SignIn:
                 self._end("cancelled" if self.cancelled.is_set() else "failed", message)
         finally:
             self.secrets = []
+            self._lift()
 
     def _pick(self, w):
         def pick(teams):
@@ -244,7 +268,7 @@ class SignIn:
         """The words for how it ended: only this module's own texts and an error's type. Never what an error says, from BariStore,
         Apple or this program (a Stop of any kind could carry other words): it could hold what was typed."""
         from baristore.apple import gsa
-        if isinstance(e, Ended) and str(e) in OWN:
+        if isinstance(e, (Ended, Refused)) and str(e) in OWN:
             return str(e)
         if type(e) is Stop and str(e) in OWN:
             return str(e)

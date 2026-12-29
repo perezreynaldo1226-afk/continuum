@@ -119,7 +119,7 @@ def sign_in(email, password, ask, status):
     """Like apple.sign_in, behind the trial's own switch."""
     check_trial(reading=True)
     apple.restrict()
-    gs, account = gsa.login(email, password, lambda p: ask(p.message, p.options), status)
+    gs, account = gsa.login(email, password, lambda p: ask(*apple.question(p)), status)
     return guarded(apple.Account(portal.Portal(gs, account)))
 
 
