@@ -3,13 +3,14 @@
 Nothing is revoked, and nothing is made without the plan the user agreed to."""
 
 import hashlib
+import re
 import urllib.parse
 
 from baristore import crypto, der, http, state
 from baristore.apple import anisette, gsa, portal
 from baristore.sign import bundle
 
-from . import Stop, check_live, files, ledger
+from . import Stop, admit, check_live, files, ledger
 
 # They see that someone signs in, but no name or password. Changed only with a new version of this program.
 ANISETTE = ("https://ani.sidestore.io", "https://ani.sidestore.app")
@@ -50,11 +51,27 @@ class Client(http.Client):
             raise http.HttpError("this address is not allowed")
         if own in ANISETTE and any(http.Headers(headers or {}).get(n) for n in ("X-Apple-GS-Token", "X-Apple-Identity-Token")):
             raise http.HttpError("this address may not see the sign-in")
+        admit()                         # Before any of it is sent. One already on its way is not broken off.
         return super().request(method, url, headers=headers, body=body, json=json, timeout=timeout, redirects=0)
 
 
+_dial = http.dial
+
+
+def _admitted_dial(*a, **more):
+    admit()
+    return _dial(*a, **more)
+
+
+def _no_log(text):
+    """BariStore's sign-in and developer-service lines aren't kept: they carry Apple's and the servers' own words."""
+
+
 def restrict():
-    """Takes away what BariStore may change by itself: its list of servers comes from the web at every sign-in."""
+    """Takes away what BariStore may change by itself: its list of servers comes from the web at every sign-in. And what it would
+    say or do by itself: no log of the sign-in, and no connection the gates (continuum_setup.GATES) don't admit."""
+    http.dial = _admitted_dial
+    gsa.log = anisette.log = portal.log = _no_log
     anisette.SERVERS = list(ANISETTE)
     anisette.refresh = lambda failed=False: None
     anisette.servers = lambda: list(ANISETTE)
@@ -69,8 +86,54 @@ def sign_in(email, password, ask, status):
     """`ask(message, ways)`: the code, or one of the other ways to get one."""
     check_live()
     restrict()
-    gs, account = gsa.login(email, password, lambda p: ask(p.message, p.options), status)
+    gs, account = gsa.login(email, password, lambda p: ask(*question(p)), status)
     return Account(portal.Portal(gs, account))
+
+
+# Apple's question for the code, in this program's own words. gsa.second_factor puts Apple's reason for not sending a code into
+# its question, and Apple's label of each trusted number into its options: of these only a masked number passes.
+MASKED = re.compile(r"[+(]?[0-9 ()+\-•*·]{2,30}")
+SENT = (("Enter the code Apple sent to your Apple devices.", None),
+        ("Apple is calling ", "Apple is calling %s: enter the code it reads out."),
+        ("Enter the code Apple texted to ", "Enter the code Apple texted to %s."))
+HINTS = (("Apple did not send it that way", "Apple didn't send the code that way: choose another."),
+         ("That code was wrong.", "That code was wrong. Try again."),
+         ("The code has 6 digits.", "The code has 6 digits."))
+WAY = re.compile(r"(text|call):[0-9]{1,4}|devices|again")
+
+
+def number(label):
+    """A trusted number as Apple shows it, masked (+1 (•••) •••-••12), else "your trusted number"."""
+    label = label.strip() if isinstance(label, str) else ""
+    return label if MASKED.fullmatch(label) and any(c in label for c in "•*·") else "your trusted number"
+
+
+def question(p):
+    """(message, options) for the page, from gsa's CodePrompt: fixed sentences, masked numbers, the ways gsa knows."""
+    text = p.message if isinstance(p.message, str) else ""
+    hint = next((own for start, own in HINTS if text.startswith(start)), None)
+    sent = "Enter the code Apple sent you."
+    for start, own in SENT:
+        at = text.rfind(start)         # The last: Apple's reason, before it, could hold these words.
+        if at >= 0:
+            if own is None:
+                sent = start
+            else:
+                end = text.rfind(":" if "calling" in start else ".")
+                sent = own % number(text[at + len(start):end] if end > at else "")
+            break
+    options = []
+    for value, label in p.options:
+        if not (isinstance(value, str) and WAY.fullmatch(value)):
+            continue
+        if value == "devices":
+            options.append((value, "Send it to my Apple devices"))
+        elif value == "again":
+            options.append((value, "Send the code again"))
+        else:
+            verb = "Text" if value.startswith("text") else "Call"
+            options.append((value, "%s %s" % (verb, number(str(label)[len(verb) + 1:]))))
+    return ("%s %s" % (hint, sent) if hint else sent), options
 
 
 def certificate(content, spki_key):

@@ -7,11 +7,14 @@ import pathlib
 import re
 import threading
 import time
+import types
 import unittest
 
-from baristore.apple import gsa
+from baristore import http as bhttp
+from baristore.apple import anisette, gsa, portal
 
-from continuum_setup import Stop, __main__ as program, prompt, signin
+import continuum_setup
+from continuum_setup import Stop, __main__ as program, apple, prompt, signin
 
 EMAIL, DUMMY = "someone@example.com", "not-a-real-password-7"
 
@@ -414,6 +417,205 @@ class RehearsalPage(Page):
         self.assertEqual(signin.rehearsal("x", "y", ask, lambda *a: None), "rehearsal")
         self.assertEqual(len(asked), 3)
         self.assertIn("6 digits", asked[1])
+
+
+class Gates(Page):
+    """No new request leaves after a cancel or past the limit, wherever BariStore would send it. One on its way is not broken off."""
+
+    def setUp(self):
+        apple.restrict()
+        self.sent, self.release = [], threading.Event()
+        kept = bhttp.Client._send
+
+        def send(client, *a):
+            self.sent.append(a)
+            if len(self.sent) == 1:
+                self.release.wait(5)            # Apple's answer to the first is on its way.
+            return types.SimpleNamespace(status=200, headers=bhttp.Headers({}), read=lambda: b"", close=lambda: None)
+        bhttp.Client._send = send
+        self.addCleanup(setattr, bhttp.Client, "_send", kept)
+        self.addCleanup(self.assertEqual, continuum_setup.GATES, [])
+
+    def two_requests(self, email, password, ask, status):
+        c = gsa.http_client()
+        status("Signing in to Apple")
+        c.request("POST", "https://gsa.apple.com/grandslam/GsService2")
+        self.answered = True
+        c.request("POST", "https://gsa.apple.com/grandslam/GsService2")    # The next: SRP's second step, a code, the app token.
+        return "account"
+
+    def test_cancel_while_apple_answers_then_no_next_request(self):
+        self.answered = False
+        self.open(self.two_requests)
+        self.submit()
+        self.until("working")
+        for _ in range(50):
+            if self.sent:
+                break
+            time.sleep(0.05)
+        self.request("POST", "cancel", {})
+        self.release.set()
+        s = self.until("cancelled")
+        self.assertIn("isn't known", s["message"])          # Not "nothing was sent": the first was.
+        time.sleep(0.2)
+        self.assertTrue(self.answered)                      # The one on its way was not broken off ...
+        self.assertEqual(len(self.sent), 1)                 # ... and none followed.
+        self.assertIsNone(self.page.result)
+
+    def test_past_the_limit_no_next_request(self):
+        now = [0.0]
+        self.release.set()
+
+        def slow(email, password, ask, status):
+            c = gsa.http_client()
+            c.request("POST", "https://gsa.apple.com/grandslam/GsService2")
+            now[0] = 301.0                                  # Apple took its time.
+            c.request("POST", "https://gsa.apple.com/grandslam/GsService2")
+            return "account"
+        self.open(slow, limit=300, clock=lambda: now[0])
+        self.submit()
+        self.assertEqual(self.until("failed")["message"], signin.TOO_LONG)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_not_taken_for_a_failed_request(self):
+        """BariStore retries what fails with `except Exception`: the refusal isn't one, so it stops at the first."""
+        tries = []
+
+        def retrying(email, password, ask, status):
+            c = gsa.http_client()
+            for _ in range(5):
+                try:
+                    tries.append(1)
+                    c.request("POST", "https://gsa.apple.com/grandslam/GsService2")
+                except Exception:
+                    continue
+            return "account"
+        self.open(retrying)
+        self.submit()
+        for _ in range(50):
+            if self.sent:
+                break
+            time.sleep(0.05)
+        self.page.cancel()
+        self.release.set()
+        self.until("cancelled")
+        time.sleep(0.1)
+        self.assertEqual((len(tries), len(self.sent)), (2, 1))        # The one on its way, then one refused, and no retry.
+
+    def test_no_team_list_after_a_cancel(self):
+        self.release.set()
+        hold, listed = threading.Event(), []
+
+        def signer(email, password, ask, status):
+            hold.wait(5)
+            return "account"
+
+        def choose(account, pick):
+            listed.append(gsa.http_client().request("POST", "https://developerservices2.apple.com/services/QH65B2/listTeams.action"))
+        self.open(signer, choose)
+        self.submit()
+        self.page.cancel()
+        hold.set()
+        self.until("cancelled")
+        time.sleep(0.2)
+        self.assertEqual((listed, self.sent), ([], []))
+
+    def test_no_new_connection_either(self):
+        """Anisette's provisioning socket opens its own connection, not through apple.Client."""
+        dialled = []
+        kept = apple._dial
+        apple._dial = lambda *a, **k: dialled.append(a) or (_ for _ in ()).throw(OSError("pretend"))
+        self.addCleanup(setattr, apple, "_dial", kept)
+        gate = lambda: (_ for _ in ()).throw(signin.Refused(signin.CANCELLED))
+        continuum_setup.GATES.append(gate)
+        try:
+            with self.assertRaises(signin.Refused):
+                bhttp.websocket("wss://ani.sidestore.io/v3/provisioning_session", timeout=1)
+            with self.assertRaises(signin.Refused):
+                bhttp.dial("gsa.apple.com", 443, 1, None)
+        finally:
+            continuum_setup.GATES.remove(gate)
+        self.assertEqual(dialled, [])
+        with self.assertRaises(OSError):
+            bhttp.dial("gsa.apple.com", 443, 1, None)        # Open again once the gate is gone.
+        self.assertEqual(len(dialled), 1)
+
+    def test_lifted_after_success(self):
+        self.release.set()
+        self.open(self.two_requests)
+        self.submit()
+        self.until("done")
+        self.assertEqual((continuum_setup.GATES, len(self.sent)), ([], 2))
+
+    def test_lifted_before_it_says_done(self):
+        """The inventory starts as soon as the page says done: by then this sign-in's gate is gone."""
+        self.release.set()
+        self.open(self.two_requests)
+        end, seen = self.page._end, []
+        self.page._end = lambda *a: seen.append(list(continuum_setup.GATES)) or end(*a)
+        self.submit()
+        self.until("done")
+        self.assertEqual(seen, [[]])
+
+    def test_baristore_keeps_no_log_of_it(self):
+        for module in (gsa, anisette, portal):
+            self.assertIs(module.log, apple._no_log)
+        home = pathlib.Path(self.enterContext(__import__("tempfile").TemporaryDirectory()))
+        self.addCleanup(os.environ.pop, "BARISTORE_HOME", None)
+        os.environ["BARISTORE_HOME"] = str(home)
+        gsa.log("gsa: %s as %s: %s" % ("host", "claim", DUMMY))
+        self.assertEqual(list(home.iterdir()), [])
+
+
+class CodeQuestion(unittest.TestCase):
+    """Apple's question for the code, in the program's own words (apple.question)."""
+
+    def test_fixed_words_and_masked_numbers(self):
+        ways = gsa.Ways([(1, "+1 (•••) •••-••12", False), (2, "555 0100 %s" % DUMMY, True), (3, None, False)], False)
+        why = "-28248 Apple says %s and %s Enter the code Apple texted to %s." % (EMAIL, DUMMY, DUMMY)
+        p = gsa.prompt(("phone", 1, False), ways, "Apple did not send it that way (%s): choose another." % why)
+        message, options = apple.question(p)
+        self.assertEqual(message, "Apple didn't send the code that way: choose another. Enter the code Apple texted to +1 (•••) •••-••12.")
+        self.assertEqual(options, [("text:1", "Text +1 (•••) •••-••12"), ("call:1", "Call +1 (•••) •••-••12"),
+                                   ("call:2", "Call your trusted number"), ("text:3", "Text your trusted number"),
+                                   ("call:3", "Call your trusted number"), ("devices", "Send it to my Apple devices"),
+                                   ("again", "Send the code again")])
+        text = json.dumps([message, options], ensure_ascii=False)
+        for secret in (DUMMY, EMAIL, "-28248", "0100"):
+            self.assertNotIn(secret, text)
+
+    def test_both_sign_ins_ask_in_these_words(self):
+        from continuum_setup import trial
+        asked = []
+        p = gsa.prompt(gsa.DEVICES, gsa.Ways([], False), "Apple did not send it that way (%s): choose another." % DUMMY)
+
+        def login(email, password, ask, status):
+            ask(p)
+            raise gsa.Cancelled()
+        for module, gate in ((apple, "check_live"), (trial, "check_trial")):
+            kept, real = getattr(module, gate), gsa.login
+            setattr(module, gate, lambda *a, **k: None)
+            gsa.login = login
+            try:
+                with self.assertRaises(gsa.Cancelled):
+                    module.sign_in(EMAIL, DUMMY, lambda message, ways: asked.append((message, ways)), lambda *a: None)
+            finally:
+                setattr(module, gate, kept)
+                gsa.login = real
+        self.assertEqual(len(asked), 2)
+        for message, ways in asked:
+            self.assertEqual(message, "Apple didn't send the code that way: choose another. Enter the code Apple sent to your Apple devices.")
+
+    def test_each_of_gsas_questions(self):
+        ways = gsa.Ways([(4, "+44 ••••• ••••89", False)], True)
+        self.assertEqual(apple.question(gsa.prompt(("phone", 4, True), ways))[0],
+                         "Apple is calling +44 ••••• ••••89: enter the code it reads out.")
+        self.assertEqual(apple.question(gsa.prompt(gsa.DEVICES, ways, "That code was wrong. Try again."))[0],
+                         "That code was wrong. Try again. Enter the code Apple sent to your Apple devices.")
+        self.assertEqual(apple.question(gsa.prompt(gsa.DEVICES, ways, "The code has 6 digits."))[0],
+                         "The code has 6 digits. Enter the code Apple sent to your Apple devices.")
+        odd = gsa.CodePrompt("Something new from %s" % DUMMY, [("x:%s" % DUMMY, DUMMY), ("again", DUMMY)])
+        self.assertEqual(apple.question(odd), ("Enter the code Apple sent you.", [("again", "Send the code again")]))
 
 
 class Gatekeeping(Page):
