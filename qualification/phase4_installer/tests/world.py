@@ -197,7 +197,9 @@ class Account(portal.Portal):
         return {}
 
     def assignApplicationGroupToAppId(self, body):
-        self.apps[body["appIdId"][3:]].add(next(g for g, i in self.groups.items() if i == body["applicationGroups"]))
+        # A list since BariStore 1.7.4 (as AltSign sends it): the App ID gets these groups, in place of those it had.
+        assert isinstance(body["applicationGroups"], list)
+        self.apps[body["appIdId"][3:]] = {g for g, i in self.groups.items() if i in body["applicationGroups"]}
         return {}
 
     def downloadTeamProvisioningProfile(self, body):

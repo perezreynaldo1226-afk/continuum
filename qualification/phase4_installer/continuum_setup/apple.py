@@ -12,8 +12,23 @@ from baristore.sign import bundle
 
 from . import Stop, admit, check_live, files, ledger
 
-# They see that someone signs in, but no name or password. Changed only with a new version of this program.
-ANISETTE = ("https://ani.sidestore.io", "https://ani.sidestore.app")
+# The anisette servers a sign-in may use: SideStore's own (SideStore/anisette-servers, servers.json, checked 2026-12-29:
+# "SideStore (New)" is new.ani.sidestore.io, which SideStore's troubleshooting page names first for login errors). They see that
+# someone signs in, but no name or password. Changed only with a new version of this program; no list from the web.
+SERVERS = {"new": "https://new.ani.sidestore.io", "io": "https://ani.sidestore.io", "app": "https://ani.sidestore.app"}
+# Two at most at a sign-in, as before (each gets up to gsa.IDENTITIES identities): the first, then the second.
+CHOSEN = ("new", "io")
+ANISETTE = tuple(SERVERS[a] for a in CHOSEN)
+
+
+def choose_servers(text):
+    """The servers for the next sign-in, by name: "io,app". One or two of SERVERS, each once. Stop for anything else."""
+    names = tuple(n.strip() for n in str(text).split(","))
+    if not 1 <= len(names) <= 2 or len(set(names)) != len(names) or not all(n in SERVERS for n in names):
+        raise Stop("The anisette servers are named from these, one or two: %s. Nothing was asked." % ", ".join(SERVERS))
+    global CHOSEN, ANISETTE
+    CHOSEN, ANISETTE = names, tuple(SERVERS[n] for n in names)
+    return CHOSEN
 GROUPS = "com.apple.security.application-groups"
 
 
@@ -69,9 +84,13 @@ def _no_log(text):
 
 def restrict():
     """Takes away what BariStore may change by itself: its list of servers comes from the web at every sign-in. And what it would
-    say or do by itself: no log of the sign-in, and no connection the gates (continuum_setup.GATES) don't admit."""
+    say or do by itself: no log of the sign-in, and no connection the gates (continuum_setup.GATES) don't admit. Starts a new
+    record of the sign-in (Attempts)."""
     http.dial = _admitted_dial
     gsa.log = anisette.log = portal.log = _no_log
+    global record
+    record = Attempts()
+    record.watch()
     anisette.SERVERS = list(ANISETTE)
     anisette.refresh = lambda failed=False: None
     anisette.servers = lambda: list(ANISETTE)
@@ -80,6 +99,123 @@ def restrict():
     gsa.IDENTITIES = 5              # New identities to try at a sign-in, instead of 20.
     http.DNS_SERVERS = ()           # No one else is asked where Apple is.
     portal.MACHINE_NAME = "Continuum"
+
+
+# What a sign-in that failed may say about itself, in the terminal (Attempts.lines): only these words and numbers. Never what Apple or
+# a server said, never a token, an identifier, a number, the Apple ID or anything typed.
+CODES = {-20101: "wrong password", -22406: "wrong password", -20970: "unknown Apple ID", -20209: "account locked",
+         -80045: "identity refused", -80046: "identity refused", -23782: "identity refused", -22410: "identity made for another client",
+         gsa.MISMATCH: "identity refused (environment mismatch)", -21669: "wrong code", -22421: "anisette resync asked"}
+PHASES = {"anisette": "asking the anisette server", "lookup": "Apple's lookup", "password": "the password step (SRP)",
+          "code": "the verification code", "token": "the developer token", "teams": "the team list"}
+OUTCOMES = ("WrongPassword", "UnknownAccount", "IdentityRefused", "ServiceRefused", "NoCode", "Stop", "Cancelled", "IdentityLost",
+            "Refused", "Other", "Unanswered", "Unusable")
+ADVICE = {
+    "IdentityRefused": "Apple turned down the sign-in identity the anisette server made. That isn't about your password or your Apple "
+                       "ID. Don't sign in again for now: send these lines, and wait.",
+    "ServiceRefused": "Apple's sign-in service answered with an error (HTTP 503). Don't sign in again for now: send these lines, and "
+                      "wait.",
+    "Unanswered": "The anisette servers didn't answer. Check Wi-Fi and the VPN. Don't sign in again for now: send these lines, and wait.",
+    "Unusable": "The anisette servers couldn't be used. Don't sign in again for now: send these lines, and wait.",
+    "WrongPassword": "Apple said the Apple ID or password is wrong. Before another try, check them at appleid.apple.com. Send these "
+                     "lines.",
+    "Stop": "Apple asked to stop for now (too many tries, or the account is locked). Don't sign in again today. Send these lines.",
+    "NoCode": "Apple didn't send a verification code. Don't sign in again for now: send these lines, and wait.",
+}
+OTHER_ADVICE = "Don't sign in again for now: send these lines, and wait."
+
+
+class Attempts:
+    """Which step, which server and which of Apple's codes each attempt of one sign-in ended at, from fixed lists only."""
+
+    def __init__(self):
+        self.phase, self.code, self.tries, self.failed = None, None, [], None
+
+    def watch(self):
+        """Around BariStore's own steps (the names gsa.login and gsa.login_on call): nothing else changes."""
+        def step(name, phase, real):
+            def stepped(*a, **more):
+                self.phase = phase
+                return real(*a, **more)
+            setattr(gsa, name, stepped)
+        for name, phase in (("srp_login", "password"), ("second_factor", "code"), ("app_token", "token")):
+            step(name, phase, REAL[name])
+        def grand_slam(server, adv, how):
+            self.phase = "lookup"
+            try:
+                return REAL["GrandSlam"](server, adv, how)
+            except BaseException as e:
+                self.tries.append((alias(server), how if how in anisette.CLAIMS else None, outcome(e), None))
+                self.failed = "lookup"
+                raise
+        gsa.GrandSlam = grand_slam
+
+        def checked(response):
+            try:
+                return REAL["check"](response)
+            except gsa.LoginError:
+                status = response.get("Status") if isinstance(response, dict) else None
+                code = status.get("ec") if isinstance(status, dict) else None
+                self.code = code if type(code) is int and code in CODES else "other"
+                raise
+        gsa.check = checked
+
+        def advertised(client, server):
+            self.phase = "anisette"
+            try:
+                return REAL["advertised"](client, server)
+            except RuntimeError as e:
+                self.tries.append((alias(server), None, outcome(e), None))
+                raise
+        anisette.advertised = advertised
+
+        def login_on(gs, email, password, ask):
+            self.code = None
+            try:
+                account = REAL["login_on"](gs, email, password, ask)
+            except BaseException as e:
+                self.tries.append((alias(gs.anisette.server), claim(gs), outcome(e), self.code))
+                self.failed = self.phase
+                raise
+            self.tries.append((alias(gs.anisette.server), claim(gs), "signed in", None))
+            return account
+        gsa.login_on = login_on
+
+    def lines(self):
+        """The terminal's words for a sign-in that didn't end signed in. Empty when nothing was attempted."""
+        if not self.tries:
+            return []
+        last = self.tries[-1]
+        counted = {}
+        for t in self.tries:
+            counted[t] = counted.get(t, 0) + 1
+        said = ["Sign-in diagnostic (Continuum's own words, nothing of what was typed):",
+                "  %d attempt(s), ended at: %s" % (len(self.tries), PHASES.get(self.failed or self.phase, "before Apple")),
+                *["  %s× server %s%s: %s%s" % (n, server, " as %s" % how if how else "", what,
+                                               ", Apple code %d (%s)" % (code, CODES[code]) if type(code) is int else
+                                               ", Apple code not on the known list" if code == "other" else "")
+                  for (server, how, what, code), n in counted.items()],
+                ADVICE.get(last[2], OTHER_ADVICE)]
+        return said
+
+
+REAL = {"srp_login": gsa.srp_login, "second_factor": gsa.second_factor, "app_token": gsa.app_token, "GrandSlam": gsa.GrandSlam,
+        "check": gsa.check, "advertised": anisette.advertised, "login_on": gsa.login_on}
+record = Attempts()
+
+
+def alias(server):
+    return next((n for n, url in SERVERS.items() if url == server), "other")
+
+
+def claim(gs):
+    """Which client the attempt told Apple it is: a current Mac, or what the server advertised."""
+    told = (getattr(gs, "info", None) or {}).get("client_info")
+    return anisette.CURRENT_MAC if told == anisette.CURRENT_MAC_CLIENT_INFO else anisette.ADVERTISED
+
+
+def outcome(e):
+    return next((c.__name__ for c in type(e).__mro__ if c.__name__ in OUTCOMES), "Other")
 
 
 def sign_in(email, password, ask, status):
@@ -237,7 +373,8 @@ class Account:
         """The profile of an App ID that may use the group. With `group_id` that may be changed: twice changes nothing more."""
         found = read_profile(self.service.profile(team.id, app))
         if group not in found["groups"] and group_id is not None:
-            if not self.service.assign_group(team.id, app, group_id):
+            # BariStore 1.7.4 gives an App ID the groups listed, in place of those it has: Continuum's own App ID has only this one.
+            if not self.service.assign_groups(team.id, app, [group_id]):
                 raise Stop("Apple didn't allow the shared storage that Continuum needs.")
             found = read_profile(self.service.profile(team.id, app))
         return found

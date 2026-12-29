@@ -66,8 +66,14 @@ def sign_in(signer=None, choose=None, purpose=None):
     `signer`: apple.sign_in."""
     if signer is None:
         from .apple import sign_in as signer
-    from . import signin
-    result = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE).run()
+    from . import apple, signin
+    apple.record = apple.Attempts()
+    try:
+        result = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE).run()
+    except Stop:
+        for line in apple.record.lines():       # Here only, not on the page: the terminal's line to send.
+            say(line)
+        raise
     return result if choose is not None else result[0]
 
 
