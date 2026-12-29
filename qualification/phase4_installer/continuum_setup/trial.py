@@ -1,4 +1,4 @@
-"""python3 -m continuum_setup.trial inventory | run PACKAGE | look | show
+"""python3 -m continuum_setup.trial inventory [--anisette=new,io] | run PACKAGE | look | show
 
 One first installation of a separate test app, once, to see what iOS says about an app that was just signed
 (qualification/FIRST_INSTALL_TRIAL.md). It is not Continuum: no extension, no shared storage, no shared keychain, and a
@@ -689,6 +689,9 @@ class Trial:
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     check_trial(reading=words[:1] == ["inventory"])
+    if words[:1] == ["inventory"] and len(words) == 2 and words[1].startswith("--anisette="):
+        apple.choose_servers(words[1].split("=", 1)[1])         # Only from apple.SERVERS, one or two.
+        words = words[:1]
     if not words or words[0] not in ("inventory", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
