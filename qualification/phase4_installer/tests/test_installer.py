@@ -1069,7 +1069,7 @@ class Program(Case):
         self.addCleanup(os.umask, umask)
         for where, name, value in ((program, "folder", lambda: self.w.home), (program, "say", self.said.append), (program, "status", lambda *a: None),
                                    (link, "on_wifi", lambda status: self.w.phone), (apple, "sign_in", lambda *a: self.w.account),
-                                   (trust, "ROOT_KEYS", w.ROOTS), (builtins, "input", lambda text: self.answers.pop(0)), (program.getpass, "getpass", lambda text: "")):
+                                   (trust, "ROOT_KEYS", w.ROOTS), (builtins, "input", lambda text: self.answers.pop(0)), (program.prompt, "secret", lambda label, say: "")):
             self.addCleanup(setattr, where, name, getattr(where, name))
             setattr(where, name, value)
 
