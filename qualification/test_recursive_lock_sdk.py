@@ -61,11 +61,12 @@ void os_unfair_recursive_lock_unlock(os_unfair_recursive_lock_t);
 bool os_unfair_recursive_lock_trylock(os_unfair_recursive_lock_t);
 """
     calls = """
-void check(void *lock, uint32_t options) {
+bool check(void *lock, uint32_t options) {
     os_unfair_recursive_lock_lock_with_options(lock, options);
     os_unfair_recursive_lock_unlock(lock);
-    (void)os_unfair_recursive_lock_trylock(lock);
-    (void)os_unfair_recursive_lock_tryunlock4objc(lock);
+    bool tried = os_unfair_recursive_lock_trylock(lock);
+    bool released = os_unfair_recursive_lock_tryunlock4objc(lock);
+    return tried && released;
 }
 """
     for name, prefix, block, expected in [
@@ -83,17 +84,54 @@ void check(void *lock, uint32_t options) {
         print("PASS:", name)
     if a.sdk:
         sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+        version = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"], text=True).strip()
         print(subprocess.check_output(["xcodebuild", "-version"], text=True).strip())
-        print("SDK:", sdk)
+        print("SDK:", sdk, version)
+        has_recursive_header = (Path(sdk) / "usr/include/os/recursive_lock.h").is_file()
+        expect_conflict = tuple(map(int, version.split(".")[:2])) >= (27, 3)
+        if expect_conflict and not has_recursive_header:
+            raise SystemExit("Expected recursive_lock.h is absent; inspect this SDK.")
         compiler = ["xcrun", "--sdk", "iphoneos", "clang", "-isysroot", sdk,
                     "-target", "arm64-apple-ios15.0", "-Werror=unguarded-availability"]
-        for name, block in [("original", old), ("candidate", new)]:
-            result = compile_source(compiler, common + "#include <os/lock.h>\n" + block + calls)
-            print("Actual SDK", name, "exit", result.returncode, flush=True)
-            if result.stderr:
-                print(result.stderr)
-            if name == "candidate" and result.returncode:
+        includes = "#include <os/lock.h>\n"
+        if has_recursive_header:
+            includes += "#include <os/recursive_lock.h>\n"
+        symbols = ("os_unfair_recursive_lock_unlock", "os_unfair_recursive_lock_trylock")
+
+        def check_sdk(label, original_result, candidate_result):
+            for name, result in [("original", original_result), ("candidate", candidate_result)]:
+                print(label, name, "exit", result.returncode, flush=True)
+                if result.stderr:
+                    print(result.stderr)
+            if candidate_result.returncode:
                 raise SystemExit("Candidate rejected by actual SDK. Do not integrate.")
+            if expect_conflict or original_result.returncode:
+                if (not original_result.returncode or
+                    not all("conflicting types for '" + symbol + "'" in original_result.stderr
+                            for symbol in symbols)):
+                    raise SystemExit("Actual SDK negative control did not reproduce the known conflict.")
+            print("PASS:", label)
+
+        check_sdk("Actual SDK declarations",
+                  compile_source(compiler, common + includes + old + calls),
+                  compile_source(compiler, common + includes + new + calls))
+
+        # Test the actual full header and Clang module import that exposed the
+        # declarations in BackgroundTasks.m, not just a synthetic C header.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = []
+            for name, data in [("original", original), ("candidate", changed)]:
+                (root / "utils.h").write_bytes(data)
+                result = subprocess.run(
+                    [*compiler, "-x", "objective-c", "-fobjc-arc", "-fmodules",
+                     "-fmodules-cache-path=" + str(root / ("modules-" + name)),
+                     "-I", str(root), "-fsyntax-only", "-"],
+                    input='#import "utils.h"\n', text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                results.append(result)
+            check_sdk("Actual SDK full header with modules", *results)
     else:
         print("Fixture checks only; actual SDK header/build not tested.")
 
