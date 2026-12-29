@@ -3,6 +3,7 @@
 Nothing is revoked, and nothing is made without the plan the user agreed to."""
 
 import hashlib
+import os
 import re
 import urllib.parse
 
@@ -30,6 +31,7 @@ def choose_servers(text):
     CHOSEN, ANISETTE = names, tuple(SERVERS[n] for n in names)
     return CHOSEN
 GROUPS = "com.apple.security.application-groups"
+APP_GROUPS = "APG3427HIY"           # The App ID feature that lets it have app groups (BariStore's assign_groups).
 
 
 class Client(http.Client):
@@ -370,44 +372,88 @@ class Account:
         return self.listed_groups(team).get(identifier)
 
     def listed_groups(self, team):
-        """{identifier: the portal's id} of the team's app groups. Only reads (BariStore's group_ids would make missing ones)."""
-        return {portal._s(g, "identifier"): portal._s(g, "applicationGroup") for g in portal._list(self.service.call(
-            "listApplicationGroups", team.id), "applicationGroupList") if portal._s(g, "identifier") and portal._s(g, "applicationGroup")}
+        """{identifier: the portal's id} of the team's app groups. Only reads (BariStore's group_ids would make missing ones).
+        Stops if a name or an id is there twice, or one is missing: then which is which can't be told."""
+        pairs = [(portal._s(g, "identifier"), portal._s(g, "applicationGroup")) for g in portal._list(self.service.call(
+            "listApplicationGroups", team.id), "applicationGroupList")]
+        names, ids = [n for n, _ in pairs], [i for _, i in pairs]
+        if not all(names) or not all(ids) or len(set(names)) != len(names) or len(set(ids)) != len(ids):
+            raise Stop("Apple's list of app groups can't be read for sure. Nothing was changed. Send this message.")
+        return dict(pairs)
 
     def has_device(self, team, udid):
         return has([portal._s(d, "deviceNumber") for d in portal._list(self.service.call("listDevices", team.id), "devices")], udid)
 
-    def profile(self, team, app, group, group_id=None):
-        """The profile of an App ID that may use the group. With `group_id` that may be changed: twice changes nothing more."""
+    def app_id(self, team, app):
+        """The App ID as Apple lists it now, or None."""
+        return next((a for a in self.service.app_ids(team.id) if a.id == app.id and a.identifier.lower() == app.identifier.lower()), None)
+
+    def profile(self, team, app, group, group_id=None, journal=None, made_here=False):
+        """The profile of an App ID that may use the group. With `group_id` and `journal` the group may be given to it, only to
+        an App ID this attempt made (`made_here`, the account ledger's): Apple gives an App ID the groups it is sent in place of
+        those it has, and what an App ID has can't be read for sure, a profile may be out of date. Each of the two requests is
+        asked once (journal.once), in the order BariStore's assign_groups sends them, and looked for again after an unclear
+        answer instead of being sent again."""
+        found = self.checked_profile(team, app)
+        if group in found["groups"] or group_id is None:
+            return found
+        if not made_here:
+            raise Stop("This App ID doesn't have the storage Continuum needs, and the app groups it has can't be read for sure. "
+                       "Nothing was changed.")
+        if found["groups"]:
+            raise Stop("A new App ID has app groups already. Nothing was changed. Send this message.")
+        if self.listed_groups(team).get(group) != group_id:
+            raise Stop("Apple's app group isn't the one that was made. Nothing was changed. Send this message.")
+        journal.once("features:" + app.id, lambda: True if (self.app_id(team, app) or app).features.get(APP_GROUPS) is True else None,
+                     lambda: self.change("updateAppId", team, {APP_GROUPS: True, "appIdId": app.id}))
+        journal.once("groups:" + app.id, lambda: self.checked_profile(team, app) if group in self.checked_profile(team, app)["groups"]
+                     else None, lambda: self.change("assignApplicationGroupToAppId", team, {"appIdId": app.id, "applicationGroups": [group_id]}))
+        found = self.checked_profile(team, app)
+        if found["groups"] != [group]:
+            raise Stop("Apple's answer has other app groups than the one asked for. Nothing else is asked. Send this message.")
+        return found
+
+    def checked_profile(self, team, app):
         found = read_profile(self.service.profile(team.id, app))
-        if group not in found["groups"] and group_id is not None:
-            # BariStore's assign_groups gives the App ID the groups listed in place of those it has (1.7.4): so every group it has
-            # now is listed too, by the portal's id. One that can't be named for sure stops it before anything is sent.
-            had, known = list(found["groups"]), self.listed_groups(team)
-            if not all(isinstance(g, str) and known.get(g) for g in had) or len(set(had)) != len(had):
-                raise Stop("This App ID has app groups that can't be matched for sure, and Apple would replace them. Nothing was changed.")
-            if not self.service.assign_groups(team.id, app, [known[g] for g in had] + [group_id]):
-                raise Stop("Apple didn't allow the shared storage that Continuum needs.")
-            found = read_profile(self.service.profile(team.id, app))
-            if not set(had) | {group} <= set(found["groups"]):
-                raise Stop("Apple's answer lost an app group of this App ID. Nothing else is asked. Send this message.")
+        if found["team"] != team.id or found["identifier"].lower() != app.identifier.lower() or not isinstance(found["groups"], list) or \
+                not all(isinstance(g, str) for g in found["groups"]):
+            raise Stop("Apple's permission is for another team or app. Nothing was changed. Send this message.")
         return found
 
     def import_certificate(self, team, p12_data, password):
-        """A certificate the team still lists, from a .p12 exported where it was made (BariStore's Options › Apple ID ›
-        Certificates › Export), becomes the one Continuum signs with: BariStore's open_p12 and Portal.adopt. Only reads at Apple.
-        Never over a key that is here already. The key stays on this device; the file is the user's, and isn't kept."""
+        """A certificate the team still lists, from a .p12 exported where it was made, becomes the one Continuum signs with. Only
+        reads at Apple. BariStore's open_p12 reads the file, and the checks are Portal.adopt's (the key is the certificate's, the
+        team lists exactly this certificate), with more: Apple's own chain, valid now, listed once, with a machine id. Portal.adopt
+        itself writes over a key that is there, so the key is published by files.publish: never over anything, also not over a
+        damaged file or a link. Nothing is written until every check passed. The caller holds Setup's lock (Setup.import_certificate)."""
         check_live()
-        if portal.load_key() is not None:
+        path = state.mine("signing-key.der")
+        if os.path.lexists(path):
             raise Stop("Continuum has a signing key here already. It is never replaced. Nothing was changed.")
         if not p12.is_p12(p12_data):
             raise Stop("That isn't a certificate file (.p12). Nothing was changed.")
         try:
             der_bytes, key = p12.open_p12(p12_data, password)
-            serial = self.service.adopt(team.id, der_bytes, key)
-        except (p12.P12Error, portal.PortalError) as e:
-            raise Stop("The certificate couldn't be taken over (%s). Nothing was changed." % type(e).__name__) from e
-        return serial
+            info = der.cert_info(der_bytes)
+        except (p12.P12Error, ValueError) as e:
+            raise Stop("The certificate file couldn't be opened (%s). Nothing was changed." % type(e).__name__) from None
+        if not portal.spki_matches(info.spki, crypto.rsa_public_pkcs1(key)):
+            raise Stop("The key in the file doesn't belong to its certificate. Nothing was changed.")
+        if not info.not_before <= files.now() < info.not_after:
+            raise Stop("That certificate isn't valid now. Nothing was changed.")
+        from . import package
+        package.chain(info)                         # Signed by Apple, as one Continuum can be signed with.
+        try:
+            listed = [c for c in self.service.certificates(team.id) if portal._content(c) == der_bytes]
+        except portal.PortalError as e:
+            raise Stop("Apple's list of certificates couldn't be read (%s). Nothing was changed." % type(e).__name__) from None
+        if len(listed) != 1 or not portal._s(listed[0], "machineId"):
+            raise Stop("This Apple ID doesn't list that certificate as one that can be used. Nothing was changed.")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        try:
+            files.publish(path, crypto.rsa_to_der(key))
+        except FileExistsError:
+            raise Stop("A signing key appeared here meanwhile. It is never replaced. Nothing was changed.") from None
 
 
 def has(devices, udid):

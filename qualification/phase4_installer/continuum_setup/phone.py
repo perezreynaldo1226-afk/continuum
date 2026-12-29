@@ -84,6 +84,7 @@ class Reading:
     def __init__(self, udid, boot, os, build, apps, extensions, profiles, code):
         self.udid, self.boot, self.os, self.build = udid, boot, os, build
         self.apps, self.extensions, self.profiles, self.code = apps, extensions, profiles, code
+        self.model = ""         # "iPhone16,2", as the phone says it: Apple's model name, nothing of the owner's.
 
     def has_profile(self, digest):
         return any(p["digest"] == digest for p in self.profiles)
@@ -166,7 +167,10 @@ class Phone:
                 profiles.append(apple.read_profile(data))
             except Exception:       # Someone else's broken profile is no profile of ours.
                 continue
-        return Reading(*said, apps, extensions, profiles, code_identities(self.session))
+        reading = Reading(*said, apps, extensions, profiles, code_identities(self.session))
+        model = p.get("ProductType")
+        reading.model = model if isinstance(model, str) and model.isascii() and model.replace(",", "").isalnum() and len(model) <= 32 else ""
+        return reading
 
     @staticmethod
     def remote(name):

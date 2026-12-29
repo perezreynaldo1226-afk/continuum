@@ -126,7 +126,7 @@ class ImportCertificate(Case):
     def test_a_listed_one_becomes_continuums(self):
         data, cert = self.p12()
         team, before = self.w.team, len(self.w.service.calls)
-        self.w.account.import_certificate(team, data, "made-up-7")
+        self.assertIsNone(self.w.account.import_certificate(team, data, "made-up-7"))
         self.assertEqual(self.w.service.calls[before:], ["listAllDevelopmentCerts"])          # Only read at Apple.
         found = self.w.account.own_certificate(team)
         self.assertEqual((found["der"], found["machine"]), (cert, "MACHINE-1"))
@@ -141,8 +141,54 @@ class ImportCertificate(Case):
         self.assertEqual(open(self.key_file(), "rb").read(), kept)
         self.assertEqual(self.w.service.calls[before:], [])
 
+    def test_never_over_anything_with_the_name(self):
+        """A damaged key file, a link that leads nowhere, and one that appears while the file is opened: each is left as it is."""
+        data, _ = self.p12()
+        for make in ("damaged", "link", "meanwhile"):
+            with self.subTest(make=make):
+                path, real = self.key_file(), p12.open_p12
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                if make == "damaged":
+                    files.write(path, b"not a key")
+                elif make == "link":
+                    os.symlink(os.path.join(os.path.dirname(path), "nowhere"), path)
+                else:
+                    p12.open_p12 = lambda *a: (files.write(path, b"another"), real(*a))[1]
+                try:
+                    self.stops("has a signing key here already" if make != "meanwhile" else "appeared here meanwhile",
+                               self.w.account.import_certificate, self.w.team, data, "made-up-7")
+                finally:
+                    p12.open_p12 = real
+                if make == "link":
+                    self.assertTrue(os.path.islink(path) and not os.path.exists(path))
+                else:
+                    self.assertEqual(open(path, "rb").read(), b"not a key" if make == "damaged" else b"another")
+                self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.endswith(".tmp")], [])
+                os.remove(path)
+
+    def test_only_a_certificate_that_works_now(self):
+        from baristore import crypto
+        from cryptography.hazmat.primitives.serialization import load_der_private_key
+        key, other = crypto.rsa_generate(), crypto.rsa_generate()
+        for cert, text in ((w.issue(load_der_private_key(crypto.rsa_to_der(key), None).public_key(), days=1), "isn't valid now"),
+                           (w.issue(load_der_private_key(crypto.rsa_to_der(other), None).public_key()), "P12Error")):    # BariStore's open_p12 refuses first.
+            with self.subTest(text=text):
+                w.Clock.shift = 2 * DAY if text == "isn't valid now" else 0
+                self.addCleanup(setattr, w.Clock, "shift", 0)
+                self.w.service.certs.append((cert, "MACHINE-1"))
+                with self.assertRaises(Stop) as e:
+                    self.w.account.import_certificate(self.w.team, p12.pkcs12(cert, key, "made-up-7", "Exported"), "made-up-7")
+                self.assertIn(text, str(e.exception))
+                self.assertFalse(os.path.lexists(self.key_file()))
+
+    def test_not_while_an_installation_is_open(self):
+        data, _ = self.p12()
+        self.w.begin()
+        self.stops("isn't finished", self.w.setup.import_certificate, self.w.account, self.w.team, data, "made-up-7")
+        self.assertFalse(os.path.lexists(self.key_file()))
+
     def test_refusals_change_nothing_and_say_no_password(self):
-        for data, password, text in ((self.p12(listed=False)[0], "made-up-7", "PortalError"), (self.p12()[0], "wrong-one-9", "P12Error"),
+        for data, password, text in ((self.p12(listed=False)[0], "made-up-7", "doesn't list that certificate"), (self.p12()[0], "wrong-one-9", "P12Error"),
                                      (b"not a certificate", "made-up-7", "isn't a certificate file")):
             with self.assertRaises(Stop) as e:
                 self.w.account.import_certificate(self.w.team, data, password)
@@ -164,7 +210,7 @@ class Install(Case):
     def test_registering_the_iphone_is_its_own_agreement(self):
         attempt, asked = self.w.plan()
         said = dict(asked)["device"]
-        self.assertIn("register this iPhone (iPhone, iOS 27.2, its number ending in %s)" % w.UDID[-8:], said)
+        self.assertIn("register this iPhone (iPhone16,2, iOS 27.2 (24C100), its number ending in %s)" % w.UDID[-8:], said)
         self.assertNotIn(w.UDID[:-8], said)
         self.stops("Nothing was changed", self.w.setup.begin, attempt, [code for code, _ in asked if code != "device"])
         self.assertEqual(self.w.service.count("addDevice"), 0)
@@ -182,35 +228,66 @@ class Install(Case):
         self.w.run()
         self.assertEqual(self.w.service.count("addDevice"), 0)
 
-    def test_an_app_ids_other_group_is_kept(self):
-        """BariStore's assign_groups replaces an App ID's groups: the one it had already is listed with Continuum's."""
+    def test_an_app_id_made_before_is_not_given_the_group(self):
+        """Apple gives an App ID the groups it is sent in place of those it has, and those can't be read for sure."""
         s = self.w.service
-        s.groups["group.example.other"] = "group-other"
+        attempt, asked = self.w.plan()
+        s.apps[NAMES[0]] = {"group.example.other"}
+        attempt["register"].remove(NAMES[0])
+        self.w.setup.begin(attempt, [code for code, _ in asked])
+        self.assertIn("can't be read for sure", self.w.run())
+        self.assertEqual([s.count(e) for e in ("updateAppId", "assignApplicationGroupToAppId")], [0, 0])
+        self.assertEqual(s.apps[NAMES[0]], {"group.example.other"})
+
+    def test_a_new_app_id_with_groups_already_stops(self):
+        s = self.w.service
         made = s.addAppId
 
         def with_a_group(body):
             r = made(body)
-            if body["identifier"] == NAMES[0]:
-                s.apps[NAMES[0]] = {"group.example.other"}
+            s.apps[body["identifier"]] = {"group.listed.nowhere"}
             return r
         s.addAppId = with_a_group
         self.w.begin()
-        self.w.run()
-        self.assertEqual(s.apps[NAMES[0]], {"group.example.other", "group.com.SideStore.SideStore." + TEAM})
+        self.assertIn("has app groups already", self.w.run())
+        self.assertEqual([s.count(e) for e in ("updateAppId", "assignApplicationGroupToAppId")], [0, 0])
 
-    def test_a_group_that_cant_be_named_stops_first(self):
+    def test_a_group_listed_twice_stops(self):
         s = self.w.service
-        made = s.addAppId
-
-        def with_an_unknown_group(body):
-            r = made(body)
-            s.apps[body["identifier"]] = {"group.listed.nowhere"}
-            return r
-        s.addAppId = with_an_unknown_group
+        listed = s.listApplicationGroups
+        s.listApplicationGroups = lambda body: (lambda r: dict(r, applicationGroupList=r["applicationGroupList"] * 2))(listed(body))
         self.w.begin()
-        self.assertIn("can't be matched for sure", self.w.run())
+        self.assertIn("can't be read for sure", self.w.run())
         self.assertEqual(s.count("assignApplicationGroupToAppId"), 0)
-        self.assertEqual(s.apps[NAMES[0]], {"group.listed.nowhere"})
+
+    def test_each_group_request_is_asked_once(self):
+        """Done but unanswered: found, and the next App ID goes on. Unclear: looked for, not there, and not sent again."""
+        for endpoint in ("updateAppId", "assignApplicationGroupToAppId"):
+            for fault in ("lost", timeout()):
+                with self.subTest(endpoint=endpoint, fault=str(fault)):
+                    self.w.setup.close()
+                    self.w = World()
+                    s = self.w.service
+                    self.w.begin()
+                    s.faults[endpoint] = fault
+                    with self.assertRaises(portal.PortalError):
+                        self.w.run()
+                    said = self.w.run()
+                    if fault == "lost":
+                        self.assertNotIn("not sent again", said)
+                        self.assertEqual(s.count(endpoint), len(NAMES))
+                        self.assertTrue(all(s.apps[n] == {setup.GROUP + TEAM} for n in NAMES))
+                    else:
+                        self.assertIn("not sent again", said)
+                        self.assertEqual(s.count(endpoint), 1)
+
+    def test_an_unagreed_device_stops_before_the_certificate(self):
+        s = self.w.service
+        s.devices.append(w.UDID)
+        self.assertNotIn("device", self.w.begin())
+        s.devices.clear()
+        self.assertIn("registering it wasn't agreed to", self.w.run())
+        self.assertEqual([s.count(e) for e in ("submitDevelopmentCSR", "addDevice", "addAppId")], [0, 0, 0])
 
     def test_from_nothing(self):
         asked = self.w.begin()
@@ -277,9 +354,14 @@ class Install(Case):
         d.os, d.build = "27.2", "24C101"
         self.stops("(24C101) yet", self.w.plan)
         good = d.properties()
-        for name in good:
+        for name in set(good) - {"ProductType"}:
             d.properties = lambda: {k: v for k, v in good.items() if k != name}
             self.stops("which start", self.w.plan)
+        d.build = "24C100"
+        for model in (None, "iPhone 16 of Someone"):          # Optional, and only Apple's kind of name.
+            d.properties = lambda: dict({k: v for k, v in good.items() if k != "ProductType"}, BuildVersion="24C100",
+                                        **({} if model is None else {"ProductType": model}))
+            self.assertIn("register this iPhone (iPhone, iOS", dict(self.w.plan()[1])["device"])
 
     def test_only_one_at_a_time(self):
         self.stops("already running", setup.Setup, self.w.home, w.valid)

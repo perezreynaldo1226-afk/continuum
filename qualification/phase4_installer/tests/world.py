@@ -134,7 +134,7 @@ class Account(portal.Portal):
         self.gs = types.SimpleNamespace(http=apple.Client(fresh=True))
         self.team, self.free = team, True
         self.calls, self.faults = [], {}
-        self.certs, self.devices, self.apps, self.groups = [], [], {}, {}
+        self.certs, self.devices, self.apps, self.groups, self.features = [], [], {}, {}, {}
         self.days = 7
 
     def count(self, endpoint):
@@ -176,7 +176,7 @@ class Account(portal.Portal):
         return {}
 
     def listAppIds(self, _):
-        return {"appIds": [{"appIdId": "id-" + i, "identifier": i, "name": "x", "features": {}} for i in self.apps]}
+        return {"appIds": [{"appIdId": "id-" + i, "identifier": i, "name": "x", "features": dict(self.features.get(i, {}))} for i in self.apps]}
 
     def addAppId(self, body):
         assert body["identifier"] not in self.apps, "asked twice"
@@ -186,6 +186,8 @@ class Account(portal.Portal):
         return {"appId": {"appIdId": "id-" + body["identifier"], "identifier": body["identifier"], "name": "x", "features": {}}}
 
     def updateAppId(self, body):
+        i = body["appIdId"][3:]
+        self.features.setdefault(i, {}).update({k: v for k, v in body.items() if k != "appIdId"})
         return {}
 
     def listApplicationGroups(self, _):
@@ -252,7 +254,8 @@ class iPhone:
         self.wire, self.answers = [], {}        # {service: what it says instead}
 
     def properties(self):
-        return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os, "BuildVersion": self.build, "UniqueDeviceID": self.udid}
+        return {"BootSessionUUID": "boot-%d" % self.boots, "OSVersion": self.os, "BuildVersion": self.build, "UniqueDeviceID": self.udid,
+                "ProductType": "iPhone16,2"}
 
     def restart(self):
         self.boots += 1

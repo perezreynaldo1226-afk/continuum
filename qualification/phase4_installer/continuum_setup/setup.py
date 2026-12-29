@@ -106,13 +106,14 @@ class Setup:
             if own is None:
                 ask.append(("certificate", "Apple will be asked for one new signing certificate. This Apple ID has %d that still work. If "
                                            "Apple has no room for another, it says so, and nothing else happens: no certificate is "
-                                           "ever revoked, and the request is never sent twice." % len(account.certificates(team))))
+                                           "ever revoked, and after an unclear answer the request isn't sent again." % len(account.certificates(team))))
             elif before and own["fingerprint"] != before["certificate"]:
                 ask.append(("certificate", "Continuum will be signed with another certificate of the same Apple ID."))
             certificate = own["fingerprint"] if own else None
         if kind != RENEW and not account.has_device(team, reading.udid):
-            ask.append(("device", "Apple will be asked to register this iPhone (%s, iOS %s, its number ending in %s) to this Apple ID. "
-                                  "It can't be taken off again before the membership year ends." % (DEVICE_NAME, reading.os, reading.udid[-8:])))
+            ask.append(("device", "Apple will be asked to register this iPhone (%s, iOS %s (%s), its number ending in %s) to this "
+                                  "Apple ID. It can't be taken off again before the membership year ends." % (
+                                      reading.model or DEVICE_NAME, reading.os, reading.build, reading.udid[-8:])))
         portal, _ = account.app_ids(team)
         missing = [i for i in target["bundles"].values() if not portal.has(i)]
         if missing and kind == RENEW:
@@ -154,6 +155,13 @@ class Setup:
         self.ledger.begin(attempt["id"], release.accepted, attempt["target"]["team"], attempt["register"])
         self.journal.begin(attempt)
 
+    def import_certificate(self, account, team, p12_data, password):
+        """apple.Account.import_certificate, under this Setup's lock (the account ledger's), and not while an installation is open:
+        the key may not change under it. Not offered by any command yet."""
+        if self.journal.attempt is not None or self.journal.record["asked"]:
+            raise Stop("An installation isn't finished. The signing key isn't changed now. Nothing was changed.")
+        return account.import_certificate(team, p12_data, password)
+
     def cancel(self):
         """The names of pairing files that may be left in Continuum's folder."""
         a = self.journal.attempt
@@ -185,17 +193,17 @@ class Setup:
             return self.renew(account, team, phone, reading)
         trust.check_package(path, release)
         package.inspect(path, release)              # Before anything is asked for.
+        if "device" not in a["agreed"] and not account.has_device(team, reading.udid):      # Before anything is asked for.
+            raise Stop("Apple doesn't know this iPhone any more, and registering it wasn't agreed to. Run: continuum cancel")
         certificate = self.certificate(account, team)
         if "device" in a["agreed"]:
             account.device(team, reading.udid, DEVICE_NAME, self.journal)
-        elif not account.has_device(team, reading.udid):
-            raise Stop("Apple doesn't know this iPhone any more, and registering it wasn't agreed to. Run: continuum cancel")
         group = account.group(team, a["target"]["group"], self.journal)
         apps = self.register(account, team)
         self.status("Getting permission from Apple")
         profiles = {}
         for role, identifier in a["target"]["bundles"].items():
-            found = account.profile(team, apps[identifier.lower()], a["target"]["group"], group)
+            found = account.profile(team, apps[identifier.lower()], a["target"]["group"], group, self.journal, identifier in a["register"])
             if not package.fits(found, a["target"], identifier, certificate["fingerprint"], files.now(), reading.udid):
                 raise Stop("Apple's permission doesn't match this iPhone. Nothing was installed. Try again later.")
             profiles[role] = found
