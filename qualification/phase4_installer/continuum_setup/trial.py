@@ -708,13 +708,13 @@ def main(arguments=None):
         if words[0] == "run" and t.record.trial is not None:
             raise Stop("The trial was started before. It is never started again. Run: trial look")
         if words[0] != "look" or t.needs_account():
-            say("Your password goes to Apple only. It is not saved.")
-            account = sign_in(input("Apple ID: ").strip(), __import__("getpass").getpass("Password: "), program.ask_code, program.status)
+            account = program.sign_in(sign_in)
             team = choose(account, program.choose_team)
         if words[0] != "look" or (t.record.trial and t.record.trial["dispatched"]):
-            phone_ = connect(program.status)
+            phone_ = program.reading("Looking for this iPhone", connect)
         if words[0] == "inventory":
-            return say(json.dumps(summary(t.look(account, team, phone_)), indent=1))
+            seen = program.reading("Reading the account and the iPhone", lambda status: t.look(account, team, phone_))
+            return say(json.dumps(summary(seen), indent=1))
         if words[0] == "look":
             return say(json.dumps(t.observe(account, team, phone_), indent=1))
         seen = t.look(account, team, phone_)

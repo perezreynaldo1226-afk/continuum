@@ -1,13 +1,12 @@
 """continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]"""
 
 import argparse
-import getpass
 import os
 import sys
 
 from baristore import ashell
 
-from . import Stop, check_live
+from . import Stop, check_live, prompt
 
 
 def folder():
@@ -56,10 +55,38 @@ def choose_team(teams):
     return teams[int(typed) - 1]
 
 
-def sign_in():
-    from . import apple
-    say("Your password goes to Apple only, as a proof that you know it. It is not saved.")
-    return apple.sign_in(input("Apple ID: ").strip(), getpass.getpass("Password: "), ask_code, status)
+SIGN_IN_TOO_LONG = ("The sign-in didn't finish in %d minutes, so it was stopped. Nothing was changed on your Apple account. Check that "
+                    "Wi-Fi works, then run the same command again. A code that Apple sent meanwhile isn't needed any more."
+                    % (prompt.SIGN_IN // 60))
+READING_TOO_LONG = ("This didn't finish in %d minutes, so it was stopped. It only reads, so nothing was changed. Check Wi-Fi and "
+                    "LocalDevVPN, keep a-Shell in front, then run the same command again." % (prompt.READING // 60))
+CHANGING_TOO_LONG = ("This takes longer than usual. Keep a-Shell in front and wait: every request ends by itself. If you have to stop, "
+                     "run continuum continue later: it checks with Apple and the iPhone before anything is asked again.")
+
+
+def sign_in(signer=None):
+    """The Apple ID, the password (prompt.secret), and the sign-in, with signs of life and a limit. `signer`: apple.sign_in."""
+    if signer is None:
+        from .apple import sign_in as signer
+    say("Signing in to Apple. Your password goes to Apple only, as a proof that you know it. It is not saved.")
+    email = input("Apple ID: ").strip()
+    if not email:
+        raise Stop("No Apple ID was given. Nothing was sent to Apple.")
+    password = prompt.secret("Password: ", say)
+    with prompt.Waiting(status, "Signing in to Apple", prompt.SIGN_IN, True, SIGN_IN_TOO_LONG) as w:
+        return signer(email, password, w.asking(ask_code), w.status)
+
+
+def reading(what, f, *a):
+    """`f(*a, status)` that only reads: signs of life, and stopped at the limit."""
+    with prompt.Waiting(status, what, prompt.READING, True, READING_TOO_LONG) as w:
+        return f(*a, w.status)
+
+
+def changing(what, f, *a):
+    """`f(*a, status)` that may change something: signs of life, advice at the limit, never cut off."""
+    with prompt.Waiting(status, what, prompt.CHANGING, False, CHANGING_TOO_LONG) as w:
+        return f(*a, w.status)
 
 
 def read(path):
@@ -106,7 +133,7 @@ def main(arguments=None):
             for name in still:
                 say("Not confirmed yet: " + name)
             return say("Nothing was sent again." if found or still else "Nothing is waiting for Apple.")
-        phone = link.here(status) if local else link.on_wifi(status)
+        phone = changing("Connecting to the iPhone", link.here if local else link.on_wifi)
         account = team = None
         waiting = s.journal.attempt
         if waiting is None:
@@ -121,7 +148,12 @@ def main(arguments=None):
             for _, text in asked:
                 say("- " + text)
             s.begin(attempt, [code for code, _ in asked] if yes("Go on?") else [])
-        file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+        with prompt.Waiting(status, "Working", prompt.CHANGING, False, CHANGING_TOO_LONG) as w:
+            s.status = w.status
+            try:
+                file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+            finally:
+                s.status = status
         say("Open Continuum. In Settings, Pairing File, choose the file %s in its own folder. It is deleted afterwards." % file)
         works = yes("Does Continuum open, and did it take the file?")
         for name in s.opened(works, phone):
