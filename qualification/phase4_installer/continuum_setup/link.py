@@ -7,6 +7,7 @@ from baristore.pairing import flow, netinfo
 from . import Stop, files, phone
 
 LOOK = 4
+OVER = "The time for pairing is over. Whether your iPhone took it is unknown. Don't pair again. Send this line."
 PAIR = 5 * 60       # Seconds for all of it, also while a code is shown.
 
 
@@ -65,7 +66,7 @@ def pair(say, version=None):
         with Awake():
             flow.run(event, limit)
     except flow.Failed as e:
-        raise Stop("The time for pairing is over. Nothing was paired. You can start again." if limit.is_set() else str(e)) from e
+        raise Stop(OVER if limit.is_set() else str(e)) from e
 
 
 def pair_with_file(data):
