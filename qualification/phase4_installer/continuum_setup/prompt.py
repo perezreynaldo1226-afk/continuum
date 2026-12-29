@@ -1,136 +1,18 @@
-"""What the person types and sees while waiting: the password, signs of life, and limits that say what to do next.
+"""Signs of life while something takes time, and limits that say what to do next.
 
-Python's getpass is not used. In a-Shell its password prompt didn't respond, twice (owner, inventory, 2026-12-29), while the
-Apple ID before it, read with input(), arrived. getpass reads /dev/tty whenever it can open it, not the input that input() reads;
-that a-Shell's keyboard doesn't reach /dev/tty is the likely reason, not yet seen on the iPhone itself. So the password is read
-from the same input as the Apple ID, on the program's own thread, with echo switched off.
+The password isn't typed in the terminal: a-Shell's can't hide typing (owner, the offline test of an earlier prompt.secret, on the
+iPhone, 2026-12-29: "Typing can't be hidden here"). It is typed on a page instead (signin.py)."""
 
-The password is asked only once hidden typing is shown to work, right before it: echo is off and reads back as off, the test word
-`hidden` arrives exactly as typed, and the person says it didn't show (a-Shell's screen may show typing by itself, which no
-terminal setting reveals). Anything else, and the password isn't asked: nothing is sent. There is no other way in, the clipboard
-included. `python3 -m continuum_setup.prompt` makes the same test alone, before anything signs in.
-
-The password is never printed, counted, logged, saved or put into an error message. Only Apple's sign-in gets it."""
-
-import sys
 import threading
 import time
 
 from . import Stop
 
-WORD = "hidden"
 TICK = 5                # seconds without a word before a sign of life
 SIGN_IN = 300           # seconds, after which signing in stops at its next step
 READING = 180           # the same, for steps that only read
 CHANGING = 180          # seconds after which a step that may change something gets advice; it is never stopped
 REQUEST = 60            # the longest silence BariStore waits for before a request ends by itself (http.Client, tcp.read_exact)
-
-NOT_ASKED = "The password wasn't asked, and nothing was sent to Apple."
-CANT_HIDE = "Typing can't be hidden here. " + NOT_ASKED
-SHOWED = "The test word showed on the screen, so the password would too. " + NOT_ASKED
-NOT_THE_WORD = "The test word didn't arrive as typed, so the input can't be trusted. " + NOT_ASKED
-NOT_ANSWERED = "No clear answer. " + NOT_ASKED
-STOPPED_HERE = "Stopped before the password was sent. Nothing was sent to Apple."
-ECHO_STUCK = ("Typing couldn't be switched back on. Close a-Shell in the app switcher and open it again. The password wasn't "
-              "used: nothing was sent to Apple.")
-
-
-def _quiet(stream):
-    """Echo off on `stream`, and read back as off: (how to put it back), or None if that can't be had."""
-    try:
-        import termios
-        if not stream.isatty():
-            return None
-        fd = stream.fileno()
-        old = termios.tcgetattr(fd)
-        new = list(old)
-        new[3] &= ~termios.ECHO
-        termios.tcsetattr(fd, termios.TCSADRAIN, new)
-    except Exception:           # Not a terminal, or no termios: a-Shell's input may be either.
-        return None
-    back = list(old)
-
-    def restore():
-        termios.tcsetattr(fd, termios.TCSADRAIN, back)
-        if back[3] & termios.ECHO and not termios.tcgetattr(fd)[3] & termios.ECHO:
-            raise OSError("echo stays off")
-    try:
-        if termios.tcgetattr(fd)[3] & termios.ECHO:
-            raise OSError("echo stays on")
-    except Exception:
-        try:
-            restore()
-        except Exception:
-            pass
-        return None
-    return restore
-
-
-def _hidden_line(stream, label, hide):
-    """One line typed with echo off. Echo is put back afterwards; if it can't be, Stop, and the line is dropped."""
-    back = hide(stream)
-    if back is None:
-        raise Stop(CANT_HIDE)
-    line, error = None, None
-    try:
-        sys.stdout.write(label)
-        sys.stdout.flush()
-        line = stream.readline()
-    except BaseException as e:
-        error = e
-    try:
-        back()
-    except Exception:
-        line = None
-        raise Stop(ECHO_STUCK) from None
-    finally:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-    if isinstance(error, KeyboardInterrupt):
-        raise Stop(STOPPED_HERE) from None
-    if error is not None:
-        raise Stop(CANT_HIDE) from None
-    return line
-
-
-def _line(stream, label):
-    sys.stdout.write(label)
-    sys.stdout.flush()
-    try:
-        return stream.readline()
-    except KeyboardInterrupt:
-        raise Stop(STOPPED_HERE) from None
-
-
-def hidden_typing_works(say, stream=None, hide=None):
-    """The test, alone: True, or Stop with why not. Nothing is sent anywhere."""
-    stream, hide = stream or sys.stdin, hide or _quiet
-    say("A test, so that a password can't show: type the word %s and press return. It shouldn't show while you type." % WORD)
-    typed = _hidden_line(stream, "Test: ", hide)
-    if not typed:
-        raise Stop(NOT_ANSWERED)
-    if typed.rstrip("\r\n").strip() != WORD:
-        raise Stop(NOT_THE_WORD)
-    answer = _line(stream, "Did any letters show on the screen? Type yes or no: ")
-    answer = answer.strip().lower() if answer else ""
-    if answer == "yes":
-        raise Stop(SHOWED)
-    if answer != "no":
-        raise Stop(NOT_ANSWERED)
-    return True
-
-
-def secret(label, say, stream=None, hide=None):
-    """The password, typed hidden, right after the test showed that hiding works. Never shown, never kept here."""
-    stream, hide = stream or sys.stdin, hide or _quiet
-    hidden_typing_works(say, stream, hide)
-    say("Now the password. Nothing shows while you type, not even dots. Press return at the end. To stop instead: ctrl, then c.")
-    line = _hidden_line(stream, label, hide)
-    password = line.rstrip("\r\n") if line else ""
-    if not password:
-        raise Stop("No password was given. Nothing was sent to Apple.")
-    say("Got it.")
-    return password
 
 
 _ABSENT = object()
@@ -244,11 +126,3 @@ class Waiting:
         self.watched = []
         return False
 
-
-if __name__ == "__main__":
-    # The test alone: no account, no phone, nothing sent.
-    try:
-        hidden_typing_works(lambda text: print(text, flush=True))
-        print("Hidden typing works here. Nothing was sent anywhere.")
-    except Stop as e:
-        sys.exit(str(e).replace("The password wasn't asked, and nothing was sent to Apple.", "Nothing was sent anywhere."))
