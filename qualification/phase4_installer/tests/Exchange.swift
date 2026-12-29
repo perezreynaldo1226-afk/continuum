@@ -3,7 +3,21 @@ import Foundation
 
 // Reads what Continuum Setup wrote, and writes what it has to read.
 @main struct Exchange {
+    // As the app would, with what the test says that it finds in itself.
+    static func answer(_ folder: URL) throws {
+        struct Seen: Decodable {
+            let marker: FirstLaunch.Marker, identifier: String, sequence: Int, release: String, os: String, build: String, boot: String
+            let parts: [String: FirstLaunch.Part]
+        }
+        let read = { try Data(contentsOf: folder.appendingPathComponent($0)) }
+        let s = try JSONDecoder().decode(Seen.self, from: read("seen.json"))
+        let observed = FirstLaunch.Observed(identifier: s.identifier, sequence: s.sequence, release: s.release, os: s.os, build: s.build, boot: s.boot,
+                                            parts: Dictionary(uniqueKeysWithValues: s.parts.map { (UpdateRole(rawValue: $0.key)!, $0.value) }))
+        try FirstLaunch.answer(read("challenge.json"), marker: s.marker, observed: observed, now: Date()).write(to: folder.appendingPathComponent("answer.json"))
+    }
+
     static func main() throws {
+        if CommandLine.arguments[1] == "answer" { return try answer(URL(fileURLWithPath: CommandLine.arguments[2])) }
         let folder = URL(fileURLWithPath: CommandLine.arguments[2]), now = Date(), team = "TEAM123456"
         let ledger = try AccountLedger(folder: folder)
         func portal(_ names: [String], _ time: Date) -> PortalSnapshot {

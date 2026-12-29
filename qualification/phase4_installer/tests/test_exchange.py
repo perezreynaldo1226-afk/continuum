@@ -1,10 +1,12 @@
 """The same record and the same release files, in both languages. Needs EXCHANGE, the compiled Exchange.swift."""
 
+import json
 import os
 import subprocess
 import tempfile
 import unittest
 
+import test_witness
 import world as w
 
 from baristore.apple import portal
@@ -43,6 +45,23 @@ class Exchange(unittest.TestCase):
         s = world.start()
         self.assertEqual((s.ledger.open(), len(s.ledger.record["found"])), ([], 1))
         s.close()
+
+    def test_the_first_launch(self):
+        """Python asks, Swift answers, Python judges."""
+        world = test_witness.Launched()
+        self.addCleanup(world.world.setup.close)
+        folder, seen = tempfile.mkdtemp(), world.app()
+        for change, wanted in ((lambda p: p.update(code="0" * 40), "contradicted"), (None, "corroborated")):
+            world.fresh()
+            files.write(os.path.join(folder, "challenge.json"), world.launch.challenge(world.attempt))
+            now = json.loads(json.dumps(seen))
+            now["marker"] = world.marker["firstLaunch"]
+            if change:
+                change(now["parts"]["liveProcess"])
+            files.write(os.path.join(folder, "seen.json"), json.dumps(now).encode())
+            exchange("answer", folder)
+            verdict, found = world.launch.accept(world.attempt, files.read(os.path.join(folder, "answer.json")), world.reading())
+            self.assertEqual(verdict, wanted, found)
 
 
 if __name__ == "__main__":

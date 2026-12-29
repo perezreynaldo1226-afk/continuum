@@ -16,6 +16,9 @@ if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=
 for word in ("sign_in","package","setup","Afc","app_container","install_profile","phone.Phone","upload"):
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
 if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
+# The contract for the first launch is offline: nothing uses it, on either side.
+if any(re.search(r"\bwitness\b|firstLaunch|FirstLaunch",t) for n,t in source.items() if n!="witness.py") or re.findall(r"^ *(?:from [.b].*|import (?:baristore|continuum).*)$",source["witness.py"],re.M)!=["from . import Stop, apple, files, phone, trust"] or set(re.findall(r"(?<!\.)\b(?:phone|apple)\.\w+",source["witness.py"]))!={"phone.MARKER","apple.GROUPS"}:raise RuntimeError("the first launch is connected to something")
+if any(re.search(r"\bFirstLaunch(Error)?\b|firstLaunch\b|first launch challenge",f.read_text(errors="ignore")) for f in here.glob("*.patch")):raise RuntimeError("the first launch is in the app")
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
     if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")
@@ -29,7 +32,7 @@ except importlib.metadata.PackageNotFoundError:python=None
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
 with tempfile.TemporaryDirectory() as t:
     t=pathlib.Path(t);root=t/"setup"
-    contracts=[here/"phase4"/(n+".swift") for n in ("UpdateFile","UpdateKeys","UpdateRelease","UpdatePlan","AccountLedger")]
+    contracts=[here/"phase4"/(n+".swift") for n in ("UpdateFile","UpdateKeys","UpdateRelease","UpdatePlan","AccountLedger","FirstLaunch")]
     swift=subprocess.Popen(["swiftc","-parse-as-library",*map(str,contracts),str(home/"tests/Exchange.swift"),"-o",str(t/"exchange")])
     try:
         if python is None:
@@ -48,7 +51,7 @@ with tempfile.TemporaryDirectory() as t:
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
-    for f in ("test_installer","test_exchange"):
+    for f in ("test_installer","test_witness","test_exchange"):
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange")},check=True,timeout=300)
 print("All Continuum Setup tests passed.")
