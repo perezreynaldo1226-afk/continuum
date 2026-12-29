@@ -40,7 +40,29 @@ cd inventory
 python3 -m continuum_setup.trial inventory
 ```
 
-Sign in when asked, and choose the team if there is more than one. Copy the summary it prints, and send only that. Then turn the VPN off.
-Send nothing from `.continuum-setup` or `.continuum-diagnostic`: they have the sign-in, the pairing key and logs.
+### Signing in
 
-If it stops with a message, send that line. Don't run it again by yourself.
+1. **Apple ID:** type it and press return.
+2. **A test word:** it asks you to type `hidden` while typing is switched off, then whether the letters showed.
+   - **They didn't show:** answer `no`. Then type the password. Nothing shows while you type, not even dots. Press return. It says `Got it.`
+   - **They showed, or a-Shell can't hide typing:** answer `yes`. Don't type the password. Copy it, for example in the Passwords
+     app, come back to a-Shell, type `paste` and press return. It is read from the clipboard, and the clipboard is emptied right after. If
+     your iPhone shares its clipboard with a Mac (Handoff), the Mac sees it while it is copied.
+3. **Waiting:** every 5 seconds without news it shows what it is doing, with the time so far: `Signing in to Apple … 25 s`. A code from
+   Apple can take as long as you need. The clock stops while it waits for you.
+4. **The code**, if Apple asks: type it, or the number of another way from the list.
+5. **The team**, if there is more than one.
+
+### If it stops or seems stuck
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| No reaction after you typed and pressed return | The program waits for input | Press **ctrl**, then **c** (a-Shell's ctrl key is above the keyboard). Nothing was sent. Send the last line |
+| `Signing in to Apple … 120 s` and counting | Apple or a sign-in server answers slowly | Wait. After 5 minutes it stops by itself and says so |
+| "The sign-in didn't finish in 5 minutes" | Stopped. It only signed in, so nothing changed on your account | Check Wi-Fi, then run `python3 -m continuum_setup.trial inventory` once more |
+| "This didn't finish in 3 minutes" | Looking for the iPhone or reading the lists took too long. Nothing changed | Check that LocalDevVPN is on and a-Shell is in front, then run it once more |
+| "Wrong password", "locked", "too many" | Apple's answer | Stop. **Don't try again** and send that line: more attempts can lock the Apple ID |
+| Anything else | | Send that line. Don't run it again by yourself |
+
+Afterwards, copy the summary it prints and send only that. Then turn the VPN off.
+Send nothing from `.continuum-setup` or `.continuum-diagnostic`: they have the sign-in, the pairing key and logs.
