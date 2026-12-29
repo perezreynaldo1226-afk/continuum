@@ -315,7 +315,14 @@ class Account:
     # BariStore's add_app_id and ensure_device send the same requests, but by themselves: run_installer_tests.py refuses them, so
     # every change goes through change() and the journal or ledger, once.
     def ask_app_id(self, team, identifier):
-        self.change("addAppId", team, {"identifier": identifier, "name": portal.clean_name("Continuum " + identifier.rsplit(".", 1)[-1])})
+        """The App ID Apple says it made, read as BariStore's Portal.add_app_id reads it, or None when its answer doesn't say so
+        for sure. Only this is proof that this attempt made it: one that is listed later may have come from anywhere."""
+        r = self.change("addAppId", team, {"identifier": identifier, "name": portal.clean_name("Continuum " + identifier.rsplit(".", 1)[-1])})
+        try:
+            made = portal.to_app_id(r["appId"]) if isinstance(r, dict) and isinstance(r.get("appId"), dict) else None
+        except (portal.PortalError, KeyError, TypeError, ValueError):
+            made = None
+        return made if made is not None and made.id and made.identifier == identifier else None
 
     def certificates(self, team):
         """{fingerprint: name} of those that still work, whoever has their key."""
@@ -390,7 +397,7 @@ class Account:
 
     def profile(self, team, app, group, group_id=None, journal=None, made_here=False):
         """The profile of an App ID that may use the group. With `group_id` and `journal` the group may be given to it, only to
-        an App ID this attempt made (`made_here`, the account ledger's): Apple gives an App ID the groups it is sent in place of
+        an App ID this attempt made (`made_here`: Apple's own answer to this attempt's addAppId, Setup.made): Apple gives an App ID the groups it is sent in place of
         those it has, and what an App ID has can't be read for sure, a profile may be out of date. Each of the two requests is
         asked once (journal.once), in the order BariStore's assign_groups sends them, and looked for again after an unclear
         answer instead of being sent again."""
@@ -406,8 +413,8 @@ class Account:
             raise Stop("Apple's app group isn't the one that was made. Nothing was changed. Send this message.")
         journal.once("features:" + app.id, lambda: True if (self.app_id(team, app) or app).features.get(APP_GROUPS) is True else None,
                      lambda: self.change("updateAppId", team, {APP_GROUPS: True, "appIdId": app.id}))
-        journal.once("groups:" + app.id, lambda: self.checked_profile(team, app) if group in self.checked_profile(team, app)["groups"]
-                     else None, lambda: self.change("assignApplicationGroupToAppId", team, {"appIdId": app.id, "applicationGroups": [group_id]}))
+        journal.once("groups:" + app.id, lambda: (lambda now: now if group in now["groups"] else None)(self.checked_profile(team, app)),
+                     lambda: self.change("assignApplicationGroupToAppId", team, {"appIdId": app.id, "applicationGroups": [group_id]}))
         found = self.checked_profile(team, app)
         if found["groups"] != [group]:
             raise Stop("Apple's answer has other app groups than the one asked for. Nothing else is asked. Send this message.")

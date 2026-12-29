@@ -158,7 +158,7 @@ class Setup:
     def import_certificate(self, account, team, p12_data, password):
         """apple.Account.import_certificate, under this Setup's lock (the account ledger's), and not while an installation is open:
         the key may not change under it. Not offered by any command yet."""
-        if self.journal.attempt is not None or self.journal.record["asked"]:
+        if self.journal.attempt is not None or self.journal.record["asked"] or self.ledger.open() or self.ledger.record["plans"]:
             raise Stop("An installation isn't finished. The signing key isn't changed now. Nothing was changed.")
         return account.import_certificate(team, p12_data, password)
 
@@ -203,7 +203,9 @@ class Setup:
         self.status("Getting permission from Apple")
         profiles = {}
         for role, identifier in a["target"]["bundles"].items():
-            found = account.profile(team, apps[identifier.lower()], a["target"]["group"], group, self.journal, identifier in a["register"])
+            app = apps[identifier.lower()]
+            found = account.profile(team, app, a["target"]["group"], group, self.journal,
+                                    self.attempt().get("made", {}).get(identifier) == app.id and app.identifier == identifier)
             if not package.fits(found, a["target"], identifier, certificate["fingerprint"], files.now(), reading.udid):
                 raise Stop("Apple's permission doesn't match this iPhone. Nothing was installed. Try again later.")
             profiles[role] = found
@@ -256,7 +258,7 @@ class Setup:
                 continue
             self.status("Asking Apple for " + identifier)
             wanted = [i for i in a["register"] if i != identifier]
-            if not self.ledger.register(identifier, a["id"], team.id, wanted, files.now(), portal, lambda i: account.ask_app_id(team, i)):
+            if not self.ledger.register(identifier, a["id"], team.id, wanted, files.now(), portal, lambda i: self.made(i, account.ask_app_id(team, i))):
                 portal, apps = account.app_ids(team)
                 if identifier not in self.ledger.check_requests(portal, files.now()):
                     raise l.WrongStep()
@@ -264,6 +266,11 @@ class Setup:
         if not all(portal.has(i) for i in a["target"]["bundles"].values()):
             raise l.PortalUnusable()
         return apps
+
+    def made(self, identifier, app):
+        """On disk as soon as Apple's answer is here: which App ID this attempt made, by its portal id. Nothing else ever is."""
+        if app is not None:
+            self.journal.update(made=dict(self.attempt().get("made", {}), **{identifier: app.id}))
 
     def renew(self, account, team, phone, reading):
         """One permission for each part. Each is written down before it is sent, sent once, and settled only by the very

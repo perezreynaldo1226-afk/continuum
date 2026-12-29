@@ -181,6 +181,14 @@ class ImportCertificate(Case):
                 self.assertIn(text, str(e.exception))
                 self.assertFalse(os.path.lexists(self.key_file()))
 
+    def test_not_while_the_account_has_a_plan(self):
+        data, _ = self.p12()
+        self.w.begin()
+        self.w.setup.journal._save(lambda record: record.update(attempt=None, asked={}))      # The journal alone looks finished.
+        self.assertTrue(self.w.setup.ledger.record["plans"])
+        self.stops("isn't finished", self.w.setup.import_certificate, self.w.account, self.w.team, data, "made-up-7")
+        self.assertFalse(os.path.lexists(self.key_file()))
+
     def test_not_while_an_installation_is_open(self):
         data, _ = self.p12()
         self.w.begin()
@@ -238,6 +246,30 @@ class Install(Case):
         self.assertIn("can't be read for sure", self.w.run())
         self.assertEqual([s.count(e) for e in ("updateAppId", "assignApplicationGroupToAppId")], [0, 0])
         self.assertEqual(s.apps[NAMES[0]], {"group.example.other"})
+
+    def test_an_app_id_that_appeared_after_the_plan_is_not_given_the_group(self):
+        """Missing when planned is no proof that this attempt made it: its profile may be empty only because it is out of date."""
+        s = self.w.service
+        self.w.begin()
+        s.apps[NAMES[0]] = set()                    # From anywhere, after the plan, before it was asked for.
+        self.assertIn("can't be read for sure", self.w.run())
+        self.assertEqual([s.count(e) for e in ("updateAppId", "assignApplicationGroupToAppId")], [0, 0])
+        self.assertNotIn(NAMES[0], self.w.setup.journal.record["attempt"].get("made", {}))
+
+    def test_only_apples_answer_for_this_identifier_is_proof(self):
+        s = self.w.service
+        made = s.addAppId
+        for answer in ({}, {"appId": {"appIdId": "", "identifier": NAMES[0]}}, {"appId": {"appIdId": "id-x", "identifier": "other.app"}},
+                       {"appId": {"appIdId": "id-" + NAMES[0], "identifier": "other.app"}}):
+            with self.subTest(answer=answer):
+                self.w.setup.close()
+                self.w = World()
+                s = self.w.service
+                made = s.addAppId
+                s.addAppId = lambda body, made=made, answer=answer: (made(body), answer)[1] if body["identifier"] == NAMES[0] else made(body)
+                self.w.begin()
+                self.assertIn("can't be read for sure", self.w.run())
+                self.assertEqual(s.count("assignApplicationGroupToAppId"), 0)
 
     def test_a_new_app_id_with_groups_already_stops(self):
         s = self.w.service
@@ -377,8 +409,9 @@ class Install(Case):
         self.assertIn("continuum check", self.w.run())
         self.assertEqual(s.count("addAppId"), 1)
         self.assertEqual(self.w.setup.check_again(self.w.account), ([NAMES[0]], []))
-        self.assertIn("Restart", self.w.run())
-        self.assertEqual(s.count("addAppId"), 4)
+        # Found, but which request made it isn't known: its groups aren't changed (they would be replaced).
+        self.assertIn("can't be read for sure", self.w.run())
+        self.assertEqual([s.count(e) for e in ("addAppId", "updateAppId", "assignApplicationGroupToAppId")], [len(NAMES), 0, 0])   # Each once.
 
     def test_app_id_never_arrived(self):
         s = self.w.service
