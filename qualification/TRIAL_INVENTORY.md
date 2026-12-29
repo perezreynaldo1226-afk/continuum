@@ -40,28 +40,40 @@ cd inventory
 python3 -m continuum_setup.trial inventory
 ```
 
+### First, without signing in: can a-Shell hide typing?
+
+```
+python3 -m continuum_setup.prompt
+```
+
+It asks you to type the word `hidden`, then whether any letters showed. It signs in nowhere and sends nothing. Only if it ends with
+"Hidden typing works here" go on. Otherwise send the line it ends with: then the password can't be typed safely in a-Shell, and
+nothing will ask for it.
+
 ### Signing in
 
 1. **Apple ID:** type it and press return.
-2. **A test word:** it asks you to type `hidden` while typing is switched off, then whether the letters showed.
-   - **They didn't show:** answer `no`. Then type the password. Nothing shows while you type, not even dots. Press return. It says `Got it.`
-   - **They showed, or a-Shell can't hide typing:** answer `yes`. Don't type the password. Copy it, for example in the Passwords
-     app, come back to a-Shell, type `paste` and press return. It is read from the clipboard, and the clipboard is emptied right after. If
-     your iPhone shares its clipboard with a Mac (Handoff), the Mac sees it while it is copied.
-3. **Waiting:** every 5 seconds without news it shows what it is doing, with the time so far: `Signing in to Apple … 25 s`. A code from
-   Apple can take as long as you need. The clock stops while it waits for you.
-4. **The code**, if Apple asks: type it, or the number of another way from the list.
-5. **The team**, if there is more than one.
+2. **The same test again,** right before the password: type `hidden`, then answer `no` if no letters showed. Anything else, and
+   the password isn't asked.
+3. **Password:** nothing shows while you type, not even dots. Press return. It says `Got it.`
+4. **Waiting:** every 5 seconds without news it shows what it is doing, with the time so far: `Signing in to Apple … 25 s`.
+5. **The code**, if Apple asks: type it, or the number of another way from the list. The clock stops while it waits for you.
+6. **The team**, if there is more than one.
 
 ### If it stops or seems stuck
 
+Before the password was sent, a stop changes nothing anywhere. After it, how far Apple got may not be known: Apple may have
+counted the attempt, sent a code, or told your other devices about a sign-in. In no case was anything asked of your developer
+account: no certificate, App ID or device was made or changed.
+
 | What you see | What it means | What to do |
 | --- | --- | --- |
-| No reaction after you typed and pressed return | The program waits for input | Press **ctrl**, then **c** (a-Shell's ctrl key is above the keyboard). Nothing was sent. Send the last line |
-| `Signing in to Apple … 120 s` and counting | Apple or a sign-in server answers slowly | Wait. After 5 minutes it stops by itself and says so |
-| "The sign-in didn't finish in 5 minutes" | Stopped. It only signed in, so nothing changed on your account | Check Wi-Fi, then run `python3 -m continuum_setup.trial inventory` once more |
-| "This didn't finish in 3 minutes" | Looking for the iPhone or reading the lists took too long. Nothing changed | Check that LocalDevVPN is on and a-Shell is in front, then run it once more |
-| "Wrong password", "locked", "too many" | Apple's answer | Stop. **Don't try again** and send that line: more attempts can lock the Apple ID |
+| A message ending "nothing was sent to Apple" | Stopped before the password was sent | Send that line |
+| No reaction for a long time, no counting | The program waits for input | Press **ctrl**, then **c** (a-Shell's ctrl key is above the keyboard). Send what it says |
+| `Signing in to Apple … 120 s` and counting | Apple or a sign-in server answers slowly | Wait. After 5 minutes it stops at its next step, at most a minute later, and says so |
+| "The sign-in was stopped here …" | How far Apple got isn't known | **Don't sign in again.** Send that message and wait |
+| "Reading was stopped …" | It had signed in, and only read. Nothing changed | Don't run it again. Send that message |
+| "Wrong password", "locked", "too many" | Apple's answer | **Don't try again.** Send that line: more attempts can lock the Apple ID |
 | Anything else | | Send that line. Don't run it again by yourself |
 
 Afterwards, copy the summary it prints and send only that. Then turn the VPN off.
