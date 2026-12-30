@@ -7,11 +7,12 @@ import tempfile
 import threading
 import unittest
 
-from baristore.apple import anisette, gsa
+from baristore.apple import anisette, gsa, portal
 
 from continuum_setup import Stop, __main__ as program, apple
 
 EMAIL, DUMMY = "someone@example.com", "not-a-real-password-7"
+GRAND_SLAM = apple.REAL["GrandSlam"]           # BariStore's own, before any test puts a pretend one in its place.
 MAC = {"client_info": anisette.CURRENT_MAC_CLIENT_INFO, "user_agent": "akd/1.0"}
 
 
@@ -75,7 +76,7 @@ class Case(unittest.TestCase):
         apple.restrict()
         try:
             gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
-        except gsa.LoginError as e:
+        except (gsa.LoginError, apple.ProofUnclear) as e:
             return e
         return None
 
@@ -137,7 +138,9 @@ class Refusals(Case):
         self.assertIn("Apple asked to stop for now", self.said())
 
     def test_a_code_not_on_the_list_isnt_shown(self):
-        self.sign_in(Apple(-12345))
+        # This fake session can't be followed, so whether a proof left can't be told: a plain Refused then stops, no other server.
+        self.assertIsInstance(self.sign_in(Apple(-12345)), apple.ProofUnclear)
+        self.assertEqual(len(apple.record.tries), 1)
         text = self.said()
         self.assertIn("Apple code not on the known list", text)
         self.assertNotIn("12345", text)
@@ -209,6 +212,541 @@ class Pin(unittest.TestCase):
         pairs = dict(anisette.Headers("m", "o", "r", "d", a.serial).pairs())
         self.assertEqual(pairs["X-Apple-I-SRL-NO"], "C02000000000")
         self.assertEqual(gsa.SERIAL_TRIES, 2)
+
+
+
+class Slam:
+    """A GrandSlam for BariStore's real srp_login: the anisette headers and Apple's two steps each answer as told. `http.written`
+    counts what left, as Continuum's Client does."""
+    told, counter = {}, True
+
+    def __init__(self, server, adv, how):
+        self.anisette, self.anisette_lock = Identity(server), threading.Lock()
+        self.info = anisette.claim_info(how, adv)
+        self.http = type("Sent", (), {})()
+        if self.counter is True:
+            self.http.written = {}
+        elif self.counter is not False:                         # A count that isn't BariStore's: as it is, a copy each time, never added to
+            self.http.written = __import__("copy").deepcopy(self.counter)
+
+    def url(self, key):
+        return "https://gsa.apple.com/grandslam/GsService2"
+
+    def headers(self):
+        fault = self.told.get("headers")
+        if fault:
+            raise fault
+        return type("H", (), {"cpd": lambda self: {}})()
+
+    def plist_post(self, url, body, extra=None):
+        step = body["Request"]["o"]
+        answer = self.told.get(step)
+        if step == "complete" and self.told.get("during"):
+            self.told["during"](self.http)                      # Something done to the count while the proof is posted
+        written = getattr(self.http, "written", None) if self.counter is True else None
+        if not isinstance(written, dict):
+            written = None
+        if isinstance(answer, tuple):                           # (bytes left first?, the fault)
+            if answer[0] and written is not None:
+                written["GsService2"] = written.get("GsService2", 0) + 1
+            raise answer[1]
+        if written is not None:
+            written["GsService2"] = written.get("GsService2", 0) + 1
+        if step == "init":
+            return {"s": b"salt-salt-salt-1", "B": (7).to_bytes(256, "big"), "i": 1000, "c": "c", "sp": "s2k"}
+        return answer
+
+
+def caused(outer, inner):
+    try:
+        raise inner
+    except BaseException as e:
+        try:
+            raise outer from e
+        except BaseException as o:
+            return o
+
+
+class Beneath(Case):
+    """What was under a plain Other at the password step (seen on the owner's iPhone on 1888563: four attempts, all "Other")."""
+
+    def setUp(self):
+        super().setUp()
+        Slam.told, Slam.counter = {}, True
+
+    def sign_in_with(self, counter=True, **told):
+        Slam.told = told
+        Slam.counter = counter
+        apple.REAL.update(advertised=Apple("ok").advertised, GrandSlam=Slam, app_token=lambda gs, a: None)
+        apple.restrict()
+        try:
+            gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
+        except (gsa.LoginError, apple.ProofUnclear) as e:
+            return e
+        raise AssertionError("signed in")
+
+    def test_the_anisette_headers(self):
+        for fault, words in ((anisette.Unusable("https://new.ani.sidestore.io: Apple's words"), "the anisette server couldn't be used"),
+                             (anisette.Unanswered("https://ani.sidestore.io did not answer"), "the anisette server didn't answer")):
+            e = self.sign_in_with(headers=fault)
+            self.assertEqual(apple.outcome(e), "Other")                       # What the terminal said before: nothing more.
+            text = self.said()
+            self.assertIn("server new as current-mac: while getting the anisette headers (%s)" % words, text)
+            self.assertNotIn("password-proof request", text)                  # Never reached.
+            self.assertGreater(len(apple.record.tries), 1)                    # Nothing left: the next server is tried, as before.
+
+    def test_apple_s_first_step(self):
+        cases = ((caused(RuntimeError("HTTP 502 from Apple: <html>Apple's words someone@example.com</html>"), ValueError("x")), "HTTP 502 from Apple"),
+                 (caused(RuntimeError("the answer broke off: reset"), gsa.http.HttpError("the answer broke off: reset")), "the connection failed"),
+                 (caused(RuntimeError("this address is not allowed"), gsa.http.HttpError("this address is not allowed")), "an address Continuum doesn't allow"),
+                 (RuntimeError("Apple answered with something that is not a plist: <html>Apple's words</html>"), "Apple's answer wasn't readable"))
+        for fault, words in cases:
+            self.sign_in_with(init=(False, fault))
+            text = self.said()
+            self.assertIn("at Apple's first step (the name) (%s)" % words, text)
+            self.assertNotIn("password-proof request", text)
+            self.assertNotIn("<html>", text)
+
+    def test_a_proof_that_may_have_left_stops_the_sign_in(self):
+        """Some of it was written (the headers, or part of the body) and then the answer was lost: it may have been sent. No other server or
+        identity is tried, so no proof is sent again."""
+        e = self.sign_in_with(complete=(True, caused(RuntimeError("the answer broke off: timed out"),
+                                                     gsa.http.HttpError("the answer broke off: timed out", True))))
+        self.assertIsInstance(e, apple.ProofUnclear)
+        self.assertEqual(len(apple.record.tries), 1)
+        text = self.said()
+        self.assertIn("at Apple's second step (the password proof) (no answer in time)", text)
+        self.assertIn("The password-proof request may have been sent in 1 attempt(s). Whether Apple received it isn't known.", text)
+        self.assertIn("no proof was sent again", text)
+        self.assertNotIn("reached Apple", text)
+
+    def test_a_proof_that_never_left(self):
+        """It broke before a byte of it was written (the connection, TLS): not sent, so the next server may be tried, as before."""
+        self.sign_in_with(complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+        tries = len(apple.record.tries)
+        self.assertGreater(tries, 1)
+        text = self.said()
+        self.assertIn("The password-proof request wasn't sent in %d attempt(s)." % tries, text)
+        self.assertNotIn("no proof was sent again", text)
+
+    def test_no_counter_is_unknown_and_stops(self):
+        e = self.sign_in_with(counter=False, complete=(True, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+        self.assertIsInstance(e, apple.ProofUnclear)
+        self.assertIn("The password-proof request can't be told in 1 attempt(s).", self.said())
+
+    def test_a_count_that_can_t_be_read_is_unknown_and_stops(self):
+        """Not a dict, or a value that isn't a whole number at or above zero: even a proof that would read "wasn't sent" is unknown."""
+        for counter in ("not a count", ["GsService2"], {"GsService2": -1}, {"GsService2": True}, {"GsService2": 1.0}, {"x": "1"},
+                        type("NotBariStores", (dict,), {})(GsService2=0)):
+            with self.subTest(counter=counter):
+                e = self.sign_in_with(counter=counter, complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+                self.assertIsInstance(e, apple.ProofUnclear)
+                self.assertEqual(len(apple.record.tries), 1)
+                self.assertIn("The password-proof request can't be told in 1 attempt(s).", self.said())
+
+    def test_a_count_reset_or_replaced_while_the_proof_is_posted(self):
+        for during in (lambda http: http.written.clear(),                               # Reset: lower than before.
+                       lambda http: setattr(http, "written", {"GsService2": 9}),        # Replaced, even if higher.
+                       lambda http: setattr(http, "written", dict(http.written)),       # Replaced, even if equal.
+                       lambda http: delattr(http, "written"),
+                       lambda http: http.written.update(GsService2=-5)):
+            with self.subTest():
+                e = self.sign_in_with(complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))), during=during)
+                self.assertIsInstance(e, apple.ProofUnclear)
+                self.assertEqual(len(apple.record.tries), 1)
+                self.assertIn("can't be told in 1 attempt(s)", self.said())
+        with self.subTest("unreadable before, readable after"):
+            e = self.sign_in_with(counter={"GsService2": -1}, during=lambda http: http.written.update(GsService2=5),
+                                  complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+            self.assertIsInstance(e, apple.ProofUnclear)
+            self.assertEqual(len(apple.record.tries), 1)
+            self.assertIn("can't be told in 1 attempt(s)", self.said())
+
+    def test_a_valid_count_without_the_target_yet_is_zero(self):
+        record = apple.Attempts()
+        gs = Slam("https://new.ani.sidestore.io", dict(MAC), anisette.CURRENT_MAC)
+        gs.http.written = {"midStartProvisioning": 2}                         # Valid, and no proof counted yet.
+        Slam.told = {"complete": (False, RuntimeError("no answer"))}
+        record.follow(gs)
+        record.phase = "password"
+        with self.assertRaises(RuntimeError):
+            gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual(record.proof, "not")
+
+    def test_a_session_that_can_t_be_followed_is_unknown_and_stops(self):
+        class Blind(Slam):
+            plist_post = None
+        def login_on(gs, email, password, ask):
+            raise gsa.Other("Apple's words")
+        apple.REAL.update(advertised=Apple("ok").advertised, GrandSlam=Blind, login_on=login_on)
+        apple.restrict()
+        with self.assertRaises(apple.ProofUnclear):
+            gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
+        self.assertEqual(len(apple.record.tries), 1)
+        self.assertTrue(apple.record.blind)
+
+    def test_apple_s_proof_doesnt_match(self):
+        e = self.sign_in_with(complete={"M2": b"\0" * 32, "spd": b"x"})
+        self.assertIsInstance(e, apple.ProofUnclear)                          # It was sent, and the end is unclear.
+        self.assertIn("at Apple's second step (the password proof) (Apple's proof didn't match)", self.said())
+
+    def test_a_wrong_password_still_says_so(self):
+        e = self.sign_in_with(complete={"Status": {"ec": -20101, "em": "Apple's words"}})
+        self.assertIsInstance(e, gsa.WrongPassword)                           # A clear answer: as before, not ProofUnclear.
+        text = self.said()
+        self.assertIn("WrongPassword, Apple code -20101 (wrong password)", text)
+        self.assertIn("The password-proof request may have been sent in 1 attempt(s).", text)
+
+    def test_a_sent_proof_is_counted_on_success_too(self):
+        record = apple.Attempts()
+        gs = Slam("https://new.ani.sidestore.io", dict(MAC), anisette.CURRENT_MAC)
+        Slam.told, Slam.counter = {"complete": {"ok": True}}, True
+        record.follow(gs)
+        record.phase = "password"
+        gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual((record.part, record.proof), ("proof", "sent"))
+        gs.http.written["Other"] = 9                                          # Another request's count is not this one's.
+        gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "init"}})
+        self.assertEqual(record.proof, "sent")
+
+    def test_only_the_proof_request_s_own_count(self):
+        """Bytes of another request (provisioning, say) during the proof don't make it sent; two proofs in one attempt keep the stronger."""
+        record = apple.Attempts()
+        gs = Slam("https://new.ani.sidestore.io", dict(MAC), anisette.CURRENT_MAC)
+        real = gs.plist_post
+
+        def elsewhere(url, body, extra=None):
+            gs.http.written["midStartProvisioning"] = gs.http.written.get("midStartProvisioning", 0) + 1
+            raise RuntimeError("no answer")
+        gs.plist_post = elsewhere
+        record.follow(gs)
+        record.phase = "password"
+        with self.assertRaises(RuntimeError):
+            gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual(record.proof, "not")
+        gs.plist_post = real
+        Slam.told = {"complete": {"ok": True}}
+        record.follow(gs)
+        gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual(record.proof, "sent")
+        gs.plist_post = elsewhere
+        record.follow(gs)
+        with self.assertRaises(RuntimeError):
+            gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual(record.proof, "sent")                                # The stronger of the two stays.
+
+    def test_the_page_doesn_t_say_apple_refused(self):
+        from continuum_setup import signin
+        page = signin.SignIn.__new__(signin.SignIn)
+        page.cancelled = threading.Event()
+        self.assertEqual(page.explain(apple.ProofUnclear()), signin.FAILED % "ProofUnclear")
+        self.assertNotIsInstance(apple.ProofUnclear(), (gsa.LoginError,))     # So gsa.login doesn't catch it and try again.
+
+    def test_the_code_and_token_steps_keep_their_names(self):
+        def login_on(gs, email, password, ask):
+            gsa.second_factor(gs, {}, False, False, ask)
+        apple.REAL.update(advertised=Apple("ok").advertised, GrandSlam=Slam, login_on=login_on,
+                          second_factor=lambda *a: (_ for _ in ()).throw(gsa.Other("Apple's words")))
+        apple.restrict()
+        Slam.told = {}
+        with self.assertRaises(gsa.LoginError):
+            gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
+        text = self.said()
+        self.assertIn("at the verification code", text)
+        self.assertNotIn("before the password step", text)
+        self.assertNotIn("password-proof request", text)
+
+    def test_apple_s_words_and_the_servers_are_never_shown(self):
+        self.sign_in_with(headers=RuntimeError("https://new.ani.sidestore.io: Apple's words someone@example.com"))
+        text = self.said()
+        self.assertIn("while getting the anisette headers", text)
+        self.assertNotIn("(", text.split("headers")[-1].split("\n")[0])        # Nothing known beneath: no words for it.
+
+class Answer:
+    def __init__(self, status, body=None):
+        self.status, self.body = status, body
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    def close(self):
+        pass
+
+    def read(self):
+        return b""
+
+    def json(self):
+        if isinstance(self.body, Exception):
+            raise self.body
+        return self.body
+
+
+class HeaderServers:
+    """Each anisette server's answer to /v3/get_headers: a status, "timeout", "dns", "unreadable" or "no headers"."""
+
+    def __init__(self, **answers):
+        self.answers, self.asked = answers, []
+
+    def post(self, url, json=None, timeout=None, redirects=0):
+        server = apple.alias(url.rsplit("/v3/", 1)[0])
+        self.asked.append(server)
+        answer = self.answers[server]
+        if answer == "timeout":
+            raise caused(gsa.http.HttpError("it did not answer in time", True), TimeoutError("timed out"))
+        if answer == "dns":
+            raise caused(gsa.http.HttpError("DNS lookup failed (nodename nor servname provided)"), apple.socket.gaierror(8, "x"))
+        if answer == "unreadable":
+            return Answer(200, ValueError("Expecting value: line 1 column 1 (char 0)"))
+        if answer == "no headers":
+            return Answer(200, {"result": "GetHeadersError", "message": "Apple's words someone@example.com"})
+        return Answer(answer)
+
+
+class AfterSignIn(Case):
+    """The sign-in finished, and the team list's anisette data couldn't be had (the owner's run on 4f70f37: "signed in", then
+    HeadersUnavailable, said as "ended at: the developer token"). BariStore's own Portal, GrandSlam.portal_headers and Anisette,
+    with pretend anisette servers."""
+
+    def teams(self, earlier=(), **answers):
+        self.assertIsNone(self.sign_in(Apple("ok")))
+        self.assertEqual(apple.record.tries[-1][2], "signed in")
+        apple.record.asked.extend(earlier)                                     # Asked during the sign-in itself.
+        identity = anisette.Anisette.__new__(anisette.Anisette)
+        identity.server = identity.via = "https://new.ani.sidestore.io"
+        identity.info, identity.keychain_id, identity.adi_pb, identity.serial = dict(MAC), b"k" * 16, b"adi", ""
+        servers = HeaderServers(**answers)
+        gs = type("Fresh", (), {"portal_headers": GRAND_SLAM.portal_headers})()
+        gs.anisette_lock, gs.recent, gs.failed_headers, gs.anisette, gs.http = threading.Lock(), None, None, identity, servers
+        account = type("Account", (), {"xcode_token": "t", "adsid": "a", "ended": False})()
+        with self.assertRaises(portal.PortalError) as caught:
+            portal.Portal(gs, account).call("listTeams")
+        return caught.exception, servers
+
+    def test_no_anisette_data_for_the_team_list(self):
+        e, servers = self.teams(earlier=[("password", "new", "HTTP 502")], new=503, io="timeout")
+        self.assertIsInstance(e, portal.HeadersUnavailable)
+        self.assertEqual(servers.asked, ["new", "io"])                       # BariStore's own order: no other server.
+        text = self.said()
+        self.assertIn("ended at: the team list", text)
+        self.assertNotIn("developer token", text)
+        self.assertIn("After the sign-in: at the team list, HeadersUnavailable (the anisette server couldn't be used).", text)
+        self.assertIn("Anisette data for it: server new: HTTP 503; server io: no answer in time.", text)
+        self.assertNotIn("502", text)
+        self.assertIn(apple.ADVICE_AFTER["HeadersUnavailable"], text)
+        with self.assertRaises(portal.PortalError):                           # A later failure doesn't take its place.
+            portal.Portal(type("Gone", (), {"portal_headers": lambda self: (_ for _ in ()).throw(RuntimeError("x")),
+                                            "http": HeaderServers()})(), None).call("listAppIds", "T")
+        later = self.said()
+        self.assertIn("ended at: the team list", later)
+        self.assertIn("After the sign-in: at the team list, HeadersUnavailable", later)
+        self.assertNotIn("developer services", later)
+
+    def test_an_unreadable_answer_and_no_name(self):
+        e, _ = self.teams(new="unreadable", io="dns")
+        self.assertIsInstance(e, portal.HeadersUnavailable)
+        self.assertIn("Anisette data for it: server new: an answer that couldn't be used; server io: the name wasn't found (DNS).",
+                      self.said())
+
+    def test_a_server_that_doesn_t_take_the_identity(self):
+        e, _ = self.teams(new=503, io="no headers")
+        self.assertIsInstance(e, portal.SessionEnded)
+        text = self.said()
+        self.assertIn("After the sign-in: at the team list, SessionEnded", text)
+        self.assertIn("server io: no headers", text)
+        self.assertIn(apple.ADVICE_AFTER["SessionEnded"], text)
+
+    def test_later_requests_are_the_developer_services(self):
+        self.assertIsNone(self.sign_in(Apple("ok")))
+        portal_ = portal.Portal(type("Gone", (), {"portal_headers": lambda self: (_ for _ in ()).throw(RuntimeError("x")), "http": HeaderServers()})(), None)
+        with self.assertRaises(portal.HeadersUnavailable):
+            portal_.call("listAppIds", "T")
+        self.assertIn("After the sign-in: at the developer services, HeadersUnavailable.", self.said())
+
+    def test_the_page_still_says_only_the_type(self):
+        from continuum_setup import signin
+        page = signin.SignIn.__new__(signin.SignIn)
+        page.cancelled = threading.Event()
+        self.assertEqual(page.explain(portal.HeadersUnavailable("https://new.ani.sidestore.io: HTTP 503")),
+                         signin.FAILED % "HeadersUnavailable")
+
+
+class Front:
+    """Continuum's client for the preflight: each host's answer to HEAD /, each anisette server's to client_info."""
+    told = {}
+
+    def __init__(self, timeout=None, fresh=None):
+        self.asked = []
+
+    def _answer(self, url):
+        host = url.split("/")[2]
+        self.asked.append(host)
+        answer = self.told.get(host, 200)
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer == "dns":
+            raise caused(gsa.http.HttpError("DNS lookup failed (nodename nor servname provided)"), apple.socket.gaierror(8, "x"))
+        if answer == "tls":
+            raise caused(gsa.http.HttpError("TLS certificate not trusted (self-signed certificate in certificate chain)"),
+                         apple.ssl.SSLCertVerificationError("self-signed certificate in certificate chain"))
+        return Answer(answer, dict(MAC))
+
+    def head(self, url, **more):
+        return self._answer(url)
+
+    def get(self, url, **more):
+        return self._answer(url)
+
+
+class Found:
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class Preflight(Case):
+    """Before the sign-in, with no Apple ID: Apple, the anisette servers, the network and the iPhone, in fixed words."""
+
+    def pretend(self, told=None, wifi=True):
+        from baristore.pairing import netinfo
+        Front.told = dict(told or {})
+        kept = (apple.Client, netinfo.wifi_joined, netinfo.cellular_up)
+        self.addCleanup(lambda: (setattr(apple, "Client", kept[0]), setattr(netinfo, "wifi_joined", kept[1]),
+                                 setattr(netinfo, "cellular_up", kept[2])))
+        apple.Client, netinfo.wifi_joined, netinfo.cellular_up = Front, lambda: wifi, lambda: None
+
+    def run_it(self, told=None, wifi=True, phone=None):
+        from continuum_setup import trial
+        self.pretend(told, wifi)
+        found = Found()
+        self.looked = 0
+
+        def find(status):
+            self.looked += 1
+            if phone:
+                raise phone
+            return found
+        lines, ready = trial.preflight(lambda *a: None, find)
+        text = "\n".join(lines)
+        for secret in ("Apple's words", "sidestore", "self-signed", "nodename", EMAIL):
+            self.assertNotIn(secret, text)
+        return text, ready, found
+
+    def test_all_answer(self):
+        text, ready, found = self.run_it({"gsa.apple.com": 404, "developerservices2.apple.com": 401})
+        self.assertTrue(ready)
+        self.assertTrue(found.closed)                                         # Let go at once: the inventory finds it again.
+        for line in ("gsa.apple.com: reached (HTTP 404)", "developerservices2.apple.com: reached (HTTP 401)", "anisette new: answered",
+                     "anisette io: answered", "Wi-Fi: yes; mobile data: can't be told", "iPhone: found", "Ready for the sign-in."):
+            self.assertIn(line, text)
+
+    def test_the_name_and_tls_apart(self):
+        text, ready, _ = self.run_it({"gsa.apple.com": "dns", "developerservices2.apple.com": "tls"})
+        self.assertFalse(ready)
+        self.assertIn("gsa.apple.com: not reached (the name wasn't found (DNS))", text)
+        self.assertIn("developerservices2.apple.com: not reached (TLS: the certificate wasn't trusted)", text)
+        self.assertIn("Not ready: nothing was signed in.", text)
+
+    def test_one_anisette_server_is_enough(self):
+        text, ready, _ = self.run_it({"new.ani.sidestore.io": 503})
+        self.assertTrue(ready)
+        self.assertIn("anisette new: HTTP 503", text)
+        text, ready, _ = self.run_it({"new.ani.sidestore.io": 503, "ani.sidestore.io": "dns"})
+        self.assertFalse(ready)
+        self.assertIn("anisette io: the name wasn't found (DNS)", text)
+
+    def test_the_iphone(self):
+        from baristore.device import session
+        for wifi, fault, words in ((True, session.NoRoute(""), "the loopback VPN didn't answer: is LocalDevVPN on?"),
+                                   (None, session.NoRoute(""), "the loopback VPN didn't answer: is LocalDevVPN on?"),
+                                   (True, session.OpenError(""), "its pairing service didn't answer"),
+                                   (True, TimeoutError(), "no answer in time"),
+                                   (True, Stop("There is no pairing of the diagnostics here."), "There is no pairing of the diagnostics here."),
+                                   (True, OSError("someone@example.com"), "OSError")):
+            with self.subTest(words=words):
+                text, ready, _ = self.run_it(wifi=wifi, phone=fault)
+                self.assertFalse(ready)
+                self.assertIn("iPhone: not found (%s)" % words, text)
+
+    def test_apple_unavailable_or_busy_isnt_ready(self):
+        for status, words in ((503, "unavailable"), (500, "unavailable"), (429, "too many requests"), (302, "redirected")):
+            for host in ("gsa.apple.com", "developerservices2.apple.com"):
+                with self.subTest(host=host, status=status):
+                    text, ready, _ = self.run_it({host: status})
+                    self.assertFalse(ready)
+                    self.assertIn("%s: reached, but not ready (HTTP %d: %s)" % (host, status, words), text)
+                    self.assertIn("Not ready", text)
+
+    def test_no_wi_fi_isnt_ready_and_the_iphone_isnt_tried(self):
+        text, ready, found = self.run_it(wifi=False)                         # The iPhone would have been found.
+        self.assertFalse(ready)
+        self.assertEqual(self.looked, 0)
+        self.assertFalse(found.closed)
+        self.assertIn("Wi-Fi: no", text)
+        self.assertIn("iPhone: not tried (not on Wi-Fi: the iPhone takes no connection on mobile data alone)", text)
+        text, ready, _ = self.run_it(wifi=None)                              # Unknown: the iPhone itself is asked.
+        self.assertTrue(ready)
+        self.assertEqual(self.looked, 1)
+        self.assertIn("Wi-Fi: can't be told", text)
+
+    def test_the_real_preflight_stops_the_inventory_before_any_question(self):
+        import continuum_setup
+        from continuum_setup import trial
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        kept = (continuum_setup.TRIAL_INVENTORY, program.folder, program.yes, program.sign_in, program.say, trial.connect,
+                os.environ.get("BARISTORE_HOME"))
+
+        def back():
+            (continuum_setup.TRIAL_INVENTORY, program.folder, program.yes, program.sign_in, program.say, trial.connect) = kept[:6]
+            os.environ.pop("BARISTORE_HOME", None) if kept[6] is None else os.environ.__setitem__("BARISTORE_HOME", kept[6])
+        self.addCleanup(back)
+        asked, said = [], []
+        continuum_setup.TRIAL_INVENTORY = True
+        program.folder, program.say = lambda: home, said.append
+        program.yes = lambda q: asked.append(q) or True
+        program.sign_in = lambda *a: (_ for _ in ()).throw(AssertionError("signed in"))
+        trial.connect = lambda status: Found()
+        for told, wifi in (({"gsa.apple.com": 503}, True), ({"developerservices2.apple.com": 429}, True), ({}, False)):
+            with self.subTest(told=told, wifi=wifi):
+                self.pretend(told, wifi)
+                with self.assertRaisesRegex(Stop, "Not ready. Nothing was signed in."):
+                    trial.main(["inventory"])
+        self.assertEqual(asked, [])
+
+    def test_nothing_is_signed_in_unless_ready_and_agreed(self):
+        import continuum_setup
+        from continuum_setup import trial
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        kept = (continuum_setup.TRIAL_INVENTORY, trial.preflight, program.folder, program.yes, program.sign_in, program.say,
+                os.environ.get("BARISTORE_HOME"))
+
+        def back():
+            (continuum_setup.TRIAL_INVENTORY, trial.preflight, program.folder, program.yes, program.sign_in, program.say) = kept[:6]
+            os.environ.pop("BARISTORE_HOME", None) if kept[6] is None else os.environ.__setitem__("BARISTORE_HOME", kept[6])
+        self.addCleanup(back)
+        said, signed, asked = [], [], []
+        continuum_setup.TRIAL_INVENTORY = True
+        program.folder, program.say = lambda: home, said.append
+        program.sign_in = lambda *a: signed.append(a) or (_ for _ in ()).throw(AssertionError("signed in"))
+        for ready, agreed, words, end in ((False, True, "inventory", "Not ready. Nothing was signed in."),
+                                          (True, False, "inventory", "Nothing was signed in."),
+                                          (False, True, "preflight", "Not ready. Nothing was signed in."),
+                                          (True, True, "preflight", None)):
+            with self.subTest(ready=ready, agreed=agreed, words=words):
+                trial.preflight = lambda status, ready=ready: (["  line"], ready)
+                program.yes = lambda q, agreed=agreed: asked.append(q) or agreed
+                if end is None:
+                    self.assertIsNone(trial.main([words]))
+                else:
+                    with self.assertRaises(Stop) as e:
+                        trial.main([words])
+                    self.assertEqual(str(e.exception), end)
+        self.assertEqual(signed, [])
+        self.assertEqual(asked, ["Sign in to Apple now, once, to read the account?"])   # Only once ready, and never for preflight.
+        continuum_setup.TRIAL_INVENTORY = False
+        with self.assertRaisesRegex(Stop, "test build"):
+            trial.main(["preflight"])
 
 
 class Terminal(unittest.TestCase):
