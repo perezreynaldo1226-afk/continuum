@@ -120,7 +120,7 @@ def sign_in(email, password, ask, status):
     """Like apple.sign_in, behind the trial's own switch."""
     check_trial(reading=True)
     apple.restrict()
-    gs, account = gsa.login(email, password, lambda p: ask(*apple.question(p)), status)
+    gs, account = apple.authenticate(email, password, lambda p: ask(*apple.question(p)), status)
     return guarded(apple.Account(portal.Portal(gs, account)))
 
 
@@ -276,7 +276,7 @@ def preflight(status, find=None):
         answered += 1
         lines.append("  anisette %s: answered" % name)
     ready = ready and answered > 0
-    lines.append("  Anisette check: client-info only; provisioning and authentication headers were not tested.")
+    lines.append("  Anisette connection check: client-info only; actual cached headers are checked before the sign-in page.")
     wifi = netinfo.wifi_joined()
     lines.append("  Wi-Fi: %s; mobile data: %s" % (SAID[wifi], SAID[netinfo.cellular_up()]))
     if wifi is False:                   # BariStore's own rule: iOS takes no connection on mobile data alone. Not even tried.
@@ -297,7 +297,7 @@ def preflight(status, find=None):
     elif found is not None:
         found.close()
         lines.append("  iPhone: found through the existing pairing, read only")
-    lines.append("  Ready for the sign-in." if ready else "  Not ready: nothing was signed in. Don't sign in for now: send these lines.")
+    lines.append("  Network checks passed; cached-header readiness still required." if ready else "  Not ready: nothing was signed in. Don't sign in for now: send these lines.")
     return lines, ready
 
 
@@ -822,7 +822,15 @@ def main(arguments=None):
         if not ready:
             raise Stop("Not ready. Nothing was signed in.")
         if words[0] == "preflight":
-            return None
+            try:
+                lines, ready = apple.prepare_sign_in(program.status)
+                for line in lines:
+                    say(line)
+                if not ready:
+                    raise Stop("Authentication data isn't ready. No Apple ID or password was requested.")
+                return None
+            finally:
+                apple.prepared = None
         if not program.yes("Sign in to Apple now, once, to read the account?"):
             raise Stop("Nothing was signed in.")
     t = Trial(home, program.status)

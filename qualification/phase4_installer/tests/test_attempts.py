@@ -773,9 +773,9 @@ class Preflight(Case):
         text, ready, found = self.run_it({"gsa.apple.com": 404, "developerservices2.apple.com": 401})
         self.assertTrue(ready)
         self.assertTrue(found.closed)                                         # Let go at once: the inventory finds it again.
-        self.assertIn("client-info only; provisioning and authentication headers were not tested", text)
+        self.assertIn("client-info only; actual cached headers are checked before the sign-in page", text)
         for line in ("gsa.apple.com: reached (HTTP 404)", "developerservices2.apple.com: reached (HTTP 401)", "anisette new: answered",
-                     "anisette io: answered", "Wi-Fi: yes; mobile data: can't be told", "iPhone: found", "Ready for the sign-in."):
+                     "anisette io: answered", "Wi-Fi: yes; mobile data: can't be told", "iPhone: found", "Network checks passed; cached-header readiness still required."):
             self.assertIn(line, text)
 
     def test_the_name_and_tls_apart(self):
@@ -866,6 +866,8 @@ class Preflight(Case):
         continuum_setup.TRIAL_INVENTORY = True
         program.folder, program.say = lambda: home, said.append
         program.sign_in = lambda *a: signed.append(a) or (_ for _ in ()).throw(AssertionError("signed in"))
+        from unittest.mock import patch
+        self.enterContext(patch.object(apple, "prepare_sign_in", return_value=([], True)))
         for ready, agreed, words, end in ((False, True, "inventory", "Not ready. Nothing was signed in."),
                                           (True, False, "inventory", "Nothing was signed in."),
                                           (False, True, "preflight", "Not ready. Nothing was signed in."),
@@ -886,8 +888,137 @@ class Preflight(Case):
             trial.main(["preflight"])
 
 
+class CachedReadiness(Case):
+    def setUp(self):
+        super().setUp()
+        from unittest.mock import patch
+        self.patch = patch
+        self.asked = []
+        self.responses = {}
+        self.enterContext(patch.object(apple, "Client", return_value=self))
+        apple.REAL["advertised"] = lambda client, server: dict(MAC)
+        self.addCleanup(setattr, apple, "prepared", None)
+
+    def cache(self, name, value):
+        a = anisette.Anisette.for_claim(apple.SERVERS[name], MAC, anisette.CURRENT_MAC)
+        a.keychain_id, a.adi_pb = b"x" * 16, value
+        a._save()
+        return a
+
+    def post(self, url, json=None, **kw):
+        self.asked.append((url, json))
+        return self.responses[url.split("/v3/")[0]]
+
+    def ready(self):
+        return apple.prepare_sign_in(lambda *a: None)
+
+    def good(self, name):
+        self.responses[apple.SERVERS[name]] = Answer(200, {"result": "Headers", "X-Apple-I-MD": "dummy", "X-Apple-I-MD-M": "dummy"})
+
+    def test_no_cached_identity_no_posts(self):
+        lines, ready = self.ready()
+        self.assertFalse(ready)
+        self.assertEqual(self.asked, [])
+        self.assertIsNone(apple.prepared)
+        self.assertIn("No credentials were requested", lines[-1])
+
+    def test_select_exact_origin_and_deduplicate_claims(self):
+        import base64
+        self.cache("new", b"new-only")
+        a = self.cache("io", b"io-only")
+        self.responses[apple.SERVERS["new"]] = Answer(503)
+        self.good("io")
+        lines, ready = self.ready()
+        self.assertTrue(ready)
+        self.assertEqual(apple.prepared, (apple.SERVERS["io"], MAC, anisette.CURRENT_MAC, apple.identity_stamp(a)))
+        self.assertEqual([(u, base64.b64decode(b["adi_pb"])) for u, b in self.asked],
+                         [(apple.SERVERS["new"] + "/v3/get_headers", b"new-only"),
+                          (apple.SERVERS["io"] + "/v3/get_headers", b"io-only")])
+        self.assertIn("HTTP 503", "\n".join(lines))
+
+    def test_rejected_or_incomplete_headers_do_not_qualify(self):
+        a = self.cache("new", b"test-only")
+        with open(a.state_path(), "rb") as f:
+            before = f.read()
+        for reply in ({"result": "GetHeadersError", "message": DUMMY + " -45061"},
+                      {"result": "Headers", "X-Apple-I-MD": "dummy"}):
+            self.responses[apple.SERVERS["new"]] = Answer(200, reply)
+            lines, ready = self.ready()
+            self.assertFalse(ready)
+            self.assertNotIn(DUMMY, "\n".join(lines))
+            self.assertIsNone(apple.prepared)
+        with open(a.state_path(), "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_bind_to_cached_route_and_consume_once(self):
+        self.cache("io", b"io-only")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        calls = []
+        from types import SimpleNamespace
+        def slam(server, adv, how):
+            calls.append((server, how))
+            return SimpleNamespace(anisette=anisette.Anisette.for_claim(server, adv, how))
+        apple.REAL["GrandSlam"] = slam
+        def login(gs, email, password, ask):
+            self.assertEqual(anisette.routes(apple.SERVERS["new"]), [apple.SERVERS["io"]])
+            with self.assertRaises(anisette.IdentityLost):
+                gs.anisette.forget()
+            with self.assertRaises(anisette.IdentityLost):
+                gs.anisette._provision(gs)
+            return "account"
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        self.assertEqual(apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)[1], "account")
+        self.assertEqual(calls, [(apple.SERVERS["io"], anisette.CURRENT_MAC)])
+        with self.assertRaises(Stop):
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+
+    def test_replaced_cache_stops_before_srp(self):
+        from types import SimpleNamespace
+        self.cache("io", b"io-only")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        self.cache("io", b"changed")
+        apple.REAL["GrandSlam"] = lambda s, a, h: SimpleNamespace(anisette=anisette.Anisette.for_claim(s, a, h))
+        apple.REAL["login_on"] = lambda *a: self.fail("SRP after cache change")
+        apple.restrict()
+        with self.assertRaisesRegex(Stop, "identity changed"):
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+
+    def test_no_form_no_attempt_record_on_readiness_failure(self):
+        from continuum_setup import signin
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        with self.patch.object(apple, "prepare_sign_in", return_value=([], False)), \
+                self.patch.object(program, "folder", return_value=home), \
+                self.patch.object(signin, "SignIn", side_effect=AssertionError("opened credentials page")):
+            with self.assertRaisesRegex(Stop, "No Apple ID or password"):
+                program.sign_in(lambda *a: None)
+        self.assertFalse(os.path.exists(os.path.join(home, "auth-attempt.json")))
+
+
+class RateLimitBoundary(Case):
+    def test_real_upstream_does_not_retry_429(self):
+        from unittest.mock import patch
+        apple.restrict()
+        apple.record.phase = "password"
+        gs = GRAND_SLAM.__new__(GRAND_SLAM)
+        gs.http = apple.Client()
+        gs.info = MAC
+        response = Answer(429)
+        with patch.object(apple.http.Client, "request", return_value=response) as requests, \
+                patch.object(response, "close") as closed, patch.object(gsa.time, "sleep") as sleep:
+            with self.assertRaises(gsa.Stop):
+                gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual(requests.call_count, 1)
+        closed.assert_called_once()
+        sleep.assert_not_called()
+
+
 class Terminal(unittest.TestCase):
     def test_the_lines_follow_a_failed_sign_in_on_the_terminal_only(self):
+        from unittest.mock import patch
+        self.enterContext(patch.object(apple, "prepare_sign_in", return_value=([], True)))
         said, kept = [], (program.say, apple.Attempts)
         home = self.enterContext(tempfile.TemporaryDirectory())
         old_folder = program.folder

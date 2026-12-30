@@ -488,7 +488,7 @@ class RetryLimit(unittest.TestCase):
                 apple.record.proof, apple.record.srp_steps = "sent", 1
                 raise Stop(signin.WRONG)
         with patch.object(program, "folder", lambda: self.home), patch.object(program, "say", said.append), \
-                patch.object(program, "yes", lambda text: prompts.append(text) or True), patch.object(signin, "SignIn", WrongPage):
+                patch.object(program, "yes", lambda text: prompts.append(text) or True), patch.object(signin, "SignIn", WrongPage), patch.object(apple, "prepare_sign_in", return_value=([], True)):
             for _ in range(2):
                 with self.assertRaisesRegex(Stop, "refused the credentials"):
                     program.sign_in(lambda *a: None)
@@ -709,15 +709,15 @@ class CodeQuestion(unittest.TestCase):
             ask(p)
             raise gsa.Cancelled()
         for module, gate in ((apple, "check_live"), (trial, "check_trial")):
-            kept, real = getattr(module, gate), gsa.login
+            kept, real = getattr(module, gate), apple.authenticate
             setattr(module, gate, lambda *a, **k: None)
-            gsa.login = login
+            apple.authenticate = login
             try:
                 with self.assertRaises(gsa.Cancelled):
                     module.sign_in(EMAIL, DUMMY, lambda message, ways: asked.append((message, ways)), lambda *a: None)
             finally:
                 setattr(module, gate, kept)
-                gsa.login = real
+                apple.authenticate = real
         self.assertEqual(len(asked), 2)
         for message, ways in asked:
             self.assertEqual(message, "Apple didn't send the code that way: choose another. Enter the code Apple sent to your Apple devices.")
@@ -835,6 +835,8 @@ class Run(unittest.TestCase):
         self.assertTrue(any(line == s.url for line in said))            # Only when asked for: a computer's own browser.
 
     def test_setup_and_the_trial_sign_in_here(self):
+        from unittest.mock import patch
+        self.enterContext(patch.object(apple, "prepare_sign_in", return_value=([], True)))
         got = []
         home = self.enterContext(tempfile.TemporaryDirectory())
         old_folder = program.folder

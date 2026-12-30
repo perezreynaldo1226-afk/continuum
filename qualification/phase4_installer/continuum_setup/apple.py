@@ -2,6 +2,7 @@
 
 Nothing is revoked, and nothing is made without the plan the user agreed to."""
 
+import base64
 import hashlib
 from http.client import HTTPException
 import os
@@ -73,7 +74,13 @@ class Client(http.Client):
         if own in ANISETTE and any(http.Headers(headers or {}).get(n) for n in ("X-Apple-GS-Token", "X-Apple-Identity-Token")):
             raise http.HttpError("this address may not see the sign-in")
         admit()                         # Before any of it is sent. One already on its way is not broken off.
-        return super().request(method, url, headers=headers, body=body, json=json, timeout=timeout, redirects=0)
+        result = super().request(method, url, headers=headers, body=body, json=json, timeout=timeout, redirects=0)
+        # Pinned GrandSlam.plist_post otherwise retries HTTP 429 twice, even on
+        # a credential-bearing request. Stop before that loop sees the response.
+        if host.endswith(".apple.com") and record.phase in ("lookup", "password", "code", "token") and result.status == 429:
+            result.close()
+            raise gsa.Stop("Apple is limiting sign-ins. Do not try again.")
+        return result
 
 
 _dial = http.dial
@@ -517,11 +524,93 @@ def beneath(e):
     return None
 
 
+# A readiness choice is memory-only, consumed once by the actual sign-in. No
+# headers, identity blobs or credentials are printed or added to the gate record.
+prepared = None
+
+
+def identity_stamp(a):
+    if not isinstance(a.keychain_id, bytes) or len(a.keychain_id) != 16 or not isinstance(a.adi_pb, bytes) or not a.adi_pb:
+        return None
+    return hashlib.sha256(a.keychain_id + a.adi_pb).digest(), a.serial
+
+
+def prepare_sign_in(status):
+    """Use pinned BariStore's exact claim/cache mapping and header parser.
+    Only existing identities, only their original approved server, no
+    provisioning, no Apple account request. Return fixed diagnostic lines."""
+    global prepared
+    prepared = None
+    restrict()
+    lines = ["Checking actual anisette headers before asking for credentials:"]
+    client = Client(timeout=15, fresh=True)
+    for name in CHOSEN:
+        server = SERVERS[name]
+        seen = set()
+        status("Checking authentication data on " + name)
+        try:
+            adv = REAL["advertised"](client, server)
+        except Exception as e:
+            lines.append("  %s: client-info: %s" % (name, headers_fault(e)))
+            continue
+        for how in anisette.CLAIMS:
+            try:
+                a = anisette.Anisette.for_claim(server, adv, how)
+                stamp = identity_stamp(a) if a is not None else None
+                if stamp is None:
+                    lines.append("  %s as %s: no usable cached identity" % (name, how))
+                    continue
+                if stamp in seen:
+                    continue  # Both client claims can name the same cached identity.
+                seen.add(stamp)
+                body = {"identifier": base64.b64encode(a.keychain_id).decode(),
+                        "adi_pb": base64.b64encode(a.adi_pb).decode()}
+                reply = REAL["_get_headers"](a, client, server, body)
+                if reply.get("result") != "Headers":
+                    lines.append("  %s as %s: no usable headers (identity rejected or unavailable)" % (name, how))
+                    continue
+                # The pinned parser verifies the two required nonempty printable headers.
+                prepared = (server, dict(adv), how, stamp)
+                lines.append("  %s as %s: usable headers; selected for one sign-in" % (name, how))
+                return lines, True
+            except Exception as e:
+                lines.append("  %s as %s: %s" % (name, how, headers_fault(e)))
+    lines.append("No cached identity passed. No credentials were requested. New identity provisioning requires separate qualification.")
+    return lines, False
+
+
+def authenticate(email, password, ask, status):
+    """Use exactly the prequalified origin and claim. The normal upstream
+    login_on protocol, not its outer server/client retry loop."""
+    global prepared
+    route, prepared = prepared, None
+    if route is None:
+        raise Stop("No authentication route was qualified. Nothing was signed in.")
+    server, adv, how, stamp = route
+    if server not in ANISETTE:
+        raise Stop("The selected authentication route changed. Nothing was signed in.")
+    anisette.policy = lambda: (server, False)
+    gs = gsa.GrandSlam(server, adv, how)
+    if identity_stamp(gs.anisette) != stamp:
+        raise Stop("The cached authentication identity changed. Nothing was signed in.")
+
+    def no_identity_change(*a, **k):
+        raise anisette.IdentityLost("The prepared identity is no longer usable.", True)
+
+    # No automatic replacement inside Anisette.headers, including a -45061
+    # response. A new identity is a separate, pre-credential recovery decision.
+    gs.anisette.forget = gs.anisette._provision = no_identity_change
+    status("Signing in to Apple")
+    account = gsa.login_on(gs, email.strip().lower(), password, ask)
+    gs.route = (server, how, adv)
+    return gs, account
+
+
 def sign_in(email, password, ask, status):
     """`ask(message, ways)`: the code, or one of the other ways to get one."""
     check_live()
     restrict()
-    gs, account = gsa.login(email, password, lambda p: ask(*question(p)), status)
+    gs, account = authenticate(email, password, lambda p: ask(*question(p)), status)
     return Account(portal.Portal(gs, account))
 
 

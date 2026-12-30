@@ -96,7 +96,7 @@ class ReadingPhone(trial.TrialPhone):
 def sign_in(email, password, ask, status):
     check()
     apple.restrict()
-    gs, account = gsa.login(email, password, lambda p: ask(*apple.question(p)), status)
+    gs, account = apple.authenticate(email, password, lambda p: ask(*apple.question(p)), status)
     account = apple.Account(portal.Portal(gs, account))
     account.guard = Guard(account.service)
     return account
