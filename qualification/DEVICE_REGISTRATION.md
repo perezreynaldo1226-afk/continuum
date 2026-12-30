@@ -1,7 +1,8 @@
 # Registering this iPhone (disposable branch, never to be merged)
 
-**Draft for review. Not to be run until the coordinator gives final readiness for an exact commit and the owner agrees on the
-iPhone.**
+**Final readiness (coordinator, 2026-12-30), registration only, for the exact tested commit
+`2501528a64ccd10babc921602a61ab013871fa09`** (CI run 52641779186). Use that commit's archive, not a later head of this branch. Run only
+after the owner's own, separate permission for one registration.
 
 This branch switches on one thing: `PREREQUISITE_DEVICE`. That opens `prerequisites device`: one request to Apple to register this
 iPhone to your Apple ID, after your yes. `PREREQUISITE_CERTIFICATE`, `TRIAL`, `TRIAL_INVENTORY`, `LIVE`, `PROBE` and the other gates
@@ -21,7 +22,7 @@ year ends, and it uses one of the account's device places.
 
 ## Before
 
-- [ ] The coordinator gave final readiness for this exact commit: `________________`, program `________________`
+- [x] Final readiness for `2501528a64ccd10babc921602a61ab013871fa09`, program `ee3440d5d2abded46ae34fd058f8433aade422d215a38aa5804ebbbb1d5fce75`
 - [ ] The owner allows this one registration. Nothing more is allowed by it.
 - [ ] The pairing of the diagnostics is still in `Documents/.continuum-diagnostic/tools`. **No new pairing.**
 - [ ] LocalDevVPN and Wi-Fi are on, and the iPhone is unlocked.
@@ -30,18 +31,27 @@ year ends, and it uses one of the account's device places.
 
 ### 1. Get the accepted commit, in a new folder
 
-With the accepted commit in place of `COMMIT` (40 characters). The folder is new, `register-1`: `materialize.py` never writes into a
-folder that is there. Keep `inventory` to `inventory-7` as they are. If `register-1` is there, take another new name.
+The folder is new, `register-1`: `materialize.py` never writes into a folder that is there. Keep `inventory` to `inventory-7` as they
+are. If `register-1` is there, take another new name. Stop on any error or mismatch; curl's progress lines are not errors.
 
 ```
 cd ~/Documents
-curl -L -o continuum-register-1.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/COMMIT
-tar -xzf continuum-register-1.tgz
-python3 continuum-COMMIT/qualification/phase4_installer/materialize.py register-1
-cd register-1
+curl -L -o continuum-register-1.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/2501528a64ccd10babc921602a61ab013871fa09
+python3 -c "import hashlib; print(hashlib.sha256(open('continuum-register-1.tgz','rb').read()).hexdigest())"
 ```
 
-If any of these says anything, stop and send it.
+It must print exactly `115c59238f1929efad5d316c86b8bde47e0ea0c8ed97872d595c5aaa1155d693`. Only then:
+
+```
+tar -xzf continuum-register-1.tgz
+python3 continuum-2501528a64ccd10babc921602a61ab013871fa09/qualification/phase4_installer/materialize.py register-1
+cd register-1
+python3 -c "from continuum_setup import probe; print(probe.revision())"
+```
+
+It must print exactly
+`('2501528a64ccd10babc921602a61ab013871fa09', 'ee3440d5d2abded46ae34fd058f8433aade422d215a38aa5804ebbbb1d5fce75')`. Anything else:
+stop and send it.
 
 The sign-in page is the same as the inventory's (unchanged since `383d4a2`), so no new rehearsal is needed.
 
