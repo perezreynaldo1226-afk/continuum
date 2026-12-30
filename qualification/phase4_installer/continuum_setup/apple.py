@@ -154,6 +154,7 @@ class Attempts:
 
     def __init__(self):
         self.phase, self.code, self.tries, self.failed = None, None, [], None
+        self.blind = False
         self.part, self.proof, self.more = None, None, []       # `more`: (part, proof, beneath) of each try; proof: PROOF or None.
         self.stopped = False                                    # Whether ProofUnclear ended the sign-in.
 
@@ -199,7 +200,7 @@ class Attempts:
         anisette.advertised = advertised
 
         def login_on(gs, email, password, ask):
-            self.code, self.part, self.proof = None, None, None
+            self.code, self.part, self.proof = None, None, "unknown" if self.blind else None
             try:
                 account = REAL["login_on"](gs, email, password, ask)
             except BaseException as e:
@@ -219,7 +220,8 @@ class Attempts:
         """Which part of the password step an attempt is in, and whether the password proof left. A session without these (an
         offline test's) is left as it is."""
         headers, post = getattr(gs, "headers", None), getattr(gs, "plist_post", None)
-        if headers is None or post is None:
+        self.blind = headers is None or post is None
+        if self.blind:                                          # Then whether a proof left can't be told: see login_on.
             return
 
         def headed(*a, **more):
@@ -235,16 +237,18 @@ class Attempts:
             if step == "init":
                 return post(url, body, extra)
             target = url.split("?")[0].rsplit("/", 1)[-1].removesuffix(".action") if isinstance(url, str) else None
-            written = getattr(getattr(gs, "http", None), "written", None)
-            before = written.get(target) if isinstance(written, dict) and target else None
+            http = getattr(gs, "http", None)
+            written = getattr(http, "written", None)
+            before = count(written, target)
             try:
                 return post(url, body, extra)
             finally:
-                after = written.get(target) if isinstance(written, dict) and target else None
-                if not (type(before) in (int, type(None)) and type(after) in (int, type(None))) or written is None or not target:
+                now = getattr(http, "written", None)
+                after = count(now, target) if now is written else None    # Replaced while the proof was posted: not the same count.
+                if before is None or after is None or after < before:   # Missing, malformed, replaced or reset: it can't be told.
                     found = "unknown"
                 else:
-                    found = "sent" if (after or 0) > (before or 0) else "not"
+                    found = "sent" if after > before else "not"
                 order = (None, "not", "unknown", "sent")               # Two proofs in one attempt (after a code): the stronger.
                 self.proof = max(self.proof, found, key=order.index)
         gs.headers, gs.plist_post = headed, posted
@@ -307,6 +311,16 @@ def chain(e):
         seen.append(e)
         e = e.__cause__ or e.__context__
     return seen
+
+
+def count(written, target):
+    """The bytes counted for one request's target, or None when that can't be read: the count must be BariStore's own dict, its
+    values whole numbers not below zero. A target not in it yet is 0."""
+    if type(written) is not dict or not isinstance(target, str) or not target:
+        return None
+    if any(type(v) is not int or v < 0 for v in written.values()):
+        return None
+    return written.get(target, 0)
 
 
 def beneath(e):
