@@ -12,7 +12,7 @@ PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.
 TRIAL = False
 # Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
-TRIAL_INVENTORY = False
+TRIAL_INVENTORY = True
 # Off until the owner allows prerequisites.py's request to register this iPhone, agreed to alone. It opens nothing else.
 PREREQUISITE_DEVICE = False
 # Off until the owner allows prerequisites.py's one request for a certificate, agreed to alone. It opens nothing else.
