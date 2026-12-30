@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Standalone simulator-only design lab. No account, signing, notifications, disk, or network operations.
 private let settingsTint = Color(red:0.05,green:0.55,blue:0.55)
@@ -42,7 +43,7 @@ private enum Topic: String, CaseIterable, Identifiable {
         switch self {
         case .account: return "apple id certificate signing revoke switch sign out"
         case .renewal: return "automatic renew schedule notification reminders wifi mac"
-        case .appearance: return "grid list shelf icons pinned search compact accessibility theme collection"
+        case .appearance: return "grid list shelf icons app icon color pinned search compact accessibility theme collection"
         case .storage: return "backup restore delete space files data"
         case .privacy: return "permission network device sharing"
         case .advanced: return "diagnostic export report developer signing technical"
@@ -56,6 +57,7 @@ private enum LayoutChoice: String, CaseIterable, Identifiable {
 }
 private struct Preferences {
     var layout = LayoutChoice.grid
+    var appIcon = "White"
     var showNames = true
     var autoRequested = false
     var remindersRequested = true
@@ -164,6 +166,16 @@ private struct TopicDetail: View {
                     Text("Preview only. No schedules or notification permissions are changed.").font(.footnote).foregroundStyle(.secondary)
                 }
             case .appearance:
+                Section("App Icon") {
+                    NavigationLink { IconPicker(selection:$preferences.appIcon) } label: {
+                        HStack(spacing:12) {
+                            IconArt(name:preferences.appIcon,size:48)
+                            Text("App Icon")
+                            Spacer()
+                            Text(preferences.appIcon).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section("Layout") {
                     Picker("App layout",selection:$preferences.layout) {
                         ForEach(LayoutChoice.allCases) { Text($0.rawValue).tag($0) }
@@ -234,6 +246,57 @@ private struct TopicDetail: View {
                 Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
         }
+    }
+}
+private struct IconArt: View {
+    let name: String
+    let size: CGFloat
+    var body: some View {
+        Group {
+            if let url = Bundle.main.url(forResource:name.lowercased()+"-1024",withExtension:"png",subdirectory:"IconPreviews"),
+               let icon = UIImage(contentsOfFile:url.path) {
+                Image(uiImage:icon).resizable().aspectRatio(contentMode:.fit)
+            } else {
+                Text("Unavailable").font(.caption).multilineTextAlignment(.center)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(.secondarySystemBackground))
+            }
+        }.frame(width:size,height:size).clipShape(RoundedRectangle(cornerRadius:size*0.225))
+            .overlay { RoundedRectangle(cornerRadius:size*0.225).strokeBorder(.primary.opacity(0.09),lineWidth:1) }
+            .accessibilityHidden(true)
+    }
+}
+private struct IconPicker: View {
+    @Binding var selection: String
+    @State private var pending: String?
+    private let icons = ["White","Black","Teal","Midnight","Red","Orange","Green","Purple","Pink","Sand"]
+    var body: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:20) {
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:92),spacing:12)],spacing:22) {
+                    ForEach(icons,id:\.self) { icon in
+                        Button { if selection != icon { pending = icon } } label: {
+                            VStack(spacing:7) {
+                                ZStack(alignment:.bottomTrailing) {
+                                    IconArt(name:icon,size:76)
+                                    if selection == icon {
+                                        Image(systemName:"checkmark.circle.fill").font(.title2)
+                                            .foregroundStyle(settingsTint)
+                                            .background(.background,in:Circle()).offset(x:4,y:4)
+                                    }
+                                }
+                                Text(icon).font(.subheadline).foregroundStyle(.primary)
+                            }.frame(maxWidth:.infinity,minHeight:105)
+                        }.buttonStyle(.plain).accessibilityLabel(icon+" icon")
+                            .accessibilityAddTraits(selection == icon ? .isSelected : [])
+                    }
+                }
+                Text("Home Screen appearance may vary with system tint and appearance. This preview changes only the selected example, not the installed app icon.").font(.footnote).foregroundStyle(.secondary)
+            }.padding(20).frame(maxWidth:660)
+        }.navigationTitle("App Icon").navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog("Preview this icon?",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending = nil}}),titleVisibility:.visible) {
+                Button("Use in preview") { if let icon = pending { selection = icon }; pending = nil }
+                Button("Cancel",role:.cancel) { pending = nil }
+            } message: { Text("No Home Screen icon will change.") }
     }
 }
 private struct LayoutPreview: View {

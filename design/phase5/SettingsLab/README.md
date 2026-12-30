@@ -10,3 +10,7 @@ xcrun simctl launch <TEST-SIMULATOR-UDID> org.continuum.mock.settingslab
 ```
 
 Native compilation and visual validation pending. First review: Settings overview + Appearance (or Renewal) only. Phase 4 and production code unchanged.
+
+## App icon previews
+
+Uses ten unchanged C2 Forward 1024 px alternate-icon blobs from Claude's Identity commit 22122f32020d212e9aca629b56a70efbedefb365. White is default. The lab loads the exact bundled PNGs, does not redraw the mark, and updates an in-memory preview only. No alternate-icon API, real icon change, or simulated OS alert. Actual alternate/dark/tint behavior under supported signing configurations requires separate qualification; trademark/license review remains open.
