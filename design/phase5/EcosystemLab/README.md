@@ -6,8 +6,13 @@ Action-first overview, optional connections and 3-slide info. Transfer path: Tra
 
 Build on Apple Silicon with iOS simulator SDK:
 ```sh
-sh build.sh /tmp/continuum-ecosystem-study
+sh build.sh /tmp/continuum-ecosystem-study /absolute/path/to/pinned/ContinuumDesign.swift
 xcrun simctl install <TEST-SIMULATOR-UDID> /tmp/continuum-ecosystem-study/EcosystemLab.app
 xcrun simctl launch <TEST-SIMULATOR-UDID> org.continuum.mock.ecosystemlab
 ```
 Use a test simulator only. Must use new output directory. V1 compiled by Claude; V2 native compilation/render validation pending; one overview and one selected-app review capture sufficient for first pass. No Phase 4 changes.
+
+
+## Batch 1A shared design foundations
+
+Build requires the canonical `ContinuumDesign.swift` from `d144b3f2302faa8b2faa715b25087e07779aa66a:design/phase5/Design/ContinuumDesign.swift` (blob `5466819583c20e5414e086c3a5f8214791a07cd4`), passed as shown above; no fallback copy. The combined app supplies the file once. Existing artwork colors, spacing values, and radii are retained; explicit continuous corners and shared values require native pixel-equivalence validation against the 20f93df baseline. This migration is simulator-only and not yet natively validated.

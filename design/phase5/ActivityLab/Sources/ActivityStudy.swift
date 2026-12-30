@@ -158,9 +158,9 @@ struct ActivityStudy: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(fixture.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                             Text(fixture.explanation).font(.body)
-                            Button(fixture.action) { detail = true }.buttonStyle(.borderedProminent).tint(Color(red:0.05,green:0.55,blue:0.55))
+                            Button(fixture.action) { detail = true }.buttonStyle(.borderedProminent).tint(Color.continuumAction)
                         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                            .background(.thinMaterial, in: ContinuumShape.rounded(22))
                         Text("Signing status").font(.headline).accessibilityAddTraits(.isHeader)
                         ActivityGroupStatusRows(groups: groups)
                     }
@@ -171,7 +171,7 @@ struct ActivityStudy: View {
                     }
                     #endif
                     Text("Simulator concept. No actual state, account access or renewal.").font(.caption)
-                }.padding(20)
+                }.padding(ContinuumLayout.screenInset)
             }
             #if CONTINUUM_INTEGRATED
             .onAppear { receiveFocus() }

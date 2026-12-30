@@ -2,7 +2,6 @@ import SwiftUI
 import UIKit
 
 // Standalone simulator-only design lab. No account, signing, notifications, disk, or network operations.
-private let settingsTint = Color(red:0.05,green:0.55,blue:0.55)
 private enum Topic: String, CaseIterable, Identifiable {
     case account, renewal, appearance, storage, privacy, advanced, about
     var id: String { rawValue }
@@ -105,14 +104,14 @@ struct SettingsStudy: View {
                         Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
                         TextField("Search settings",text:$query).autocorrectionDisabled()
                         if !query.isEmpty { Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }.accessibilityLabel("Clear search") }
-                    }.padding(12).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:15))
+                    }.padding(12).background(Color(.secondarySystemBackground),in:ContinuumShape.rounded(15))
                     if query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
                         grouped([.account,.renewal,.appearance])
                         grouped([.storage,.privacy,.advanced])
                         grouped([.about])
                     } else if directIconSearch { 
                         NavigationLink { IconPicker(selection:preferenceBinding.appIcon) } label: {
-                            VStack(alignment:.leading,spacing:4) { Text("App Icon").font(.headline); Text("Library & Appearance › App Icon").font(.caption).foregroundStyle(.secondary) }.frame(maxWidth:.infinity,alignment:.leading).padding(16).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:16))
+                            VStack(alignment:.leading,spacing:4) { Text("App Icon").font(.headline); Text("Library & Appearance › App Icon").font(.caption).foregroundStyle(.secondary) }.frame(maxWidth:.infinity,alignment:.leading).padding(16).background(Color(.secondarySystemBackground),in:ContinuumShape.rounded(16))
                         }.buttonStyle(.plain)
                         grouped(matches)
                     } else if matches.isEmpty {
@@ -121,7 +120,7 @@ struct SettingsStudy: View {
                         grouped(matches)
                     }
                     Text("Design preview · preferences are simulated").font(.caption).foregroundStyle(.secondary)
-                }.padding(20).frame(maxWidth:660)
+                }.padding(ContinuumLayout.screenInset).frame(maxWidth:660)
             }.navigationBarHidden(true)
             .navigationDestination(for:Topic.self) { topic in
                 if topic == .advanced, let advancedDestination { advancedDestination }
@@ -134,7 +133,7 @@ struct SettingsStudy: View {
             .onChange(of:world.tab) { _,_ in receiveFocus() }
             .sheet(isPresented:$showFocusedIcon) { NavigationStack { IconPicker(selection:preferenceBinding.appIcon).toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { showFocusedIcon = false } } } } }
             #endif
-        }.tint(settingsTint)
+        }.tint(Color.continuumAction)
     }
     private func grouped(_ topics:[Topic]) -> some View {
         VStack(spacing:0) {
@@ -143,9 +142,9 @@ struct SettingsStudy: View {
                     HStack(spacing:12) {
                         Image(systemName:topic.symbol)
                             .font(.system(size:20,weight:.medium))
-                            .foregroundStyle(settingsTint)
+                            .foregroundStyle(Color.continuumAction)
                             .frame(width:40,height:40)
-                            .background(settingsTint.opacity(0.11),in:RoundedRectangle(cornerRadius:12))
+                            .background(Color.continuumAction.opacity(0.11),in:ContinuumShape.rounded(12))
                             .accessibilityHidden(true)
                         VStack(alignment:.leading,spacing:4) {
                             Text(topic.title).font(.headline).foregroundStyle(.primary)
@@ -157,7 +156,7 @@ struct SettingsStudy: View {
                 }.buttonStyle(.plain)
                 if topic != topics.last { Divider().padding(.leading,65) }
             }
-        }.background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:20))
+        }.background(Color(.secondarySystemBackground),in:ContinuumShape.rounded(20))
     }
 }
 private struct TopicDetail: View {
@@ -271,7 +270,7 @@ private struct TopicDetail: View {
                     Spacer()
                 }.padding(24).navigationTitle("Review action").navigationBarTitleDisplayMode(.inline)
                     .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Close") { actionReview = nil } } }
-            }.tint(settingsTint)
+            }.tint(Color.continuumAction)
         }
     }
     private var certificatesPage: some View {
@@ -303,8 +302,8 @@ private struct IconArt: View {
                 Text("Unavailable").font(.caption).multilineTextAlignment(.center)
                     .frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(.secondarySystemBackground))
             }
-        }.frame(width:size,height:size).clipShape(RoundedRectangle(cornerRadius:size*0.225))
-            .overlay { RoundedRectangle(cornerRadius:size*0.225).strokeBorder(.primary.opacity(colorScheme == .dark && name == "Black" ? 0.48 : 0.18),lineWidth:colorScheme == .dark && name == "Black" ? 2 : 1) }
+        }.frame(width:size,height:size).clipShape(ContinuumShape.icon(side:size))
+            .overlay { ContinuumShape.icon(side:size).strokeBorder(.primary.opacity(colorScheme == .dark && name == "Black" ? 0.48 : 0.18),lineWidth:colorScheme == .dark && name == "Black" ? 2 : 1) }
             .accessibilityHidden(true)
     }
 }
@@ -328,7 +327,7 @@ private struct IconPicker: View {
                                     IconArt(name:icon,size:76)
                                     if selection == icon {
                                         Image(systemName:"checkmark.circle.fill").font(.system(size:22,weight:.semibold))
-                                            .foregroundStyle(settingsTint)
+                                            .foregroundStyle(Color.continuumAction)
                                             .background(.background,in:Circle()).offset(x:4,y:4)
                                     }
                                 }
@@ -339,7 +338,7 @@ private struct IconPicker: View {
                     }
                 }
                 Text("Home Screen appearance may vary with system tint and appearance. This preview changes only the selected example, not the installed app icon.").font(.footnote).foregroundStyle(.secondary)
-            }.padding(20).frame(maxWidth:660)
+            }.padding(ContinuumLayout.screenInset).frame(maxWidth:660)
         }.navigationTitle("App Icon").navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -364,14 +363,14 @@ private struct LayoutPreview: View {
                         }
                     }
                 }.padding(layout == .shelf ? 8 : 0)
-                    .background(layout == .shelf ? settingsTint.opacity(0.08) : Color.clear,in:RoundedRectangle(cornerRadius:16))
+                    .background(layout == .shelf ? Color.continuumAction.opacity(0.08) : Color.clear,in:ContinuumShape.rounded(16))
             }
         }.padding(.vertical,8).accessibilityLabel("\(layout.rawValue) layout preview")
     }
     func mark(_ index:Int) -> some View {
         Image(systemName:marks[index]).font(.system(size:19,weight:.medium))
             .foregroundStyle(Color.white).frame(width:42,height:42)
-            .background([Color.teal,Color.blue,Color.orange,Color.purple][index],in:RoundedRectangle(cornerRadius:12))
+            .background([Color.teal,Color.blue,Color.orange,Color.purple][index],in:ContinuumShape.rounded(12))
             .accessibilityHidden(true)
     }
 }
@@ -386,11 +385,11 @@ private struct SettingsGuide: View {
             }.tabViewStyle(.page(indexDisplayMode:.always)).indexViewStyle(.page(backgroundDisplayMode:.always))
                 .navigationTitle("Settings guide").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { dismiss() } } }
-        }.tint(settingsTint)
+        }.tint(Color.continuumAction)
     }
     func page(_ icon:String,_ title:String,_ description:String) -> some View {
         VStack(spacing:18) {
-            Image(systemName:icon).font(.system(size:60,weight:.light)).foregroundStyle(settingsTint)
+            Image(systemName:icon).font(.system(size:60,weight:.light)).foregroundStyle(Color.continuumAction)
             Text(title).font(.system(.title,design:.rounded).weight(.bold)).multilineTextAlignment(.center)
             Text(description).multilineTextAlignment(.center).foregroundStyle(.secondary)
         }.padding(28)

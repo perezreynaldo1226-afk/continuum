@@ -39,13 +39,12 @@ struct DiscoveryDemoApp: Identifiable, Hashable {
         .init(id:"lens", name:"Lens", subtitle:"Make room for your photos", description:"A fictional photo organization tool for the Discovery concept.", sourceID:"open", version:"1.2", symbol:"camera.aperture", tone:3)
     ]
 }
-private let actionTint = Color(red: 0.05, green: 0.55, blue: 0.55)
 
 struct DiscoveryAppMark: View {
     let app: DiscoveryDemoApp
     var size: CGFloat = 52
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.26)
+        ContinuumShape.rounded(size * 0.26)
             .fill(app.accent.gradient)
             .overlay { Image(systemName: app.symbol).font(.system(size: size * 0.47, weight: .medium)).foregroundStyle(.white) }
             .frame(width: size, height: size)
@@ -134,10 +133,10 @@ struct DiscoveryStudy: View {
                                         HStack(spacing:12) {
                                             Text("Added 2 days ago · v"+newApp.version).font(.caption).foregroundStyle(.secondary)
                                             Spacer()
-                                            Text("Get").font(.subheadline.weight(.semibold)).foregroundStyle(actionTint)
-                                                .padding(.horizontal,16).padding(.vertical,7).background(actionTint.opacity(0.13),in:Capsule())
+                                            Text("Get").font(.subheadline.weight(.semibold)).foregroundStyle(Color.continuumAction)
+                                                .padding(.horizontal,16).padding(.vertical,7).background(Color.continuumAction.opacity(0.13),in:Capsule())
                                         }.padding(14).background(Color(.secondarySystemBackground))
-                                    }.clipShape(RoundedRectangle(cornerRadius:22))
+                                    }.clipShape(ContinuumShape.rounded(22))
                                 }.buttonStyle(.plain)
                             }
                         }
@@ -161,7 +160,7 @@ struct DiscoveryStudy: View {
                         ForEach(results) { app in appRow(app) }
                     }
                     Text("Design study · fictional apps, repository dates and illustrations").font(.caption).foregroundStyle(.secondary)
-                }.padding(20)
+                }.padding(ContinuumLayout.screenInset)
             }.navigationBarHidden(true)
             .safeAreaInset(edge:.bottom,spacing:0) {
                 HStack {
@@ -171,7 +170,7 @@ struct DiscoveryStudy: View {
                         Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }.accessibilityLabel("Clear search")
                     }
                 }.padding(12).background(Color(.secondarySystemBackground),in:Capsule())
-                    .padding(.horizontal,20).padding(.vertical,8).background(.regularMaterial)
+                    .padding(.horizontal,ContinuumLayout.screenInset).padding(.vertical,8).background(.regularMaterial)
             }
             .navigationDestination(for:DiscoveryDemoApp.self) { app in DiscoveryAppDetailStudy(app:app,recovery:recoveryAction(for:app)) }
             .alert(item:$opened) { app in
@@ -189,7 +188,7 @@ struct DiscoveryStudy: View {
                     .safeAreaInset(edge:.bottom) { Text("Source management is a separate study.").font(.caption).padding() }
                 }
             }
-        }.tint(actionTint)
+        }.tint(Color.continuumAction)
     }
     func appRow(_ app:DiscoveryDemoApp) -> some View {
         HStack(spacing:12) {
@@ -219,9 +218,9 @@ struct DiscoveryStudy: View {
         }
     }
     func actionLabel(_ title:String) -> some View {
-        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(actionTint)
+        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.continuumAction)
             .padding(.horizontal,14).padding(.vertical,10)
-            .background(actionTint.opacity(0.13),in:Capsule())
+            .background(Color.continuumAction.opacity(0.13),in:Capsule())
             .frame(minHeight:44)
     }
 }
@@ -241,7 +240,7 @@ struct DiscoveryAppDetailStudy: View {
                     }
                 }
                 
-                DiscoveryDemoArtwork(app:app).frame(height:220).clipShape(RoundedRectangle(cornerRadius:20))
+                DiscoveryDemoArtwork(app:app).frame(height:220).clipShape(ContinuumShape.rounded(20))
                 Text("Illustrative demo artwork · no repository screenshots supplied").font(.caption).foregroundStyle(.secondary)
                 Text("About").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Text(app.description)
@@ -252,11 +251,11 @@ struct DiscoveryAppDetailStudy: View {
                 LabeledContent("Signing requirements",value:"Not checked")
                 if recovery != nil { Text(app.action == "Update" ? "An update is available. Check the existing signing status before reviewing an update plan." : "Check the existing signing status before opening this app.").font(.subheadline).foregroundStyle(.secondary) }
                 Text("Whether this app can run inside Continuum or needs its own signature depends on the actual package and account.").font(.caption)
-            }.padding(20)
+            }.padding(ContinuumLayout.screenInset)
         }.navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge:.bottom) {
             Button(recovery != nil ? "Show recovery" : app.action == "Open" ? "Open (preview)" : app.action == "Update" ? "Review update…" : "Review installation…") { if let recovery { recovery() } else { review = true } }
-                .buttonStyle(.borderedProminent).tint(actionTint)
+                .buttonStyle(.borderedProminent).tint(Color.continuumAction)
                 .frame(maxWidth:.infinity).padding(12).background(.regularMaterial)
         }
         .sheet(isPresented:$review) {

@@ -1,7 +1,6 @@
 import SwiftUI
 
 // Simulator-only interface study. No real discovery, transport, signing, or storage.
-private let ecosystemTint = Color(red:0.05, green:0.55, blue:0.55)
 private struct TransferApp: Identifiable, Hashable {
     let id: String
     let name: String
@@ -28,8 +27,8 @@ private struct StudyMark: View {
     var symbol: String
     var body: some View {
         Image(systemName:symbol).font(.system(size:21,weight:.medium))
-            .foregroundStyle(ecosystemTint).frame(width:52,height:52)
-            .background(ecosystemTint.opacity(0.12),in:RoundedRectangle(cornerRadius:15))
+            .foregroundStyle(Color.continuumAction).frame(width:52,height:52)
+            .background(Color.continuumAction.opacity(0.12),in:ContinuumShape.rounded(15))
             .accessibilityHidden(true)
     }
 }
@@ -75,7 +74,7 @@ struct EcosystemStudy: View {
                             Text("Send app, repository and collection links to someone.").font(.subheadline)
                         }.foregroundStyle(.white)
                             .frame(maxWidth:.infinity,alignment:.leading).padding(22)
-                            .background(LinearGradient(colors:[Color(red:0.09,green:0.35,blue:0.36),Color(red:0.04,green:0.19,blue:0.24)],startPoint:.topLeading,endPoint:.bottomTrailing),in:RoundedRectangle(cornerRadius:24))
+                            .background(LinearGradient(colors:[Color(red:0.09,green:0.35,blue:0.36),Color(red:0.04,green:0.19,blue:0.24)],startPoint:.topLeading,endPoint:.bottomTrailing),in:ContinuumShape.rounded(24))
                     }.buttonStyle(.plain)
                     Button { panel = .transfer } label: {
                         VStack(alignment:.leading,spacing:15) {
@@ -85,12 +84,12 @@ struct EcosystemStudy: View {
                                 Image(systemName:"arrow.right").font(.title2)
                                 Image(systemName:"ipad.landscape").font(.system(size:48,weight:.light))
                                 Spacer()
-                            }.foregroundStyle(ecosystemTint).accessibilityHidden(true)
+                            }.foregroundStyle(Color.continuumAction).accessibilityHidden(true)
                             Text("Continue on another device").font(.system(.title2,design:.rounded).weight(.bold)).foregroundStyle(.primary)
                             Text("Choose apps and supported data. Your originals stay here.").font(.subheadline).foregroundStyle(.secondary)
-                            HStack { Text("Transfer apps").fontWeight(.semibold); Spacer(); Image(systemName:"arrow.right") }.foregroundStyle(ecosystemTint)
+                            HStack { Text("Transfer apps").fontWeight(.semibold); Spacer(); Image(systemName:"arrow.right") }.foregroundStyle(Color.continuumAction)
                         }.frame(maxWidth:.infinity,alignment:.leading).padding(20)
-                            .background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:24))
+                            .background(Color(.secondarySystemBackground),in:ContinuumShape.rounded(24))
                     }.buttonStyle(.plain)
                     VStack(alignment:.leading,spacing:16) {
                         Text("Connections").font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -115,7 +114,7 @@ struct EcosystemStudy: View {
                         }
                     }
                     Text("Design preview · no network or device access").font(.caption).foregroundStyle(.secondary)
-                }.padding(20)
+                }.padding(ContinuumLayout.screenInset)
             }.navigationBarHidden(true)
             #if CONTINUUM_INTEGRATED
             .onAppear { receiveFocus() }
@@ -132,7 +131,7 @@ struct EcosystemStudy: View {
                 case .mac: if let macDestination { macDestination } else { boundary("Mac companion",symbol:"laptopcomputer",detail:"Optional future recovery assistance. This study does not connect to a Mac or offer a live renewal method.") }
                 }
             }
-        }.tint(ecosystemTint)
+        }.tint(Color.continuumAction)
     }
     func connection(_ name:String,_ detail:String,symbol:String,panel item:Panel) -> some View {
         Button { panel = item } label: {
@@ -154,7 +153,7 @@ struct EcosystemStudy: View {
                 Text(detail).multilineTextAlignment(.center).foregroundStyle(.secondary)
                 Button("Done") { panel = nil }.buttonStyle(.bordered)
             }.padding(24).navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-        }.tint(ecosystemTint)
+        }.tint(Color.continuumAction)
     }
 }
 private struct InfoStudy: View {
@@ -168,11 +167,11 @@ private struct InfoStudy: View {
             }.tabViewStyle(.page(indexDisplayMode:.always)).indexViewStyle(.page(backgroundDisplayMode:.always))
                 .navigationTitle("How Ecosystem works").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { dismiss() } } }
-        }.tint(ecosystemTint)
+        }.tint(Color.continuumAction)
     }
     func page(_ icon:String,_ title:String,_ detail:String) -> some View {
         VStack(spacing:18) {
-            Image(systemName:icon).font(.system(size:65,weight:.light)).foregroundStyle(ecosystemTint)
+            Image(systemName:icon).font(.system(size:65,weight:.light)).foregroundStyle(Color.continuumAction)
             Text(title).font(.system(.title,design:.rounded).weight(.bold))
             Text(detail).multilineTextAlignment(.center).foregroundStyle(.secondary)
         }.padding(30)
@@ -209,7 +208,7 @@ private struct TransferStudy: View {
                     case 2: review
                     default: waiting
                     }
-                }.padding(20).frame(maxWidth:600)
+                }.padding(ContinuumLayout.screenInset).frame(maxWidth:600)
             }
             .safeAreaInset(edge:.bottom,spacing:0) {
                 Button(actionTitle) { advance() }.buttonStyle(.borderedProminent)
@@ -225,7 +224,7 @@ private struct TransferStudy: View {
                     }
                 }
             }
-        }.tint(ecosystemTint)
+        }.tint(Color.continuumAction)
     }
     private var actionTitle:String {
         ["Choose apps","Review transfer","Preview transfer request","Done"][step]
@@ -251,8 +250,8 @@ private struct TransferStudy: View {
                         Text("Simulated nearby device").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Image(systemName:"checkmark.circle.fill").foregroundStyle(ecosystemTint)
-                }.padding(12).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:16))
+                    Image(systemName:"checkmark.circle.fill").foregroundStyle(Color.continuumAction)
+                }.padding(12).background(Color(.secondarySystemBackground),in:ContinuumShape.rounded(16))
             } else {
                 Text("No devices found in this preview").font(.headline)
                 Text("Your real devices aren't being searched.").font(.caption).foregroundStyle(.secondary)
@@ -277,7 +276,7 @@ private struct TransferStudy: View {
                             Button {
                                 if selected.contains(app.id) { selected.remove(app.id); data.remove(app.id) } else { selected.insert(app.id) }
                             } label: {
-                                Image(systemName:selected.contains(app.id) ? "checkmark.circle.fill" : "circle").font(.title2).foregroundStyle(ecosystemTint).frame(minWidth:44,minHeight:44)
+                                Image(systemName:selected.contains(app.id) ? "checkmark.circle.fill" : "circle").font(.title2).foregroundStyle(Color.continuumAction).frame(minWidth:44,minHeight:44)
                             }.accessibilityLabel("Select "+app.name).accessibilityAddTraits(selected.contains(app.id) ? .isSelected : [])
                         } else {
                             Image(systemName:"minus.circle").foregroundStyle(.secondary).accessibilityLabel("Not selectable")
@@ -290,7 +289,7 @@ private struct TransferStudy: View {
                     } else if selected.contains(app.id), let detail = app.data {
                             Toggle(isOn:Binding(get:{ data.contains(app.id) },set:{ value in if value { data.insert(app.id) } else { data.remove(app.id) } })) {
                                 Text(detail).font(.subheadline)
-                            }.tint(ecosystemTint)
+                            }.tint(Color.continuumAction)
                     }
                 }
                 Divider()
