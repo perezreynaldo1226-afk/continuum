@@ -172,6 +172,9 @@ class Attempts:
         self.stopped = False                                    # Whether ProofUnclear ended the sign-in.
         self.after = None                                       # (phase, AFTER name or "Other", fixed words): after signing in.
         self.asked = []                                         # (phase, server, fixed words): each server asked for anisette data.
+        self.anisette_events = []                               # (phase, operation, server alias, fixed words)
+        self.anisette_failures = []                             # Failed login_on attempt, with only its own events and proof state.
+        self.provisioning = None                               # Alias during the existing provisioning call; no new request.
 
     def watch(self):
         """Around BariStore's own steps (the names gsa.login and gsa.login_on call): nothing else changes."""
@@ -202,11 +205,45 @@ class Attempts:
             try:
                 reply = REAL["_get_headers"](anisette_, client, server, body)
             except BaseException as e:
-                self.asked.append((phase, alias(server), headers_fault(e)))
+                words = headers_fault(e)
+                self.asked.append((phase, alias(server), words))
+                self.anisette_events.append((phase, "header request", alias(server), words))
                 raise
-            self.asked.append((phase, alias(server), "headers" if reply.get("result") == "Headers" else "no headers"))
+            words = "headers" if reply.get("result") == "Headers" else "no headers"
+            self.asked.append((phase, alias(server), words))
+            self.anisette_events.append((phase, "header request", alias(server), words))
             return reply
         anisette.Anisette._get_headers = get_headers
+
+        def provision(identity, gs):
+            previous = self.provisioning
+            server, phase = alias(identity.server), self.phase
+            self.provisioning = server
+            try:
+                result = REAL["_provision"](identity, gs)
+            except BaseException as e:
+                self.anisette_events.append((phase, "identity provisioning", server, provisioning_fault(e)))
+                raise
+            else:
+                self.anisette_events.append((phase, "identity provisioning", server, "completed"))
+                return result
+            finally:
+                self.provisioning = previous
+        anisette.Anisette._provision = provision
+
+        def websocket(*a, **more):
+            server, phase = self.provisioning, self.phase
+            try:
+                result = REAL["websocket"](*a, **more)
+            except BaseException as e:
+                if server is not None:
+                    self.anisette_events.append((phase, "provisioning WebSocket", server, provisioning_fault(e)))
+                raise
+            if server is not None:
+                self.anisette_events.append((phase, "provisioning WebSocket", server, "opened"))
+            return result
+        http.websocket = websocket
+
         def grand_slam(server, adv, how):
             self.phase = "lookup"
             try:
@@ -236,17 +273,22 @@ class Attempts:
                 return REAL["advertised"](client, server)
             except RuntimeError as e:
                 self.tries.append((alias(server), None, outcome(e), None))
+                self.more.append(("anisette", None, beneath(e)))
                 raise
         anisette.advertised = advertised
 
         def login_on(gs, email, password, ask):
             self.code, self.part, self.proof = None, None, "unknown" if self.blind else None
+            began = len(self.anisette_events)
             try:
                 account = REAL["login_on"](gs, email, password, ask)
             except BaseException as e:
                 self.tries.append((alias(gs.anisette.server), claim(gs), outcome(e), self.code))
                 self.more.append((self.part if self.phase == "password" else self.phase, self.proof, beneath(e)))
                 self.failed = self.phase
+                events = tuple(self.anisette_events[began:])
+                if events:
+                    self.anisette_failures.append((len(self.tries), alias(gs.anisette.server), claim(gs), self.proof, events))
                 if isinstance(e, gsa.Other) and self.proof in ("sent", "unknown"):
                     self.stopped = True
                     raise ProofUnclear() from e
@@ -271,7 +313,16 @@ class Attempts:
 
         def posted(url, body, extra=None):
             step = (body.get("Request") or {}).get("o") if isinstance(body, dict) else None
-            if self.phase != "password" or step not in ("init", "complete"):        # Provisioning's posts have no step.
+            if self.provisioning is not None and step not in ("init", "complete"):  # Existing provisioning exchange, no body or URL kept.
+                server, phase = self.provisioning, self.phase
+                try:
+                    answer = post(url, body, extra)
+                except BaseException as e:
+                    self.anisette_events.append((phase, "Apple provisioning exchange", server, provisioning_fault(e)))
+                    raise
+                self.anisette_events.append((phase, "Apple provisioning exchange", server, "answered"))
+                return answer
+            if self.phase != "password" or step not in ("init", "complete"):
                 return post(url, body, extra)
             self.part = "name" if step == "init" else "proof"
             if step == "init":
@@ -315,6 +366,11 @@ class Attempts:
                 parts[t] = parts.get(t, 0) + 1
         said += ["  %s× server %s%s: %s%s" % (n, server, " as %s" % how if how else "", PARTS.get(part, "at an unnamed step"),
                                               " (%s)" % under if under else "") for (server, how, part, under), n in parts.items()]
+        for number, server, how, proof, events in self.anisette_failures:
+            said.append("  Attempt %d (server %s as %s), anisette details:" % (number, server, how))
+            for phase, operation, route, words in events:
+                said.append("    %s, %s, server %s: %s" % (PHASES.get(phase, "unnamed step"), operation, route, words))
+            said.append("    Password proof: %s." % (PROOF[proof] if proof in PROOF else "proof stage not recorded"))
         proofs = [proof for _, proof, _ in more]
         if any(proofs):
             said.append("  The password-proof request %s." % "; ".join(
@@ -335,7 +391,8 @@ class Attempts:
 
 REAL = {"srp_login": gsa.srp_login, "second_factor": gsa.second_factor, "app_token": gsa.app_token, "GrandSlam": gsa.GrandSlam,
         "check": gsa.check, "advertised": anisette.advertised, "login_on": gsa.login_on, "call": portal.Portal.call,
-        "_get_headers": anisette.Anisette._get_headers}
+        "_get_headers": anisette.Anisette._get_headers, "_provision": anisette.Anisette._provision,
+        "websocket": http.websocket}
 record = Attempts()
 
 
@@ -404,6 +461,22 @@ def headers_fault(e):
                 (": bad header response", ": incomplete headers")) or isinstance(x, http.HttpError) and str(x).startswith("the answer is not JSON"):
             return "an answer that couldn't be used"
     return network(e) or ("no answer" if any(isinstance(x, anisette.Unanswered) for x in chain(e)) else "an answer that couldn't be used")
+
+
+def provisioning_fault(e):
+    """Only fixed categories and typed HTTP status numbers, never the WebSocket reason phrase, URL, payload or Apple's words."""
+    for x in chain(e):
+        if isinstance(x, http.HttpError):
+            status = re.match(r"^no WebSocket: HTTP/1\.[01] ([1-5][0-9][0-9])(?: |$)", str(x))
+            if status:
+                return "WebSocket HTTP %s" % status.group(1)
+            if str(x) in ("the WebSocket closed", "the server closed the WebSocket before answering"):
+                return "WebSocket closed"
+        if isinstance(x, RuntimeError):
+            status = re.match(r"^HTTP ([1-5][0-9][0-9]) from Apple(?:[.: ]|$)", str(x))
+            if status:
+                return "HTTP %s from Apple" % status.group(1)
+    return headers_fault(e)
 
 
 def beneath(e):

@@ -276,6 +276,7 @@ def preflight(status, find=None):
         answered += 1
         lines.append("  anisette %s: answered" % name)
     ready = ready and answered > 0
+    lines.append("  Anisette check: client-info only; provisioning and authentication headers were not tested.")
     wifi = netinfo.wifi_joined()
     lines.append("  Wi-Fi: %s; mobile data: %s" % (SAID[wifi], SAID[netinfo.cellular_up()]))
     if wifi is False:                   # BariStore's own rule: iOS takes no connection on mobile data alone. Not even tried.
