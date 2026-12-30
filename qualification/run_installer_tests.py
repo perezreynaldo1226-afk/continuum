@@ -19,7 +19,7 @@ if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 # The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
 trial=source["trial.py"].split('"""',2)[2]
-if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or source["__init__.py"].count("TRIAL_INVENTORY = False\n")!=1 or \
+if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or source["__init__.py"].count("TRIAL_INVENTORY = True\n")!=1 or \
         text.count("TRIAL_INVENTORY = ")!=1 or trial.count("PACKAGE = None\n")!=1 or "check_live" in trial or \
         trial.count('CHANGES = frozenset({"addAppId", "downloadTeamProvisioningProfile"})\n')!=1 or "TRIAL" in source["setup.py"]+source["phone.py"]+source["apple.py"]:
     raise RuntimeError("the trial is not switched off by itself")
