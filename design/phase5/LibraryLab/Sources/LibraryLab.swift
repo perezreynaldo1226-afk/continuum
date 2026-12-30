@@ -158,6 +158,7 @@ struct LibraryScreen: View {
                     }
                 }
                 .padding(.horizontal, 20)
+                .padding(.top, 20)                       // The same inset as the other tabs' headers.
                 .padding(.bottom, lab.variant == .thumb ? 90 : 24)
             }
             .toolbar(lab.variant == .thumb ? .hidden : .visible, for: .navigationBar)

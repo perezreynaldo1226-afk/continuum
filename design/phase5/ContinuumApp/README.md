@@ -32,3 +32,10 @@ ChatGPT's files are compiled unchanged, taken by `git archive` from the pinned c
   The receiving tab reads `world.focus`, shows that thing, and calls `world.settle()`.
 
 Working now: Library › Show Recovery → Activity, the Activity badge, Settings › Advanced → Claude's Advanced screens.
+
+## Status at the pin
+
+`CHATGPT_PIN` is dca3d6b. At that commit SettingsLab doesn't compile, with its own `build.sh` or here
+(`SettingsStudy.swift:119`: `grouped(_:)` takes the private `Topic`; `fileprivate func grouped` fixes it). So the
+plain build fails; the captures were made with `THEIRS=` a review copy carrying that one word, plus a capture-only
+`-picker YES` default that opens the App Icon picker. Captures 10–13 check the icon fixes inside the combined app.
