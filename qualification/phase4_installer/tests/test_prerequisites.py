@@ -155,9 +155,11 @@ class Records(Case):
 
     def test_a_damaged_revocation_blocks(self):
         fp = "a" * 64
-        good = {"agreed": {"what": "revoke", "team": w.TEAM, "udid": UDID, "fingerprint": fp}, "fingerprint": fp, "state": "done", "at": 1}
+        good = {"agreed": {"what": "revoke", "team": w.TEAM, "udid": UDID, "fingerprint": fp, "apps": "c" * 64, "never": True}, "fingerprint": fp,
+                "state": "done", "at": 1}
         for r in ("x", None, [], dict(good, agreed=None), dict(good, state="settled"), dict(good, agreed=dict(good["agreed"], what="device")), dict(good, fingerprint="b" * 64),
-                  dict(good, agreed=dict(good["agreed"], fingerprint="b" * 64)), dict(good, agreed=dict(good["agreed"], team="")), dict(good, at=True)):
+                  dict(good, agreed=dict(good["agreed"], fingerprint="b" * 64)), dict(good, agreed=dict(good["agreed"], team="")), dict(good, at=True),
+                  dict(good, agreed=dict(good["agreed"], never="yes")), dict(good, agreed=dict(good["agreed"], apps="short"))):
             with self.subTest(r=r):
                 p = self.here()
                 continuum_setup.files.write(os.path.join(p.home, pre.RECORD), json.dumps(
@@ -489,11 +491,11 @@ class Revoke(Case):
         a, b = foreign(p, "AltStore"), foreign(p, "Feather")
         return p, a, b
 
-    def choose(self, p, n=0, typed=pre.PHRASE):
+    def choose(self, p, n=0, typed=pre.PHRASE, never=pre.NEVER):
         f, account = p.open_flow(), p.signed_in()
         seen = f.look(account, p.team, p.iphone)
         shown = f.choices(account, p.team, seen, p.iphone)
-        f.begin_revoke(seen, shown[n], typed)
+        f.begin_revoke(seen, shown[n], never, typed)
         return f, account, shown
 
     def fps(self, p):
@@ -525,6 +527,36 @@ class Revoke(Case):
             with self.assertRaisesRegex(Stop, "Nothing was changed"):
                 self.choose(p, typed=typed)
         self.choose(p, typed="  Revoke Certificate ")         # The same words, however they are written.
+        for never in ("yes", "no", "", "nev"):                  # Only the owner's word that Continuum was never installed here.
+            with self.assertRaisesRegex(Stop, "Nothing was changed"):
+                self.choose(p, never=never)
+        f, account, shown = self.choose(p, never=" Never ")
+        self.assertIs(f.mine["never"], True)
+        self.assertEqual(p.changes(), [])
+
+    def test_another_app_in_place_of_one_after_the_yes(self):
+        """The same number of apps, and of one's own, but not the same apps: nothing is asked."""
+        for own in (True, False):
+            with self.subTest(own=own):
+                p, _, _ = self.two()
+                kind = {"Entitlements": {"get-task-allow": True}} if own else {}
+                p.device.apps["first.app"] = dict(kind, CFBundleIdentifier="first.app")
+                f, account, shown = self.choose(p)
+                del p.device.apps["first.app"]
+                p.device.apps["second.app"] = dict(kind, CFBundleIdentifier="second.app")
+                with self.assertRaisesRegex(Stop, "Something changed since you agreed: the iPhone's apps"):
+                    f.run(account, p.team, p.iphone)
+                self.assertEqual((p.changes(), f.record.revocations()), ([], {}))
+        # The same names and the same count, but the other one is now one's own.
+        p, _, _ = self.two()
+        own = {"Entitlements": {"get-task-allow": True}}
+        p.device.apps["first.app"] = dict(own, CFBundleIdentifier="first.app")
+        p.device.apps["second.app"] = {"CFBundleIdentifier": "second.app"}
+        f, account, shown = self.choose(p)
+        p.device.apps["first.app"] = {"CFBundleIdentifier": "first.app"}
+        p.device.apps["second.app"] = dict(own, CFBundleIdentifier="second.app")
+        with self.assertRaisesRegex(Stop, "Something changed since you agreed: the iPhone's apps"):
+            f.run(account, p.team, p.iphone)
         self.assertEqual(p.changes(), [])
 
     def test_continuums_own_are_never_offered(self):
@@ -583,7 +615,7 @@ class Revoke(Case):
 
     def test_an_app_list_that_isnt_whole_stops(self):
         apps = lambda p: [dict(a) for a in p.device.apps.values()]
-        for case in ("error", "nameless", "not a list", "unknown status", "twice", "one more own app"):
+        for case in ("error", "nameless", "not a list", "unknown status", "complete alone", "twice", "one more own app"):
             with self.subTest(case=case):
                 p, _, _ = self.two()
                 f, account = p.open_flow(), p.signed_in()
@@ -593,6 +625,7 @@ class Revoke(Case):
                            "nameless": [{"Status": "BrowsingApplications", "CurrentList": listed + [{"Path": "/x"}]}, {"Status": "Complete"}],
                            "not a list": [{"Status": "Complete", "CurrentList": "x"}],
                            "unknown status": [{"Status": "Paused", "CurrentList": listed}],
+                           "complete alone": [{"Status": "Complete"}],
                            "twice": [{"Status": "BrowsingApplications", "CurrentList": listed + [{"CFBundleIdentifier": "A.b"}, {"CFBundleIdentifier": "a.B"}]},
                                      {"Status": "Complete"}],
                            "one more own app": [{"Status": "BrowsingApplications", "CurrentList": listed + [
@@ -794,7 +827,7 @@ class Revoke(Case):
         f, account = p.open_flow(), p.signed_in()
         seen = f.look(account, p.team, p.iphone)
         account.guard.agreed = "revoke"                         # Agreed, so only the switch is left to refuse it.
-        for call, args in ((f.choices, (account, p.team, seen, p.iphone)), (f.begin_revoke, (seen, {}, pre.PHRASE)),
+        for call, args in ((f.choices, (account, p.team, seen, p.iphone)), (f.begin_revoke, (seen, {}, pre.NEVER, pre.PHRASE)),
                            (account.guard.allow, ("revokeDevelopmentCert", p.team.id, {}))):
             with self.assertRaisesRegex(Stop, "can't revoke a certificate"):
                 call(*args)
