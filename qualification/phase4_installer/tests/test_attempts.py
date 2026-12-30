@@ -608,17 +608,22 @@ class Found:
 class Preflight(Case):
     """Before the sign-in, with no Apple ID: Apple, the anisette servers, the network and the iPhone, in fixed words."""
 
-    def run_it(self, told=None, wifi=True, phone=None):
+    def pretend(self, told=None, wifi=True):
         from baristore.pairing import netinfo
-        from continuum_setup import trial
         Front.told = dict(told or {})
         kept = (apple.Client, netinfo.wifi_joined, netinfo.cellular_up)
         self.addCleanup(lambda: (setattr(apple, "Client", kept[0]), setattr(netinfo, "wifi_joined", kept[1]),
                                  setattr(netinfo, "cellular_up", kept[2])))
         apple.Client, netinfo.wifi_joined, netinfo.cellular_up = Front, lambda: wifi, lambda: None
+
+    def run_it(self, told=None, wifi=True, phone=None):
+        from continuum_setup import trial
+        self.pretend(told, wifi)
         found = Found()
+        self.looked = 0
 
         def find(status):
+            self.looked += 1
             if phone:
                 raise phone
             return found
@@ -653,8 +658,8 @@ class Preflight(Case):
 
     def test_the_iphone(self):
         from baristore.device import session
-        for wifi, fault, words in ((False, session.NoRoute(""), "not on Wi-Fi: the iPhone takes no connection on mobile data alone"),
-                                   (True, session.NoRoute(""), "the loopback VPN didn't answer: is LocalDevVPN on?"),
+        for wifi, fault, words in ((True, session.NoRoute(""), "the loopback VPN didn't answer: is LocalDevVPN on?"),
+                                   (None, session.NoRoute(""), "the loopback VPN didn't answer: is LocalDevVPN on?"),
                                    (True, session.OpenError(""), "its pairing service didn't answer"),
                                    (True, TimeoutError(), "no answer in time"),
                                    (True, Stop("There is no pairing of the diagnostics here."), "There is no pairing of the diagnostics here."),
@@ -663,6 +668,51 @@ class Preflight(Case):
                 text, ready, _ = self.run_it(wifi=wifi, phone=fault)
                 self.assertFalse(ready)
                 self.assertIn("iPhone: not found (%s)" % words, text)
+
+    def test_apple_unavailable_or_busy_isnt_ready(self):
+        for status, words in ((503, "unavailable"), (500, "unavailable"), (429, "too many requests"), (302, "redirected")):
+            for host in ("gsa.apple.com", "developerservices2.apple.com"):
+                with self.subTest(host=host, status=status):
+                    text, ready, _ = self.run_it({host: status})
+                    self.assertFalse(ready)
+                    self.assertIn("%s: reached, but not ready (HTTP %d: %s)" % (host, status, words), text)
+                    self.assertIn("Not ready", text)
+
+    def test_no_wi_fi_isnt_ready_and_the_iphone_isnt_tried(self):
+        text, ready, found = self.run_it(wifi=False)                         # The iPhone would have been found.
+        self.assertFalse(ready)
+        self.assertEqual(self.looked, 0)
+        self.assertFalse(found.closed)
+        self.assertIn("Wi-Fi: no", text)
+        self.assertIn("iPhone: not tried (not on Wi-Fi: the iPhone takes no connection on mobile data alone)", text)
+        text, ready, _ = self.run_it(wifi=None)                              # Unknown: the iPhone itself is asked.
+        self.assertTrue(ready)
+        self.assertEqual(self.looked, 1)
+        self.assertIn("Wi-Fi: can't be told", text)
+
+    def test_the_real_preflight_stops_the_inventory_before_any_question(self):
+        import continuum_setup
+        from continuum_setup import trial
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        kept = (continuum_setup.TRIAL_INVENTORY, program.folder, program.yes, program.sign_in, program.say, trial.connect,
+                os.environ.get("BARISTORE_HOME"))
+
+        def back():
+            (continuum_setup.TRIAL_INVENTORY, program.folder, program.yes, program.sign_in, program.say, trial.connect) = kept[:6]
+            os.environ.pop("BARISTORE_HOME", None) if kept[6] is None else os.environ.__setitem__("BARISTORE_HOME", kept[6])
+        self.addCleanup(back)
+        asked, said = [], []
+        continuum_setup.TRIAL_INVENTORY = True
+        program.folder, program.say = lambda: home, said.append
+        program.yes = lambda q: asked.append(q) or True
+        program.sign_in = lambda *a: (_ for _ in ()).throw(AssertionError("signed in"))
+        trial.connect = lambda status: Found()
+        for told, wifi in (({"gsa.apple.com": 503}, True), ({"developerservices2.apple.com": 429}, True), ({}, False)):
+            with self.subTest(told=told, wifi=wifi):
+                self.pretend(told, wifi)
+                with self.assertRaisesRegex(Stop, "Not ready. Nothing was signed in."):
+                    trial.main(["inventory"])
+        self.assertEqual(asked, [])
 
     def test_nothing_is_signed_in_unless_ready_and_agreed(self):
         import continuum_setup
