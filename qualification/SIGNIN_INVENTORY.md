@@ -1,7 +1,7 @@
 # A read-only sign-in, to see why the last one stopped (disposable branch, never to be merged)
 
 **Draft for review. Not to be run until the coordinator gives final readiness for the exact tested commit
-`92c562f10016d9f8f23697c4c0d5bab366ece29b` and the owner agrees.** Use that commit's archive, not a later head of this branch.
+`4f70f376a568eb092610d16c76bdde65cfa1a323` and the owner agrees.** Use that commit's archive, not a later head of this branch. (The copy of this guide inside that archive still names the earlier candidate `92c562f`; follow this one.)
 
 The revoke run on `1888563` (#62) stopped at Apple's sign-in: four attempts, all `Other` at the password step, with no Apple code.
 Nothing was asked of the account. This run is the same read-only inventory as #56. It only reads, with one change to what the terminal
@@ -17,7 +17,8 @@ This branch switches on one thing: `TRIAL_INVENTORY`. `TRIAL`, `LIVE`, `PROBE`, 
   server didn't answer or couldn't be used, no answer in time, the connection failed, an HTTP status number from Apple, or Apple's answer
   wasn't readable.
 - It says whether the **password-proof request may have been sent, wasn't sent, or can't be told**. That is never a claim that Apple
-  received it.
+  received it. If the count it relies on is missing, malformed, replaced or reset, the answer is "can't be told", never "wasn't
+  sent".
 - **Fewer password proofs.** If one may have been sent (or it can't be told) and what came back is unclear, the sign-in stops there. No
   other server or identity is tried, so the password is not sent again. The page then says "The sign-in didn't work (ProofUnclear)".
 - Unchanged: the sign-in page, the two servers (`new`, then `io`), the identity files, and that it signs in only once.
@@ -36,7 +37,7 @@ the revoke run stopped before writing anything.
 
 ## Before
 
-- [ ] Final readiness for `92c562f10016d9f8f23697c4c0d5bab366ece29b`, program `c618cbb7f50c332a9305fbd68a871cb988d6a6d477268fe53bcb42ddf78469b0`
+- [ ] Final readiness for `4f70f376a568eb092610d16c76bdde65cfa1a323`, program `e45fd715461ae62d4b3ff1bd42aa35b56367459848579ebff2154f14dca1b101`
 - [ ] The owner allowed this one read-only sign-in. Nothing more is allowed by it.
 - [ ] The pairing of the diagnostics is still in `Documents/.continuum-diagnostic/tools`. **No new pairing.**
 - [ ] Wi-Fi is steady (Auto-Lock "Never" for the run, Low Power Mode off), LocalDevVPN is on, and the iPhone is unlocked.
@@ -50,21 +51,21 @@ mismatch; curl's progress lines are not errors.
 
 ```
 cd ~/Documents
-curl -L -o continuum-inventory-9.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/92c562f10016d9f8f23697c4c0d5bab366ece29b
+curl -L -o continuum-inventory-9.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/4f70f376a568eb092610d16c76bdde65cfa1a323
 python3 -c "import hashlib; print(hashlib.sha256(open('continuum-inventory-9.tgz','rb').read()).hexdigest())"
 ```
 
-It must print exactly `2e311d6af26ce3979645f7b2a92f58e7d5d3f55db679cc9bb156e789ff4e9452`. Only then:
+It must print exactly `04b077751890c821ec6fd558861579d84ca2a4c88fa476e5cd9c6f88a448ad5c`. Only then:
 
 ```
 tar -xzf continuum-inventory-9.tgz
-python3 continuum-92c562f10016d9f8f23697c4c0d5bab366ece29b/qualification/phase4_installer/materialize.py inventory-9
+python3 continuum-4f70f376a568eb092610d16c76bdde65cfa1a323/qualification/phase4_installer/materialize.py inventory-9
 cd inventory-9
 python3 -c "from continuum_setup import probe; print(probe.revision())"
 ```
 
 It must print exactly
-`('92c562f10016d9f8f23697c4c0d5bab366ece29b', 'c618cbb7f50c332a9305fbd68a871cb988d6a6d477268fe53bcb42ddf78469b0')`. Anything else:
+`('4f70f376a568eb092610d16c76bdde65cfa1a323', 'e45fd715461ae62d4b3ff1bd42aa35b56367459848579ebff2154f14dca1b101')`. Anything else:
 stop and send it.
 
 ### 2. The inventory
