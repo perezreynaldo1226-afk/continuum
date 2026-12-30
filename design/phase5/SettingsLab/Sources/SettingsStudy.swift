@@ -265,6 +265,7 @@ private struct TopicDetail: View {
     }
 }
 private struct IconArt: View {
+    @Environment(\.colorScheme) private var colorScheme
     let name: String
     let size: CGFloat
     var body: some View {
@@ -277,20 +278,25 @@ private struct IconArt: View {
                     .frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(.secondarySystemBackground))
             }
         }.frame(width:size,height:size).clipShape(RoundedRectangle(cornerRadius:size*0.225))
-            .overlay { RoundedRectangle(cornerRadius:size*0.225).strokeBorder(.primary.opacity(0.09),lineWidth:1) }
+            .overlay { RoundedRectangle(cornerRadius:size*0.225).strokeBorder(.primary.opacity(colorScheme == .dark && name == "Black" ? 0.48 : 0.18),lineWidth:colorScheme == .dark && name == "Black" ? 2 : 1) }
             .accessibilityHidden(true)
     }
 }
 private struct IconPicker: View {
     @Binding var selection: String
-    @State private var pending: String?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    private var iconColumns: [GridItem] {
+        if dynamicTypeSize == .accessibility5 { return [GridItem(.flexible(),spacing:12)] }
+        if dynamicTypeSize.isAccessibilitySize { return Array(repeating:GridItem(.flexible(),spacing:12),count:2) }
+        return [GridItem(.adaptive(minimum:92),spacing:12)]
+    }
     private let icons = ["White","Black","Teal","Midnight","Red","Orange","Green","Purple","Pink","Sand"]
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:20) {
-                LazyVGrid(columns:[GridItem(.adaptive(minimum:92),spacing:12)],spacing:22) {
+                LazyVGrid(columns:iconColumns,spacing:22) {
                     ForEach(icons,id:\.self) { icon in
-                        Button { if selection != icon { pending = icon } } label: {
+                        Button { selection = icon } label: {
                             VStack(spacing:7) {
                                 ZStack(alignment:.bottomTrailing) {
                                     IconArt(name:icon,size:76)
@@ -300,7 +306,7 @@ private struct IconPicker: View {
                                             .background(.background,in:Circle()).offset(x:4,y:4)
                                     }
                                 }
-                                Text(icon).font(.subheadline).foregroundStyle(.primary)
+                                Text(icon).font(.subheadline).foregroundStyle(.primary).fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.center)
                             }.frame(maxWidth:.infinity,minHeight:105)
                         }.buttonStyle(.plain).accessibilityLabel(icon+" icon")
                             .accessibilityAddTraits(selection == icon ? .isSelected : [])
@@ -309,10 +315,6 @@ private struct IconPicker: View {
                 Text("Home Screen appearance may vary with system tint and appearance. This preview changes only the selected example, not the installed app icon.").font(.footnote).foregroundStyle(.secondary)
             }.padding(20).frame(maxWidth:660)
         }.navigationTitle("App Icon").navigationBarTitleDisplayMode(.inline)
-            .confirmationDialog("Preview this icon?",isPresented:Binding(get:{pending != nil},set:{if !$0 {pending = nil}}),titleVisibility:.visible) {
-                Button("Use in preview") { if let icon = pending { selection = icon }; pending = nil }
-                Button("Cancel",role:.cancel) { pending = nil }
-            } message: { Text("No Home Screen icon will change.") }
     }
 }
 private struct LayoutPreview: View {
