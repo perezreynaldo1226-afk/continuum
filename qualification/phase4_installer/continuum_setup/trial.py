@@ -23,7 +23,7 @@ import sys
 import uuid
 import zipfile
 
-from baristore import der
+from baristore import crypto, der
 from baristore.apple import gsa, portal
 from baristore.device import session
 from baristore.pairing import identity
@@ -286,7 +286,43 @@ def inventory(account, team, phone_, ledger, folder, now):
         "certificate": usable(own, team, now), "device": account.has_device(team, facts["udid"]),
         "phone": facts, "on_phone": on_phone is not None, "own_apps": phone_.own_apps(),
         "setup_waits": bool(waiting.attempt or waiting.record["asked"] or waiting.record["uploads"] or journal.prerequisite_waits(folder, certificates=False)),
-        "open": [r["identifier"] for r in ledger.open(team.id)], "plans": [p["flow"] for p in ledger.record["plans"] if p["team"] == team.id]}
+        "open": [r["identifier"] for r in ledger.open(team.id)], "plans": [p["flow"] for p in ledger.record["plans"] if p["team"] == team.id],
+        "certificate_list": certificate_list(account, team, now)}
+
+
+# What may be said about each listed certificate: only these words, and dates.
+KINDS = ("Apple Development", "iPhone Developer", "Apple Distribution", "iPhone Distribution")
+MAKERS = ("AltStore", "SideStore", "BariStore", "LiveContainer", "Sideloadly")
+
+
+def certificate_list(account, team, now):
+    """Each certificate the team lists, in words: its kind and the tool that asked for it (each only from a fixed list, else
+    "other"), the days it is valid, whether it works now, and whether Continuum's key is its key. Nothing that identifies the
+    certificate, the team or a person: no serial, no name, no number. Only reads, and makes no key."""
+    key, out = portal.load_key(), []
+    key_file = "here" if key is not None else ("unreadable" if os.path.lexists(apple.state.mine("signing-key.der")) else "none")
+    for c in account.service.certificates(team.id):
+        content = portal._content(c)
+        try:
+            info = der.cert_info(content) if content else None
+        except (ValueError, IndexError, TypeError):
+            info = None
+        if info is None:
+            out.append({"kind": "unreadable", "made_by": "other", "valid_from": None, "valid_until": None, "works_now": False,
+                        "key_here": False})
+            continue
+        kind = (der.name_value(info.subject, "2.5.4.3") or "").split(":", 1)[0].strip()
+        maker = portal._s(c, "machineName")
+        out.append({"kind": kind if kind in KINDS else "other", "made_by": maker if maker in MAKERS else "other",
+                    "valid_from": day(info.not_before), "valid_until": day(info.not_after),
+                    "works_now": info.not_before <= now < info.not_after,
+                    "key_here": key is not None and portal.spki_matches(info.spki, crypto.rsa_public_pkcs1(key))})
+    return {"key_file": key_file, "certificates": sorted(out, key=lambda c: (c["valid_until"] or "", c["kind"], c["made_by"]))}
+
+
+def day(seconds):
+    import time
+    return time.strftime("%Y-%m-%d", time.gmtime(seconds))
 
 
 def usable(own, team, now):
@@ -325,7 +361,8 @@ def summary(seen):
     return {"account": "free" if seen["free"] else "paid", "app_ids_left": min(seen["app_ids_left"], 999), "name_on_account": seen["on_account"],
             "certificates": seen["certificates"], "usable_certificate": seen["certificate"] is not None, "device_registered": seen["device"],
             "name_on_phone": seen["on_phone"], "developer_signed_apps": seen["own_apps"], "setup_waits": seen["setup_waits"],
-            "open_requests": len(seen["open"]), "plans": len(seen["plans"]), "problems": problems(seen)}
+            "open_requests": len(seen["open"]), "plans": len(seen["plans"]), "problems": problems(seen),
+            "certificate_list": seen["certificate_list"]}
 
 
 def check_package(path):
