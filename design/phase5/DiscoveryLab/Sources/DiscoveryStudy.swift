@@ -15,13 +15,18 @@ struct DiscoveryDemoApp: Identifiable, Hashable {
     let version: String
     let symbol: String
     let tone: Int
-    var installedVersion: String? { id == "studio" ? "1.4" : id == "reader" ? "3.0" : nil }
+    var worldManaged = false
+    var installedFromWorld: String? = nil
+    var sourceNameFromWorld: String? = nil
+    var hueFromWorld: Double? = nil
+    var installedVersion: String? { worldManaged ? installedFromWorld : id == "studio" ? "1.4" : id == "reader" ? "3.0" : nil }
     var action: String { installedVersion == nil ? "Get" : installedVersion == version ? "Open" : "Update" }
     // Fictional feed event; a real date must come from validated repository metadata.
-    var newListing: Bool { id == "atlas" }
-    var source: String { DiscoveryDemoSource.all.first { $0.id == sourceID }?.name ?? "Unknown source" }
+    var newListing: Bool { worldManaged ? id == "compass" && installedVersion == nil : id == "atlas" }
+    var source: String { sourceNameFromWorld ?? DiscoveryDemoSource.all.first { $0.id == sourceID }?.name ?? "Unknown source" }
     var accent: Color {
-        [Color(red: 0.14, green: 0.46, blue: 0.61),
+        if let hue = hueFromWorld { return Color(hue:hue,saturation:0.58,brightness:0.7) }
+        return [Color(red: 0.14, green: 0.46, blue: 0.61),
          Color(red: 0.57, green: 0.35, blue: 0.68),
          Color(red: 0.12, green: 0.57, blue: 0.50),
          Color(red: 0.77, green: 0.40, blue: 0.26)][tone]
@@ -62,12 +67,32 @@ struct DiscoveryDemoArtwork: View {
     }
 }
 struct DiscoveryStudy: View {
+    #if CONTINUUM_INTEGRATED
+    @EnvironmentObject private var world: ContinuumWorld
+    private var sources: [DiscoveryDemoSource] { world.sources.map { .init(id:$0.id,name:$0.name) } }
+    private var apps: [DiscoveryDemoApp] {
+        world.apps.compactMap { app in
+            guard let source = world.source(app) else { return nil }
+            let prior = DiscoveryDemoApp.all.first { $0.id == app.id }
+            return DiscoveryDemoApp(id:app.id,name:app.name,subtitle:app.id == "compass" ? "Find your next direction" : prior?.subtitle ?? "From "+source.name,description:prior?.description ?? "Fictional repository listing. No actual package or screenshots supplied.",sourceID:source.id,version:app.latest,symbol:app.symbol,tone:0,worldManaged:true,installedFromWorld:app.installed,sourceNameFromWorld:source.name,hueFromWorld:app.hue)
+        }
+    }
+    private func recoveryAction(for app:DiscoveryDemoApp) -> (() -> Void)? {
+        guard let entry = world.apps.first(where:{$0.id == app.id}),entry.installed != nil,
+              let group = world.group(entry.group),group.readiness != .ready || group.unconfirmed else { return nil }
+        return { world.show(.signingGroup(entry.group)) }
+    }
+    #else
+    private var sources: [DiscoveryDemoSource] { DiscoveryDemoSource.all }
+    private var apps: [DiscoveryDemoApp] { DiscoveryDemoApp.all }
+    private func recoveryAction(for app:DiscoveryDemoApp) -> (() -> Void)? { nil }
+    #endif
     @State private var sourceID: String? = nil
     @State private var query = ""
     @State private var showSources = false
     @State private var opened: DiscoveryDemoApp?
     var results: [DiscoveryDemoApp] {
-        DiscoveryDemoApp.all.filter { app in
+        apps.filter { app in
             (sourceID == nil || app.sourceID == sourceID) &&
             (query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ||
               [app.name, app.subtitle, app.source].contains { $0.localizedCaseInsensitiveContains(query.trimmingCharacters(in:.whitespacesAndNewlines)) })
@@ -82,7 +107,7 @@ struct DiscoveryStudy: View {
                         Text("Discover").font(.system(.largeTitle, design:.rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
                         Spacer()
                         Button { showSources = true } label: {
-                            Text("\(DiscoveryDemoSource.all.count) Sources").font(.subheadline.weight(.medium))
+                            Text("\(sources.count) Sources").font(.subheadline.weight(.medium))
                         }
                     }
                     if isBrowsing {
@@ -107,11 +132,7 @@ struct DiscoveryStudy: View {
                                                 .background(LinearGradient(colors:[.clear,.black.opacity(0.72)], startPoint:.top,endPoint:.bottom))
                                         }
                                         HStack(spacing:12) {
-                                            DiscoveryAppMark(app:newApp)
-                                            VStack(alignment:.leading,spacing:3) {
-                                                Text(newApp.name).font(.headline)
-                                                Text("Added 2 days ago · v"+newApp.version).font(.caption).foregroundStyle(.secondary)
-                                            }
+                                            Text("Added 2 days ago · v"+newApp.version).font(.caption).foregroundStyle(.secondary)
                                             Spacer()
                                             Text("Get").font(.subheadline.weight(.semibold)).foregroundStyle(actionTint)
                                                 .padding(.horizontal,16).padding(.vertical,7).background(actionTint.opacity(0.13),in:Capsule())
@@ -120,7 +141,7 @@ struct DiscoveryStudy: View {
                                 }.buttonStyle(.plain)
                             }
                         }
-                        ForEach(DiscoveryDemoSource.all) { source in
+                        ForEach(sources) { source in
                             let apps = results.filter { $0.sourceID == source.id && $0.action != "Update" && !$0.newListing }
                             if !apps.isEmpty {
                                 VStack(alignment:.leading, spacing:14) {
@@ -131,7 +152,7 @@ struct DiscoveryStudy: View {
                         }
                     } else {
                         HStack {
-                            Text(sourceID.flatMap { id in DiscoveryDemoSource.all.first { $0.id == id }?.name } ?? "Search results")
+                            Text(sourceID.flatMap { id in sources.first { $0.id == id }?.name } ?? "Search results")
                                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
                             Spacer()
                             if sourceID != nil { Button("All sources") { sourceID = nil } }
@@ -152,7 +173,7 @@ struct DiscoveryStudy: View {
                 }.padding(12).background(Color(.secondarySystemBackground),in:Capsule())
                     .padding(.horizontal,20).padding(.vertical,8).background(.regularMaterial)
             }
-            .navigationDestination(for:DiscoveryDemoApp.self) { app in DiscoveryAppDetailStudy(app:app) }
+            .navigationDestination(for:DiscoveryDemoApp.self) { app in DiscoveryAppDetailStudy(app:app,recovery:recoveryAction(for:app)) }
             .alert(item:$opened) { app in
                 Alert(title:Text("Open "+app.name),message:Text("Preview only. No app is launched."),dismissButton:.default(Text("Done")))
             }
@@ -160,7 +181,7 @@ struct DiscoveryStudy: View {
                 NavigationStack {
                     List {
                         Button("All sources") { sourceID = nil; showSources = false }
-                        ForEach(DiscoveryDemoSource.all) { source in
+                        ForEach(sources) { source in
                             Button(source.name) { sourceID = source.id; showSources = false }
                         }
                     }.navigationTitle("Browse by source")
@@ -187,7 +208,9 @@ struct DiscoveryStudy: View {
                     Spacer(minLength:2)
                 }
             }.buttonStyle(.plain)
-            if app.action == "Open" {
+            if app.action == "Open", let recover = recoveryAction(for:app) {
+                Button(action:recover) { actionLabel("Review") }.buttonStyle(.plain)
+            } else if app.action == "Open" {
                 Button { opened = app } label: { actionLabel(app.action) }.buttonStyle(.plain)
             } else {
                 NavigationLink(value:app) { actionLabel(app.action) }.buttonStyle(.plain)
@@ -203,6 +226,7 @@ struct DiscoveryStudy: View {
 }
 struct DiscoveryAppDetailStudy: View {
     let app: DiscoveryDemoApp
+    var recovery: (() -> Void)? = nil
     @State private var review = false
     var body: some View {
         ScrollView {
@@ -229,7 +253,7 @@ struct DiscoveryAppDetailStudy: View {
             }.padding(20)
         }.navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge:.bottom) {
-            Button(app.action == "Open" ? "Open (preview)" : app.action == "Update" ? "Review update…" : "Review installation…") { review = true }
+            Button(recovery != nil && app.action == "Open" ? "Show recovery" : app.action == "Open" ? "Open (preview)" : app.action == "Update" ? "Review update…" : "Review installation…") { if app.action == "Open", let recovery { recovery() } else { review = true } }
                 .buttonStyle(.borderedProminent).tint(actionTint)
                 .frame(maxWidth:.infinity).padding(12).background(.regularMaterial)
         }

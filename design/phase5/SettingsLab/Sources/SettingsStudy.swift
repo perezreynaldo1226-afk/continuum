@@ -51,12 +51,12 @@ private enum Topic: String, CaseIterable, Identifiable {
         }
     }
 }
-private enum LayoutChoice: String, CaseIterable, Identifiable {
+enum SettingsLayoutChoice: String, CaseIterable, Identifiable {
     case grid = "Grid", list = "List", shelf = "Shelf"
     var id: String { rawValue }
 }
-private struct SettingsPreferences {
-    var layout = LayoutChoice.grid
+struct SettingsPreferences {
+    var layout = SettingsLayoutChoice.grid
     var appIcon = "White"
     var showNames = true
     var autoRequested = false
@@ -67,9 +67,23 @@ private struct SettingsPreferences {
 struct SettingsStudy: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let advancedDestination: AnyView?
-    init(advancedDestination: AnyView? = nil) { self.advancedDestination = advancedDestination }
+    private let sharedPreferences: Binding<SettingsPreferences>?
+    init(advancedDestination: AnyView? = nil, preferences: Binding<SettingsPreferences>? = nil) {
+        self.advancedDestination = advancedDestination
+        self.sharedPreferences = preferences
+    }
+    #if CONTINUUM_INTEGRATED
+    @EnvironmentObject private var world: ContinuumWorld
+    @State private var showFocusedIcon = false
+    private func receiveFocus() {
+        guard world.tab == .settings, world.focus == .appIcon else { return }
+        showFocusedIcon = true
+        world.settle()
+    }
+    #endif
     @State private var query = ""
-    @State private var preferences = SettingsPreferences()
+    @State private var localPreferences = SettingsPreferences()
+    private var preferenceBinding: Binding<SettingsPreferences> { sharedPreferences ?? $localPreferences }
     @State private var showGuide = false
     private var directIconSearch: Bool { let q = query.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(); return ["icon","icons","app icon"].contains(q) }
     private var matches: [Topic] {
@@ -97,7 +111,7 @@ struct SettingsStudy: View {
                         grouped([.storage,.privacy,.advanced])
                         grouped([.about])
                     } else if directIconSearch { 
-                        NavigationLink { IconPicker(selection:$preferences.appIcon) } label: {
+                        NavigationLink { IconPicker(selection:preferenceBinding.appIcon) } label: {
                             VStack(alignment:.leading,spacing:4) { Text("App Icon").font(.headline); Text("Library & Appearance › App Icon").font(.caption).foregroundStyle(.secondary) }.frame(maxWidth:.infinity,alignment:.leading).padding(16).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:16))
                         }.buttonStyle(.plain)
                         grouped(matches)
@@ -111,9 +125,15 @@ struct SettingsStudy: View {
             }.navigationBarHidden(true)
             .navigationDestination(for:Topic.self) { topic in
                 if topic == .advanced, let advancedDestination { advancedDestination }
-                else { TopicDetail(topic:topic,preferences:$preferences) }
+                else { TopicDetail(topic:topic,preferences:preferenceBinding) }
             }
             .sheet(isPresented:$showGuide) { SettingsGuide() }
+            #if CONTINUUM_INTEGRATED
+            .onAppear { receiveFocus() }
+            .onChange(of:world.focus) { _,_ in receiveFocus() }
+            .onChange(of:world.tab) { _,_ in receiveFocus() }
+            .sheet(isPresented:$showFocusedIcon) { NavigationStack { IconPicker(selection:preferenceBinding.appIcon).toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { showFocusedIcon = false } } } } }
+            #endif
         }.tint(settingsTint)
     }
     private func grouped(_ topics:[Topic]) -> some View {
@@ -141,6 +161,9 @@ struct SettingsStudy: View {
     }
 }
 private struct TopicDetail: View {
+    #if CONTINUUM_INTEGRATED
+    @EnvironmentObject private var world: ContinuumWorld
+    #endif
     let topic: Topic
     @Binding var preferences: SettingsPreferences
     @State private var showGuide = false
@@ -151,6 +174,9 @@ private struct TopicDetail: View {
             case .account:
                 Section {
                     LabeledContent("Apple account",value:"Demo account")
+                    #if CONTINUUM_INTEGRATED
+                    LabeledContent("Signing account",value:world.certificate.kind)
+                    #endif
                     Text("No Apple account is connected to this study.").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
@@ -188,7 +214,7 @@ private struct TopicDetail: View {
                 }
                 Section("Layout") {
                     Picker("App layout",selection:$preferences.layout) {
-                        ForEach(LayoutChoice.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(SettingsLayoutChoice.allCases) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented)
                     LayoutPreview(layout:preferences.layout,names:preferences.showNames)
                     Toggle("Show names below icons",isOn:$preferences.showNames).disabled(preferences.layout == .list)
@@ -318,7 +344,7 @@ private struct IconPicker: View {
     }
 }
 private struct LayoutPreview: View {
-    let layout: LayoutChoice
+    let layout: SettingsLayoutChoice
     let names: Bool
     private let marks = ["globe.americas","book","camera","scribble"]
     private let titles = ["Atlas","Reader","Lens","Studio"]

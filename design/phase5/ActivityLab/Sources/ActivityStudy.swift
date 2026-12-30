@@ -33,7 +33,7 @@ enum ActivityFixture: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var groups: [ActivitySigningGroup] {
         let shared: ActivityReadiness = self == .sharedExpired ? .expired : (self == .unknown || self == .uncertain ? .unknown : .ready)
-        return [.init(id: "shared", title: "Shared signature", count: 11, readiness: shared, unconfirmedRenewal: self == .uncertain),
+        return [.init(id: "shared", title: "Apps inside Continuum", count: 11, readiness: shared, unconfirmedRenewal: self == .uncertain),
                 .init(id: "own", title: "Terminal", count: 1, readiness: self == .ownExpired ? .expired : .ready)]
     }
     var title: String {
@@ -108,7 +108,28 @@ struct ActivityGroupStatusRows: View {
     }
 }
 struct ActivityStudy: View {
+    #if CONTINUUM_INTEGRATED
+    @EnvironmentObject private var world: ContinuumWorld
+    @State private var focusedGroup: String?
+    private var fixture: ActivityFixture { ActivityFixture(rawValue:world.scenario.rawValue) ?? .unknown }
+    private var groups: [ActivitySigningGroup] {
+        world.groups.map { group in
+            ActivitySigningGroup(id:group.id,title:group.title,count:world.apps(in:group.id).count,
+                readiness:group.readiness == .ready ? .ready : group.readiness == .expired ? .expired : .unknown,
+                unconfirmedRenewal:group.unconfirmed)
+        }
+    }
+    private func receiveFocus() {
+        guard world.tab == .activity, case let .signingGroup(id)? = world.focus,
+              world.group(id) != nil else { return }
+        focusedGroup = id
+        detail = true
+        world.settle()
+    }
+    #else
     @State private var fixture: ActivityFixture = ActivityFixture.initial(arguments: CommandLine.arguments)
+    private var groups: [ActivitySigningGroup] { fixture.groups }
+    #endif
     @State private var detail = false
     var body: some View {
         NavigationStack {
@@ -116,14 +137,18 @@ struct ActivityStudy: View {
                 VStack(alignment: .leading, spacing: 24) {
                     Text("Activity").font(.system(.largeTitle, design: .rounded).weight(.bold))
                         .accessibilityAddTraits(.isHeader)
-                    let segments = fixture.groups.map(\.threadSegment)
+                    let segments = groups.map(\.threadSegment)
                     ContinuumThread(segments)
                     // The Thread has its own accessibility label. Avoid repeating it to VoiceOver.
                     Text(ContinuumThread.summary(segments)).font(.subheadline).accessibilityHidden(true)
                     if fixture == .healthy {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(fixture.title).font(.headline).accessibilityAddTraits(.isHeader)
+                            #if CONTINUUM_INTEGRATED
+                            Text(world.certificate.renewsIn).font(.system(.largeTitle, design: .rounded).weight(.semibold))
+                            #else
                             Text("4 days").font(.system(.largeTitle, design: .rounded).weight(.semibold))
+                            #endif
                             Text("Shared signature remaining").font(.subheadline)
                             Button { detail = true } label: {
                                 Label(fixture.action, systemImage: "chevron.right").font(.subheadline.weight(.medium))
@@ -137,22 +162,44 @@ struct ActivityStudy: View {
                         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
                         Text("Signing status").font(.headline).accessibilityAddTraits(.isHeader)
-                        ActivityGroupStatusRows(groups: fixture.groups)
+                        ActivityGroupStatusRows(groups: groups)
                     }
                     Divider()
+                    #if !CONTINUUM_INTEGRATED
                     Picker("Simulated state", selection: $fixture) {
                         ForEach(ActivityFixture.allCases) { f in Text(f.rawValue).tag(f) }
                     }
+                    #endif
                     Text("Simulator concept. No actual state, account access or renewal.").font(.caption)
                 }.padding(20)
             }
-            .sheet(isPresented: $detail) {
+            #if CONTINUUM_INTEGRATED
+            .onAppear { receiveFocus() }
+            .onChange(of:world.focus) { _,_ in receiveFocus() }
+            .onChange(of:world.tab) { _,_ in receiveFocus() }
+            #endif
+            .sheet(isPresented: $detail, onDismiss: {
+                #if CONTINUUM_INTEGRATED
+                focusedGroup = nil
+                #endif
+            }) {
                 NavigationStack {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
+                            #if CONTINUUM_INTEGRATED
+                            Text(focusedGroup.flatMap { id in groups.first(where:{$0.id == id})?.title } ?? fixture.action).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            if let id = focusedGroup, let group = groups.first(where:{$0.id == id}) {
+                                ActivityGroupStatusRows(groups:[group])
+                                Text(group.unconfirmedRenewal ? "Continuum would read back the earlier request; it will not repeat it." : group.readiness == .ready ? "This group’s signature is ready in the fixture." : fixture.recoveryExplanation)
+                            } else { Text(fixture.recoveryExplanation) }
+                            if fixture == .unknown, focusedGroup == nil || focusedGroup == ContinuumWorld.sharedGroup {
+                                Button("Explore Mac recovery (preview)") { detail = false; focusedGroup = nil; world.show(.macRecovery) }.buttonStyle(.bordered)
+                            }
+                            #else
                             Text(fixture.action).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                             Text(fixture.recoveryExplanation)
-                            if fixture == .healthy { ActivityGroupStatusRows(groups: fixture.groups) }
+                            #endif
+                            if fixture == .healthy { ActivityGroupStatusRows(groups: groups) }
                             Text("Preview only. No request was sent.").font(.subheadline)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
                     }.navigationTitle(fixture == .healthy ? "Details" : "Recovery").navigationBarTitleDisplayMode(.inline)

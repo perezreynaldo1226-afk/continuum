@@ -34,9 +34,25 @@ private struct StudyMark: View {
     }
 }
 struct EcosystemStudy: View {
+    let shareDestination: AnyView?
+    let receiveDestination: AnyView?
+    let macDestination: AnyView?
+    init(shareDestination: AnyView? = nil, receiveDestination: AnyView? = nil, macDestination: AnyView? = nil) {
+        self.shareDestination = shareDestination
+        self.receiveDestination = receiveDestination
+        self.macDestination = macDestination
+    }
+    #if CONTINUUM_INTEGRATED
+    @EnvironmentObject private var world: ContinuumWorld
+    private func receiveFocus() {
+        guard world.tab == .ecosystem, world.focus == .macRecovery else { return }
+        panel = .mac
+        world.settle()
+    }
+    #endif
     @State private var history: [TransferRecord] = []
     @State private var panel: Panel?
-    enum Panel: String, Identifiable { case share, transfer, devices, mac, info; var id:String { rawValue } }
+    enum Panel: String, Identifiable { case share, receive, transfer, devices, mac, info; var id:String { rawValue } }
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -78,6 +94,7 @@ struct EcosystemStudy: View {
                     }.buttonStyle(.plain)
                     VStack(alignment:.leading,spacing:16) {
                         Text("Connections").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        if receiveDestination != nil { connection("Review a shared link","Preview a received app or source",symbol:"tray.and.arrow.down",panel:.receive); Divider() }
                         connection("Your devices","Previously connected devices",symbol:"iphone.and.arrow.forward",panel:.devices)
                         Divider()
                         connection("Mac companion","Optional renewal and recovery assistance",symbol:"laptopcomputer",panel:.mac)
@@ -100,13 +117,19 @@ struct EcosystemStudy: View {
                     Text("Design preview · no network or device access").font(.caption).foregroundStyle(.secondary)
                 }.padding(20)
             }.navigationBarHidden(true)
+            #if CONTINUUM_INTEGRATED
+            .onAppear { receiveFocus() }
+            .onChange(of:world.focus) { _,_ in receiveFocus() }
+            .onChange(of:world.tab) { _,_ in receiveFocus() }
+            #endif
             .sheet(item:$panel) { item in
                 switch item {
                 case .transfer: TransferStudy { history.insert($0,at:0) }
                 case .info: InfoStudy()
-                case .share: boundary("Share",symbol:"square.and.arrow.up",detail:"The companion design study covers sending app, repository and collection links. The recipient reviews the source before adding anything.")
+                case .share: if let shareDestination { shareDestination } else { boundary("Share",symbol:"square.and.arrow.up",detail:"The companion design study covers sending app, repository and collection links. The recipient reviews the source before adding anything.") }
+                case .receive: if let receiveDestination { receiveDestination }
                 case .devices: boundary("Your devices",symbol:"iphone",detail:"No saved devices in this demonstration. An earlier transfer does not mean a device is reachable now.")
-                case .mac: boundary("Mac companion",symbol:"laptopcomputer",detail:"Optional future recovery assistance. This study does not connect to a Mac or offer a live renewal method.")
+                case .mac: if let macDestination { macDestination } else { boundary("Mac companion",symbol:"laptopcomputer",detail:"Optional future recovery assistance. This study does not connect to a Mac or offer a live renewal method.") }
                 }
             }
         }.tint(ecosystemTint)
@@ -163,7 +186,18 @@ private struct TransferStudy: View {
     @State private var selected: Set<String> = []
     @State private var data: Set<String> = []
     @State private var finished = false
+    #if CONTINUUM_INTEGRATED
+    @EnvironmentObject private var world: ContinuumWorld
+    private var apps: [TransferApp] {
+        world.installed.map { entry in
+            let mock = TransferApp.fixtures.first { $0.id == entry.id }
+            let source = world.source(entry)?.name
+            return TransferApp(id:entry.id,name:entry.name,symbol:entry.symbol,source:source,data:mock?.data,conflict:mock?.conflict ?? false,destinationIssue:source == nil ? "Not from a source, so it can’t be transferred this way yet." : mock == nil ? "The demo iPad has not confirmed compatibility." : mock?.destinationIssue)
+        }
+    }
+    #else
     private let apps = TransferApp.fixtures
+    #endif
     private var chosen:[TransferApp] { apps.filter { selected.contains($0.id) && $0.selectable } }
     var body: some View {
         NavigationStack {
