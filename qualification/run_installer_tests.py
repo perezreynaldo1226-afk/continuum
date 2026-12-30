@@ -65,6 +65,7 @@ with tempfile.TemporaryDirectory() as t:
                         if m.split(".")[0] not in sys.stdlib_module_names|{"cryptography","certifi"}:raise RuntimeError(f"{f.name} needs {m}")
         shutil.copytree(home/"tests",root/"tests",dirs_exist_ok=True)
         shutil.copy(here/"trial_app/build.py",root/"tests/trial_build.py")
+        shutil.copy(home/"release_tool.py",root/"tests/release_tool.py")
         # The real test app, where swiftc has the iOS SDK: twice, in two folders, and the same bytes both times.
         real=None
         if platform.system()=="Darwin" and subprocess.run(["xcrun","--sdk","iphoneos","--show-sdk-path"],capture_output=True).returncode==0:
@@ -79,7 +80,7 @@ with tempfile.TemporaryDirectory() as t:
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
-    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts","test_prerequisites"):
+    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts","test_prerequisites","test_release_tool"):
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
                        **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)
