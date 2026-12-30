@@ -25,6 +25,8 @@ def check_prerequisites(record):
     if not isinstance(record, dict) or record["schema"] != 1 or not {"schema", "device", "certificate"} <= set(record) <= {
             "schema", "device", "certificate", "revocations"}:
         raise ValueError("damaged")
+    if not isinstance(record.get("revocations", {}), dict):
+        raise ValueError("damaged")
     for fingerprint, r in record.get("revocations", {}).items():
         a = r["agreed"]
         if not (isinstance(fingerprint, str) and len(fingerprint) == 64 and r["fingerprint"] == fingerprint and a["fingerprint"] == fingerprint) or \

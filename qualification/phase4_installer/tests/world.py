@@ -219,11 +219,11 @@ class Account(portal.Portal):
         return {"provisioningProfile": {"encodedProfile": profile(self.team, i, [c for c, _ in self.certs], self.devices, sorted(self.apps[i]), self.days)}}
 
 
-def issue(public, days=365, called="Test"):
+def issue(public, days=365, called="Test", serial=None):
     now = datetime.datetime.fromtimestamp(files.now(), datetime.timezone.utc)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Apple Development: " + called)])
     signer = helpers_key()
-    return x509.CertificateBuilder().subject_name(name).issuer_name(ISSUER).public_key(public).serial_number(x509.random_serial_number()).not_valid_before(
+    return x509.CertificateBuilder().subject_name(name).issuer_name(ISSUER).public_key(public).serial_number(x509.random_serial_number() if serial is None else serial).not_valid_before(
         now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=days)).sign(signer, hashes.SHA256()).public_bytes(
         serialization.Encoding.DER)
 
@@ -352,6 +352,7 @@ class Conn:
         if request["Command"] == "Browse":
             kind = request["ClientOptions"]["ApplicationType"]
             self.answer = {"Status": "Complete", "CurrentList": {"User": list(d.apps.values()), "PluginKitPlugin": d.extensions}[kind]}
+            self.answers = list(d.answers.get("Browse", []))     # What a test has the iPhone say instead, one answer after another.
             return
         if request["Command"] == "Lookup":
             o = request["ClientOptions"]
@@ -374,6 +375,8 @@ class Conn:
         self.answer = {"Status": "Complete"}
 
     def recv(self, timeout=60):
+        if getattr(self, "answers", None):
+            return self.answers.pop(0)
         if "CurrentList" not in self.answer and "LookupResult" not in self.answer and self.device.fault("lost"):
             raise OSError("the connection closed")
         return self.answer

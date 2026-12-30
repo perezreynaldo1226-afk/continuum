@@ -18,8 +18,9 @@ import sys
 
 from baristore import crypto, der
 from baristore.apple import gsa, portal
+from baristore.device import services
 
-from . import Stop, __main__ as program, apple, files, journal, ledger as l, phone, setup, trial
+from . import Stop, __main__ as program, apple, files, journal, ledger as l, phone, probe, setup, trial
 
 RECORD = "prerequisites.json"
 # The two requests, and the reads around them (the trial's). Everything else is refused before it leaves.
@@ -63,16 +64,30 @@ class ReadingPhone(trial.TrialPhone):
 
     install = remove = upload
 
-    def installed_certificates(self):
-        """The certificates the copies of Continuum on this iPhone say they were signed with. Only that mark is read. One that
-        can't be read stops it, since which certificate is Continuum's isn't certain then."""
-        out = set()
-        for a in phone.listed(self.session, "User", ("CFBundleIdentifier", phone.MARKER)):
-            if phone.MARKER in a:
-                c = a[phone.MARKER].get("certificate") if isinstance(a[phone.MARKER], dict) else None
-                if not (isinstance(c, str) and len(c) == 64):
-                    raise Stop("A copy of Continuum on this iPhone can't be read, so its certificate isn't known. Nothing was asked.")
-                out.add(c)
+    def user_apps(self):
+        """Every app on this iPhone, as iOS lists them: whole, or a Stop. Each answer has to be a list of apps that each have a
+        name, the last one has to say it is complete, and no app may come twice. Unlike phone.listed, nothing is left out."""
+        bad = Stop("This iPhone's list of apps came back incomplete, so it can't be told which certificates its apps use. Nothing was asked.")
+        s = services.ServiceConn.open(self.session, services.INSTALL)
+        try:
+            s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": "User",
+                                                            "ReturnAttributes": ["CFBundleIdentifier", "Entitlements", phone.MARKER]}})
+            out = []
+            while True:
+                reply = s.recv()
+                rows = reply.get("CurrentList", []) if isinstance(reply, dict) else None
+                if not isinstance(rows, list) or "Error" in reply or not all(
+                        isinstance(a, dict) and isinstance(a.get("CFBundleIdentifier"), str) and a["CFBundleIdentifier"] for a in rows):
+                    raise bad
+                out += rows
+                if reply.get("Status") == "Complete":
+                    break
+                if reply.get("Status") != "BrowsingApplications":
+                    raise bad
+        finally:
+            s.close()
+        if len({a["CFBundleIdentifier"].lower() for a in out}) != len(out):
+            raise bad
         return out
 
 
@@ -93,10 +108,20 @@ def bound(seen, what):
             "listed": seen["listed"], "certificate": c["fingerprint"] if c else None}
 
 
+def whole_list(account, team):
+    """Apple's list of the team's certificates, as it came: a list of entries, or a Stop. Without it nothing can be told, least of
+    all that a certificate is gone (BariStore's `certificates` makes an empty list of a missing one)."""
+    answer = account.service.call("listAllDevelopmentCerts", team.id)
+    rows = answer.get("certificates") if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(c, dict) for c in rows):
+        raise Stop("Apple's list of certificates came back incomplete, so nothing can be told from it. Nothing was asked.")
+    return rows
+
+
 def listed(account, team):
     """Every certificate the team lists, as [SHA-256, valid from, valid until], sorted: another one in place of one is another list."""
     out = []
-    for c in account.service.certificates(team.id):
+    for c in whole_list(account, team):
         content = portal._content(c)
         try:
             info = der.cert_info(content) if content else None
@@ -110,23 +135,31 @@ def listed(account, team):
 
 def entries(account, team):
     """Each listed certificate, as needed to choose one and to ask for it: never shown, never written down whole. Stops on one that
-    can't be read, or on the same certificate twice."""
+    can't be read, whose serial isn't the one inside the certificate itself, or on the same certificate or serial twice: the
+    serial is what Apple revokes, so it has to be the chosen certificate's own."""
     out = []
-    for c in account.service.certificates(team.id):
+    for c in whole_list(account, team):
         content = portal._content(c)
         try:
             info = der.cert_info(content) if content else None
             public = bytes(der.children(der.read(info.spki)[0].content)[1].content)[1:] if info else None
+            number = bytes(der.read(info.serial)[0].content) if info else b""
         except (ValueError, IndexError, TypeError, AttributeError):
             info = public = None
+            number = b""
         if info is None or not public:
             raise Stop("Apple lists a certificate that can't be read, so which one is which can't be told. Nothing was asked.")
+        serial = portal._serial(c)
+        if not number or number[0] & 0x80 or int.from_bytes(number, "big") == 0 or not serial or \
+                not all(ch in "0123456789abcdefABCDEF" for ch in serial) or int(serial, 16) != int.from_bytes(number, "big"):
+            raise Stop("Apple lists a certificate whose number isn't the one inside it. Nothing was asked.")
         kind = (der.name_value(info.subject, "2.5.4.3") or "").split(":", 1)[0].strip()
         maker = portal._s(c, "machineName")
         out.append({"fingerprint": hashlib.sha256(content).hexdigest(), "key": hashlib.sha256(public).hexdigest(),
                     "kind": kind if kind in trial.KINDS else "other", "made_by": maker if maker in trial.MAKERS else "other",
-                    "from": info.not_before, "until": info.not_after, "machine": portal._s(c, "machineId"), "serial": portal._serial(c)})
-    if len({e["fingerprint"] for e in out}) != len(out):
+                    "name": maker, "from": info.not_before, "until": info.not_after, "machine": portal._s(c, "machineId"),
+                    "serial": serial, "number": int(serial, 16)})
+    if len({e["number"] for e in out}) != len(out):          # The same certificate twice has its number twice too.
         raise Stop("Apple lists the same certificate twice. Nothing was asked.")
     return out
 
@@ -280,11 +313,25 @@ class Prerequisites:
 
     # Revoking one certificate the owner chooses.
 
-    def protected(self, installed):
+    def never_installed(self, seen, phone_):
+        """Revoking is only for before Continuum is ever installed with this Setup: then no copy's certificate needs protecting.
+        Shown by nothing in the account ledger (no App ID asked for or found, no plan, no release or keys accepted), and by a
+        whole, fresh list of the iPhone's apps that agrees with the reading agreed to and has no app with Continuum's mark.
+        A copy's mark alone is never taken as proof of which certificate it has. An open attempt already stops it all (setup_waits)."""
+        r = self.ledger.record
+        if r["requests"] or r["found"] or r["plans"] or "accepted" in r or "keys" in r:
+            raise Stop("Continuum may have been installed from here, and which certificate it uses can't be proven. Nothing was asked.")
+        apps = phone_.user_apps()
+        if any(phone.MARKER in a for a in apps):
+            raise Stop("A copy of Continuum is on this iPhone, and which certificate it uses can't be proven. Nothing was asked.")
+        if sum(1 for a in apps if probe.is_own(a)) != seen["own_apps"]:
+            raise Stop("This iPhone's apps changed while they were read. Nothing was asked.")
+
+    def protected(self):
         """A test of whether a listed certificate is, or may be, Continuum's: its key is here; it is the one a request here asked
-        for (also when the key is gone); Continuum's machine asked for it; a copy of Continuum on this iPhone is signed with it;
-        or BariStore's name is on it (Continuum asks under it). A key file that can't be read is uncertainty, and stops it all.
-        An open request or attempt needs no test here: while one is open, nothing starts (setup_waits)."""
+        for (also when the key is gone); Continuum's machine asked for it; or Continuum's or BariStore's name is on it, however
+        Apple writes it (Continuum asks under its own name, BariStore under its). A key file that can't be read is uncertainty,
+        and stops it all. An open request or attempt needs no test here: while one is open, nothing starts (setup_waits)."""
         key = portal.load_key()
         if key is None and os.path.lexists(apple.state.mine("signing-key.der")):
             raise Stop("Continuum's signing key can't be read, so its certificate can't be told apart. Nothing was asked.")
@@ -292,8 +339,9 @@ class Prerequisites:
         if self.record.data["certificate"] is not None:
             keys.add(self.record.data["certificate"]["key"])
         machine = apple.state.read_text("machine").strip()
-        return lambda e: e["key"] in keys or e["fingerprint"] in installed or bool(machine and e["machine"] == machine) or \
-            e["made_by"] == portal.MACHINE_NAME
+        names = ("continuum", "baristore", portal.MACHINE_NAME.strip().lower())
+        return lambda e: e["key"] in keys or bool(machine and e["machine"] == machine) or \
+            any(n and n in e["name"].lower() for n in names)
 
     def choices(self, account, team, seen, phone_):
         """The certificates that may be taken off, from a reading that is the same as `seen`. Changes nothing."""
@@ -308,7 +356,8 @@ class Prerequisites:
         every = entries(account, team)
         if sorted([e["fingerprint"], e["from"], e["until"]] for e in every) != seen["listed"]:
             raise Stop("Apple's list changed while it was read. Nothing was asked.")
-        mine = self.protected(phone_.installed_certificates())
+        self.never_installed(seen, phone_)
+        mine = self.protected()
         shown = sorted((e for e in every if not mine(e)), key=lambda e: (e["until"], e["fingerprint"]))
         if not shown:
             raise Stop("None of the listed certificates may be taken off here. Nothing was asked.")

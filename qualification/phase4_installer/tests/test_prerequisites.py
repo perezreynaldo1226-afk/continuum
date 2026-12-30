@@ -153,12 +153,20 @@ class Records(Case):
     def test_a_damaged_revocation_blocks(self):
         fp = "a" * 64
         good = {"agreed": {"what": "revoke", "team": w.TEAM, "udid": UDID, "fingerprint": fp}, "fingerprint": fp, "state": "done", "at": 1}
-        for r in (dict(good, state="settled"), dict(good, agreed=dict(good["agreed"], what="device")), dict(good, fingerprint="b" * 64),
+        for r in ("x", None, [], dict(good, agreed=None), dict(good, state="settled"), dict(good, agreed=dict(good["agreed"], what="device")), dict(good, fingerprint="b" * 64),
                   dict(good, agreed=dict(good["agreed"], fingerprint="b" * 64)), dict(good, agreed=dict(good["agreed"], team="")), dict(good, at=True)):
             with self.subTest(r=r):
                 p = self.here()
                 continuum_setup.files.write(os.path.join(p.home, pre.RECORD), json.dumps(
                     {"schema": 1, "device": None, "certificate": None, "revocations": {fp: r}}).encode())
+                self.assertTrue(journal.prerequisite_waits(p.home, certificates=False))
+                with self.assertRaisesRegex(Stop, "damaged"):
+                    p.open_flow()
+        for revocations in (None, [], "x"):
+            with self.subTest(revocations=revocations):
+                p = self.here()
+                continuum_setup.files.write(os.path.join(p.home, pre.RECORD), json.dumps(
+                    {"schema": 1, "device": None, "certificate": None, "revocations": revocations}).encode())
                 self.assertTrue(journal.prerequisite_waits(p.home, certificates=False))
                 with self.assertRaisesRegex(Stop, "damaged"):
                     p.open_flow()
@@ -454,9 +462,9 @@ class Certificate(Case):
         self.assertEqual(p.changes(), [])
 
 
-def foreign(p, maker, machine="ELSEWHERE"):
+def foreign(p, maker, machine="ELSEWHERE", serial=None):
     """A certificate another tool made: its key is not here."""
-    cert = w.issue(crypto_public(crypto.rsa_generate(2048)))
+    cert = w.issue(crypto_public(crypto.rsa_generate(2048)), serial=serial)
     p.service.certs.append((cert, machine))
     real = p.service.listAllDevelopmentCerts
     p.service.listAllDevelopmentCerts = lambda body: (lambda r: dict(r, certificates=[
@@ -549,17 +557,127 @@ class Revoke(Case):
                     self.choose(p)
                 self.assertEqual(p.service.count("revokeDevelopmentCert"), 0)
 
-    def test_the_certificate_a_copy_on_the_iphone_is_signed_with(self):
-        p, a, b = self.two()
-        p.device.apps["com.example.continuum"] = {"CFBundleIdentifier": "com.example.continuum", phone.MARKER: {"certificate": hashlib.sha256(a).hexdigest()}}
-        f, account, shown = self.choose(p)
-        self.assertEqual([e["fingerprint"] for e in shown], [hashlib.sha256(b).hexdigest()])
-        for mark in ({"certificate": "short"}, {}, "x"):
+    def test_a_copy_of_continuum_on_the_iphone_stops_it(self):
+        """A mark is never taken as proof of which certificate a copy has: any copy stops it, whatever its mark says."""
+        for mark in ({"certificate": "a" * 64}, {"certificate": "short"}, {}, "x"):
             with self.subTest(mark=mark):
-                p.device.apps["com.example.continuum"][phone.MARKER] = mark
-                with self.assertRaisesRegex(Stop, "copy of Continuum on this iPhone can't be read"):
+                p, a, b = self.two()
+                p.device.apps["com.example.continuum"] = {"CFBundleIdentifier": "com.example.continuum", phone.MARKER: mark}
+                with self.assertRaisesRegex(Stop, "A copy of Continuum is on this iPhone"):
                     self.choose(p)
-        self.assertEqual(p.changes(), [])
+                self.assertEqual(p.changes(), [])
+
+    def test_only_before_continuum_was_ever_installed_from_here(self):
+        for left in ("requests", "found", "plans", "accepted", "keys"):
+            with self.subTest(left=left):
+                p, _, _ = self.two()
+                f, account = p.open_flow(), p.signed_in()
+                seen = f.look(account, p.team, p.iphone)
+                f.ledger.record = dict(f.ledger.record, **{left: [{"x": 1}] if left in ("requests", "found", "plans") else {"x": 1}})
+                with self.assertRaisesRegex(Stop, "may have been installed from here"):
+                    f.choices(account, p.team, seen, p.iphone)
+                self.assertEqual(p.changes(), [])
+
+    def test_an_app_list_that_isnt_whole_stops(self):
+        apps = lambda p: [dict(a) for a in p.device.apps.values()]
+        for case in ("error", "nameless", "not a list", "unknown status", "twice", "one more own app"):
+            with self.subTest(case=case):
+                p, _, _ = self.two()
+                f, account = p.open_flow(), p.signed_in()
+                seen = f.look(account, p.team, p.iphone)
+                listed = apps(p)
+                answers = {"error": [{"Error": "busy"}],
+                           "nameless": [{"Status": "BrowsingApplications", "CurrentList": listed + [{"Path": "/x"}]}, {"Status": "Complete"}],
+                           "not a list": [{"Status": "Complete", "CurrentList": "x"}],
+                           "unknown status": [{"Status": "Paused", "CurrentList": listed}],
+                           "twice": [{"Status": "BrowsingApplications", "CurrentList": listed + [{"CFBundleIdentifier": "A.b"}, {"CFBundleIdentifier": "a.B"}]},
+                                     {"Status": "Complete"}],
+                           "one more own app": [{"Status": "BrowsingApplications", "CurrentList": listed + [
+                               {"CFBundleIdentifier": "new.one", "Entitlements": {"get-task-allow": True}}]}, {"Status": "Complete"}]}[case]
+                p.device.answers["Browse"] = answers
+                with self.assertRaisesRegex(Stop, "incomplete|changed while they were read"):
+                    f.choices(account, p.team, seen, p.iphone)
+                self.assertEqual(p.changes(), [])
+
+    def test_continuums_name_is_protected_whatever_name_this_setup_asks_under(self):
+        p = self.here(registered=True)
+        p.service.revocable = True
+        self.assertNotIn("continuum", continuum_setup.apple.portal.MACHINE_NAME.lower())
+        foreign(p, "Continuum")
+        with self.assertRaisesRegex(Stop, "None of the listed certificates may be taken off"):
+            self.choose(p)
+
+    def test_continuums_production_name_is_protected_without_anything_else(self):
+        """Under apple.restrict() Continuum asks as "Continuum", which isn't a name the list shows: protected all the same."""
+        real = continuum_setup.apple.portal.MACHINE_NAME
+        self.addCleanup(setattr, continuum_setup.apple.portal, "MACHINE_NAME", real)
+        continuum_setup.apple.portal.MACHINE_NAME = "Continuum"
+        p = self.here(registered=True)
+        p.service.revocable = True
+        for name in ("Continuum", "continuum ", "BariStore", "BARISTORE"):
+            foreign(p, name)
+        with self.assertRaisesRegex(Stop, "None of the listed certificates may be taken off"):
+            self.choose(p)
+        other = foreign(p, "AltStore")
+        f, account, shown = self.choose(p)
+        self.assertEqual(([e["fingerprint"] for e in shown], shown[0]["made_by"]), ([hashlib.sha256(other).hexdigest()], "AltStore"))
+        self.assertFalse(os.path.lexists(os.path.join(p.home, "tools", "signing-key.der")))
+
+    def test_the_serial_sent_is_the_chosen_certificates_own(self):
+        """Apple revokes by serial: one that isn't inside the listed certificate, or one listed twice, stops it all."""
+        from cryptography import x509
+        for case in ("swapped", "twice", "missing", "not a number", "zero"):
+            with self.subTest(case=case):
+                p = self.here(registered=True, certificate=True)       # Continuum's own is listed too: it must never be hit.
+                p.service.revocable = True
+                a = foreign(p, "AltStore")
+                own = "%X" % x509.load_der_x509_certificate(p.service.certs[0][0]).serial_number
+                wrong = {"swapped": own, "twice": own, "missing": "", "not a number": "XYZ", "zero": "0"}[case]
+                real = p.service.listAllDevelopmentCerts
+                def lie(body, real=real, wrong=wrong, case=case):
+                    r = real(body)
+                    rows = [dict(c, serialNumber=wrong) if c["certContent"] == a else c for c in r["certificates"]]
+                    return dict(r, certificates=rows)
+                p.service.listAllDevelopmentCerts = lie
+                with self.assertRaisesRegex(Stop, "number isn't the one inside it|twice"):
+                    self.choose(p)
+                self.assertEqual((p.changes(), len(p.service.certs)), ([], 2))
+        for case in ("zero", "two with one number"):
+            with self.subTest(case=case):
+                p = self.here(registered=True)
+                p.service.revocable = True
+                if case == "zero":
+                    one = foreign(p, "AltStore", serial=1)      # Then made 0 inside, as Apple would list it: no issuer makes it.
+                    head = b"\xa0\x03\x02\x01\x02\x02\x01\x01"
+                    self.assertEqual(one.count(head), 1)
+                    zero = one.replace(head, head[:-1] + b"\x00")
+                    p.service.certs = [(zero if c == one else c, m) for c, m in p.service.certs]
+                    real = p.service.listAllDevelopmentCerts
+                    p.service.listAllDevelopmentCerts = lambda body, real=real: (lambda r: dict(r, certificates=[
+                        dict(c, serialNumber="0") if c["certContent"] == zero else c for c in r["certificates"]]))(real(body))
+                else:
+                    foreign(p, "AltStore", serial=0x1234)
+                    foreign(p, "Feather", serial=0x1234)
+                with self.assertRaisesRegex(Stop, "number isn't the one inside it|twice"):
+                    self.choose(p)
+                self.assertEqual(p.changes(), [])
+
+    def test_a_list_that_comes_back_incomplete_tells_nothing(self):
+        """Before the choice, and when only looking after an unclear answer: never taken as "gone"."""
+        for answer in ({}, {"certificates": None}, {"certificates": "x"}, {"certificates": [None]}, None):
+            with self.subTest(answer=answer):
+                p, _, _ = self.two()
+                f, account, shown = self.choose(p)
+                p.service.faults["revokeDevelopmentCert"] = timeout()
+                with self.assertRaisesRegex(Stop, "not sent again"):
+                    f.run(account, p.team, p.iphone)
+                p.service.listAllDevelopmentCerts = lambda body, answer=answer: answer
+                with self.assertRaisesRegex(Stop, "incomplete"):
+                    p.open_flow().observe(p.signed_in(), p.team)
+                self.assertTrue(p.waits())
+                with self.assertRaisesRegex(Stop, "incomplete"):
+                    p.agree("certificate")
+                self.assertEqual(p.service.count("revokeDevelopmentCert"), 1)
 
     def test_a_list_that_changes_while_it_is_read(self):
         p, _, _ = self.two()
