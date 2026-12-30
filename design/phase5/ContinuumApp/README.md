@@ -50,3 +50,7 @@ Plain build, no review copy: no errors, no warnings. All eight labs also build w
 | 09 | Ecosystem: Review a shared link (Receive slot) | ✓ |
 | 10 | Link to Settings › App Icon | ✓ |
 | 11–13 | Settings List, Shelf, no names → Library | ✓ |
+
+## Real-tap tests (`uitest.sh`, `UITests/`)
+
+`sh uitest.sh OUTPUT_DIR SIMULATOR_UDID [xcodebuild test options]` builds the prototype unsigned into a disposable Xcode project and runs XCUITest on that simulator. `testReportSmallTargets` and `testHitRegionAudit` print `SMALL-TARGET` and `AUDIT` lines. Simulator only: the tests never sign, install anywhere else or use the network.

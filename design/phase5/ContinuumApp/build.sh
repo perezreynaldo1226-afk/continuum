@@ -25,6 +25,7 @@ xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -parse-
     -D CONTINUUM_INTEGRATED \
     "$here"/Sources/*.swift \
     "$here"/../Design/ContinuumDesign.swift \
+    "$here"/../Design/ContinuumInteraction.swift \
     "$here"/../Thread/ContinuumThread.swift \
     "$here"/../LibraryLab/Sources/LibraryLab.swift \
     "$here"/../AdvancedLab/Sources/AdvancedLab.swift \

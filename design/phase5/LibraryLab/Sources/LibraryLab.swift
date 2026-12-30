@@ -144,7 +144,7 @@ struct LibraryScreen: View {
                             Spacer()
                             Options()
                         }
-                        if !lab.apps.isEmpty { ContinuumThread(lab.segments) }
+                        if !lab.apps.isEmpty { ContinuumThread(lab.segments).accessibilityHidden(true) }   // Said by the line below.
                     }
                     StatusLine()
                     if lab.apps.isEmpty {
@@ -174,6 +174,7 @@ struct LibraryScreen: View {
                     if lab.variant == .thumb { ThumbSearch(columns: columns) }
                 }
             }
+            .sensoryFeedback(.selection, trigger: lab.pinned)
             .sheet(item: $lab.blocked) { app in Blocked(app: app).presentationDetents([.medium]) }
             .sheet(isPresented: $lab.showStatus) { StatusDetail().presentationDetents([.medium]) }
             .onAppear {
@@ -240,8 +241,10 @@ struct StatusLine: View {
                     Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                 }
                 .font(.subheadline)
+                .continuumTouchArea(vertical: 13.5)
             }
             .buttonStyle(.plain)
+            .continuumKeepLayout(vertical: 13.5)
             .accessibilityLabel(ContinuumThread.summary(lab.segments) + ", renews in 4 days. Details")
         } else {
             let single = c.expired + c.unknown == 1 ? lab.apps.first { lab.health($0) != .ready } : nil
@@ -308,6 +311,7 @@ struct Icon: View {
                                           Color(hue: app.hue, saturation: 0.75, brightness: 0.70)],
                                  startPoint: .top, endPoint: .bottom))
             .overlay(Image(systemName: app.symbol).font(.system(size: side * 0.42, weight: .medium)).foregroundStyle(.white))
+            .continuumPressedDim(ContinuumShape.icon(side: side))
             .frame(width: side, height: side)
             .accessibilityHidden(true)
     }
@@ -359,7 +363,7 @@ struct Tile: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ContinuumPressStyle())
         .modifier(AppActions(app: app, limit: limit))
     }
 }
@@ -380,7 +384,7 @@ struct Row: View {
             .padding(.vertical, 8)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ContinuumPressStyle())
         .modifier(AppActions(app: app, limit: 4))
     }
 }
@@ -437,9 +441,11 @@ struct Blocked: View {
                 Text("Show Recovery").frame(maxWidth: .infinity)
             }.buttonStyle(.borderedProminent).controlSize(.large)
             HStack {
-                Button("View Details") { lab.blocked = nil; lab.showStatus = true }
+                Button { lab.blocked = nil; lab.showStatus = true } label: { Text("View Details").continuumTouchArea(vertical: 13) }
+                    .continuumKeepLayout(vertical: 13)
                 Spacer()
-                Button("Close") { lab.blocked = nil }
+                Button { lab.blocked = nil } label: { Text("Close").continuumTouchArea(horizontal: 2, vertical: 13) }
+                    .continuumKeepLayout(horizontal: 2, vertical: 13)
             }
             Text("Simulated. Nothing is renewed in this study.").font(.footnote).foregroundStyle(.secondary)
         }
@@ -475,7 +481,8 @@ struct ThumbSearch: View {
                     .submitLabel(.go)
                     .onSubmit { if found.count == 1 { lab.open(found[0]) } else if found.count > 1 { lab.said = "\(found.count) apps match: choose one." } }
                 if !lab.query.isEmpty {
-                    Button { lab.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    Button { lab.query = "" } label: { Image(systemName: "xmark.circle.fill").continuumTouchArea(horizontal: 12.5, vertical: 12.5) }
+                        .continuumKeepLayout(horizontal: 12.5, vertical: 12.5)
                         .foregroundStyle(.secondary).accessibilityLabel("Clear")
                 }
             }

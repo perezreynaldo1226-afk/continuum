@@ -65,3 +65,53 @@ The tab-bar differences also show up on Library screens that ChatGPT's commit do
 **One capture trap found:** iOS's "◂ App" back link appears in the status bar when one app is launched straight after another. The `share-share` pair was recaptured in the same launch order, and then it was identical.
 
 **Not migrated:** the Thread, still blob `06dc0e2`. Moving it means a new blob, agreed first. My old DiscoverLab is replaced by ChatGPT's Discovery and isn't in the prototype.
+
+## Batch 1B: touch precision and feedback (Claude's Library; ChatGPT's tabs reported, not edited)
+
+**New shared file: `ContinuumInteraction.swift`.** It's a separate file, so `ContinuumDesign.swift` keeps blob `5466819`. It holds:
+- `ContinuumPressStyle`: tiles and rows darken while the finger is down, the way Home Screen icons do (`continuumPressedDim(shape)` draws that on the icon's own shape). Nothing moves, so Reduce Motion needs no alternative, and nothing waits: the action fires on release like any button.
+- `continuumTouchArea` / `continuumKeepLayout`: a padding that counts for touches and VoiceOver, then given back, so the layout is unchanged.
+
+A shrink-on-press was tried first and dropped. Even at rest, a scale effect changed how every tile's edges were antialiased (0.6% of pixels, up to 253/255). A build without it was identical again.
+
+**Library changes:**
+
+| Control | Visible | Target now |
+|---|---|---|
+| Healthy status line | 325×18 | 325×44 |
+| Search clear × | 20×20 | 45×45 |
+| Blocked sheet: View Details, Close | 90×19, 41×19 | 44 tall |
+| Tiles and list rows | already ≥44 | unchanged; press dim added |
+
+Show Recovery (125×28) is left as it is. iOS already accepts taps 16 pt beyond its edge (measured: hit at 4, 10 and 16 pt below, miss at 22), and Apple's audit passes it.
+
+**Haptics:** only pin and unpin (`.sensoryFeedback(.selection)`). Opening an app, searching, switching tabs and opening sheets stay silent. Haptics can't be felt in the simulator, so this is unverified until a device.
+
+**Also:** the Library's Thread is hidden from VoiceOver, because the status line below it says the same thing.
+
+## Result of 1B (local Xcode 27.3, iPhone 14 simulator, supplementary)
+
+**Real-tap tests:** `ContinuumApp/uitest.sh` generates a disposable Xcode project, unsigned (Apple's automatic ad-hoc linker marker only, no team), and runs XCUITest. Final run: 9 passed, 0 failed, 1 skipped (screenshot helper, needs `SNAP_DIR`).
+- **Targets:** the clear × and the status line each work when tapped 3 pt inside their new edge, which is outside where they reached before. View Details and Close are ≥44 tall, and Close works near its edge.
+- **Show Recovery:** opens recovery when tapped 6 pt below it.
+- **Rapid taps:** five quick taps on five tiles all register, and the last one wins.
+- **Typing by tapping real keys:** stays lowercase and finds Atlas (3 runs of 3).
+- **Apple's hit-region audit:** the Library has 0 issues at default and at Accessibility XL text (it had 3 before).
+
+**Small-target list** (`after-1b/small-targets-*.tsv`): these 4 Library entries are gone, and nothing new appeared.
+
+**Pixels:** nothing should look different at rest.
+- 5 Library captures (light, dark, renewal needed, Accessibility XL), `after-both` → `after-1b`: 4 identical; Accessibility XL differs at most 2/255, in the tab bar only.
+- Blocked sheet and AX healthy screenshots: identical.
+- Search with the clear ×: identical above the keyboard. The keyboard's own predictions and shift state vary between runs of the same code: once identical, once different, in different places.
+
+**Press feedback, from a real press recorded on screen** (`press/`): Atlas's average brightness drops from 160.5 to 115.8 at the press and is back to rest within 0.15 s. Notebook, beside it, stays at 164.3 in every frame.
+
+**For ChatGPT's tabs (report only):**
+- Apple's audit flags Discover's "4 Sources" (71×18) and Activity's "1 app signed · 11 apps need renewal".
+- Smaller than 44 by measurement:
+  - Discover's Review/Open/Update (38 tall);
+  - Activity's main button (34);
+  - Settings root rows (40, inside iOS's list, possibly acceptable);
+  - the Discover and Settings clear × (20×20).
+- The Share and Mac recovery Close buttons (68×36) are iOS's own glass toolbar buttons, so they're left alone.
