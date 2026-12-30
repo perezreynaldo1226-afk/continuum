@@ -21,3 +21,10 @@ small sizes, the wordmark and the mark in use. Files: `c2-forward.svg` (black ma
 the person's chosen tint; `c2-tinted.png` previews it under several tints (an approximation; iOS renders the real one).
 Full-size square icon files, 1024 px (iOS applies the rounded mask): `icon-1024-light.png`, `icon-1024-dark.png`,
 `icon-1024-tinted.png`.
+
+**People can choose the icon** (owner, 2026-12-30): white with a black infinity is the default; the alternates are Black,
+Teal, Midnight, Red, Orange, Green, Purple, Pink and Sand. `c2-icon-choices.png` shows them and the picker in
+Settings › Appearance › App Icon. 1024 px square files: `alternate-icons/*-1024.png`. iOS's alternate icons must be
+built into the app (no arbitrary colours at run time), and iOS shows its own "You have changed the icon" alert after
+each change. Still to check: whether alternates carry their own dark and tinted versions on the iOS versions
+Continuum supports.
