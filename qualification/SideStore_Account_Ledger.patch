@@ -1,0 +1,1257 @@
+diff --git a/SideStore/Core/Auth/ContinuumAccountLedger.swift b/SideStore/Core/Auth/ContinuumAccountLedger.swift
+new file mode 100644
+index 0000000..f34aae3
+--- /dev/null
++++ b/SideStore/Core/Auth/ContinuumAccountLedger.swift
+@@ -0,0 +1,1142 @@
++import CryptoKit
++import Foundation
++import SideSign
++
++// Exact copies of the reviewed files in qualification/phase4.
++// BEGIN CONTINUUM CONTRACT UpdateFile
++import Foundation
++#if canImport(Darwin)
++import Darwin
++#endif
++
++// Small file helpers shared by the update records.
++enum UpdateFile {
++    struct Unusable: Error {}
++
++    // Checks and reads the same open file: no links, pipes or endless files.
++    static func read(_ url: URL, maxBytes: Int) throws -> Data {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++        guard fd >= 0 else { throw Unusable() }
++        defer { close(fd) }
++        var info = stat()
++        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else { throw Unusable() }
++        var data = Data()
++        var buffer = [UInt8](repeating: 0, count: 16_384)
++        while true {
++            let count = pread(fd, &buffer, buffer.count, off_t(data.count))
++            if count < 0, errno == EINTR { continue }
++            guard count >= 0, data.count + count <= maxBytes else { throw Unusable() }
++            if count == 0 { return data }
++            data.append(contentsOf: buffer[..<count])
++        }
++    }
++
++    // Replaces the file in one step, and returns only once it is on disk.
++    // `placed` runs when the new file is there, even if flushing then fails, so
++    // that the caller never goes on with an older state than the file has.
++    static func write(_ data: Data, to url: URL, placed: () -> Void = {}) throws {
++        let folder = url.deletingLastPathComponent()
++        let temporary = folder.appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString).tmp").path
++        let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
++        guard fd >= 0 else { throw Unusable() }
++        defer { close(fd) }
++        guard writeAll(fd, data), flush(fd), rename(temporary, url.path) == 0 else {
++            unlink(temporary)
++            throw Unusable()
++        }
++        placed()
++        try flushFolder(folder)
++    }
++
++    static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
++        data.withUnsafeBytes { bytes in
++            var done = 0
++            while done < bytes.count {
++                let count = Foundation.write(fd, bytes.baseAddress! + done, bytes.count - done)
++                if count < 0, errno == EINTR { continue }
++                guard count > 0 else { return false }
++                done += count
++            }
++            return true
++        }
++    }
++
++    static func flush(_ fd: Int32) -> Bool {
++        #if os(Linux)
++        return fsync(fd) == 0
++        #else
++        return fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
++        #endif
++    }
++
++    static func flushFolder(_ url: URL) throws {
++        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
++        guard fd >= 0 else { throw Unusable() }
++        defer { close(fd) }
++        guard fsync(fd) == 0 else { throw Unusable() }
++    }
++
++    // A real folder at the end of a path the app did not redirect. Links that
++    // belong to the system, like /var, are fine.
++    static func isRealFolder(_ url: URL) -> Bool {
++        var info = stat()
++        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
++        var folder = url.standardizedFileURL.deletingLastPathComponent()
++        while folder.path != "/" {
++            if lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK, info.st_uid != 0 { return false }
++            folder = folder.deletingLastPathComponent()
++        }
++        return true
++    }
++
++    // Changes whenever the content was written.
++    static func version(_ info: stat) -> [Int] {
++        #if os(Linux)
++        let time = info.st_mtim
++        #else
++        let time = info.st_mtimespec
++        #endif
++        return [Int(info.st_size), Int(time.tv_sec), Int(time.tv_nsec)]
++    }
++}
++// END CONTINUUM CONTRACT UpdateFile
++// BEGIN CONTINUUM CONTRACT UpdateKeys
++import CryptoKit
++import Foundation
++
++// Who may publish an update. An offline root key, held by the owner, signs a
++// short list of release keys. Only the public half of the root is in the app,
++// and nothing that arrives with a package or a feed can add to it. This has
++// nothing to do with the Apple certificate that signs the app on a device.
++
++// A signed file: the exact bytes that were signed, and by which key.
++struct SignedFile: Codable {
++    let keyID: String
++    let payload: Data
++    let signature: Data
++
++    // `context` keeps a signature made for one purpose from being used for another.
++    static func open(_ data: Data, maxBytes: Int, context: Data, key: (String) throws -> Data?) throws -> Data {
++        guard data.count <= maxBytes else { throw UpdateReleaseError.tooLarge }
++        guard let file = try? JSONDecoder().decode(SignedFile.self, from: data) else { throw UpdateReleaseError.malformed }
++        guard let raw = try key(file.keyID), let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw) else {
++            throw UpdateReleaseError.unknownKey
++        }
++        guard key.isValidSignature(file.signature, for: context + file.payload) else { throw UpdateReleaseError.badSignature }
++        // Nothing in the payload is looked at before this point.
++        struct Version: Codable { let schema: Int }
++        guard let version = try? JSONDecoder().decode(Version.self, from: file.payload) else { throw UpdateReleaseError.malformed }
++        guard version.schema == 1 else { throw UpdateReleaseError.unsupportedSchema }
++        return file.payload
++    }
++}
++
++// The newest key list this installation has seen, and the keys it allows.
++struct AcceptedKeys: Codable, Equatable {
++    let epoch: Int
++    let digest: String
++    let publishers: Set<String>
++    let releaseFloor: Int
++    // The signed list itself, so that it can be checked again at any time.
++    let file: Data
++}
++
++struct PublisherKeys: Equatable {
++    struct Key: Codable, Equatable {
++        let id: String
++        let publicKey: Data
++        let channels: Set<String>
++        // Two keys overlap only for as long as the list says.
++        let validFrom: Date
++        let validUntil: Date
++
++        var fingerprint: String { updateHex(SHA256.hash(data: publicKey)) }
++    }
++
++    let accepted: AcceptedKeys
++    let expiresAt: Date
++    fileprivate let keys: [Key]
++    var epoch: Int { accepted.epoch }
++
++    func key(_ id: String, channel: String, now: Date) throws -> Key? {
++        // An old list may be missing a revocation, so it stops working.
++        guard expiresAt > now else { throw UpdateReleaseError.keysExpired }
++        guard let key = keys.first(where: { $0.id == id }) else { return nil }
++        guard key.channels.contains(channel), key.validFrom <= now, now < key.validUntil else { throw UpdateReleaseError.keyNotValid }
++        return key
++    }
++}
++
++struct UpdateRoot {
++    static let maxBytes = 32 * 1024
++    static let maxKeys = 8
++    static let context = Data("Continuum publisher keys v1\n".utf8)
++
++    // Built into the app. Losing every one of these cannot be repaired from
++    // here: it takes a new build that the user gets and trusts another way.
++    let keys: [String: Data]
++
++    private struct List: Codable {
++        let schema: Int
++        // Only ever goes up. A key that is not in the newest list is revoked.
++        let epoch: Int
++        let expiresAt: Date
++        // No release below this number, whoever signed it.
++        let releaseFloor: Int
++        let keys: [PublisherKeys.Key]
++    }
++
++    func verify(_ data: Data, accepted: AcceptedKeys?, now: Date) throws -> PublisherKeys {
++        let payload = try SignedFile.open(data, maxBytes: Self.maxBytes, context: Self.context) { keys[$0] }
++        guard let list = try? JSONDecoder().decode(List.self, from: payload) else { throw UpdateReleaseError.malformed }
++        func check(_ condition: Bool, _ what: String) throws {
++            guard condition else { throw UpdateReleaseError.invalid(what) }
++        }
++        try check(list.epoch > 0 && list.releaseFloor >= 0, "epoch")
++        // An empty list is allowed: it stops all updates.
++        try check(list.keys.count <= Self.maxKeys, "too many keys")
++        try check(Set(list.keys.map(\.id)).count == list.keys.count, "repeated key name")
++        try check(Set(list.keys.map(\.publicKey)).count == list.keys.count, "repeated key")
++        for key in list.keys {
++            try check(key.publicKey.count == 32 && !key.id.isEmpty && !key.channels.isEmpty, "key")
++            try check(key.validFrom < key.validUntil, "key dates")
++            try check(!keys.values.contains(key.publicKey), "root used as a release key")
++        }
++        guard list.expiresAt > now else { throw UpdateReleaseError.keysExpired }
++        let result = AcceptedKeys(epoch: list.epoch, digest: updateHex(SHA256.hash(data: payload)),
++                                  publishers: Set(list.keys.map(\.fingerprint)), releaseFloor: list.releaseFloor, file: data)
++        try result.follow(accepted)
++        return PublisherKeys(accepted: result, expiresAt: list.expiresAt, keys: list.keys)
++    }
++}
++
++extension AcceptedKeys {
++    func follow(_ earlier: AcceptedKeys?) throws {
++        guard let earlier else { return }
++        guard epoch >= earlier.epoch else { throw UpdateReleaseError.rollback }
++        guard epoch > earlier.epoch || digest == earlier.digest else { throw UpdateReleaseError.conflictingRelease }
++    }
++}
++// END CONTINUUM CONTRACT UpdateKeys
++// BEGIN CONTINUUM CONTRACT UpdateRelease
++import CryptoKit
++import Foundation
++#if canImport(Darwin)
++import Darwin
++#endif
++
++// Offline contract for updating an installed Continuum in place. Nothing in
++// this folder signs, installs, registers, or uses the network or an account.
++
++enum UpdateRole: String, Codable, CaseIterable, Comparable {
++    case host, launchApp, liveProcess, share, widget
++    static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
++}
++
++// Extra copies have their own identity and carry no store or extensions.
++enum UpdateVariant: String, Codable { case primary, secondary }
++
++struct UpdateManifest: Codable, Equatable {
++    struct Artifact: Codable, Equatable {
++        let size: Int
++        let sha256: String
++    }
++
++    struct Bundle: Codable, Equatable {
++        let role: UpdateRole
++        // Relative to the app folder. Empty for the app itself.
++        let path: String
++        let identifier: String
++    }
++
++    let schema: Int
++    let channel: String
++    // Only ever goes up. Versions are for people; this decides what is newer.
++    let sequence: Int
++    let version: String
++    let build: String
++    let variant: UpdateVariant
++    let minimumOS: String
++    let expiresAt: Date
++    let sources: [String: String]
++    let artifact: Artifact
++    let bundles: [Bundle]
++
++    var host: Bundle { bundles.first { $0.role == .host }! }
++
++    // The part after the host identifier: "" for the host, ".LiveProcess" for an extension.
++    func suffix(of bundle: Bundle) -> String { String(bundle.identifier.dropFirst(host.identifier.count)) }
++}
++
++enum UpdateReleaseError: Error, Equatable {
++    case tooLarge, malformed, unknownKey, badSignature, unsupportedSchema, invalid(String)
++    case wrongChannel, expired, rollback, conflictingRelease, unsupportedOS, keysExpired, keyNotValid
++}
++
++// The newest release this installation has accepted. Kept so that an older,
++// correctly signed release cannot be offered again.
++struct AcceptedRelease: Codable, Equatable {
++    let sequence: Int
++    let digest: String
++    // Fingerprint of the key that signed it.
++    let publisher: String
++}
++
++struct VerifiedRelease: Equatable {
++    let manifest: UpdateManifest
++    let digest: String
++    let publisher: String
++    // As it was signed, so that it can be checked again right before installing.
++    let file: Data
++    var accepted: AcceptedRelease { .init(sequence: manifest.sequence, digest: digest, publisher: publisher) }
++
++    fileprivate init(manifest: UpdateManifest, digest: String, publisher: String, file: Data) {
++        self.manifest = manifest
++        self.digest = digest
++        self.publisher = publisher
++        self.file = file
++    }
++}
++
++struct UpdateTrust {
++    static let maxBytes = 256 * 1024
++    static let maxArtifactBytes = 1024 * 1024 * 1024
++    static let context = Data("Continuum release manifest v1\n".utf8)
++
++    let publishers: PublisherKeys
++    let channel: String
++
++    func verify(_ data: Data, accepted: AcceptedRelease?, os: OperatingSystemVersion, now: Date) throws -> VerifiedRelease {
++        var publisher = ""
++        let payload = try SignedFile.open(data, maxBytes: Self.maxBytes, context: Self.context) {
++            let key = try publishers.key($0, channel: channel, now: now)
++            publisher = key?.fingerprint ?? ""
++            return key?.publicKey
++        }
++        guard let manifest = try? JSONDecoder().decode(UpdateManifest.self, from: payload) else { throw UpdateReleaseError.malformed }
++        try Self.validate(manifest)
++
++        guard manifest.channel == channel else { throw UpdateReleaseError.wrongChannel }
++        guard manifest.expiresAt > now else { throw UpdateReleaseError.expired }
++        guard manifest.sequence >= publishers.accepted.releaseFloor else { throw UpdateReleaseError.rollback }
++        let digest = updateHex(SHA256.hash(data: payload))
++        if let accepted {
++            guard manifest.sequence >= accepted.sequence else { throw UpdateReleaseError.rollback }
++            guard manifest.sequence > accepted.sequence || digest == accepted.digest else { throw UpdateReleaseError.conflictingRelease }
++        }
++        let needed = manifest.minimumOS.split(separator: ".").map { Int($0)! } + [0, 0]
++        guard (os.majorVersion, os.minorVersion, os.patchVersion) >= (needed[0], needed[1], needed[2]) else { throw UpdateReleaseError.unsupportedOS }
++        return VerifiedRelease(manifest: manifest, digest: digest, publisher: publisher, file: data)
++    }
++
++    private static func validate(_ manifest: UpdateManifest) throws {
++        func check(_ condition: Bool, _ what: String) throws {
++            guard condition else { throw UpdateReleaseError.invalid(what) }
++        }
++        func isHex(_ text: String, _ count: Int) -> Bool {
++            text.utf8.count == count && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
++        }
++        func isNumber(_ text: Substring) -> Bool { (1...4).contains(text.utf8.count) && text.utf8.allSatisfy { (48...57).contains($0) } }
++        func isDotted(_ text: String) -> Bool {
++            let parts = text.split(separator: ".", omittingEmptySubsequences: false)
++            return (1...3).contains(parts.count) && parts.allSatisfy(isNumber)
++        }
++        try check(manifest.sequence > 0, "sequence")
++        try check(isDotted(manifest.version) && isDotted(manifest.build), "version")
++        try check(isDotted(manifest.minimumOS), "minimum OS")
++        try check((1...maxArtifactBytes).contains(manifest.artifact.size) && isHex(manifest.artifact.sha256, 64), "artifact")
++        try check(!manifest.sources.isEmpty && manifest.sources.values.allSatisfy { isHex($0, 40) }, "sources")
++
++        let bundles = manifest.bundles
++        try check(Set(bundles.map(\.role)).count == bundles.count, "repeated role")
++        try check(Set(bundles.map { $0.path.lowercased() }).count == bundles.count, "repeated path")
++        try check(Set(bundles.map { $0.identifier.lowercased() }).count == bundles.count, "repeated identifier")
++        guard let host = bundles.first(where: { $0.role == .host }), host.path.isEmpty else { throw UpdateReleaseError.invalid("host") }
++        for bundle in bundles {
++            try check(isUpdateIdentifier(bundle.identifier), "identifier")
++            guard bundle.role != .host else { continue }
++            try check(bundle.identifier.hasPrefix(host.identifier + "."), "extension identifier")
++            let parts = bundle.path.split(separator: "/", omittingEmptySubsequences: false)
++            try check(parts.count == 2 && ["PlugIns", "Extensions"].contains(parts[0]) && parts[1].hasSuffix(".appex")
++                      && parts[1].count > 6 && UpdatePackage.isSafe(String(parts[1])), "extension path")
++        }
++        switch manifest.variant {
++        // Warm sessions run in LiveProcess, so a release without it is refused.
++        case .primary: try check(bundles.contains { $0.role == .liveProcess }, "LiveProcess is missing")
++        case .secondary: try check(bundles.count == 1, "extra copy with extensions")
++        }
++    }
++}
++
++func updateHex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
++    digest.map { String(format: "%02x", $0) }.joined()
++}
++
++func isUpdateIdentifier(_ text: String) -> Bool {
++    let parts = text.split(separator: ".", omittingEmptySubsequences: false)
++    return text.utf8.count <= 155 && parts.count >= 2 && parts.allSatisfy { part in
++        !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }
++    }
++}
++
++enum UpdatePackageError: Error, Equatable {
++    case notRegularFile, wrongSize, wrongHash, unreadable
++    case malformedArchive(String), unsafeEntry(String), wrongLayout(String)
++}
++
++// Checks a downloaded package against its verified release. The caller keeps
++// the file in a private folder; everything is read through one open file.
++struct UpdatePackage {
++    struct BundleInfo: Equatable {
++        let identifier: String
++        let version: String
++        let build: String
++    }
++
++    static let maxEntries = 20_000
++    static let maxExpandedBytes = 4 * 1024 * 1024 * 1024
++    static let storePath = "Frameworks/SideStoreApp.framework"
++
++    // Relative to the app folder, without a trailing slash.
++    let files: Set<String>
++
++    // A name that means the same thing to every unpacker.
++    static func isSafe(_ component: String) -> Bool {
++        !component.isEmpty && component != "." && component != ".." && component.utf8.count <= 255
++            && !component.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || $0 == "/" || $0 == "\\" || $0 == ":" }
++    }
++
++    static func inspect(_ url: URL, release: VerifiedRelease) throws -> UpdatePackage {
++        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
++        guard fd >= 0 else { throw UpdatePackageError.unreadable }
++        defer { close(fd) }
++        var info = stat()
++        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { throw UpdatePackageError.notRegularFile }
++        let artifact = release.manifest.artifact
++        guard Int(info.st_size) == artifact.size else { throw UpdatePackageError.wrongSize }
++        var hash = SHA256()
++        var offset = 0
++        while offset < artifact.size {
++            let part = try bytes(fd, offset, min(1024 * 1024, artifact.size - offset))
++            hash.update(data: Data(part))
++            offset += part.count
++        }
++        guard updateHex(hash.finalize()) == artifact.sha256 else { throw UpdatePackageError.wrongHash }
++        return try UpdatePackage(files: archive(fd, size: artifact.size))
++    }
++
++    private static func bytes(_ fd: Int32, _ offset: Int, _ count: Int) throws -> [UInt8] {
++        var buffer = [UInt8](repeating: 0, count: count)
++        var done = 0
++        while done < count {
++            let read = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress! + done, count - done, off_t(offset + done)) }
++            if read < 0, errno == EINTR { continue }
++            guard read > 0 else { throw UpdatePackageError.unreadable }
++            done += read
++        }
++        return buffer
++    }
++
++    private struct Entry {
++        let name: [UInt8]
++        let flags, method, crc, packed, size, offset: Int
++    }
++
++    // Accepts one plain archive layout only: no archive features that two
++    // unpackers could read differently, and no bytes that belong to no entry.
++    private static func archive(_ fd: Int32, size: Int) throws -> Set<String> {
++        func bad(_ what: String) -> UpdatePackageError { .malformedArchive(what) }
++        func number(_ data: ArraySlice<UInt8>, _ at: Int, _ width: Int) -> Int {
++            (0..<width).reduce(0) { $0 | Int(data[data.startIndex + at + $1]) << (8 * $1) }
++        }
++        guard size >= 22 else { throw bad("too short") }
++        let end = try bytes(fd, size - 22, 22)[...]
++        guard number(end, 0, 4) == 0x0605_4B50, number(end, 20, 2) == 0 else { throw bad("end record") }
++        let count = number(end, 10, 2), length = number(end, 12, 4), start = number(end, 16, 4)
++        guard number(end, 4, 4) == 0, number(end, 8, 2) == count, (1...maxEntries).contains(count) else { throw bad("entry count") }
++        guard start + length == size - 22, length >= 46 * count else { throw bad("directory bounds") }
++
++        let directory = try bytes(fd, start, length)
++        var entries: [Entry] = []
++        var seen = Set<String>(), folders = Set<String>(), files = Set<String>()
++        var root: String?
++        var at = 0, expanded = 0
++        for _ in 0..<count {
++            guard at + 46 <= length else { throw bad("directory entry") }
++            let record = directory[at...]
++            guard number(record, 0, 4) == 0x0201_4B50 else { throw bad("directory entry") }
++            let nameLength = number(record, 28, 2), extraLength = number(record, 30, 2), commentLength = number(record, 32, 2)
++            let next = at + 46 + nameLength + extraLength + commentLength
++            guard next <= length else { throw bad("directory entry") }
++            let entry = Entry(name: Array(directory[(at + 46)..<(at + 46 + nameLength)]),
++                              flags: number(record, 8, 2), method: number(record, 10, 2), crc: number(record, 16, 4),
++                              packed: number(record, 20, 4), size: number(record, 24, 4), offset: number(record, 42, 4))
++            // Compression hints, sizes after the data, and UTF-8 names.
++            guard entry.flags & ~0b1000_0000_1110 == 0 else { throw bad("entry flags") }
++            guard entry.method == 8 || (entry.method == 0 && entry.packed == entry.size) else { throw bad("compression") }
++            guard number(record, 34, 2) == 0 else { throw bad("split archive") }
++            expanded += entry.size
++            guard expanded <= maxExpandedBytes else { throw bad("expanded size") }
++            // 0x0001 replaces the sizes and 0x7075 replaces the name.
++            var extra = at + 46 + nameLength
++            let extraEnd = extra + extraLength
++            while extra < extraEnd {
++                guard extra + 4 <= extraEnd else { throw bad("extra field") }
++                guard ![0x0001, 0x7075].contains(number(directory[extra...], 0, 2)) else { throw bad("extra field") }
++                extra += 4 + number(directory[extra...], 2, 2)
++            }
++            guard extra == extraEnd else { throw bad("extra field") }
++
++            guard let text = String(bytes: entry.name, encoding: .utf8), Array(text.utf8) == entry.name else {
++                throw UpdatePackageError.unsafeEntry("name")
++            }
++            let isFolder = text.hasSuffix("/")
++            let parts = (isFolder ? String(text.dropLast()) : text).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
++            guard parts.allSatisfy(isSafe) else { throw UpdatePackageError.unsafeEntry("path") }
++            // The file system ignores case and accent form. Swift strings already
++            // compare equal in any accent form.
++            let keys = parts.indices.map { parts[...$0].joined(separator: "/").lowercased() }
++            guard seen.insert(keys.last!).inserted else { throw UpdatePackageError.unsafeEntry("repeated path") }
++            folders.formUnion(keys.dropLast())
++            if isFolder {
++                folders.insert(keys.last!)
++                guard entry.size == 0 else { throw bad("folder with data") }
++            } else {
++                files.insert(keys.last!)
++            }
++            if [3, 19].contains(number(record, 5, 1)) {
++                let mode = number(record, 40, 2)
++                guard [0, isFolder ? 0o040000 : 0o100000].contains(mode & 0o170000), mode & 0o7000 == 0 else {
++                    throw UpdatePackageError.unsafeEntry("file type")
++                }
++            }
++
++            guard parts[0] == "Payload" else { throw UpdatePackageError.wrongLayout("outside Payload") }
++            if parts.count > 1 {
++                guard parts[1].hasSuffix(".app"), parts[1].count > 4, root == nil || root == parts[1],
++                      parts.count > 2 || isFolder else { throw UpdatePackageError.wrongLayout("one app expected") }
++                root = parts[1]
++            } else if !isFolder {
++                throw UpdatePackageError.wrongLayout("one app expected")
++            }
++            entries.append(entry)
++            at = next
++        }
++        guard at == length else { throw bad("directory bounds") }
++        guard let root else { throw UpdatePackageError.wrongLayout("one app expected") }
++        guard files.isDisjoint(with: folders) else { throw UpdatePackageError.unsafeEntry("file used as a folder") }
++
++        // Entries follow each other without gaps or overlap, and say the same
++        // thing in both places.
++        var position = 0
++        for entry in entries.sorted(by: { $0.offset < $1.offset }) {
++            guard entry.offset == position, position + 30 <= start else { throw bad("entry position") }
++            let local = try bytes(fd, position, 30)[...]
++            let nameLength = number(local, 26, 2), hasTrailer = entry.flags & 8 != 0
++            let data = position + 30 + nameLength + number(local, 28, 2)
++            guard number(local, 0, 4) == 0x0403_4B50, number(local, 6, 2) == entry.flags, number(local, 8, 2) == entry.method,
++                  nameLength == entry.name.count, data + entry.packed <= start,
++                  try bytes(fd, position + 30, nameLength) == entry.name else { throw bad("local header") }
++            let values = [entry.crc, entry.packed, entry.size]
++            let localValues = [14, 18, 22].map { number(local, $0, 4) }
++            guard localValues == values || (hasTrailer && localValues == [0, 0, 0]) else { throw bad("local header") }
++            position = data + entry.packed
++            if hasTrailer {
++                guard position + 12 <= start else { throw bad("data trailer") }
++                let trailer = try bytes(fd, position, min(16, start - position))[...]
++                if trailer.count == 16, number(trailer, 0, 4) == 0x0807_4B50, [4, 8, 12].map({ number(trailer, $0, 4) }) == values {
++                    position += 16
++                } else if [0, 4, 8].map({ number(trailer, $0, 4) }) == values {
++                    position += 12
++                } else { throw bad("data trailer") }
++            }
++        }
++        guard position == start else { throw bad("unused bytes") }
++
++        let prefix = "Payload/\(root)/"
++        return Set(files.map { String($0.dropFirst(prefix.count)) })
++    }
++
++    // The bundles inside are exactly the ones the release lists. `info` reads
++    // an Info.plist after the package was unpacked.
++    func checkLayout(_ manifest: UpdateManifest, info: (String) throws -> BundleInfo) throws {
++        var found = Set<String>()
++        for file in files {
++            let parts = file.split(separator: "/")
++            for index in parts.indices.dropLast() where parts[index].hasSuffix(".appex") || parts[index].hasSuffix(".app") {
++                found.insert(parts[...index].joined(separator: "/"))
++            }
++        }
++        let expected = Set(manifest.bundles.filter { $0.role != .host }.map { $0.path.lowercased() })
++        guard found.subtracting(expected).isEmpty else { throw UpdatePackageError.wrongLayout("unlisted extension") }
++        let hasStore = files.contains { $0.hasPrefix(Self.storePath.lowercased() + "/") }
++        guard hasStore == (manifest.variant == .primary) else { throw UpdatePackageError.wrongLayout("signing store") }
++        for bundle in manifest.bundles {
++            let path = bundle.path.isEmpty ? "Info.plist" : bundle.path + "/Info.plist"
++            guard files.contains(path.lowercased()) else { throw UpdatePackageError.wrongLayout("missing bundle") }
++            let actual = try info(path)
++            guard actual.identifier == bundle.identifier else { throw UpdatePackageError.wrongLayout("bundle identifier") }
++            // The widget comes from the store and has a version of its own.
++            guard bundle.role != .host || (actual.version == manifest.version && actual.build == manifest.build) else {
++                throw UpdatePackageError.wrongLayout("version")
++            }
++        }
++    }
++}
++// END CONTINUUM CONTRACT UpdateRelease
++// BEGIN CONTINUUM CONTRACT UpdatePlan
++import CryptoKit
++import Foundation
++
++// Decides whether an update can keep the identity of the installed app, and
++// what it would cost. It only reads the values it is given.
++
++struct InstalledBundle: Codable, Equatable {
++    let role: UpdateRole
++    let identifier: String
++    let appGroups: Set<String>
++    // Signed with the app's own profile, so it needs no App ID of its own.
++    let usesHostProfile: Bool
++}
++
++// Everything that tells one installed copy from another.
++struct CopyIdentity: Codable, Equatable {
++    let sequence: Int
++    let version: String
++    let build: String
++    let team: String
++    let bundles: [InstalledBundle]
++
++    init(sequence: Int, version: String, build: String, team: String, bundles: [InstalledBundle]) {
++        self.sequence = sequence
++        self.version = version
++        self.build = build
++        self.team = team
++        self.bundles = bundles.sorted { $0.role < $1.role }
++    }
++
++    var hostIdentifier: String? { bundles.first { $0.role == .host }?.identifier }
++}
++
++struct InstalledCopy {
++    let variant: UpdateVariant
++    let identity: CopyIdentity
++    let certificateSerial: String
++    // Identifiers of the other copies on this device.
++    let otherCopies: Set<String>
++}
++
++struct UpdateSigner {
++    let team: String
++    let certificateSerial: String
++    let hasPrivateKey: Bool
++    let expiresAt: Date
++}
++
++struct PortalSnapshot {
++    static let maxAge: TimeInterval = 300
++    let team: String
++    let takenAt: Date
++    // Every page was read.
++    let isComplete: Bool
++    let identifiers: [String]
++    // How many App IDs can still be registered. nil when not reported.
++    let remaining: Int?
++
++    // A whole list of the right account, read just now.
++    func isCurrent(_ team: String, at now: Date) -> Bool {
++        let age = now.timeIntervalSince(takenAt)
++        return isComplete && self.team == team && age >= 0 && age <= Self.maxAge && Set(identifiers.map { $0.lowercased() }).count == identifiers.count
++    }
++
++    func contains(_ identifier: String) -> Bool { identifiers.contains { $0.lowercased() == identifier.lowercased() } }
++}
++
++enum UpdateRefusal: Error, Equatable, Hashable {
++    case alreadyInstalled, downgrade, wrongVariant, incompleteRecord
++    case differentTeam, differentCertificate, missingPrivateKey, certificateExpired
++    case removesLiveProcess, identifierTaken(String), invalidIdentifier(String)
++    case portalUnusable, ambiguousPortal, capacityUnknown
++    case notEnoughAppIDs(needed: Int, remaining: Int)
++}
++
++struct UpdateRefusals: Error, Equatable { let reasons: Set<UpdateRefusal> }
++
++struct UpdatePlan: Codable, Equatable {
++    // Things the user has to agree to first. An ordinary update has none.
++    enum Confirmation: Codable, Equatable, Hashable {
++        case registers(String), adds(UpdateRole), removes(UpdateRole)
++    }
++
++    let release: AcceptedRelease
++    // The copy that is installed now, and what it must be afterwards.
++    let previous: CopyIdentity
++    let target: CopyIdentity
++    let certificateSerial: String
++    let certificateExpiresAt: Date
++    let registrations: [String]
++    let confirmations: Set<Confirmation>
++
++    // There is no uninstall step: the new version always goes over the old one.
++    static func make(release: VerifiedRelease, installed: InstalledCopy, signer: UpdateSigner,
++                     portal: PortalSnapshot, now: Date) throws -> UpdatePlan {
++        let manifest = release.manifest
++        var refusals = Set<UpdateRefusal>()
++        let old = installed.identity
++        let roles = Set(old.bundles.map(\.role))
++        guard let host = old.bundles.first(where: { $0.role == .host }), roles.count == old.bundles.count,
++              !host.usesHostProfile, !old.team.isEmpty, !old.version.isEmpty, !old.build.isEmpty, !installed.certificateSerial.isEmpty else {
++            throw UpdateRefusals(reasons: [.incompleteRecord])
++        }
++
++        if manifest.sequence == old.sequence { refusals.insert(.alreadyInstalled) }
++        if manifest.sequence < old.sequence { refusals.insert(.downgrade) }
++        if manifest.variant != installed.variant { refusals.insert(.wrongVariant) }
++        // A renewed or replaced certificate is a separate decision, never a
++        // side effect of an update.
++        if signer.team != old.team { refusals.insert(.differentTeam) }
++        if signer.certificateSerial != installed.certificateSerial { refusals.insert(.differentCertificate) }
++        if !signer.hasPrivateKey { refusals.insert(.missingPrivateKey) }
++        if signer.expiresAt <= now { refusals.insert(.certificateExpired) }
++
++        var bundles: [InstalledBundle] = []
++        var confirmations = Set<Confirmation>()
++        for bundle in manifest.bundles.sorted(by: { $0.role < $1.role }) {
++            if let kept = old.bundles.first(where: { $0.role == bundle.role }) {
++                bundles.append(kept)
++            } else {
++                // Follows the installed name, and gets an App ID of its own only after asking.
++                bundles.append(.init(role: bundle.role, identifier: host.identifier + manifest.suffix(of: bundle),
++                                     appGroups: host.appGroups, usesHostProfile: false))
++                confirmations.insert(.adds(bundle.role))
++            }
++        }
++        for role in roles.subtracting(manifest.bundles.map(\.role)) {
++            if role == .liveProcess { refusals.insert(.removesLiveProcess) }
++            confirmations.insert(.removes(role))
++        }
++        var names = Set<String>()
++        let others = Set(installed.otherCopies.map { $0.lowercased() })
++        for bundle in bundles {
++            let name = bundle.identifier.lowercased()
++            if !isUpdateIdentifier(bundle.identifier) { refusals.insert(.invalidIdentifier(bundle.identifier)) }
++            if !names.insert(name).inserted || others.contains(name) { refusals.insert(.identifierTaken(bundle.identifier)) }
++        }
++
++        // Counted from the account itself, not from what the device remembers.
++        var registrations: [String] = []
++        let age = now.timeIntervalSince(portal.takenAt)
++        if !portal.isComplete || portal.team != old.team || age < 0 || age > PortalSnapshot.maxAge {
++            refusals.insert(.portalUnusable)
++        } else if Set(portal.identifiers.map { $0.lowercased() }).count != portal.identifiers.count {
++            refusals.insert(.ambiguousPortal)
++        } else {
++            registrations = bundles.filter { !$0.usesHostProfile && !portal.contains($0.identifier) }.map(\.identifier)
++            if !registrations.isEmpty {
++                if let remaining = portal.remaining {
++                    if remaining < registrations.count { refusals.insert(.notEnoughAppIDs(needed: registrations.count, remaining: remaining)) }
++                } else { refusals.insert(.capacityUnknown) }
++            }
++        }
++        confirmations.formUnion(registrations.map { .registers($0) })
++        guard refusals.isEmpty else { throw UpdateRefusals(reasons: refusals) }
++        return UpdatePlan(release: release.accepted, previous: old,
++                          target: .init(sequence: manifest.sequence, version: manifest.version, build: manifest.build, team: old.team, bundles: bundles),
++                          certificateSerial: installed.certificateSerial, certificateExpiresAt: signer.expiresAt,
++                          registrations: registrations, confirmations: confirmations)
++    }
++}
++// END CONTINUUM CONTRACT UpdatePlan
++// BEGIN CONTINUUM CONTRACT AccountLedger
++import Foundation
++#if canImport(Darwin)
++import Darwin
++#endif
++
++enum UpdateJournalError: Error, Equatable {
++    case busy, unreadable, active, wrongStep, notConfirmed, backupMissing, staleRelease, publisherNotAllowed, certificateExpired, noBootSession, portalUnusable, notEnoughAppIDs
++    case certificateUnknown
++}
++
++// What belongs to the Apple account and the publisher, not to one update or one
++// installation: open App ID requests, the accepted key list and the newest
++// accepted release. There is one for this device, and every flow that asks the
++// account for something goes through it. Otherwise two of them could ask for
++// the same App ID, or for the same last free place.
++final class AccountLedger {
++    enum Flow: String, Codable { case update, bootstrap }
++
++    // Thrown when a request certainly never left this device.
++    struct NotSent: Error {}
++
++    // A request for an App ID whose result is not known. It outlives the flow
++    // that sent it.
++    struct Request: Codable, Equatable {
++        enum State: String, Codable { case unknown, notSent }
++        let team: String
++        let identifier: String
++        let askedAt: Date
++        var state: State = .unknown
++        var checks = 0
++        var checkedAt: Date?
++
++        // Looking more often does not help. There is no limit after which a
++        // missing App ID counts as never requested.
++        var checkAgainAt: Date { checkedAt.map { $0.addingTimeInterval(min(60 * pow(2, Double(checks - 1)), 21_600)) } ?? askedAt }
++
++        func isFor(_ identifier: String, _ team: String) -> Bool { self.team == team && self.identifier.lowercased() == identifier.lowercased() }
++    }
++
++    // Seen in the account. An older list cannot show that it is missing.
++    private struct Found: Codable {
++        let team: String
++        let identifier: String
++        let seenAt: Date
++        func isFor(_ identifier: String, _ team: String) -> Bool { self.team == team && self.identifier.lowercased() == identifier.lowercased() }
++    }
++
++    // App IDs a flow still needs. Whoever planned first gets the free places.
++    private struct Plan: Codable, Equatable {
++        let flow: Flow
++        let attempt: UUID
++        let release: AcceptedRelease
++        let team: String
++        let identifiers: [String]
++    }
++
++    private struct Record: Codable {
++        var schema = 1
++        var keys: AcceptedKeys?
++        var accepted: AcceptedRelease?
++        var requests: [Request] = []
++        var found: [Found] = []
++        var plans: [Plan] = []
++    }
++
++    static let maxBytes = 1024 * 1024
++    private let folder: URL
++    private let lock: Int32
++    private var record: Record
++
++    var keys: AcceptedKeys? { record.keys }
++    var accepted: AcceptedRelease? { record.accepted }
++    // To be shown to the user, also when nothing is active.
++    var openRequests: [Request] { record.requests.filter { $0.state == .unknown } }
++    func isOpen(_ identifier: String, _ team: String) -> Bool { openRequests.contains { $0.isFor(identifier, team) } }
++
++    // One owner at a time, until it is released or ends. Flows in the same
++    // process share the object and use it from one thread. A flow opens this
++    // first and its own record second, so two processes cannot wait for each other.
++    init(folder: URL) throws {
++        let fd = open(folder.appendingPathComponent("account.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
++        guard fd >= 0 else { throw UpdateJournalError.unreadable }
++        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
++            close(fd)
++            throw UpdateJournalError.busy
++        }
++        do { record = try Self.load(folder.appendingPathComponent("account.json")) } catch {
++            close(fd)
++            throw error
++        }
++        lock = fd
++        self.folder = folder
++    }
++
++    deinit { close(lock) }
++
++    // Only a missing file means that nothing was ever asked.
++    private static func load(_ url: URL) throws -> Record {
++        var info = stat()
++        errno = 0
++        if lstat(url.path, &info) != 0, errno == ENOENT { return Record() }
++        guard let data = try? UpdateFile.read(url, maxBytes: maxBytes), let record = try? JSONDecoder().decode(Record.self, from: data), record.schema == 1 else {
++            throw UpdateJournalError.unreadable
++        }
++        return record
++    }
++
++    // On disk before it counts. When this fails, the caller must not go on.
++    private func save(_ change: (inout Record) -> Void) throws {
++        var next = record
++        change(&next)
++        let data = try JSONEncoder().encode(next)
++        guard data.count <= Self.maxBytes else { throw UpdateJournalError.unreadable }
++        do { try UpdateFile.write(data, to: folder.appendingPathComponent("account.json")) { record = next } } catch { throw UpdateJournalError.unreadable }
++    }
++
++    // MARK: Publisher
++
++    // Remembers a verified key list. An older one is refused from then on.
++    func adopt(_ keys: PublisherKeys) throws {
++        try keys.accepted.follow(record.keys)
++        try save {
++            $0.keys = keys.accepted
++            // A stolen key could have used up the release numbers. Once that
++            // key is revoked, the floor set by the root counts instead.
++            if let release = $0.accepted, !keys.accepted.publishers.contains(release.publisher) { $0.accepted = nil }
++        }
++    }
++
++    // Asked before every outside step as well: another flow may have accepted a
++    // newer release since this one was planned.
++    func checkIsNotOlder(_ release: AcceptedRelease) throws {
++        guard let accepted = record.accepted else { return }
++        guard release.sequence > accepted.sequence || (release.sequence == accepted.sequence && release.digest == accepted.digest) else { throw UpdateJournalError.staleRelease }
++    }
++
++    // MARK: Plans
++
++    // Accepts the release, and keeps places for its App IDs.
++    func begin(_ flow: Flow, _ attempt: UUID, _ release: AcceptedRelease, team: String, identifiers: [String]) throws {
++        try checkIsNotOlder(release)
++        try save {
++            $0.accepted = release
++            $0.plans.removeAll { $0.flow == flow }
++            $0.plans.append(Plan(flow: flow, attempt: attempt, release: release, team: team, identifiers: identifiers))
++        }
++    }
++
++    // Called when a flow ends, and whenever its own record is opened, because a
++    // crash can come between the two files. Open requests stay.
++    func keepPlan(of flow: Flow, only attempt: UUID?) throws {
++        guard record.plans.contains(where: { $0.flow == flow && $0.attempt != attempt }) else { return }
++        try save { $0.plans.removeAll { $0.flow == flow && $0.attempt != attempt } }
++    }
++
++    // What a new plan of this flow has to leave room for: every open request,
++    // and what the other flows still plan to ask for. Only to show it to the
++    // user before anything begins. `register` decides for itself.
++    func reservations(besides flow: Flow) -> [Request] {
++        openRequests + record.plans.filter { $0.flow != flow }.flatMap { plan in
++            plan.identifiers.filter { name in !isOpen(name, plan.team) && !record.found.contains { $0.isFor(name, plan.team) } }
++                .map { Request(team: plan.team, identifier: $0, askedAt: .distantPast, state: .notSent) }
++        }
++    }
++
++    // MARK: Requests
++
++    // A list from before a request, or from the last look at it, says nothing
++    // about what came of it. It counts for every request of the team, because
++    // each of them changes how many places are left. That a request was never
++    // sent has to show in a new list as well.
++    private func isNewer(_ portal: PortalSnapshot) -> Bool {
++        record.requests.allSatisfy { $0.team != portal.team || portal.takenAt > max($0.askedAt, $0.checkedAt ?? $0.askedAt) }
++    }
++
++    // Returns true if the App ID is there already, and false once it was asked
++    // for. `ask` throws when the answer is missing or is an error. Either way
++    // the account may have changed, so the next step is to look at it. Only
++    // `NotSent` means that nothing can still arrive. `wanted` is everything the
++    // attempt still needs. Takes a new look at the account first.
++    func register(_ identifier: String, for flow: Flow, _ attempt: UUID, team: String, wanted: [String], at now: Date, _ portal: PortalSnapshot,
++                  _ ask: (String) throws -> Void) throws -> Bool {
++        guard let place = record.plans.firstIndex(where: { $0.flow == flow && $0.attempt == attempt && $0.team == team }),
++              record.plans[place].identifiers.contains(identifier), !isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
++        try checkIsNotOlder(record.plans[place].release)
++        // A flow that planned earlier may still take a place.
++        guard try !request(identifier, team, needs: wanted + record.plans[..<place].filter { $0.team == team }.flatMap(\.identifiers), at: now, portal) else { return true }
++        do { try ask(identifier) } catch let error as NotSent {
++            try notSent(identifier, team: team)
++            throw error
++        }
++        return false
++    }
++
++    // The same for an app that no flow planned, such as one the user installs.
++    // Every plan comes first. The caller asks right after this returned false,
++    // and calls `notSent` only when nothing can still arrive.
++    func request(_ identifier: String, team: String, at now: Date, _ portal: PortalSnapshot) throws -> Bool {
++        guard !isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
++        return try request(identifier, team, needs: record.plans.filter { $0.team == team }.flatMap(\.identifiers), at: now, portal)
++    }
++
++    func notSent(_ identifier: String, team: String) throws {
++        try save { record in
++            for index in record.requests.indices where record.requests[index].isFor(identifier, team) { record.requests[index].state = .notSent }
++        }
++    }
++
++    // The account itself answered that it made this App ID. An error, or an
++    // answer without the App ID, is not enough. See `checkRequests` for those.
++    func answered(_ identifier: String, team: String, at now: Date) throws {
++        guard isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
++        try save { Self.settle([identifier], .init(team: team, takenAt: now, isComplete: false, identifiers: [identifier], remaining: nil), &$0) }
++    }
++
++    private func request(_ identifier: String, _ team: String, needs: [String], at now: Date, _ portal: PortalSnapshot) throws -> Bool {
++        guard portal.isCurrent(team, at: now), isNewer(portal) else { throw UpdateJournalError.portalUnusable }
++        if portal.contains(identifier) {
++            try save { Self.settle([identifier], portal, &$0) }
++            return true
++        }
++        // Another App ID that was seen and is not in this list has expired only
++        // if the list is newer. Otherwise the number of places is not true either.
++        guard record.found.allSatisfy({ $0.team != team || portal.contains($0.identifier) || portal.takenAt > $0.seenAt }) else { throw UpdateJournalError.portalUnusable }
++        // Another open request may still take a place as well.
++        let all = [identifier] + needs + openRequests.filter { $0.team == team }.map(\.identifier)
++        guard let remaining = portal.remaining, Set(all.filter { !portal.contains($0) }.map { $0.lowercased() }).count <= remaining else {
++            throw UpdateJournalError.notEnoughAppIDs
++        }
++        try save {
++            $0.requests.removeAll { $0.isFor(identifier, team) }
++            $0.found.removeAll { $0.isFor(identifier, team) }
++            $0.requests.append(Request(team: team, identifier: identifier, askedAt: now))
++        }
++        return false
++    }
++
++    // Looks for every open request of this team, whichever flow sent it.
++    // Finding the App ID settles the request. Not finding it proves nothing: the
++    // request may still arrive, so it stays open and is not sent again.
++    // Only a list read just now counts, and only if it is newer than the last
++    // look: an App ID that existed once may have expired since.
++    // Returns what was found.
++    func checkRequests(_ portal: PortalSnapshot, at now: Date) throws -> [String] {
++        let open = openRequests.filter { $0.team == portal.team && portal.takenAt > ($0.checkedAt ?? $0.askedAt) }
++        guard !openRequests.isEmpty else { throw UpdateJournalError.wrongStep }
++        guard portal.isCurrent(portal.team, at: now), !open.isEmpty else { throw UpdateJournalError.portalUnusable }
++        let found = open.map(\.identifier).filter(portal.contains)
++        try save { record in
++            Self.settle(found, portal, &record)
++            for index in record.requests.indices where open.contains(record.requests[index]) {
++                record.requests[index].checks += 1
++                record.requests[index].checkedAt = portal.takenAt
++            }
++        }
++        return found
++    }
++
++    private static func settle(_ identifiers: [String], _ portal: PortalSnapshot, _ record: inout Record) {
++        for identifier in identifiers {
++            let seenAt = record.found.filter { $0.isFor(identifier, portal.team) }.map(\.seenAt).max() ?? portal.takenAt
++            record.requests.removeAll { $0.isFor(identifier, portal.team) }
++            record.found.removeAll { $0.isFor(identifier, portal.team) }
++            record.found.append(Found(team: portal.team, identifier: identifier, seenAt: max(seenAt, portal.takenAt)))
++        }
++    }
++}
++// END CONTINUUM CONTRACT AccountLedger
++
++// BEGIN CONTINUUM APP ID REQUESTS
++enum ContinuumAppIDError: LocalizedError, Equatable {
++    case unanswered(String), noPlace, busy
++
++    var errorDescription: String? {
++        switch self {
++        case .unanswered(let name): return "Apple has not confirmed an earlier request for \(name). It is not sent again, because it may still arrive. Open App IDs in the developer settings and tap Check Again."
++        case .noPlace: return "No App ID is left for this app. Some may be kept for an update of Continuum. App IDs of a free account are free again after a week."
++        case .busy: return "The list of App IDs changed while it was read. Try again."
++        }
++    }
++}
++
++// Every new App ID of any app goes through the ledger that updates and first
++// installations use, so nothing is asked for twice, or takes a place that one
++// of them needs. The ledger is open only while something is written down.
++struct ContinuumAppIDRequests<AppID> {
++    static var looks: Int { 5 }
++    let folder: URL
++    // nil if the account has no limit.
++    let limit: Int?
++    let name: (AppID) -> String
++    let now: () -> Date
++    let list: () async throws -> [AppID]
++    let ask: () async throws -> AppID
++    let pause: () async throws -> Void
++
++    func add(_ identifier: String, team: String) async throws -> AppID {
++        for _ in 0..<Self.looks {
++            try Task.checkCancellation()
++            // From before the list was asked for. Whatever changes later is not in it.
++            let takenAt = now(), found = try await list()
++            let portal = PortalSnapshot(team: team, takenAt: takenAt, isComplete: true, identifiers: found.map(name), remaining: limit.map { max(0, $0 - found.count) } ?? .max)
++            do {
++                let ledger = try AccountLedger(folder: folder)
++                let existing = found.first { name($0).lowercased() == identifier.lowercased() }
++                if ledger.isOpen(identifier, team) {
++                    _ = try ledger.checkRequests(portal, at: now())
++                    guard let existing else { throw ContinuumAppIDError.unanswered(identifier) }
++                    return existing
++                }
++                if try ledger.request(identifier, team: team, at: now(), portal), let existing { return existing }
++            } catch UpdateJournalError.portalUnusable {
++                // Something else was asked for in the meantime.
++                try await pause()
++                continue
++            } catch UpdateJournalError.busy {
++                try await pause()
++                continue
++            } catch UpdateJournalError.notEnoughAppIDs { throw ContinuumAppIDError.noPlace }
++            // Whatever error this ends with, the request stays open: URLSession does not
++            // tell whether any of it left, and a refusal is not known to be final.
++            let made = try await ask()
++            if name(made).lowercased() == identifier.lowercased() { try? await write { try $0.answered(identifier, team: team, at: now()) } }
++            return made
++        }
++        throw ContinuumAppIDError.busy
++    }
++
++    // Only looks. Whatever is in the account now is settled, and nothing is asked
++    // for. What is still missing stays open: a list cannot show that a request
++    // will never arrive.
++    func checkAgain(team: String) async throws -> (found: [String], open: [String]) {
++        for _ in 0..<Self.looks {
++            try Task.checkCancellation()
++            let takenAt = now(), found = try await list()
++            let portal = PortalSnapshot(team: team, takenAt: takenAt, isComplete: true, identifiers: found.map(name), remaining: nil)
++            do {
++                let ledger = try AccountLedger(folder: folder)
++                func open() -> [String] { ledger.openRequests.filter { $0.team == team }.map(\.identifier) }
++                guard !open().isEmpty else { return ([], []) }
++                let settled = try ledger.checkRequests(portal, at: now())
++                return (settled, open())
++            } catch UpdateJournalError.portalUnusable {
++                try await pause()
++            } catch UpdateJournalError.busy {
++                try await pause()
++            }
++        }
++        throw ContinuumAppIDError.busy
++    }
++
++    private func write(_ change: (AccountLedger) throws -> Void) async throws {
++        for look in 1...Self.looks {
++            do { return try change(AccountLedger(folder: folder)) } catch UpdateJournalError.busy where look < Self.looks { try await pause() }
++        }
++    }
++}
++// END CONTINUUM APP ID REQUESTS
++
++enum ContinuumAccount {
++    // Off until it was tried with a real account. Then the request goes out as before.
++    static let isEnabled = false
++
++    static func addAppID(_ identifier: String, team: ALTTeam, list: @escaping () async throws -> [ALTAppID], ask: @escaping () async throws -> ALTAppID) async throws -> ALTAppID {
++        try await requests(team, list: list, ask: ask).add(identifier, team: team.identifier)
++    }
++
++    // For "Check Again". It has no way to send a request.
++    static func checkAgain(team: ALTTeam, list: @escaping () async throws -> [ALTAppID]) async throws -> (found: [String], open: [String]) {
++        guard isEnabled else { return ([], []) }
++        return try await requests(team, list: list, ask: { throw ContinuumAppIDError.busy }).checkAgain(team: team.identifier)
++    }
++
++    // What Apple has not confirmed yet. Reads only what was written down.
++    static func openRequests(team: ALTTeam) throws -> [String] {
++        guard isEnabled else { return [] }
++        return try AccountLedger(folder: folder()).openRequests.filter { $0.team == team.identifier }.map(\.identifier)
++    }
++
++    private static func folder() throws -> URL {
++        let folder = try ContinuumFence.integratedLocation().root.appendingPathComponent("ContinuumAccount", isDirectory: true)
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        return folder
++    }
++
++    private static func requests(_ team: ALTTeam, list: @escaping () async throws -> [ALTAppID], ask: @escaping () async throws -> ALTAppID) throws -> ContinuumAppIDRequests<ALTAppID> {
++        try ContinuumAppIDRequests<ALTAppID>(
++            folder: folder(), limit: team.type == .free ? Team.maximumFreeAppIDs : nil, name: { $0.bundleIdentifier }, now: { Date() },
++            list: list, ask: ask, pause: { try await Task.sleep(nanoseconds: 500_000_000) }
++        )
++    }
++}
+diff --git a/SideStore/Core/Auth/DeveloperPortalProxy.swift b/SideStore/Core/Auth/DeveloperPortalProxy.swift
+index 0a8af18..fff9a54 100644
+--- a/SideStore/Core/Auth/DeveloperPortalProxy.swift
++++ b/SideStore/Core/Auth/DeveloperPortalProxy.swift
+@@ -147,7 +147,23 @@ public class DeveloperPortalProxy {
+         try ContinuumPortalGuard.shared.check(.appID)
+         let session = try await self.getSession()
+         let team = try await self.getTeam(team)
+-        return try await ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, team: team, session: session)
++        guard ContinuumAccount.isEnabled else {
++            return try await ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, team: team, session: session)
++        }
++        return try await ContinuumAccount.addAppID(bundleIdentifier, team: team, list: {
++            try await ALTAppleAPI.shared.fetchAppIDs(for: team, session: session)
++        }, ask: {
++            try await ALTAppleAPI.shared.addAppID(withName: name, bundleIdentifier: bundleIdentifier, team: team, session: session)
++        })
++    }
++
++    // Reads the account again for requests that Apple never confirmed. Sends none.
++    func checkAppIDsAgain() async throws -> (found: [String], open: [String]) {
++        let session = try await self.getSession()
++        let team = try await self.getTeam(nil)
++        return try await ContinuumAccount.checkAgain(team: team) {
++            try await ALTAppleAPI.shared.fetchAppIDs(for: team, session: session)
++        }
+     }
+ 
+     @discardableResult
+diff --git a/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift b/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift
+index cfa9c26..b5a3909 100644
+--- a/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift
++++ b/SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift
+@@ -34,6 +34,18 @@ struct AppIDsListView: View {
+ 
+     var body: some View {
+         List {
++            if !viewModel.openAppIDRequests.isEmpty {
++                Section(header: Text("Waiting for Apple"),
++                        footer: Text("Apple did not confirm these App IDs. Check Again only looks for them. It never asks for them twice.")) {
++                    ForEach(viewModel.openAppIDRequests, id: \.self) { Text($0).font(.subheadline) }
++                    SwiftUI.Button {
++                        Task { await viewModel.checkAppIDsAgain(presentingViewController: presentingViewController) }
++                    } label: {
++                        Label("Check Again", systemImage: "arrow.clockwise")
++                    }
++                    .disabled(viewModel.isActionLoading)
++                }
++            }
+             Section(header: Text("Registered App IDs (\(viewModel.appIDs.count))")) {
+                 if filteredAppIDs.isEmpty {
+                     if viewModel.isLoading {
+@@ -121,6 +133,7 @@ struct AppIDsListView: View {
+                 }
+             }
+         }
++        .task { await viewModel.loadOpenAppIDRequests() }
+         .refreshable {
+             await viewModel.fetchAppIDs(presentingViewController: presentingViewController, isPullToRefresh: true)
+         }
+diff --git a/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift b/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift
+index 5d784ed..64e4112 100644
+--- a/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift
++++ b/SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift
+@@ -12,6 +12,8 @@ import SideSign
+ @MainActor
+ class DeveloperServicesViewModel: ObservableObject {
+     @Published var appIDs: [ALTAppID] = []
++    // Asked for, and never confirmed by Apple.
++    @Published var openAppIDRequests: [String] = []
+     @Published var profiles: [ALTListedProvisioningProfile] = []
+     @Published var appGroups: [ALTAppGroup] = []
+     @Published var devices: [ALTDevice] = []
+@@ -108,6 +110,27 @@ class DeveloperServicesViewModel: ObservableObject {
+         }
+     }
+ 
++    func loadOpenAppIDRequests() async {
++        if self.team == nil { self.team = try? await AuthManager.shared.getAuthenticatedTeam() }
++        guard let team = self.team else { return }
++        do { self.openAppIDRequests = try ContinuumAccount.openRequests(team: team) } catch {
++            debugLog("[DeveloperServices] open App ID requests could not be read: \(error)")
++        }
++    }
++
++    func checkAppIDsAgain(presentingViewController: UIViewController? = nil) async {
++        self.isActionLoading = true
++        defer { self.isActionLoading = false }
++        do {
++            let result = try await DeveloperPortalProxy.shared.checkAppIDsAgain()
++            self.openAppIDRequests = result.open
++            await self.fetchAppIDs(presentingViewController: presentingViewController)
++            self.showToastMessage(result.open.isEmpty ? "Apple confirmed every App ID." : "Still not confirmed. Nothing was sent again.")
++        } catch {
++            self.errorMessage = error.localizedDescription
++        }
++    }
++
+     func createAppID(name: String, bundleIdentifier: String, presentingViewController: UIViewController? = nil) async -> Bool {
+         self.isActionLoading = true
+         defer { self.isActionLoading = false }
+@@ -118,6 +141,7 @@ class DeveloperServicesViewModel: ObservableObject {
+             self.showToastMessage("Registered App ID '\(newAppID.name)'")
+             return true
+         } catch {
++            await self.loadOpenAppIDRequests()
+             self.errorMessage = error.localizedDescription
+             return false
+         }

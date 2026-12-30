@@ -1,0 +1,86 @@
+"""Test Continuum Setup against a pretend Apple account and iPhone. Nothing is signed for a real phone, sent or installed."""
+import argparse,ast,importlib.metadata,os,pathlib,platform,re,shutil,subprocess,sys,tempfile
+sys.dont_write_bytecode=True
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument("--baristore",type=pathlib.Path,help="a repository that has the pinned commit; fetched if missing")
+a=p.parse_args()
+here=pathlib.Path(__file__).resolve().parent;home=here/"phase4_installer"
+sys.path.insert(0,str(home))
+import materialize
+source={f.name:f.read_text() for f in sorted((home/"continuum_setup").glob("*.py"))}
+text="".join(source.values())
+# Off, and nothing can be trusted yet.
+if source["__init__.py"].count("LIVE = False\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = False\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
+if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=1:raise RuntimeError("the look at a phone is not switched off")
+# It has no way to an account, to signing, or to change a phone.
+for word in ("sign_in","package","setup","Afc","AFC","HOUSE_ARREST","LOCKDOWN","urllib","requests","portal","http","app_container","install_profile","phone.Phone","upload","link.pair","pair_with_file","flow"):
+    if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
+if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
+if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
+# The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
+trial=source["trial.py"].split('"""',2)[2]
+if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or source["__init__.py"].count("TRIAL_INVENTORY = False\n")!=1 or \
+        text.count("TRIAL_INVENTORY = ")!=1 or trial.count("PACKAGE = None\n")!=1 or "check_live" in trial or \
+        trial.count('CHANGES = frozenset({"addAppId", "downloadTeamProvisioningProfile"})\n')!=1 or "TRIAL" in source["setup.py"]+source["phone.py"]+source["apple.py"]:
+    raise RuntimeError("the trial is not switched off by itself")
+for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApplicationGroup","install_profile",".add_profile(",".give_pairing(",".take_back_pairing(","app_container",
+             "HOUSE_ARREST","pair_with_file","link.pair","updateAppId","account.certificate(","account.device(","account.group(","p12"):
+    if word in trial:raise RuntimeError("trial.py uses "+word)
+# The prerequisites: their own switch, off; only the two requests they were designed for, through Continuum's one way to each.
+pre=source["prerequisites.py"].split('"""',2)[2]
+if any(source["__init__.py"].count(s+" = False\n")!=1 or text.count(s+" = ")!=1 for s in ("PREREQUISITE_DEVICE","PREREQUISITE_CERTIFICATE")) or "check_live" in pre or \
+        pre.count('CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}\n')!=1 or "PREREQUISITE_" in source["trial.py"]+source["phone.py"]+source["apple.py"]+source["setup.py"]+source["journal.py"].replace("PREREQUISITE_STATES","").replace("PREREQUISITES_FOLDER",""):
+    raise RuntimeError("the prerequisites are not switched off by themselves")
+for word in ("addAppId","downloadTeamProvisioningProfile","addApplicationGroup","assignApplicationGroup","updateAppId","install_profile",".add_profile(",
+             ".give_pairing(",".take_back_pairing(",".upload(",".install(","app_container","HOUSE_ARREST","pair_with_file","link.pair","p12","import_certificate",
+             "account.profile(","ask_app_id","sign(","PACKAGE",".change("):
+    if word in pre:raise RuntimeError("prerequisites.py uses "+word)
+for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
+    if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")
+# What it must never ask for, by itself or through BariStore.
+for word in (".revoke(","revokedevelopment",".uninstall(","remove_profile(","portal.certificate(","service.certificate(","ensure_device(",".group_id(","services.install(","deleteappid"):
+    if word in text.lower():raise RuntimeError("not allowed here: "+word)
+if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')!=1 or ".add_app_id(" in text or text.count("services.install_profile(")!=1 or text.count('"submitDevelopmentCSR"')!=1 or text.count("self.change(CERTIFICATE_REQUEST")!=1 or \
+        "CERTIFICATE_REQUEST" in text.replace('CERTIFICATE_REQUEST = "submitDevelopmentCSR"',"").replace("self.change(CERTIFICATE_REQUEST","").replace("apple.CERTIFICATE_REQUEST}","",1):raise RuntimeError("more than one place asks")
+wanted=(home/"requirements.txt").read_text().split()[0].split("==")[1]
+try:python=sys.executable if importlib.metadata.version("cryptography")==wanted else None
+except importlib.metadata.PackageNotFoundError:python=None
+if not shutil.which("swiftc"):p.error("Swift compiler unavailable")
+with tempfile.TemporaryDirectory() as t:
+    t=pathlib.Path(t);root=t/"setup"
+    contracts=[here/"phase4"/(n+".swift") for n in ("UpdateFile","UpdateKeys","UpdateRelease","UpdatePlan","AccountLedger")]
+    swift=subprocess.Popen(["swiftc","-parse-as-library",*map(str,contracts),str(home/"tests/Exchange.swift"),"-o",str(t/"exchange")])
+    try:
+        if python is None:
+            # The pinned version, for these tests only.
+            subprocess.run([sys.executable,"-m","venv",str(t/"venv")],check=True)
+            python=str(t/"venv/bin/python3")
+            subprocess.run([python,"-m","pip","install","-q","--disable-pip-version-check","--only-binary=:all:","--require-hashes","-r",str(home/"requirements.txt")],check=True)
+        materialize.materialize(root,a.baristore,tests=True)
+        # Only pinned files, and none that needs one that is not there.
+        for f in (root/"baristore").rglob("*.py"):
+            for n in ast.walk(ast.parse(f.read_text())):
+                if isinstance(n,(ast.Import,ast.ImportFrom)) and not getattr(n,"level",0):
+                    for m in [x.name for x in n.names] if isinstance(n,ast.Import) else [n.module]:
+                        if m.split(".")[0] not in sys.stdlib_module_names|{"cryptography","certifi"}:raise RuntimeError(f"{f.name} needs {m}")
+        shutil.copytree(home/"tests",root/"tests",dirs_exist_ok=True)
+        shutil.copy(here/"trial_app/build.py",root/"tests/trial_build.py")
+        # The real test app, where swiftc has the iOS SDK: twice, in two folders, and the same bytes both times.
+        real=None
+        if platform.system()=="Darwin" and subprocess.run(["xcrun","--sdk","iphoneos","--show-sdk-path"],capture_output=True).returncode==0:
+            sys.path.insert(0,str(here/"trial_app"))
+            import build as trial_app
+            built=[trial_app.build(t/("trial-%d"%n)) for n in (1,2)]
+            if built[0][1:]!=built[1][1:]:sys.exit("the test app is not the same twice")
+            real=str(built[0][0])
+            print("Test app, unsigned: size=%d sha256=%s"%built[0][1:],flush=True)
+        else:
+            print("Test app not built here: no iOS SDK. test_trial uses a pretend package.",flush=True)
+    finally:
+        failed=swift.wait()
+    if failed:sys.exit("the Swift side did not compile")
+    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts","test_prerequisites"):
+        print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
+        subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
+                       **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)
+print("All Continuum Setup tests passed.")

@@ -1,9 +1,12 @@
 {
   "livecontainer": {
     ".github/build_github.sh": "ebf87a814f0b40e9344104fa961d5fee70362b16d44a5ffb534f5e498f6c4a06",
-    "LiveContainer/LCBootstrap.m": "ed47d595fae1693ebb434cae707380102f14171e173626b25e2faa49ff7c8007",
+    "LiveContainer/Info.plist": "e868a379d1423146b836ff52c17b2e7a81340153d259771745f44d0193181aa7",
+    "LiveContainer/LCBootstrap.m": "e2661d4202e6f6d819c66d237ff589ef499fa8ccd0002bb6b72442f226a58572",
     "LiveContainer/LCSharedUtils.h": "f07813f314737ed5ec8d882a5550eee6c560169bcb472156bd497804b33f5e72",
     "LiveContainer/LCSharedUtils.m": "f9cc728f57681068a74673dc623f469d1f122239cdb58b1276b88549809266c4",
+    "LiveContainer/utils.h": "93084db22810597dad2d4b2f1ea2fc2b28bb1444a1569e5dda67298efcf0f54b",
+    "LiveContainerSwiftUI/App/AppDelegate.swift": "9d909809806b7d22654dcfa406813e4fff0266ac8ba8229f0847deb901257806",
     "LiveContainerSwiftUI/Models/LCAppFileChange.swift": "550d07cf38b73957ceb6fe69f75baed7a0ed2364b9267e294d448e6926fb7fff",
     "LiveContainerSwiftUI/Models/LCAppModel.swift": "d163078fdbca4081db62400b232792484132602df6856b05558580f000c02009",
     "LiveContainerSwiftUI/Models/LCRenewalSummary.swift": "04da653aa2bcdc819aeca4bf91ce1888dc93359e30e859ddceadd8075c1aac37",
@@ -15,6 +18,7 @@
     "LiveContainerSwiftUI/MultitaskSupport/DecoratedAppSceneViewController.m": "68f04655ba76a63f086089d57bf89eb4729b285eb22188024e41c234f0753b05",
     "LiveContainerSwiftUI/MultitaskSupport/MultitaskAppWindow.swift": "e58035d5d5a727f7f13c9cba753f7fe174461152e99437c0e5ebc69b8663a714",
     "LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift": "33072a5147c416f2c1439962f73f43cd849ea179ffbcdc67c093065832795795",
+    "LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift": "e0e4bb3fe8fea31d5e1e9f110f4895eee03e920d3f951a801bd7be8404982fc9",
     "LiveContainerSwiftUI/Utilities/LCUITweakHelper.m": "ec644bde09594ea273d18249c2444b0dc99c573c3a0aefc0a28c48190ac130e1",
     "LiveContainerSwiftUI/Utilities/LCUtils.m": "1e97198e62c2caff30e5c436e9e56967c1e585244c1c0c25c00bf608dc6c3545",
     "LiveContainerSwiftUI/Utilities/LCUtilsExtensions.swift": "0c8dd6a74a9e04b1e4045c9f7a2198ad63e74df55af3bcbb724bbab8d3be7448",
@@ -29,7 +33,7 @@
     "LiveContainerSwiftUI/Views/AppList/LCAppListView.swift": "1b38b3e49c4efb9baff800164a4d74c1fa577a6965126c922a813afe284b0ea3",
     "LiveContainerSwiftUI/Views/LCTabView.swift": "a7083c2ddb7ea161398e46208e8a06934cb577792bc2930579bcbe94b8c2b925",
     "LiveContainerSwiftUI/Views/LCTweaksView.swift": "d6c2295ddff1675635b46540996d432664a9d6fa10d38af27a3fd7bf0684820f",
-    "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift": "904798b0be95e3bd67aa5c6d7f11485fcb96554842eeb27384c0b8f1889fb49e",
+    "LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift": "c839db488a1e1b1dfa378daf051ff7eebcc38f6a74ceeca4beaad4eb18e330b1",
     "LiveContainerSwiftUI/Views/Repos/LCReposView.swift": "ed6b28c9fb329be5caa2b5f1bc18833b65071d5e602ff9e0c357141872b69002",
     "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift": "66eec1c1a59023ebb19342c502f476d8963543f1ea901bcd3fa54cd12b6b7f7a",
     "LiveContainerSwiftUI/Views/Settings/LCAddOnsView.swift": "39f32878202771cdb40499e798e44e629dfd95a5f9df9b11e8e7451cbb328c2e",
@@ -37,7 +41,7 @@
     "LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift": "07ea10c30e85a5c68f8c2c13f92164992d5f80f62beeb77828b9e2a4a4bf9cb5",
     "LiveContainerSwiftUI/Views/Settings/LCSetupView.swift": "7782210ee89feb86e87a324fc083d031cd3fd4c54812091cbaed877d6551d2ac",
     "ShareExtension/ShareExtensionViewModel.swift": "e80d38a8223379bd5411654c2af1ff11b476acd223ae3aff73567285f2453d96",
-    "SideStoreSupport/SideStore.swift": "14764f7226231a7401e1783ea583b5118a1bc7cd38eccffd9e46e8023d4177a8",
+    "SideStoreSupport/SideStore.swift": "bd392899ef1e87ee8c9da98c68474d6c4c66ccd2c8bffe3ec5ee434b090429fe",
     "SideStoreSupport/SideStoreClient.swift": "c3e6c06691473f8d982b5f221166eb235e9d7cdefb09286881aff96804b128ca",
     "SideStoreSupport/SideStoreHooks.m": "60a988f533189a0f4e67cca017be05abdf6028de3d64cccee94149926ac67100",
     "SideStoreSupport/XPCServer.h": "fbec5ae1c4f6b78fdd8024326d4d7a1f6be8e2c3374618740e8ac96e33c81bac",
@@ -49,6 +53,8 @@
     "AltStore/Intents/App Intents/RefreshAllAppsIntent.swift": "f034ee926baf8eb05b028162cc4ad2be856006090b621a9631484e49bca136dd",
     "AltStore/Managing Apps/AppManager.swift": "e61a8dbd9e22e8a00f373ce014e4fe13bcc999ae92409739bd0bf1061cb1f3e7",
     "AltStore/My Apps/MyAppsViewController.swift": "95da0debbf8ed8ab072056890801f01c521d972fafb78b70982cf94bdf108270",
+    "SideStore/Core/Auth/ContinuumAccountLedger.swift": "be4de4a965b61e4a558a78f6b1fcb2927a3f161ab4181620e8c2cf708d1ce056",
+    "SideStore/Core/Auth/DeveloperPortalProxy.swift": "34eb1cbc29060c008d1fee45d13eb8f3bcc7818c4a6c162f4ba382322e52b81c",
     "SideStore/Core/DeviceApi/MinimuxerWrapper.swift": "7d2d5ed0551471755f6fe5e47d7de8a63815a72b453b36db2d794744d027770d",
     "SideStore/Core/Operations/PipelineExecutor.swift": "7409329e8fb2bc945a420440d600875f5b7fd43ad3e7760e8fd53cf1f4ccec55",
     "SideStore/Core/Operations/PipelineOperations/FetchProvisioningProfilesOperation.swift": "875b0f2107e59b45f4cba9824d75005f82a16fb09b5efea09543c7d207fefe6d",
@@ -59,7 +65,10 @@
     "SideStore/Core/Operations/PipelineRunner.swift": "b21c1fa84cc95493b7c3076d0c71ef5f02ec8f91a95be77b4ccd92d79b54eba5",
     "SideStore/Core/Operations/RefreshGroup.swift": "95b5570e929bc70e8764acf772eefc54eea841c20fb1a4b6becbc831c4b2565c",
     "SideStore/Core/Operations/StandaloneOperations/BackgroundRefreshAppsOperation.swift": "546b998af09a84a252e7588c0cb33b079bf55b70fb28cc65cc4a1bed411d7c96",
+    "SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift": "575242b1406735d4b0d267c9569e62ac7506bd112949ee376fdd22e1df5869b1",
     "SideStore/Core/Operations/StandaloneOperations/DeactivateAppOperation.swift": "5c872cfb7506ec11cd7cbbcc2c5669f1516600c475944a701ec05a64b8a675ca",
-    "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "b72ca8f0fa69f0f29d47d42a58a4457f57975c5f7ffbc4d257ab5bf0fdfd5b83"
+    "SideStore/Core/Operations/StandaloneOperations/InjectBatchProfilesOperation.swift": "b72ca8f0fa69f0f29d47d42a58a4457f57975c5f7ffbc4d257ab5bf0fdfd5b83",
+    "SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift": "d534821d3339611aea8e2d553353f408c0d3162863b71bf3fd10959075e36c36",
+    "SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift": "3c62dfff2c3f39ac14f470d2e95620e33b88ff4fc5805257a952ccedd0218a33"
   }
 }

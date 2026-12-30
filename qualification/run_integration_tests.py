@@ -59,4 +59,13 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["cc","-Wall","-Werror","-c",str(tmp/"lock.c"),"-o",str(tmp/"lock.o")],check=True)
     binary=tmp/"integration-tests"
     subprocess.run(["swiftc","-parse-as-library","-import-objc-header",str(tmp/"lock.h"),str(tmp/"lock.o"),str(tmp/"Host.swift"),str(tmp/"Tweaks.swift"),str(pathlib.Path(__file__).with_name("IntegrationTests.swift")),"-o",str(binary)],check=True)
-    subprocess.run([str(binary),str(work)],check=True,timeout=300)
+    # It takes seconds. If it stops, the log has to show where.
+    test=subprocess.Popen([str(binary),str(work)])
+    try:code=test.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        if shutil.which("sample"):subprocess.run(["sample",str(test.pid),"1","-mayDie"],timeout=60)
+        rows=subprocess.run(["ps","-axo","pid,ppid,stat,command"],capture_output=True,text=True,timeout=20).stdout.splitlines()
+        print("\n".join(row for row in rows if str(binary) in row),flush=True)
+        test.kill();test.wait()
+        raise
+    if code:raise SystemExit(f"Integration tests failed: {code}")
