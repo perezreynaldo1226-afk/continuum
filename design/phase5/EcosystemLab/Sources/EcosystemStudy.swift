@@ -33,7 +33,7 @@ private struct StudyMark: View {
             .accessibilityHidden(true)
     }
 }
-private struct EcosystemStudy: View {
+struct EcosystemStudy: View {
     @State private var history: [TransferRecord] = []
     @State private var panel: Panel?
     enum Panel: String, Identifiable { case share, transfer, devices, mac, info; var id:String { rawValue } }
@@ -295,7 +295,4 @@ private struct TransferStudy: View {
             Text("Preview only. No request was sent and nothing was transferred. Your original apps and data are unchanged.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
-}
-@main struct EcosystemLabApp: App {
-    var body:some Scene { WindowGroup { EcosystemStudy() } }
 }

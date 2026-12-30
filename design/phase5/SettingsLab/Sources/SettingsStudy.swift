@@ -31,7 +31,7 @@ private enum Topic: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .account: return "person.crop.circle"
-        case .renewal: return "arrow.trianglehead.clockwise"
+        case .renewal: return "arrow.clockwise"
         case .appearance: return "square.grid.2x2"
         case .storage: return "externaldrive"
         case .privacy: return "lock.shield"
@@ -46,7 +46,7 @@ private enum Topic: String, CaseIterable, Identifiable {
         case .appearance: return "grid list shelf icons app icon color pinned search compact accessibility theme collection"
         case .storage: return "backup restore delete space files data"
         case .privacy: return "permission network device sharing"
-        case .advanced: return "diagnostic export report developer signing technical"
+        case .advanced: return "diagnostic export report developer signing technical pairing connection"
         case .about: return "version licenses credits help guide tutorial livecontainer sidestore baristore"
         }
     }
@@ -55,7 +55,7 @@ private enum LayoutChoice: String, CaseIterable, Identifiable {
     case grid = "Grid", list = "List", shelf = "Shelf"
     var id: String { rawValue }
 }
-private struct Preferences {
+private struct SettingsPreferences {
     var layout = LayoutChoice.grid
     var appIcon = "White"
     var showNames = true
@@ -64,10 +64,14 @@ private struct Preferences {
     var method = "Automatic selection"
     var leadTime = "1 day before"
 }
-private struct SettingsStudy: View {
+struct SettingsStudy: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let advancedDestination: AnyView?
+    init(advancedDestination: AnyView? = nil) { self.advancedDestination = advancedDestination }
     @State private var query = ""
-    @State private var preferences = Preferences()
+    @State private var preferences = SettingsPreferences()
     @State private var showGuide = false
+    private var directIconSearch: Bool { let q = query.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(); return ["icon","icons","app icon"].contains(q) }
     private var matches: [Topic] {
         let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
         return Topic.allCases.filter { term.isEmpty || ($0.title+" "+$0.subtitle+" "+$0.keywords).localizedCaseInsensitiveContains(term) }
@@ -92,6 +96,11 @@ private struct SettingsStudy: View {
                         grouped([.account,.renewal,.appearance])
                         grouped([.storage,.privacy,.advanced])
                         grouped([.about])
+                    } else if directIconSearch { 
+                        NavigationLink { IconPicker(selection:$preferences.appIcon) } label: {
+                            VStack(alignment:.leading,spacing:4) { Text("App Icon").font(.headline); Text("Library & Appearance › App Icon").font(.caption).foregroundStyle(.secondary) }.frame(maxWidth:.infinity,alignment:.leading).padding(16).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:16))
+                        }.buttonStyle(.plain)
+                        grouped(matches)
                     } else if matches.isEmpty {
                         Text("No matching settings").foregroundStyle(.secondary).padding(.vertical,24)
                     } else {
@@ -101,7 +110,8 @@ private struct SettingsStudy: View {
                 }.padding(20).frame(maxWidth:660)
             }.navigationBarHidden(true)
             .navigationDestination(for:Topic.self) { topic in
-                TopicDetail(topic:topic,preferences:$preferences)
+                if topic == .advanced, let advancedDestination { advancedDestination }
+                else { TopicDetail(topic:topic,preferences:$preferences) }
             }
             .sheet(isPresented:$showGuide) { SettingsGuide() }
         }.tint(settingsTint)
@@ -111,7 +121,7 @@ private struct SettingsStudy: View {
             ForEach(topics) { topic in
                 NavigationLink(value:topic) {
                     HStack(spacing:12) {
-                        Image(systemName:topic.symbol == "arrow.trianglehead.clockwise" ? "arrow.clockwise" : topic.symbol)
+                        Image(systemName:topic.symbol)
                             .font(.system(size:20,weight:.medium))
                             .foregroundStyle(settingsTint)
                             .frame(width:40,height:40)
@@ -119,7 +129,7 @@ private struct SettingsStudy: View {
                             .accessibilityHidden(true)
                         VStack(alignment:.leading,spacing:4) {
                             Text(topic.title).font(.headline).foregroundStyle(.primary)
-                            Text(topic.subtitle).font(.caption).foregroundStyle(.secondary)
+                            if !dynamicTypeSize.isAccessibilitySize { Text(topic.subtitle).font(.caption).foregroundStyle(.secondary) }
                         }
                         Spacer(minLength:8)
                         Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -132,7 +142,7 @@ private struct SettingsStudy: View {
 }
 private struct TopicDetail: View {
     let topic: Topic
-    @Binding var preferences: Preferences
+    @Binding var preferences: SettingsPreferences
     @State private var showGuide = false
     @State private var actionReview: String?
     var body: some View {
@@ -145,14 +155,14 @@ private struct TopicDetail: View {
                 }
                 Section {
                     plannedAction("Switch account")
-                    plannedAction("Sign out")
-                    plannedAction("Review certificate revocation")
+                    NavigationLink("Certificates") { certificatesPage }
                 } header: { Text("Account changes") } footer: {
                     Text("Changes require a separately validated plan, consequences and explicit confirmation. None can be performed here.")
                 }
+                Section { Button("Sign out",role:.destructive) { actionReview = "Sign out" } }
             case .renewal:
                 Section("Preferences") {
-                    Toggle("Request automatic renewal",isOn:$preferences.autoRequested)
+                    Toggle("Renew automatically when possible",isOn:$preferences.autoRequested)
                     Picker("Preferred method",selection:$preferences.method) {
                         ForEach(["Automatic selection","On-device first","Mac assistance if available"],id:\.self) { Text($0).tag($0) }
                     }
@@ -237,6 +247,12 @@ private struct TopicDetail: View {
                     .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Close") { actionReview = nil } } }
             }.tint(settingsTint)
         }
+    }
+    private var certificatesPage: some View {
+        List {
+            Section { Text("No actual certificate is loaded in this preview.") }
+            Section { Button("Review certificate revocation",role:.destructive) { actionReview = "Review certificate revocation" } } footer: { Text("Revocation affects apps signed with that certificate. A real action requires an exact target and separately approved plan.") }
+        }.navigationTitle("Certificates").navigationBarTitleDisplayMode(.inline)
     }
     func plannedAction(_ name:String) -> some View {
         Button { actionReview = name } label: {
@@ -351,7 +367,4 @@ private struct SettingsGuide: View {
             Text(description).multilineTextAlignment(.center).foregroundStyle(.secondary)
         }.padding(28)
     }
-}
-@main struct SettingsLabApp: App {
-    var body: some Scene { WindowGroup { SettingsStudy() } }
 }

@@ -2,7 +2,7 @@ import SwiftUI
 
 // Phase 5 simulator-only concept. No account, network, signing, install or device access.
 // Signature readiness and an unresolved renewal operation are different facts.
-enum Readiness: String {
+enum ActivityReadiness: String {
     case ready, expired, unknown
     var wording: String {
         switch self {
@@ -19,20 +19,20 @@ enum Readiness: String {
         }
     }
 }
-struct SigningGroup: Identifiable {
+struct ActivitySigningGroup: Identifiable {
     let id: String
     let title: String
     let count: Int
-    let readiness: Readiness
+    let readiness: ActivityReadiness
     var unconfirmedRenewal = false
     var statusText: String { unconfirmedRenewal ? "Last renewal unconfirmed" : readiness.wording }
     var symbol: String { unconfirmedRenewal ? "exclamationmark.circle" : readiness.symbol }
 }
-enum Fixture: String, CaseIterable, Identifiable {
+enum ActivityFixture: String, CaseIterable, Identifiable {
     case healthy = "Healthy", sharedExpired = "Shared expired", ownExpired = "One app expired", unknown = "Status unknown", uncertain = "Outcome unclear"
     var id: String { rawValue }
-    var groups: [SigningGroup] {
-        let shared: Readiness = self == .sharedExpired ? .expired : (self == .unknown || self == .uncertain ? .unknown : .ready)
+    var groups: [ActivitySigningGroup] {
+        let shared: ActivityReadiness = self == .sharedExpired ? .expired : (self == .unknown || self == .uncertain ? .unknown : .ready)
         return [.init(id: "shared", title: "Shared signature", count: 11, readiness: shared, unconfirmedRenewal: self == .uncertain),
                 .init(id: "own", title: "Terminal", count: 1, readiness: self == .ownExpired ? .expired : .ready)]
     }
@@ -71,13 +71,13 @@ enum Fixture: String, CaseIterable, Identifiable {
         case .uncertain: return "Continuum would inspect the recorded request and read back its outcome. It will not repeat a request whose outcome is unclear."
         }
     }
-    static func initial(arguments: [String]) -> Fixture {
+    static func initial(arguments: [String]) -> ActivityFixture {
         guard let i = arguments.firstIndex(of: "-fixture"), arguments.indices.contains(i + 1) else { return .healthy }
-        return Fixture(rawValue: arguments[i + 1]) ?? .healthy
+        return ActivityFixture(rawValue: arguments[i + 1]) ?? .healthy
     }
 }
 // Thread comes from Claude's pinned shared source, included separately by build.sh.
-extension SigningGroup {
+extension ActivitySigningGroup {
     var threadSegment: ThreadSegment {
         let state: ThreadReadiness
         switch readiness {
@@ -88,8 +88,8 @@ extension SigningGroup {
         return ThreadSegment(id: id, name: title, apps: count, readiness: state, unconfirmed: unconfirmedRenewal)
     }
 }
-struct GroupStatusRows: View {
-    let groups: [SigningGroup]
+struct ActivityGroupStatusRows: View {
+    let groups: [ActivitySigningGroup]
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ForEach(groups) { group in
@@ -108,7 +108,7 @@ struct GroupStatusRows: View {
     }
 }
 struct ActivityStudy: View {
-    @State private var fixture: Fixture = Fixture.initial(arguments: CommandLine.arguments)
+    @State private var fixture: ActivityFixture = ActivityFixture.initial(arguments: CommandLine.arguments)
     @State private var detail = false
     var body: some View {
         NavigationStack {
@@ -133,15 +133,15 @@ struct ActivityStudy: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(fixture.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                             Text(fixture.explanation).font(.body)
-                            Button(fixture.action) { detail = true }.buttonStyle(.borderedProminent).tint(Color.teal)
+                            Button(fixture.action) { detail = true }.buttonStyle(.borderedProminent).tint(Color(red:0.05,green:0.55,blue:0.55))
                         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
                         Text("Signing status").font(.headline).accessibilityAddTraits(.isHeader)
-                        GroupStatusRows(groups: fixture.groups)
+                        ActivityGroupStatusRows(groups: fixture.groups)
                     }
                     Divider()
                     Picker("Simulated state", selection: $fixture) {
-                        ForEach(Fixture.allCases) { f in Text(f.rawValue).tag(f) }
+                        ForEach(ActivityFixture.allCases) { f in Text(f.rawValue).tag(f) }
                     }
                     Text("Simulator concept. No actual state, account access or renewal.").font(.caption)
                 }.padding(20)
@@ -152,7 +152,7 @@ struct ActivityStudy: View {
                         VStack(alignment: .leading, spacing: 18) {
                             Text(fixture.action).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                             Text(fixture.recoveryExplanation)
-                            if fixture == .healthy { GroupStatusRows(groups: fixture.groups) }
+                            if fixture == .healthy { ActivityGroupStatusRows(groups: fixture.groups) }
                             Text("Preview only. No request was sent.").font(.subheadline)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
                     }.navigationTitle(fixture == .healthy ? "Details" : "Recovery").navigationBarTitleDisplayMode(.inline)
@@ -161,7 +161,4 @@ struct ActivityStudy: View {
             }
         }
     }
-}
-@main struct ActivityLabApp: App {
-    var body: some Scene { WindowGroup { ActivityStudy() } }
 }

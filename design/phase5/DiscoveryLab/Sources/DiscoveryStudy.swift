@@ -1,12 +1,12 @@
 import SwiftUI
 
 // Isolated visual study: fictional repository metadata only. No fetch, install, sign or account access.
-struct DemoSource: Identifiable, Hashable {
+struct DiscoveryDemoSource: Identifiable, Hashable {
     let id: String
     let name: String
     static let all = [Self(id: "field", name: "Field Notes"), Self(id: "open", name: "Open Studio"), Self(id: "orbit", name: "Orbit Labs")]
 }
-struct DemoApp: Identifiable, Hashable {
+struct DiscoveryDemoApp: Identifiable, Hashable {
     let id: String
     let name: String
     let subtitle: String
@@ -19,7 +19,7 @@ struct DemoApp: Identifiable, Hashable {
     var action: String { installedVersion == nil ? "Get" : installedVersion == version ? "Open" : "Update" }
     // Fictional feed event; a real date must come from validated repository metadata.
     var newListing: Bool { id == "atlas" }
-    var source: String { DemoSource.all.first { $0.id == sourceID }?.name ?? "Unknown source" }
+    var source: String { DiscoveryDemoSource.all.first { $0.id == sourceID }?.name ?? "Unknown source" }
     var accent: Color {
         [Color(red: 0.14, green: 0.46, blue: 0.61),
          Color(red: 0.57, green: 0.35, blue: 0.68),
@@ -36,8 +36,8 @@ struct DemoApp: Identifiable, Hashable {
 }
 private let actionTint = Color(red: 0.05, green: 0.55, blue: 0.55)
 
-struct AppMark: View {
-    let app: DemoApp
+struct DiscoveryAppMark: View {
+    let app: DiscoveryDemoApp
     var size: CGFloat = 52
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.26)
@@ -48,8 +48,8 @@ struct AppMark: View {
     }
 }
 // Original illustrative artwork for mock entries, not actual app screenshots.
-struct DemoArtwork: View {
-    let app: DemoApp
+struct DiscoveryDemoArtwork: View {
+    let app: DiscoveryDemoApp
     var body: some View {
         GeometryReader { proxy in
             ZStack {
@@ -65,9 +65,9 @@ struct DiscoveryStudy: View {
     @State private var sourceID: String? = nil
     @State private var query = ""
     @State private var showSources = false
-    @State private var opened: DemoApp?
-    var results: [DemoApp] {
-        DemoApp.all.filter { app in
+    @State private var opened: DiscoveryDemoApp?
+    var results: [DiscoveryDemoApp] {
+        DiscoveryDemoApp.all.filter { app in
             (sourceID == nil || app.sourceID == sourceID) &&
             (query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ||
               [app.name, app.subtitle, app.source].contains { $0.localizedCaseInsensitiveContains(query.trimmingCharacters(in:.whitespacesAndNewlines)) })
@@ -82,7 +82,7 @@ struct DiscoveryStudy: View {
                         Text("Discover").font(.system(.largeTitle, design:.rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
                         Spacer()
                         Button { showSources = true } label: {
-                            Text("\(DemoSource.all.count) Sources").font(.subheadline.weight(.medium))
+                            Text("\(DiscoveryDemoSource.all.count) Sources").font(.subheadline.weight(.medium))
                         }
                     }
                     if isBrowsing {
@@ -97,7 +97,7 @@ struct DiscoveryStudy: View {
                                 NavigationLink(value:newApp) {
                                     VStack(alignment:.leading,spacing:0) {
                                         ZStack(alignment:.bottomLeading) {
-                                            DemoArtwork(app:newApp).frame(height:210)
+                                            DiscoveryDemoArtwork(app:newApp).frame(height:210)
                                             VStack(alignment:.leading,spacing:5) {
                                                 Text(newApp.source).font(.caption.weight(.semibold))
                                                 Text(newApp.name).font(.system(.largeTitle,design:.rounded).weight(.bold))
@@ -107,7 +107,7 @@ struct DiscoveryStudy: View {
                                                 .background(LinearGradient(colors:[.clear,.black.opacity(0.72)], startPoint:.top,endPoint:.bottom))
                                         }
                                         HStack(spacing:12) {
-                                            AppMark(app:newApp)
+                                            DiscoveryAppMark(app:newApp)
                                             VStack(alignment:.leading,spacing:3) {
                                                 Text(newApp.name).font(.headline)
                                                 Text("Added 2 days ago · v"+newApp.version).font(.caption).foregroundStyle(.secondary)
@@ -120,7 +120,7 @@ struct DiscoveryStudy: View {
                                 }.buttonStyle(.plain)
                             }
                         }
-                        ForEach(DemoSource.all) { source in
+                        ForEach(DiscoveryDemoSource.all) { source in
                             let apps = results.filter { $0.sourceID == source.id && $0.action != "Update" && !$0.newListing }
                             if !apps.isEmpty {
                                 VStack(alignment:.leading, spacing:14) {
@@ -131,7 +131,7 @@ struct DiscoveryStudy: View {
                         }
                     } else {
                         HStack {
-                            Text(sourceID.flatMap { id in DemoSource.all.first { $0.id == id }?.name } ?? "Search results")
+                            Text(sourceID.flatMap { id in DiscoveryDemoSource.all.first { $0.id == id }?.name } ?? "Search results")
                                 .font(.title2.bold()).accessibilityAddTraits(.isHeader)
                             Spacer()
                             if sourceID != nil { Button("All sources") { sourceID = nil } }
@@ -152,7 +152,7 @@ struct DiscoveryStudy: View {
                 }.padding(12).background(Color(.secondarySystemBackground),in:Capsule())
                     .padding(.horizontal,20).padding(.vertical,8).background(.regularMaterial)
             }
-            .navigationDestination(for:DemoApp.self) { app in AppDetailStudy(app:app) }
+            .navigationDestination(for:DiscoveryDemoApp.self) { app in DiscoveryAppDetailStudy(app:app) }
             .alert(item:$opened) { app in
                 Alert(title:Text("Open "+app.name),message:Text("Preview only. No app is launched."),dismissButton:.default(Text("Done")))
             }
@@ -160,7 +160,7 @@ struct DiscoveryStudy: View {
                 NavigationStack {
                     List {
                         Button("All sources") { sourceID = nil; showSources = false }
-                        ForEach(DemoSource.all) { source in
+                        ForEach(DiscoveryDemoSource.all) { source in
                             Button(source.name) { sourceID = source.id; showSources = false }
                         }
                     }.navigationTitle("Browse by source")
@@ -170,11 +170,11 @@ struct DiscoveryStudy: View {
             }
         }.tint(actionTint)
     }
-    func appRow(_ app:DemoApp) -> some View {
+    func appRow(_ app:DiscoveryDemoApp) -> some View {
         HStack(spacing:12) {
             NavigationLink(value:app) {
                 HStack(spacing:12) {
-                    AppMark(app:app)
+                    DiscoveryAppMark(app:app)
                     VStack(alignment:.leading,spacing:4) {
                         Text(app.name).font(.headline)
                         if app.action == "Update", let installed = app.installedVersion {
@@ -201,14 +201,14 @@ struct DiscoveryStudy: View {
             .frame(minHeight:44)
     }
 }
-struct AppDetailStudy: View {
-    let app: DemoApp
+struct DiscoveryAppDetailStudy: View {
+    let app: DiscoveryDemoApp
     @State private var review = false
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:20) {
                 HStack(alignment:.top,spacing:15) {
-                    AppMark(app:app,size:76)
+                    DiscoveryAppMark(app:app,size:76)
                     VStack(alignment:.leading,spacing:5) {
                         Text(app.name).font(.system(.title,design:.rounded).weight(.bold))
                         Text(app.subtitle).font(.subheadline)
@@ -216,7 +216,7 @@ struct AppDetailStudy: View {
                     }
                 }
                 
-                DemoArtwork(app:app).frame(height:220).clipShape(RoundedRectangle(cornerRadius:20))
+                DiscoveryDemoArtwork(app:app).frame(height:220).clipShape(RoundedRectangle(cornerRadius:20))
                 Text("Illustrative demo artwork · no repository screenshots supplied").font(.caption).foregroundStyle(.secondary)
                 Text("About").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Text(app.description)
@@ -247,7 +247,4 @@ struct AppDetailStudy: View {
             }
         }
     }
-}
-@main struct DiscoveryLabApp: App {
-    var body: some Scene { WindowGroup { DiscoveryStudy() } }
 }
