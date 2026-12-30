@@ -21,7 +21,7 @@ Its states follow ChatGPT's V3 semantics (`chatgpt/phase5-library-interaction-st
 
 | Argument | Values | Meaning |
 | --- | --- | --- |
-| `-variant` | `quiet`, `rail`, `thumb` | quiet status line; status line with a renewal rail; search at the bottom with results stacked upward |
+| `-variant` | `thumb` (default), `quiet`, `rail` | search at the bottom, results stacked upward (the owner's choice); search at the top; the earlier rail |
 | `-shared` | `ready`, `expired`, `unknown` | the signature the apps inside Continuum share |
 | `-own` | `ready`, `expired`, `unknown` | Terminal's own signature |
 | `-failure` | `group`, `each` | one banner with quiet dimming, or also a mark on every affected app |

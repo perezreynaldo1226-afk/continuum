@@ -39,7 +39,7 @@ final class Lab: ObservableObject {
             guard let i = arguments.firstIndex(of: "-" + key), i + 1 < arguments.count else { return fallback }
             return arguments[i + 1]
         }
-        variant = Variant(rawValue: value("variant", "quiet")) ?? .quiet
+        variant = Variant(rawValue: value("variant", "thumb")) ?? .thumb
         failure = FailureStyle(rawValue: value("failure", "group")) ?? .group
         shared = Health(rawValue: value("shared", "ready")) ?? .ready
         own = Health(rawValue: value("own", "ready")) ?? .ready
@@ -66,6 +66,13 @@ final class Lab: ObservableObject {
     }
 
     func health(_ app: LabApp) -> Health { app.signedOnItsOwn ? own : shared }
+
+    var segments: [ThreadSegment] {
+        func r(_ h: Health) -> ThreadReadiness { h == .ready ? .ready : h == .expired ? .expired : .unknown }
+        let inside = apps.filter { !$0.signedOnItsOwn }.count
+        return [ThreadSegment(id: "shared", name: "Shared signature", apps: inside, readiness: r(shared))]
+            + apps.filter(\.signedOnItsOwn).map { ThreadSegment(id: "own-\($0.id)", name: $0.name, apps: 1, readiness: r(own)) }
+    }
 
     var counts: (expired: Int, unknown: Int, open: Int) {
         var c = (expired: 0, unknown: 0, open: 0)
@@ -151,6 +158,15 @@ struct LibraryScreen: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Library").font(.system(.largeTitle, design: .rounded).weight(.bold))
+                                .accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            Options()
+                        }
+                        if !lab.apps.isEmpty { ContinuumThread(lab.segments) }
+                    }
                     StatusLine()
                     if lab.apps.isEmpty {
                         ContentUnavailableView("No apps yet", systemImage: "square.grid.2x2",
@@ -167,17 +183,7 @@ struct LibraryScreen: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, lab.variant == .thumb ? 90 : 24)
             }
-            .navigationTitle("Library")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button(lab.asList ? "Show as Grid" : "Show as List",
-                               systemImage: lab.asList ? "square.grid.2x2" : "list.bullet") { lab.asList.toggle() }
-                        Button("About the Library", systemImage: "info.circle") { lab.said = "About: one tap opens an app (simulated)." }
-                    } label: { Image(systemName: "ellipsis.circle").accessibilityLabel("Library options") }
-                }
-            }
+            .toolbar(lab.variant == .thumb ? .hidden : .visible, for: .navigationBar)
             .modifier(TopSearch(enabled: lab.variant != .thumb))
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 0) {
@@ -211,6 +217,21 @@ struct LibraryScreen: View {
     }
 }
 
+struct Options: View {
+    @EnvironmentObject var lab: Lab
+    var body: some View {
+        Menu {
+            Button(lab.asList ? "Show as Grid" : "Show as List",
+                   systemImage: lab.asList ? "square.grid.2x2" : "list.bullet") { lab.asList.toggle() }
+            Button("About the Library", systemImage: "info.circle") { lab.said = "About: one tap opens an app (simulated)." }
+        } label: {
+            Image(systemName: "ellipsis").font(.body.weight(.semibold)).frame(width: 44, height: 44)
+                .background(Circle().fill(Color(.secondarySystemBackground)))
+        }
+        .accessibilityLabel("Library options")
+    }
+}
+
 struct TopSearch: ViewModifier {
     @EnvironmentObject var lab: Lab
     let enabled: Bool
@@ -229,20 +250,18 @@ struct StatusLine: View {
         if c.expired == 0 && c.unknown == 0 {
             Button { lab.showStatus = true } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                    Text("Signed · renews in 4 days").foregroundStyle(.secondary)
+                    Text(ContinuumThread.summary(lab.segments) + " · renews in 4 days").foregroundStyle(.secondary)
                     Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-                    if lab.variant == .rail { Rail().frame(width: 70) }
                 }
                 .font(.subheadline)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Signed, renews in 4 days. Details")
+            .accessibilityLabel(ContinuumThread.summary(lab.segments) + ", renews in 4 days. Details")
         } else {
             let single = c.expired + c.unknown == 1 ? lab.apps.first { lab.health($0) != .ready } : nil
             let tint: Color = c.expired > 0 ? .orange : .gray
-            let still = c.open == 0 ? "No app can open yet" : single != nil ? "Your other " + apps(c.open) + " still work"
-                : apps(c.open) + (c.open == 1 ? " still works" : " still work")
+            let still = c.open == 0 ? "No app has a ready signature" : single != nil ? "Your other " + apps(c.open) + " aren't affected"
+                : apps(c.open) + (c.open == 1 ? " isn't affected" : " aren't affected")
             let words = [c.expired > 0 && c.unknown > 0 ? apps(c.unknown) + " can't be checked" : nil, still]
                 .compactMap { $0 }.joined(separator: " · ")
             VStack(alignment: .leading, spacing: 8) {
