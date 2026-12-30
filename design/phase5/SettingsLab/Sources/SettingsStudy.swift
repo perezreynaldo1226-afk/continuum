@@ -141,25 +141,25 @@ private struct TopicDetail: View {
                     LabeledContent("Apple account",value:"Demo account")
                     Text("No Apple account is connected to this study.").font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("Account changes") {
+                Section {
                     plannedAction("Switch account")
                     plannedAction("Sign out")
                     plannedAction("Review certificate revocation")
-                } footer: {
+                } header: { Text("Account changes") } footer: {
                     Text("Changes require a separately validated plan, consequences and explicit confirmation. None can be performed here.")
                 }
             case .renewal:
                 Section("Preferences") {
                     Toggle("Request automatic renewal",isOn:$preferences.autoRequested)
                     Picker("Preferred method",selection:$preferences.method) {
-                        ForEach(["Automatic selection","On-device first","Mac assistance if available"],id:\.self) { Text($0) }
+                        ForEach(["Automatic selection","On-device first","Mac assistance if available"],id:\.self) { Text($0).tag($0) }
                     }
                     Text("A preference doesn't enable an unavailable method. Activity shows actual renewal availability and recovery.").font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Reminders") {
                     Toggle("Request reminders",isOn:$preferences.remindersRequested)
                     Picker("Remind me",selection:$preferences.leadTime) {
-                        ForEach(["1 day before","2 days before","3 days before"],id:\.self) { Text($0) }
+                        ForEach(["1 day before","2 days before","3 days before"],id:\.self) { Text($0).tag($0) }
                     }.disabled(!preferences.remindersRequested)
                     Text("Preview only. No schedules or notification permissions are changed.").font(.footnote).foregroundStyle(.secondary)
                 }
@@ -180,10 +180,10 @@ private struct TopicDetail: View {
                     plannedAction("Make a backup")
                     plannedAction("Review restore")
                 }
-                Section("Data management") {
+                Section {
                     plannedAction("Review stored data")
                     plannedAction("Review data deletion")
-                } footer: {
+                } header: { Text("Data management") } footer: {
                     Text("No storage inspection or file operation takes place in this lab. Restores and deletion require their own safety review.")
                 }
             case .privacy:
