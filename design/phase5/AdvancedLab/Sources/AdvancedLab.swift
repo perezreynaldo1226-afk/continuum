@@ -6,7 +6,6 @@
 
 import SwiftUI
 
-private let actionTint = Color(red: 0.05, green: 0.55, blue: 0.55)
 private func flag(_ f: String) -> Bool { ProcessInfo.processInfo.arguments.contains(f) }
 private func value(_ k: String) -> String? {
     let a = ProcessInfo.processInfo.arguments
@@ -70,7 +69,7 @@ private struct AdvancedRow: View {
                 Text(title)
                 Text(detail).font(.caption).foregroundStyle(.secondary)
             }
-        } icon: { Image(systemName: symbol).foregroundStyle(actionTint) }
+        } icon: { Image(systemName: symbol).foregroundStyle(Color.continuumAction) }
     }
 }
 
@@ -170,7 +169,7 @@ private struct Report: View {
 private struct Fact: View {
     let text: String
     init(_ t: String) { text = t }
-    var body: some View { Label(text, systemImage: "checkmark").labelStyle(Line(tint: actionTint)) }
+    var body: some View { Label(text, systemImage: "checkmark").labelStyle(Line(tint: Color.continuumAction)) }
 }
 private struct Never: View {
     let text: String
@@ -205,7 +204,7 @@ private struct Safety: View {
             Section {
                 ForEach(checks, id: \.0) { c in
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Image(systemName: "checkmark.shield.fill").foregroundStyle(actionTint).accessibilityHidden(true)
+                        Image(systemName: "checkmark.shield.fill").foregroundStyle(Color.continuumAction).accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(c.0).font(.body.weight(.medium))
                             Text(c.1).font(.subheadline).foregroundStyle(.secondary)

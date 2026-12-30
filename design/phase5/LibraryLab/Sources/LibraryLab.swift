@@ -159,8 +159,8 @@ struct LibraryScreen: View {
                         Section("Other apps", lab.apps.filter { !lab.pinned.prefix(pinLimit).contains($0.id) }, columns: columns)
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 20)                       // The same inset as the other tabs' headers.
+                .padding(.horizontal, ContinuumLayout.screenInset)
+                .padding(.top, ContinuumLayout.screenInset)
                 .padding(.bottom, lab.variant == .thumb ? 90 : 24)
             }
             .toolbar(lab.variant == .thumb ? .hidden : .visible, for: .navigationBar)
@@ -195,7 +195,7 @@ struct LibraryScreen: View {
                     .padding(lab.shelf && title == "Pinned" ? 12 : 0)
                     .background {
                         if lab.shelf && title == "Pinned" {
-                            RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.accentColor.opacity(0.08))
+                            ContinuumShape.rounded(20).fill(Color.accentColor.opacity(0.08))
                         }
                     }
             }
@@ -245,7 +245,7 @@ struct StatusLine: View {
             .accessibilityLabel(ContinuumThread.summary(lab.segments) + ", renews in 4 days. Details")
         } else {
             let single = c.expired + c.unknown == 1 ? lab.apps.first { lab.health($0) != .ready } : nil
-            let tint: Color = c.expired > 0 ? .orange : .gray
+            let tint: Color = c.expired > 0 ? .continuumRenewal : .gray
             let still = c.open == 0 ? "No app has a ready signature" : single != nil ? "Your other " + apps(c.open) + " aren't affected"
                 : apps(c.open) + (c.open == 1 ? " isn't affected" : " aren't affected")
             let words = [c.expired > 0 && c.unknown > 0 ? apps(c.unknown) + " can't be checked" : nil, still]
@@ -262,8 +262,8 @@ struct StatusLine: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(tint.opacity(0.12)))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: c.expired > 0 ? [] : [4, 3])))
+            .background(ContinuumShape.rounded(14).fill(tint.opacity(0.12)))
+            .overlay(ContinuumShape.rounded(14).strokeBorder(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: c.expired > 0 ? [] : [4, 3])))
             .accessibilityElement(children: .contain)
         }
     }
@@ -303,7 +303,7 @@ struct Icon: View {
     let app: LabApp
     var side: CGFloat = 60
     var body: some View {
-        RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+        ContinuumShape.icon(side: side)
             .fill(LinearGradient(colors: [Color(hue: app.hue, saturation: 0.55, brightness: 0.92),
                                           Color(hue: app.hue, saturation: 0.75, brightness: 0.70)],
                                  startPoint: .top, endPoint: .bottom))
@@ -327,7 +327,7 @@ struct StateLook: ViewModifier {
             .opacity(h == .ready ? 1 : h == .expired ? 0.7 : 0.8)
             .overlay {
                 if h == .unknown {
-                    RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+                    ContinuumShape.icon(side: side)
                         .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])).foregroundStyle(.secondary)
                 }
             }
@@ -336,7 +336,7 @@ struct StateLook: ViewModifier {
                     Image(systemName: h == .expired ? "clock.fill" : "questionmark")
                         .font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
                         .frame(width: 18, height: 18)
-                        .background(Circle().fill(h == .expired ? Color.orange : Color.gray))
+                        .background(Circle().fill(h == .expired ? Color.continuumRenewal : Color.gray))
                         .overlay(Circle().strokeBorder(Color(.systemBackground), lineWidth: 2))
                         .offset(x: 7, y: -7)
                 }

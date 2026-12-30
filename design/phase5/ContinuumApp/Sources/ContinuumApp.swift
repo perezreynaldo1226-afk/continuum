@@ -5,8 +5,6 @@
 
 import SwiftUI
 
-private let actionTint = Color(red: 0.05, green: 0.55, blue: 0.55)
-
 @main
 struct ContinuumPrototypeApp: App {
     @StateObject private var world: ContinuumWorld
@@ -40,7 +38,7 @@ struct ContinuumPrototypeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Shell().environmentObject(world).environmentObject(lab).tint(actionTint)
+            Shell().environmentObject(world).environmentObject(lab).tint(.continuumAction)
         }
     }
 }

@@ -42,3 +42,26 @@ It reports the differing pixels per screen.
 **Repeatability, checked:** four screens captured twice. Three were identical. In `app-icon-*`, only iOS's own glass "Done" button differs between identical runs (box 898,187–1125,353). Every other pixel must be identical.
 
 **One open risk:** `IconArt` in Settings doesn't state a corner style today. If adopting `icon(side:)` changes its pixels, the default isn't continuous. In that case keep the old style and report it; don't absorb the change.
+
+## Result of 1A (local Xcode 27.3, iPhone 14 simulator, supplementary)
+
+**Builds:** no errors and no warnings in any of them:
+- the prototype at ChatGPT's `805d5ed`;
+- ChatGPT's four labs with their own scripts and the pinned design file;
+- my Library, Share and Advanced labs.
+
+A design file with one changed line is refused by the blob check before any output is made.
+
+**Pixels: three comparisons, all against what came before.**
+
+| Comparison | Identical | Differs |
+|---|---|---|
+| `baseline-20f93df` → `after-805d5ed` (ChatGPT's four tabs) | 9 of 15 | App Icon sheet: inside the system Done button only. 4 screens: the glass tab bar only, at most 2/255 per channel |
+| `baseline-20f93df` → `after-both` (both sides) | 9 of 15 | The same two kinds |
+| `labs-before` (d144b3f) → `labs-after` (Share and Advanced standalone) | 1 of 5 | Around the system glass Close/back button only, at most 1/255 |
+
+The tab-bar differences also show up on Library screens that ChatGPT's commit doesn't touch, so they are iOS's glass rendering, not ours. Nothing differs outside the system-drawn glass buttons and the tab bar.
+
+**One capture trap found:** iOS's "◂ App" back link appears in the status bar when one app is launched straight after another. The `share-share` pair was recaptured in the same launch order, and then it was identical.
+
+**Not migrated:** the Thread, still blob `06dc0e2`. Moving it means a new blob, agreed first. My old DiscoverLab is replaced by ChatGPT's Discovery and isn't in the prototype.

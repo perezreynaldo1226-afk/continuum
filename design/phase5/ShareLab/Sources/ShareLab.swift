@@ -6,7 +6,6 @@
 
 import SwiftUI
 
-private let actionTint = Color(red: 0.05, green: 0.55, blue: 0.55)    // The one action colour.
 
 struct Item {
     let app: String
@@ -24,7 +23,7 @@ struct Mark: View {
     let item: Item
     var side: CGFloat = 60
     var body: some View {
-        RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+        ContinuumShape.icon(side: side)
             .fill(LinearGradient(colors: [Color(hue: item.hue, saturation: 0.55, brightness: 0.92), Color(hue: item.hue, saturation: 0.75, brightness: 0.68)],
                                  startPoint: .top, endPoint: .bottom))
             .overlay(Image(systemName: item.symbol).font(.system(size: side * 0.44, weight: .medium)).foregroundStyle(.white))
@@ -65,7 +64,7 @@ struct Share: View {
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(.secondarySystemBackground)))
+                    .background(ContinuumShape.rounded(16).fill(Color(.secondarySystemBackground)))
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Message preview: \(item.app) on Continuum, from \(item.source)")
                     VStack(alignment: .leading, spacing: 8) {
@@ -78,7 +77,7 @@ struct Share: View {
                         .font(.subheadline)
                     }
                 }
-                .padding(20)
+                .padding(ContinuumLayout.screenInset)
             }
             .navigationTitle("Share")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
@@ -130,7 +129,7 @@ struct Receive: View {
                          : "To see \(item.app), Continuum first adds \(item.source) to your sources, after showing you its preview. Adding a source installs nothing.")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
-                .padding(20)
+                .padding(ContinuumLayout.screenInset)
             }
             .navigationTitle("Shared App")
             .navigationBarTitleDisplayMode(.inline)
@@ -158,7 +157,7 @@ struct MacRecovery: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 44, weight: .light)).foregroundStyle(actionTint)
+                        Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 44, weight: .light)).foregroundStyle(Color.continuumAction)
                             .accessibilityHidden(true)
                         Text("A Mac can help with this").font(.system(.title, design: .rounded).weight(.bold))
                         Text("If this iPhone can't repair its connection to Continuum on its own, a Mac you own can try, while both are together. Activity tells you when that's the case.")
@@ -182,7 +181,7 @@ struct MacRecovery: View {
                     Text("Continuum for Mac is a future, optional companion. This is a design study: nothing connects to a Mac.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                .padding(20)
+                .padding(ContinuumLayout.screenInset)
             }
             .navigationTitle("Recovery")
             .navigationBarTitleDisplayMode(.inline)
@@ -205,7 +204,7 @@ struct Step: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text("\(n)").font(.subheadline.weight(.bold)).foregroundStyle(.white)
-                .frame(width: 26, height: 26).background(Circle().fill(actionTint))
+                .frame(width: 26, height: 26).background(Circle().fill(Color.continuumAction))
                 .accessibilityHidden(true)
             Text(text).font(.subheadline)
         }

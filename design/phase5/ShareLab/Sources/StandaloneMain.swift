@@ -2,8 +2,6 @@
 
 import SwiftUI
 
-private let actionTint = Color(red: 0.05, green: 0.55, blue: 0.55)
-
 @main
 struct ShareLabApp: App {
     let screen: String = {
@@ -21,7 +19,7 @@ struct ShareLabApp: App {
                 default: Share()
                 }
             }
-            .tint(actionTint)
+            .tint(.continuumAction)
         }
     }
 }
