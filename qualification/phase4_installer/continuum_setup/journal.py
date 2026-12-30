@@ -22,8 +22,15 @@ PREREQUISITE_STATES = ("asked", "notSent", "done", "unclear", "full")
 def check_prerequisites(record):
     """prerequisites.json, whole: the schema, a known state, and who and what was asked for (for a certificate also its key and
     machine). Else ValueError, KeyError or TypeError."""
-    if not isinstance(record, dict) or record["schema"] != 1 or set(record) != {"schema", "device", "certificate"}:
+    if not isinstance(record, dict) or record["schema"] != 1 or not {"schema", "device", "certificate"} <= set(record) <= {
+            "schema", "device", "certificate", "revocations"}:
         raise ValueError("damaged")
+    for fingerprint, r in record.get("revocations", {}).items():
+        a = r["agreed"]
+        if not (isinstance(fingerprint, str) and len(fingerprint) == 64 and r["fingerprint"] == fingerprint and a["fingerprint"] == fingerprint) or \
+                r["state"] not in PREREQUISITE_STATES or a["what"] != "revoke" or not all(isinstance(a[k], str) and a[k] for k in ("team", "udid")) or \
+                isinstance(r["at"], bool) or not isinstance(r["at"], (int, float)):
+            raise ValueError("damaged")
     for what in ("device", "certificate"):
         r = record[what]
         if r is None:
@@ -50,6 +57,7 @@ def prerequisite_waits(folder, certificates=True):
             return False
         record = check_prerequisites(files.loads(data))
         states = [r["state"] for r in (record["device"], record["certificate"]) if r is not None]
+        states += [r["state"] for r in record.get("revocations", {}).values()]
         return any(s in ("asked", "unclear") for s in states) or certificates and record["certificate"] is not None and \
             record["certificate"]["state"] == "full"
     except (Stop, OSError, ValueError, KeyError, TypeError):

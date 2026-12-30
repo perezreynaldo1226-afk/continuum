@@ -127,7 +127,8 @@ class NotWritten(portal.PortalError):
 class Account(portal.Portal):
     """Apple. `faults`: {endpoint: what happens instead}, "lost" does the work and says nothing."""
     ENDPOINTS = {"listTeams", "listDevices", "addDevice", "listAllDevelopmentCerts", "submitDevelopmentCSR", "listAppIds", "addAppId", "updateAppId",
-                 "listApplicationGroups", "addApplicationGroup", "assignApplicationGroupToAppId", "downloadTeamProvisioningProfile"}
+                 "listApplicationGroups", "addApplicationGroup", "assignApplicationGroupToAppId", "downloadTeamProvisioningProfile",
+                 "revokeDevelopmentCert"}         # Only where a test sets `revocable`.
 
     def __init__(self, team=TEAM):
         self.account = None
@@ -135,6 +136,7 @@ class Account(portal.Portal):
         self.team, self.free = team, True
         self.calls, self.faults = [], {}
         self.certs, self.devices, self.apps, self.groups, self.features = [], [], {}, {}, {}
+        self.revocable = False
         self.days = 7
 
     def count(self, endpoint):
@@ -167,7 +169,15 @@ class Account(portal.Portal):
         return {}
 
     def listAllDevelopmentCerts(self, _):
-        return {"certificates": [{"certContent": c, "machineId": m, "serialNumber": ""} for c, m in self.certs]}
+        return {"certificates": [{"certContent": c, "machineId": m, "serialNumber": "%X" % x509.load_der_x509_certificate(c).serial_number}
+                                 for c, m in self.certs]}
+
+    def revokeDevelopmentCert(self, body):
+        assert self.revocable, "revoked without a test that allows it"
+        found = [n for n, (c, _) in enumerate(self.certs) if "%X" % x509.load_der_x509_certificate(c).serial_number == body["serialNumber"]]
+        assert len(found) == 1 and set(body) == {"serialNumber"}
+        del self.certs[found[0]]
+        return {}
 
     def submitDevelopmentCSR(self, body):
         if len(self.certs) >= 2:
