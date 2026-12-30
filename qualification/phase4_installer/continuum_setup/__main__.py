@@ -68,13 +68,23 @@ def sign_in(signer=None, choose=None, purpose=None):
         from .apple import sign_in as signer
     from . import apple, signin
     apple.record = apple.Attempts()
+    limit = signin.AuthLimit(folder())
     try:
-        result = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE).run()
-    except Stop:
-        for line in apple.record.lines():       # Here only, not on the page: the terminal's line to send.
-            say(line)
-        raise
-    return result if choose is not None else result[0]
+        limit.begin(yes)
+        page = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE)
+        try:
+            result = page.run()
+        except Stop:
+            for line in apple.record.lines():   # Here only, not on the page: the terminal's line to send.
+                say(line)
+            advice = limit.finish(page, apple.record)
+            if advice:
+                say(advice)
+            raise
+        limit.finish(page, apple.record, success=True)
+        return result if choose is not None else result[0]
+    finally:
+        limit.close()
 
 
 def reading(what, f, *a, watch=()):
