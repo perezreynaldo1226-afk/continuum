@@ -211,6 +211,114 @@ class Pin(unittest.TestCase):
         self.assertEqual(gsa.SERIAL_TRIES, 2)
 
 
+
+class Slam:
+    """A GrandSlam for BariStore's real srp_login: the anisette headers and Apple's two steps each answer as told. `http.written`
+    counts what left, as Continuum's Client does."""
+    told = {}
+
+    def __init__(self, server, adv, how):
+        self.anisette, self.anisette_lock = Identity(server), threading.Lock()
+        self.info = anisette.claim_info(how, adv)
+        self.http = type("Sent", (), {})()
+        self.http.written = {}
+
+    def url(self, key):
+        return "https://gsa.apple.com/grandslam/GsService2"
+
+    def headers(self):
+        fault = self.told.get("headers")
+        if fault:
+            raise fault
+        return type("H", (), {"cpd": lambda self: {}})()
+
+    def plist_post(self, url, body, extra=None):
+        step = body["Request"]["o"]
+        answer = self.told.get(step)
+        if isinstance(answer, tuple):                           # (bytes left first?, the fault)
+            if answer[0]:
+                self.http.written["GsService2"] = self.http.written.get("GsService2", 0) + 1
+            raise answer[1]
+        self.http.written["GsService2"] = self.http.written.get("GsService2", 0) + 1
+        if step == "init":
+            return {"s": b"salt-salt-salt-1", "B": (7).to_bytes(256, "big"), "i": 1000, "c": "c", "sp": "s2k"}
+        return answer
+
+
+def caused(outer, inner):
+    try:
+        raise inner
+    except BaseException as e:
+        try:
+            raise outer from e
+        except BaseException as o:
+            return o
+
+
+class Beneath(Case):
+    """What was under a plain Other at the password step (seen on the owner's iPhone on 1888563: four attempts, all "Other")."""
+
+    def sign_in_with(self, **told):
+        Slam.told = told
+        apple.REAL.update(advertised=Apple("ok").advertised, GrandSlam=Slam, app_token=lambda gs, a: None)
+        apple.restrict()
+        try:
+            gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
+        except gsa.LoginError as e:
+            return e
+        raise AssertionError("signed in")
+
+    def test_the_anisette_headers(self):
+        for fault, words in ((anisette.Unusable("https://new.ani.sidestore.io: Apple's words"), "the anisette server couldn't be used"),
+                             (anisette.Unanswered("https://ani.sidestore.io did not answer"), "the anisette server didn't answer")):
+            e = self.sign_in_with(headers=fault)
+            self.assertEqual(apple.outcome(e), "Other")                       # What the terminal said before: nothing more.
+            text = self.said()
+            self.assertIn("server new as current-mac: while getting the anisette headers (%s)" % words, text)
+            self.assertIn("The password proof reached Apple in 0 of", text)
+
+    def test_apple_s_first_step(self):
+        cases = ((caused(RuntimeError("HTTP 502 from Apple: <html>Apple's words someone@example.com</html>"), ValueError("x")), "HTTP 502 from Apple"),
+                 (caused(RuntimeError("the answer broke off: reset"), gsa.http.HttpError("the answer broke off: reset")), "the connection failed"),
+                 (caused(RuntimeError("this address is not allowed"), gsa.http.HttpError("this address is not allowed")), "an address Continuum doesn't allow"),
+                 (RuntimeError("Apple answered with something that is not a plist: <html>Apple's words</html>"), "Apple's answer wasn't readable"))
+        for fault, words in cases:
+            self.sign_in_with(init=(False, fault))
+            text = self.said()
+            self.assertIn("at Apple's first step (the name) (%s)" % words, text)
+            self.assertIn("The password proof reached Apple in 0 of", text)
+            self.assertNotIn("<html>", text)
+
+    def test_apple_s_second_step(self):
+        self.sign_in_with(complete=(True, caused(RuntimeError("the answer broke off: timed out"),
+                                                 gsa.http.HttpError("the answer broke off: timed out", True))))
+        text = self.said()
+        self.assertIn("at Apple's second step (the password proof) (no answer in time)", text)
+        tries = len(apple.record.tries)
+        self.assertIn("The password proof reached Apple in %d of %d attempt(s)." % (tries, tries), text)
+
+    def test_the_proof_not_sent(self):
+        self.sign_in_with(complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+        self.assertIn("The password proof reached Apple in 0 of", self.said())
+
+    def test_apple_s_proof_doesnt_match(self):
+        self.sign_in_with(complete={"M2": b"\0" * 32, "spd": b"x"})
+        self.assertIn("at Apple's second step (the password proof) (Apple's proof didn't match)", self.said())
+
+    def test_a_wrong_password_still_says_so(self):
+        e = self.sign_in_with(complete={"Status": {"ec": -20101, "em": "Apple's words"}})
+        self.assertIsInstance(e, gsa.WrongPassword)
+        text = self.said()
+        self.assertIn("WrongPassword, Apple code -20101 (wrong password)", text)
+        self.assertIn("The password proof reached Apple in 1 of 1 attempt(s).", text)
+
+    def test_apple_s_words_and_the_servers_are_never_shown(self):
+        self.sign_in_with(headers=RuntimeError("https://new.ani.sidestore.io: Apple's words someone@example.com"))
+        text = self.said()
+        self.assertIn("while getting the anisette headers", text)
+        self.assertNotIn("(", text.split("headers")[-1].split("\n")[0])        # Nothing known beneath: no words for it.
+
+
 class Terminal(unittest.TestCase):
     def test_the_lines_follow_a_failed_sign_in_on_the_terminal_only(self):
         said, kept = [], (program.say, apple.Attempts)

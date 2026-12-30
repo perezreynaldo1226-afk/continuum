@@ -126,6 +126,16 @@ ADVICE = {
     "NoCode": "Apple didn't send a verification code. Don't sign in again for now: send these lines, and wait.",
 }
 OTHER_ADVICE = "Don't sign in again for now: send these lines, and wait."
+# Where in the password step an attempt was, in fixed words: the anisette headers come first, then Apple's two steps.
+PARTS = {"headers": "while getting the anisette headers", "name": "at Apple's first step (the name)",
+         "proof": "at Apple's second step (the password proof)"}
+# What was underneath a plain Other, from the classes and BariStore 1.7.5's own fixed messages only; never Apple's or a server's words.
+BENEATH = (("starts", "Apple's answer lacks", "a part missing from Apple's answer"), ("is", "no iteration count", "a part missing from Apple's answer"),
+           ("is", "no c", "a part missing from Apple's answer"), ("starts", "Apple asked for an unsupported protocol", "a protocol Continuum doesn't know"),
+           ("is", "Apple's server proof did not verify", "Apple's proof didn't match"),
+           ("is", "cannot decrypt Apple's session data", "Apple's session data couldn't be opened"),
+           ("starts", "Apple answered with something that is not a plist", "Apple's answer wasn't readable"),
+           ("starts", "Apple's URL bag has no", "Apple's list of addresses lacks one"))
 
 
 class Attempts:
@@ -133,6 +143,7 @@ class Attempts:
 
     def __init__(self):
         self.phase, self.code, self.tries, self.failed = None, None, [], None
+        self.part, self.proof, self.more = None, False, []      # `more`: (part, proof sent, beneath) of each try.
 
     def watch(self):
         """Around BariStore's own steps (the names gsa.login and gsa.login_on call): nothing else changes."""
@@ -146,11 +157,14 @@ class Attempts:
         def grand_slam(server, adv, how):
             self.phase = "lookup"
             try:
-                return REAL["GrandSlam"](server, adv, how)
+                gs = REAL["GrandSlam"](server, adv, how)
             except BaseException as e:
                 self.tries.append((alias(server), how if how in anisette.CLAIMS else None, outcome(e), None))
+                self.more.append((None, False, beneath(e)))
                 self.failed = "lookup"
                 raise
+            self.follow(gs)
+            return gs
         gsa.GrandSlam = grand_slam
 
         def checked(response):
@@ -173,16 +187,44 @@ class Attempts:
         anisette.advertised = advertised
 
         def login_on(gs, email, password, ask):
-            self.code = None
+            self.code, self.part, self.proof = None, None, False
             try:
                 account = REAL["login_on"](gs, email, password, ask)
             except BaseException as e:
                 self.tries.append((alias(gs.anisette.server), claim(gs), outcome(e), self.code))
+                self.more.append((self.part if self.phase == "password" else None, self.proof, beneath(e)))
                 self.failed = self.phase
                 raise
             self.tries.append((alias(gs.anisette.server), claim(gs), "signed in", None))
+            self.more.append((None, self.proof, None))
             return account
         gsa.login_on = login_on
+
+    def follow(self, gs):
+        """Which part of the password step an attempt is in, and whether the password proof left. A session without these (an
+        offline test's) is left as it is."""
+        headers, post = getattr(gs, "headers", None), getattr(gs, "plist_post", None)
+        if headers is None or post is None:
+            return
+
+        def headed(*a, **more):
+            if self.phase == "password":
+                self.part = "headers"
+            return headers(*a, **more)
+
+        def posted(url, body, extra=None):
+            step = (body.get("Request") or {}).get("o") if isinstance(body, dict) else None
+            if self.phase != "password" or step not in ("init", "complete"):        # Provisioning's posts have no step.
+                return post(url, body, extra)
+            self.part = "name" if step == "init" else "proof"
+            written = getattr(gs.http, "written", None)
+            before = sum(written.values()) if isinstance(written, dict) else None
+            try:
+                return post(url, body, extra)
+            finally:
+                if step == "complete" and (before is None or sum(written.values()) > before):
+                    self.proof = True
+        gs.headers, gs.plist_post = headed, posted
 
     def lines(self):
         """The terminal's words for a sign-in that didn't end signed in. Empty when nothing was attempted."""
@@ -197,9 +239,18 @@ class Attempts:
                 *["  %s× server %s%s: %s%s" % (n, server, " as %s" % how if how else "", what,
                                                ", Apple code %d (%s)" % (code, CODES[code]) if type(code) is int else
                                                ", Apple code not on the known list" if code == "other" else "")
-                  for (server, how, what, code), n in counted.items()],
-                ADVICE.get(last[2], OTHER_ADVICE)]
-        return said
+                  for (server, how, what, code), n in counted.items()]]
+        more = self.more + [(None, False, None)] * (len(self.tries) - len(self.more))
+        parts = {}
+        for (server, how, what, code), (part, _, under) in zip(self.tries, more):
+            if what != "signed in" and (part or under):
+                t = (server, how, part, under)
+                parts[t] = parts.get(t, 0) + 1
+        said += ["  %s× server %s%s: %s%s" % (n, server, " as %s" % how if how else "", PARTS.get(part, "before the password step"),
+                                              " (%s)" % under if under else "") for (server, how, part, under), n in parts.items()]
+        if any(p for p, _, _ in more):
+            said.append("  The password proof reached Apple in %d of %d attempt(s)." % (sum(1 for _, sent, _ in more if sent), len(more)))
+        return said + [ADVICE.get(last[2], OTHER_ADVICE)]
 
 
 REAL = {"srp_login": gsa.srp_login, "second_factor": gsa.second_factor, "app_token": gsa.app_token, "GrandSlam": gsa.GrandSlam,
@@ -219,6 +270,40 @@ def claim(gs):
 
 def outcome(e):
     return next((c.__name__ for c in type(e).__mro__ if c.__name__ in OUTCOMES), "Other")
+
+
+def chain(e):
+    seen = []
+    while e is not None and all(e is not s for s in seen) and len(seen) < 8:
+        seen.append(e)
+        e = e.__cause__ or e.__context__
+    return seen
+
+
+def beneath(e):
+    """What a failure came from, in fixed words, or None: the anisette server, the connection, Apple's HTTP status (only its number),
+    or one of BariStore's own checks of Apple's answer."""
+    every = chain(e)
+    for x in every:
+        if isinstance(x, anisette.Unanswered):
+            return "the anisette server didn't answer"
+        if isinstance(x, anisette.Unusable):
+            return "the anisette server couldn't be used"
+        if isinstance(x, http.HttpError):
+            if str(x) in ("this address is not allowed", "this address may not see the sign-in"):
+                return "an address Continuum doesn't allow"
+            return "no answer in time" if x.timeout else "the connection failed"
+    for x in every:
+        if not isinstance(x, (RuntimeError, gsa.LoginError)):
+            continue
+        text = str(x)
+        status = re.match(r"HTTP ([1-5][0-9][0-9]) from Apple(?::|$)", text)
+        if status:
+            return "HTTP %s from Apple" % status.group(1)
+        for how, said, words in BENEATH:
+            if text == said if how == "is" else text.startswith(said):
+                return words
+    return None
 
 
 def sign_in(email, password, ask, status):
