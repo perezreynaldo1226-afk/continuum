@@ -200,6 +200,7 @@ struct DiscoveryStudy: View {
                         Text(app.name).font(.headline)
                         if app.action == "Update", let installed = app.installedVersion {
                             Text(installed+" → "+app.version+" · "+app.source).font(.caption).foregroundStyle(.secondary)
+                            if recoveryAction(for:app) != nil { Text("Update available · check signing first").font(.caption).foregroundStyle(.secondary) }
                         } else {
                             Text(app.action == "Open" ? "In your Library · "+app.version : app.subtitle).font(.subheadline).foregroundStyle(.secondary)
                             Text(app.source).font(.caption).foregroundStyle(.secondary)
@@ -208,7 +209,7 @@ struct DiscoveryStudy: View {
                     Spacer(minLength:2)
                 }
             }.buttonStyle(.plain)
-            if app.action == "Open", let recover = recoveryAction(for:app) {
+            if let recover = recoveryAction(for:app) {
                 Button(action:recover) { actionLabel("Review") }.buttonStyle(.plain)
             } else if app.action == "Open" {
                 Button { opened = app } label: { actionLabel(app.action) }.buttonStyle(.plain)
@@ -249,11 +250,12 @@ struct DiscoveryAppDetailStudy: View {
                 LabeledContent("Source",value:app.source)
                 LabeledContent("Version",value:app.version)
                 LabeledContent("Signing requirements",value:"Not checked")
+                if recovery != nil { Text(app.action == "Update" ? "An update is available. Check the existing signing status before reviewing an update plan." : "Check the existing signing status before opening this app.").font(.subheadline).foregroundStyle(.secondary) }
                 Text("Whether this app can run inside Continuum or needs its own signature depends on the actual package and account.").font(.caption)
             }.padding(20)
         }.navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge:.bottom) {
-            Button(recovery != nil && app.action == "Open" ? "Show recovery" : app.action == "Open" ? "Open (preview)" : app.action == "Update" ? "Review update…" : "Review installation…") { if app.action == "Open", let recovery { recovery() } else { review = true } }
+            Button(recovery != nil ? "Show recovery" : app.action == "Open" ? "Open (preview)" : app.action == "Update" ? "Review update…" : "Review installation…") { if let recovery { recovery() } else { review = true } }
                 .buttonStyle(.borderedProminent).tint(actionTint)
                 .frame(maxWidth:.infinity).padding(12).background(.regularMaterial)
         }
