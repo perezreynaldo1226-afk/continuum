@@ -887,6 +887,34 @@ class Preflight(Case):
         with self.assertRaisesRegex(Stop, "test build"):
             trial.main(["preflight"])
 
+    def test_recovery_inventory_only_routes_after_preflight_and_consent(self):
+        import continuum_setup
+        from continuum_setup import trial
+        from unittest.mock import patch
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        with patch.object(continuum_setup, "TRIAL_INVENTORY", True), \
+                patch.object(program, "folder", return_value=home), \
+                patch.object(program, "say"), patch.object(program, "yes", return_value=False) as yes, \
+                patch.object(apple, "choose_servers") as routes, \
+                patch.object(trial, "preflight", return_value=([], False)) as pre, \
+                patch.object(program, "sign_in", side_effect=Stop("sentinel")) as login:
+            with self.assertRaisesRegex(Stop, "Not ready"):
+                trial.main(["recover-inventory"])
+            yes.assert_not_called()
+            login.assert_not_called()
+            pre.return_value = ([], True)
+            with self.assertRaisesRegex(Stop, "Nothing was signed in"):
+                trial.main(["recover-inventory"])
+            login.assert_not_called()
+            yes.return_value = True
+            with self.assertRaisesRegex(Stop, "sentinel"):
+                trial.main(["recover-inventory"])
+            self.assertTrue(login.call_args.kwargs["recovery"])
+            routes.assert_called_with("io,new")
+            with self.assertRaisesRegex(Stop, "alone"):
+                trial.main(["recover-inventory", "--anisette=app"])
+            self.assertEqual(login.call_count, 1)
+
 
 class CachedReadiness(Case):
     def setUp(self):

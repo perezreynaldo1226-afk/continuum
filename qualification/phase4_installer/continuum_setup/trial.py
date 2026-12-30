@@ -798,7 +798,13 @@ class Trial:
 
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
-    check_trial(reading=words[:1] in (["inventory"], ["preflight"]))
+    recovering = words[:1] == ["recover-inventory"]
+    check_trial(reading=words[:1] in (["inventory"], ["preflight"], ["recover-inventory"]))
+    if recovering:
+        if len(words) != 1:
+            raise Stop("Use recover-inventory alone.")
+        apple.choose_servers("io,new")  # The previous live run failed on new; prefer io before any account request.
+        words = ["inventory"]
     if words[:1] in (["inventory"], ["preflight"]) and len(words) == 2 and words[1].startswith("--anisette="):
         apple.choose_servers(words[1].split("=", 1)[1])         # Only from apple.SERVERS, one or two.
         words = words[:1]
@@ -839,7 +845,10 @@ def main(arguments=None):
         if words[0] == "run" and t.record.trial is not None:
             raise Stop("The trial was started before. It is never started again. Run: trial look")
         if words[0] != "look" or t.needs_account():
-            account, team = program.sign_in(sign_in, choose, "Continuum's inventory only reads your developer account: it changes nothing.")
+            if recovering:
+                account, team = program.sign_in(sign_in, choose, "Continuum's one-time recovery inventory only reads your developer account.", recovery=True)
+            else:
+                account, team = program.sign_in(sign_in, choose, "Continuum's inventory only reads your developer account: it changes nothing.")
         if words[0] != "look" or (t.record.trial and t.record.trial["dispatched"]):
             phone_ = program.reading("Looking for this iPhone", connect)
         if words[0] == "inventory":

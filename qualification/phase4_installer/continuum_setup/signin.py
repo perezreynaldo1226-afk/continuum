@@ -68,12 +68,24 @@ PRE_ACCOUNT = "Authentication data was unavailable before any Apple account requ
 RETRY = "Apple explicitly reported incorrect credentials. Check your Apple Account in Settings. One deliberate retry is available; a further failure blocks sign-in."
 
 
+RECOVERY_INCIDENT = "f074f180d0a06b29a74fbb3a3b7e126e5f8dad1f"
+RECOVERY_QUESTION = ("This is the one incident-specific recovery of Continuum's local block after the initial header HTTP 503 on inventory-11. "
+                     "Confirm Apple Account Settings is usable, no Apple lock/security warning is present, and you approve one read-only sign-in. "
+                     "A failure or interruption stops recovery permanently. No certificate, registration or installation is permitted. Continue?")
+
+
 class AuthLimit:
     """No identifiers or credentials on disk. A single exclusive lock covers the form and the final outcome."""
 
-    def __init__(self, home):
+    def __init__(self, home, recovery=False):
+        self.recovery = recovery is True
+        if self.recovery:
+            from . import LIVE, PROBE, TRIAL, TRIAL_INVENTORY, PREREQUISITE_DEVICE, PREREQUISITE_CERTIFICATE, PREREQUISITE_REVOKE
+            if TRIAL_INVENTORY is not True or any((LIVE, PROBE, TRIAL, PREREQUISITE_DEVICE, PREREQUISITE_CERTIFICATE, PREREQUISITE_REVOKE)):
+                raise Stop("This build cannot recover a sign-in.")
         os.makedirs(home, mode=0o700, exist_ok=True)
         self.path = os.path.join(home, "auth-attempt.json")
+        self.recovery_path = os.path.join(home, "auth-recovery-" + RECOVERY_INCIDENT + ".json")
         self.lock = files.Lock(os.path.join(home, "auth-attempt.lock"))
         try:
             data = files.read(self.path)
@@ -82,7 +94,12 @@ class AuthLimit:
                     "ready", "retry", "pending", "blocked"):
                 raise ValueError("invalid")
             self.previous = entry["state"]
-            if self.previous not in ("ready", "retry"):
+            if self.recovery:
+                # Not an automatic unlock. Only the exact prior blocked schema;
+                # pending/corrupt/missing records are never recoverable here.
+                if self.previous != "blocked" or data is None or os.path.lexists(self.recovery_path):
+                    raise Stop("This one-time incident recovery is unavailable. No sign-in was attempted.")
+            elif self.previous not in ("ready", "retry"):
                 raise Stop(BLOCKED)
         except (OSError, ValueError, TypeError, KeyError):
             self.close()
@@ -95,6 +112,13 @@ class AuthLimit:
         files.write(self.path, json.dumps({"schema": 1, "state": state}).encode())
 
     def begin(self, yes):
+        if self.recovery:
+            if not yes(RECOVERY_QUESTION):
+                raise Stop("Recovery declined. The existing block remains.")
+            # The marker is consumed before a form is opened; preserve old
+            # block evidence, even if publishing/pending or later work fails.
+            files.publish(self.recovery_path, json.dumps({"schema": 1, "incident": RECOVERY_INCIDENT,
+                "previous": {"schema": 1, "state": "blocked"}, "state": "consumed"}).encode())
         if self.previous == "retry" and not yes(RETRY + " Use your corrected credentials for that one attempt?"):
             raise Stop("No sign-in was attempted. The one retry remains available.")
         self.put("pending")  # durable before the page can ask for the password
@@ -102,6 +126,8 @@ class AuthLimit:
     def finish(self, page, record, success=False):
         if success:
             state = "ready"
+        elif self.recovery:
+            state = "blocked"  # No second recovery even if no password was sent.
         elif getattr(page, "sent", None) is False:
             state = self.previous  # positively known: no credentials submitted
         elif getattr(page, "sent", None) is True and getattr(page, "phase", None) == "failed" and getattr(page, "message", None) == PRE_ACCOUNT and \

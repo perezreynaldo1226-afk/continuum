@@ -61,14 +61,14 @@ CHANGING_TOO_LONG = ("This takes longer than usual. Keep a-Shell in front and wa
                      "run continuum continue later: it checks with Apple and the iPhone before anything is asked again.")
 
 
-def sign_in(signer=None, choose=None, purpose=None):
+def sign_in(signer=None, choose=None, purpose=None, recovery=False):
     """Signing in on a page in a-Shell's web view (signin.py): the account, or (account, team) with `choose(account, pick)`.
     `signer`: apple.sign_in."""
     if signer is None:
         from .apple import sign_in as signer
     from . import apple, signin
     apple.record = apple.Attempts()
-    limit = signin.AuthLimit(folder())
+    limit = signin.AuthLimit(folder(), recovery=recovery)
     try:
         lines, ready = apple.prepare_sign_in(status)
         for line in lines:

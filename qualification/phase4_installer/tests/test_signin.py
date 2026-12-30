@@ -481,6 +481,110 @@ class RetryLimit(unittest.TestCase):
                 self.assertEqual(guard.finish(page, self.record(**attrs)), signin.BLOCKED)
                 guard.close()
 
+    def allow_recovery_build(self):
+        import continuum_setup as c
+        from unittest.mock import patch
+        for flag in ("LIVE", "PROBE", "TRIAL", "PREREQUISITE_DEVICE", "PREREQUISITE_CERTIFICATE", "PREREQUISITE_REVOKE"):
+            self.enterContext(patch.object(c, flag, False))
+        self.enterContext(patch.object(c, "TRIAL_INVENTORY", True))
+
+    def blocked(self):
+        self.path.write_text('{"schema":1,"state":"blocked"}')
+
+    def test_recovery_only_blocked_and_owner_consent(self):
+        self.allow_recovery_build()
+        self.blocked()
+        first = signin.AuthLimit(self.home, recovery=True)
+        self.addCleanup(first.close)
+        marker = pathlib.Path(first.recovery_path)
+        with self.assertRaisesRegex(Stop, "declined"):
+            first.begin(lambda _: False)
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(self.path.read_text())["state"], "blocked")
+        prompts = []
+        first.begin(lambda q: prompts.append(q) or True)
+        self.assertEqual(prompts, [signin.RECOVERY_QUESTION])
+        self.assertEqual(json.loads(marker.read_text())["previous"], {"schema":1,"state":"blocked"})
+        self.assertEqual(json.loads(self.path.read_text())["state"], "pending")
+        self.assertEqual(first.finish(self.page(), self.record()), signin.BLOCKED)
+        first.close()
+        with self.assertRaisesRegex(Stop, "unavailable"):
+            signin.AuthLimit(self.home, recovery=True)
+        with self.assertRaisesRegex(Stop, "blocked"):
+            signin.AuthLimit(self.home)
+
+    def test_recovery_never_opens_pending_or_invalid_or_ready(self):
+        self.allow_recovery_build()
+        for value in (None, "", '{"schema":1,"state":"pending"}', '{"schema":1,"state":"ready"}', '{"schema":1,"state":"retry"}', '{"schema":1,"state":"blocked","state":"blocked"}'):
+            with self.subTest(record=value):
+                if value is None:
+                    self.path.unlink(missing_ok=True)
+                else:
+                    self.path.write_text(value)
+                with self.assertRaises(Stop):
+                    signin.AuthLimit(self.home, recovery=True)
+
+    def test_recovery_success_releases_block_but_preserves_marker(self):
+        self.allow_recovery_build()
+        self.blocked()
+        first = signin.AuthLimit(self.home, recovery=True)
+        first.begin(lambda _: True)
+        self.assertIsNone(first.finish(self.page(), self.record(), success=True))
+        first.close()
+        self.assertTrue(pathlib.Path(first.recovery_path).is_file())
+        second = signin.AuthLimit(self.home)
+        self.assertEqual(second.previous, "ready")
+        second.close()
+        self.blocked()
+        with self.assertRaises(Stop):
+            signin.AuthLimit(self.home, recovery=True)
+
+    def test_recovery_readiness_failure_keeps_marker_unused(self):
+        self.allow_recovery_build()
+        self.blocked()
+        from unittest.mock import patch
+        with patch.object(program, "folder", return_value=self.home), \
+                patch.object(apple, "prepare_sign_in", return_value=([], False)), \
+                patch.object(signin, "SignIn") as page, patch.object(program, "yes") as yes:
+            with self.assertRaisesRegex(Stop, "No Apple ID or password"):
+                program.sign_in(lambda *a: None, recovery=True)
+            page.assert_not_called()
+            yes.assert_not_called()
+        self.assertFalse(list(pathlib.Path(self.home).glob("auth-recovery-*.json")))
+        self.assertEqual(json.loads(self.path.read_text())["state"], "blocked")
+
+    def test_recovery_crash_consumes_marker_and_never_opens_pending(self):
+        self.allow_recovery_build()
+        self.blocked()
+        first = signin.AuthLimit(self.home, recovery=True)
+        first.begin(lambda _: True)
+        first.close()
+        with self.assertRaises(Stop):
+            signin.AuthLimit(self.home, recovery=True)
+        with self.assertRaises(Stop):
+            signin.AuthLimit(self.home)
+
+    def test_recovery_requires_inventory_only(self):
+        self.allow_recovery_build()
+        self.blocked()
+        import continuum_setup as c
+        from unittest.mock import patch
+        for flag in ("LIVE", "PROBE", "TRIAL", "PREREQUISITE_DEVICE", "PREREQUISITE_CERTIFICATE", "PREREQUISITE_REVOKE", "TRIAL_INVENTORY"):
+            with self.subTest(flag=flag), patch.object(c, flag, not getattr(c, flag)):
+                with self.assertRaisesRegex(Stop, "cannot recover"):
+                    signin.AuthLimit(self.home, recovery=True)
+
+    def test_recovery_pre_account_failure_does_not_rearm_recovery(self):
+        self.allow_recovery_build()
+        self.blocked()
+        first = signin.AuthLimit(self.home, recovery=True)
+        first.begin(lambda _: True)
+        self.assertEqual(first.finish(self.page(message=signin.PRE_ACCOUNT),
+                         self.record(pre_account_unavailable=True, tries=[], srp_steps=0, proof=None)), signin.BLOCKED)
+        first.close()
+        with self.assertRaises(Stop):
+            signin.AuthLimit(self.home, recovery=True)
+
     def test_cancel_before_credentials_does_not_consume_attempt(self):
         first = self.open()
         self.assertIsNone(first.finish(self.page(sent=False), self.record()))
