@@ -17,4 +17,4 @@ The ideas it tests:
 
     sh build.sh OUTPUT_DIR
     xcrun simctl install DEVICE OUTPUT_DIR/DiscoverLab.app
-    sh capture.sh DEVICE SHOTS NAME light large -- -screen browse|sources|add|empty
+    sh capture.sh DEVICE SHOTS NAME light large -- -screen browse|sources|add|empty|refused|changed

@@ -2,7 +2,7 @@
 // Simulator-only design study with fictional sources and apps. It fetches, adds, shares, downloads, signs and installs
 // nothing: every action is simulated and says so.
 //
-// Launch arguments: -screen browse|sources|add|empty   -query TEXT
+// Launch arguments: -screen browse|sources|add|empty|refused|changed   -query TEXT
 
 import SwiftUI
 
@@ -54,6 +54,8 @@ final class Model: ObservableObject {
     @Published var query: String
     @Published var showSources: Bool
     @Published var adding: Bool
+    @Published var refused: Bool
+    @Published var changed: Bool
     @Published var said = ""
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
@@ -66,6 +68,8 @@ final class Model: ObservableObject {
         query = value("query", "")
         showSources = screen == "sources" || screen == "add"
         adding = screen == "add"
+        refused = screen == "refused"
+        changed = screen == "changed"
     }
 
     var apps: [Listing] {
@@ -147,6 +151,8 @@ struct Discover: View {
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .bottom) { if !model.sources.isEmpty { SearchField() } }
             .sheet(isPresented: $model.showSources) { Sources() }
+            .sheet(isPresented: $model.refused) { Refused() }
+            .sheet(isPresented: $model.changed) { Changed() }
         }
     }
 
@@ -366,6 +372,63 @@ struct AddSource: View {
             .safeAreaInset(edge: .bottom) {
                 Text("Simulated preview. Nothing was fetched.").font(.footnote).foregroundStyle(.secondary).padding()
             }
+        }
+    }
+}
+
+// MARK: - Refused and changed: plain words, no cryptography
+
+/// A link that isn't secure is refused outright: there's no "add anyway".
+struct Refused: View {
+    @EnvironmentObject var model: Model
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                Image(systemName: "lock.slash").font(.largeTitle).foregroundStyle(.orange)
+                Text("This source can't be added").font(.title2.weight(.bold))
+                Text("cheapapps.example sends its list over a connection that isn't secure, so anyone on the network could change which apps it offers.")
+                Text("Continuum only adds sources that use a secure connection (https). If you trust whoever publishes it, ask them for a secure link.")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button { model.refused = false } label: { Text("OK").frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                Text("Simulated. Nothing was fetched.").font(.footnote).foregroundStyle(.secondary)
+            }
+            .padding(24)
+        }
+    }
+}
+
+/// The source now says it is someone else. Updates from it pause; installed apps stay as they are.
+struct Changed: View {
+    @EnvironmentObject var model: Model
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("Updates from Open Studio are paused", systemImage: "pause.circle").font(.headline)
+                        Text("Open Studio now describes itself differently from when you added it. Until you decide, Continuum won't install updates from it. Your apps from it stay in your Library and keep their data.")
+                            .font(.subheadline)
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section("What changed") {
+                    LabeledContent("When you added it", value: "openstudio.example")
+                    LabeledContent("Now", value: "studio-apps.example")
+                    LabeledContent("Apps affected", value: "Studio, Lens")
+                }
+                Section {
+                    Button("Keep Updates Paused") { model.changed = false }
+                    Button("Trust the New Publisher…") { model.said = "Would ask again, with the details (simulated)." }
+                    Button("Remove Source…", role: .destructive) { model.said = "Remove Open Studio (simulated)." }
+                } footer: {
+                    Text("This can be an ordinary move, or someone else taking over. Continuum can't tell which, so it asks you. Simulated: nothing changed.")
+                }
+            }
+            .navigationTitle("Open Studio")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.changed = false } } }
         }
     }
 }
