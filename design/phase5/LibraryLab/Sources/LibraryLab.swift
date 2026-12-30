@@ -33,6 +33,12 @@ final class Lab: ObservableObject {
     @Published var blocked: LabApp?
     @Published var showStatus: Bool
     let started = Date()
+    /// Set by the combined prototype to go to Activity; standalone, the lab only says where recovery would be.
+    var recover: (() -> Void)?
+
+    func showRecovery() {
+        if let recover { recover() } else { said = "Recovery in Activity (not part of this study)." }
+    }
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         func value(_ key: String, _ fallback: String) -> String {
@@ -106,35 +112,6 @@ final class Lab: ObservableObject {
     func togglePin(_ app: LabApp, limit: Int) {
         if let i = pinned.firstIndex(of: app.id) { pinned.remove(at: i) }
         else if pinned.count < limit { pinned.append(app.id) }
-    }
-}
-
-// MARK: - The app
-
-@main
-struct LibraryLabApp: App {
-    @StateObject private var lab = Lab()
-    var body: some Scene {
-        WindowGroup {
-            TabView {
-                LibraryScreen().tabItem { Label("Library", systemImage: "square.grid.2x2") }
-                Placeholder(title: "Discover").tabItem { Label("Discover", systemImage: "safari") }
-                Placeholder(title: "Activity").tabItem { Label("Activity", systemImage: "waveform.path.ecg") }
-                Placeholder(title: "Ecosystem").tabItem { Label("Ecosystem", systemImage: "laptopcomputer.and.iphone") }
-                Placeholder(title: "Settings").tabItem { Label("Settings", systemImage: "gearshape") }
-            }
-            .environmentObject(lab)
-        }
-    }
-}
-
-struct Placeholder: View {
-    let title: String
-    var body: some View {
-        NavigationStack {
-            ContentUnavailableView(title, systemImage: "hammer", description: Text("Not part of this study."))
-                .navigationTitle(title)
-        }
     }
 }
 
@@ -271,7 +248,7 @@ struct StatusLine: View {
                       systemImage: c.expired > 0 ? "clock.badge.exclamationmark" : "questionmark.circle")
                     .font(.subheadline.weight(.semibold))
                 Text(words).font(.footnote).foregroundStyle(.secondary)
-                Button("Show Recovery") { lab.said = "Recovery in Activity (not part of this study)." }
+                Button("Show Recovery") { lab.showRecovery() }
                     .buttonStyle(.borderedProminent).controlSize(.small)
             }
             .padding(12)
@@ -445,7 +422,7 @@ struct Blocked: View {
                  ? "This app keeps its own signature. Your other apps aren't affected."
                  : "This app works through Continuum's signature, like \(lab.apps.filter { !$0.signedOnItsOwn }.count - 1) other apps here.")
                 .font(.callout)
-            Button { lab.blocked = nil; lab.said = "Recovery in Activity (not part of this study)." } label: {
+            Button { lab.blocked = nil; lab.showRecovery() } label: {
                 Text("Show Recovery").frame(maxWidth: .infinity)
             }.buttonStyle(.borderedProminent).controlSize(.large)
             HStack {

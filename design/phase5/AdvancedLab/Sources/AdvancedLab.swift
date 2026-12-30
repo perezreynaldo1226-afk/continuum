@@ -14,58 +14,54 @@ private func value(_ k: String) -> String? {
     return a[i + 1]
 }
 
-enum Page: String, Hashable { case details, report, safety }
-
-@main
-struct AdvancedLabApp: App {
-    var body: some Scene {
-        WindowGroup { Advanced(start: value("-screen").flatMap(Page.init(rawValue:))).tint(actionTint) }
-    }
-}
+enum AdvancedPage: String, Hashable { case details, report, safety }
 
 // MARK: - Advanced: three doors, nothing that weakens a check
 
+/// Standalone: its own navigation stack. Embedded (Settings › Advanced): use AdvancedList inside the host's stack.
 struct Advanced: View {
-    @State private var path: [Page]
+    @State private var path: [AdvancedPage]
+    init(start: AdvancedPage?) { _path = State(initialValue: start.map { [$0] } ?? []) }
+    var body: some View { NavigationStack(path: $path) { AdvancedList() } }
+}
+
+struct AdvancedList: View {
     @State private var detailedLog = false
-    init(start: Page?) { _path = State(initialValue: start.map { [$0] } ?? []) }
     var body: some View {
-        NavigationStack(path: $path) {
             List {
                 Section {
-                    NavigationLink(value: Page.details) {
-                        Row("Technical Details", "Versions, signing and pairing, in technical terms", "cpu")
+                    NavigationLink(value: AdvancedPage.details) {
+                        AdvancedRow("Technical Details", "Versions, signing and pairing, in technical terms", "cpu")
                     }
                 } footer: { Text("The same facts Activity explains in everyday words.") }
                 Section {
-                    NavigationLink(value: Page.report) {
-                        Row("Diagnostic Report", "See exactly what's in it before you share it", "doc.text.magnifyingglass")
+                    NavigationLink(value: AdvancedPage.report) {
+                        AdvancedRow("Diagnostic Report", "See exactly what's in it before you share it", "doc.text.magnifyingglass")
                     }
                     Toggle(isOn: $detailedLog) {
-                        Row("Keep a Detailed Log", "Stays on this iPhone · cleared after 7 days", "list.bullet.rectangle")
+                        AdvancedRow("Keep a Detailed Log", "Stays on this iPhone · cleared after 7 days", "list.bullet.rectangle")
                     }
                 } header: { Text("Diagnostics") } footer: {
                     Text("Continuum never sends a report or log by itself. Simulated here: nothing is recorded.")
                 }
                 Section {
-                    NavigationLink(value: Page.safety) {
-                        Row("Safety Checks", "All 8 always on", "checkmark.shield")
+                    NavigationLink(value: AdvancedPage.safety) {
+                        AdvancedRow("Safety Checks", "All 8 always on", "checkmark.shield")
                     }
                 } footer: { Text("Advanced settings explain the checks. None of them can be turned off.") }
             }
             .navigationTitle("Advanced")
-            .navigationDestination(for: Page.self) { page in
+            .navigationDestination(for: AdvancedPage.self) { page in
                 switch page {
                 case .details: Details()
                 case .report: Report()
                 case .safety: Safety()
                 }
             }
-        }
     }
 }
 
-struct Row: View {
+private struct AdvancedRow: View {
     let title: String, detail: String, symbol: String
     init(_ t: String, _ d: String, _ s: String) { title = t; detail = d; symbol = s }
     var body: some View {
@@ -80,7 +76,7 @@ struct Row: View {
 
 // MARK: - Technical details: facts, never identifiers
 
-struct Details: View {
+private struct Details: View {
     var body: some View {
         List {
             Section("Signing") {
@@ -109,7 +105,7 @@ struct Details: View {
 
 // MARK: - Diagnostic report: what's in it, what never is, and the text itself
 
-struct Report: View {
+private struct Report: View {
     @State private var names = flag("-names")
     @State private var sources = flag("-sources")
     @State private var sharing = false
@@ -171,17 +167,17 @@ struct Report: View {
     }
 }
 
-struct Fact: View {
+private struct Fact: View {
     let text: String
     init(_ t: String) { text = t }
     var body: some View { Label(text, systemImage: "checkmark").labelStyle(Line(tint: actionTint)) }
 }
-struct Never: View {
+private struct Never: View {
     let text: String
     init(_ t: String) { text = t }
     var body: some View { Label(text, systemImage: "minus.circle").labelStyle(Line(tint: .secondary)) }
 }
-struct Line: LabelStyle {
+private struct Line: LabelStyle {
     let tint: Color
     func makeBody(configuration: Configuration) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -193,7 +189,7 @@ struct Line: LabelStyle {
 
 // MARK: - Safety checks: explained, never switchable
 
-struct Safety: View {
+private struct Safety: View {
     let checks: [(String, String)] = [
         ("Secure sources only", "Plain HTTP, failed certificates and insecure redirects are refused."),
         ("Source changes need review", "Updates pause when a source's address or declared identity changes."),
