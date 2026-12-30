@@ -28,7 +28,8 @@ for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApp
     if word in trial:raise RuntimeError("trial.py uses "+word)
 # The prerequisites: their own switch, off; only the two requests they were designed for, through Continuum's one way to each.
 pre=source["prerequisites.py"].split('"""',2)[2]
-if any(source["__init__.py"].count(s+" = False\n")!=1 or text.count(s+" = ")!=1 for s in ("PREREQUISITE_DEVICE","PREREQUISITE_CERTIFICATE")) or "check_live" in pre or \
+# This disposable branch only: registering the iPhone is on. The certificate request, and everything else, stays off.
+if any(source["__init__.py"].count(s+" = "+v+"\n")!=1 or text.count(s+" = ")!=1 for s,v in (("PREREQUISITE_DEVICE","True"),("PREREQUISITE_CERTIFICATE","False"))) or "check_live" in pre or \
         pre.count('CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}\n')!=1 or "PREREQUISITE_" in source["trial.py"]+source["phone.py"]+source["apple.py"]+source["setup.py"]+source["journal.py"].replace("PREREQUISITE_STATES","").replace("PREREQUISITES_FOLDER",""):
     raise RuntimeError("the prerequisites are not switched off by themselves")
 for word in ("addAppId","downloadTeamProvisioningProfile","addApplicationGroup","assignApplicationGroup","updateAppId","install_profile",".add_profile(",

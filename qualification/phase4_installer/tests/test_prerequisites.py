@@ -32,7 +32,7 @@ class Here(Place):
         self.flow = None
 
     def close(self):
-        continuum_setup.PREREQUISITE_DEVICE = continuum_setup.PREREQUISITE_CERTIFICATE = False
+        continuum_setup.PREREQUISITE_DEVICE, continuum_setup.PREREQUISITE_CERTIFICATE = True, False       # This branch's.
         if self.flow:
             self.flow.close()
         super().close()
@@ -84,12 +84,13 @@ class Case(unittest.TestCase):
 
 class Gate(unittest.TestCase):
     def test_off_in_a_fresh_process(self):
-        """Off by itself: LIVE, TRIAL and TRIAL_INVENTORY open nothing of it."""
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\nassert continuum_setup.PREREQUISITE_DEVICE is continuum_setup.PREREQUISITE_CERTIFICATE is False\n"
+        """On this branch only registering is on. The certificate request is off, and LIVE, TRIAL and TRIAL_INVENTORY open nothing of it."""
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\nassert continuum_setup.PREREQUISITE_DEVICE is True and continuum_setup.PREREQUISITE_CERTIFICATE is False\n"
                 "continuum_setup.LIVE = continuum_setup.TRIAL = continuum_setup.TRIAL_INVENTORY = True\n"
-                "for f, a in ((pre.Prerequisites, ('/x',)), (pre.sign_in, ('a', 'b', None, None)), (pre.main, (['look'],)), (pre.main, (['device'],)),\n"
-                "             (pre.main, (['certificate'],))):\n"
-                "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e), e\n        continue\n    raise SystemExit('open')\n"
+                "g = pre.Guard.__new__(pre.Guard); g.team = 'T'\n"
+                "for f, a in ((pre.main, (['certificate'],)), (pre.check, ('certificate',)), (g.allow, ('submitDevelopmentCSR', 'T', {}))):\n"
+                "    try:\n        f(*a)\n    except Stop as e:\n        assert 'can\\'t ask for a certificate' in str(e), e\n        continue\n    raise SystemExit('open')\n"
+                "pre.check('device')\n"
                 "assert pre.CHANGES == {'device': 'addDevice', 'certificate': 'submitDevelopmentCSR'}\nprint('closed')\n")
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
         self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
