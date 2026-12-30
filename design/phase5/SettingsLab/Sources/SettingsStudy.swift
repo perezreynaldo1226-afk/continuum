@@ -1,0 +1,294 @@
+import SwiftUI
+
+// Standalone simulator-only design lab. No account, signing, notifications, disk, or network operations.
+private let settingsTint = Color(red:0.05,green:0.55,blue:0.55)
+private enum Topic: String, CaseIterable, Identifiable {
+    case account, renewal, appearance, storage, privacy, advanced, about
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .account: return "Apple Account"
+        case .renewal: return "Renewal"
+        case .appearance: return "Library & Appearance"
+        case .storage: return "Storage & Backups"
+        case .privacy: return "Privacy & Permissions"
+        case .advanced: return "Advanced"
+        case .about: return "About Continuum"
+        }
+    }
+    var subtitle: String {
+        switch self {
+        case .account: return "Account and signing preferences"
+        case .renewal: return "Methods, schedule and reminders"
+        case .appearance: return "Layout, pins and display"
+        case .storage: return "Manage app data and backups"
+        case .privacy: return "Permissions and sharing choices"
+        case .advanced: return "Technical details and diagnostics"
+        case .about: return "Guides, version and open-source credits"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .account: return "person.crop.circle"
+        case .renewal: return "arrow.trianglehead.clockwise"
+        case .appearance: return "square.grid.2x2"
+        case .storage: return "externaldrive"
+        case .privacy: return "lock.shield"
+        case .advanced: return "slider.horizontal.3"
+        case .about: return "info.circle"
+        }
+    }
+    var keywords: String {
+        switch self {
+        case .account: return "apple id certificate signing revoke switch sign out"
+        case .renewal: return "automatic renew schedule notification reminders wifi mac"
+        case .appearance: return "grid list shelf icons pinned search compact accessibility theme collection"
+        case .storage: return "backup restore delete space files data"
+        case .privacy: return "permission network device sharing"
+        case .advanced: return "diagnostic export report developer signing technical"
+        case .about: return "version licenses credits help guide tutorial livecontainer sidestore baristore"
+        }
+    }
+}
+private enum LayoutChoice: String, CaseIterable, Identifiable {
+    case grid = "Grid", list = "List", shelf = "Shelf"
+    var id: String { rawValue }
+}
+private struct Preferences {
+    var layout = LayoutChoice.grid
+    var showNames = true
+    var autoRequested = false
+    var remindersRequested = true
+    var method = "Automatic selection"
+    var leadTime = "1 day before"
+}
+private struct SettingsStudy: View {
+    @State private var query = ""
+    @State private var preferences = Preferences()
+    @State private var showGuide = false
+    private var matches: [Topic] {
+        let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        return Topic.allCases.filter { term.isEmpty || ($0.title+" "+$0.subtitle+" "+$0.keywords).localizedCaseInsensitiveContains(term) }
+    }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading,spacing:20) {
+                    HStack {
+                        Text("Settings").font(.system(.largeTitle,design:.rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        Button { showGuide = true } label: {
+                            Image(systemName:"info.circle").font(.title3).frame(minWidth:44,minHeight:44)
+                        }.accessibilityLabel("How settings work")
+                    }
+                    HStack {
+                        Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Search settings",text:$query).autocorrectionDisabled()
+                        if !query.isEmpty { Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }.accessibilityLabel("Clear search") }
+                    }.padding(12).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:15))
+                    if query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                        grouped([.account,.renewal,.appearance])
+                        grouped([.storage,.privacy,.advanced])
+                        grouped([.about])
+                    } else if matches.isEmpty {
+                        Text("No matching settings").foregroundStyle(.secondary).padding(.vertical,24)
+                    } else {
+                        grouped(matches)
+                    }
+                    Text("Design preview · preferences are simulated").font(.caption).foregroundStyle(.secondary)
+                }.padding(20).frame(maxWidth:660)
+            }.navigationBarHidden(true)
+            .navigationDestination(for:Topic.self) { topic in
+                TopicDetail(topic:topic,preferences:$preferences)
+            }
+            .sheet(isPresented:$showGuide) { SettingsGuide() }
+        }.tint(settingsTint)
+    }
+    func grouped(_ topics:[Topic]) -> some View {
+        VStack(spacing:0) {
+            ForEach(topics) { topic in
+                NavigationLink(value:topic) {
+                    HStack(spacing:12) {
+                        Image(systemName:topic.symbol == "arrow.trianglehead.clockwise" ? "arrow.clockwise" : topic.symbol)
+                            .font(.system(size:20,weight:.medium))
+                            .foregroundStyle(settingsTint)
+                            .frame(width:40,height:40)
+                            .background(settingsTint.opacity(0.11),in:RoundedRectangle(cornerRadius:12))
+                            .accessibilityHidden(true)
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(topic.title).font(.headline).foregroundStyle(.primary)
+                            Text(topic.subtitle).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength:8)
+                        Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }.padding(13).frame(minHeight:68)
+                }.buttonStyle(.plain)
+                if topic != topics.last { Divider().padding(.leading,65) }
+            }
+        }.background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:20))
+    }
+}
+private struct TopicDetail: View {
+    let topic: Topic
+    @Binding var preferences: Preferences
+    @State private var showGuide = false
+    @State private var actionReview: String?
+    var body: some View {
+        List {
+            switch topic {
+            case .account:
+                Section {
+                    LabeledContent("Apple account",value:"Demo account")
+                    Text("No Apple account is connected to this study.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Account changes") {
+                    plannedAction("Switch account")
+                    plannedAction("Sign out")
+                    plannedAction("Review certificate revocation")
+                } footer: {
+                    Text("Changes require a separately validated plan, consequences and explicit confirmation. None can be performed here.")
+                }
+            case .renewal:
+                Section("Preferences") {
+                    Toggle("Request automatic renewal",isOn:$preferences.autoRequested)
+                    Picker("Preferred method",selection:$preferences.method) {
+                        ForEach(["Automatic selection","On-device first","Mac assistance if available"],id:\.self) { Text($0) }
+                    }
+                    Text("A preference doesn't enable an unavailable method. Activity shows actual renewal availability and recovery.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Reminders") {
+                    Toggle("Request reminders",isOn:$preferences.remindersRequested)
+                    Picker("Remind me",selection:$preferences.leadTime) {
+                        ForEach(["1 day before","2 days before","3 days before"],id:\.self) { Text($0) }
+                    }.disabled(!preferences.remindersRequested)
+                    Text("Preview only. No schedules or notification permissions are changed.").font(.footnote).foregroundStyle(.secondary)
+                }
+            case .appearance:
+                Section("Layout") {
+                    Picker("App layout",selection:$preferences.layout) {
+                        ForEach(LayoutChoice.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented)
+                    LayoutPreview(layout:preferences.layout,names:preferences.showNames)
+                    Toggle("Show names below icons",isOn:$preferences.showNames).disabled(preferences.layout == .list)
+                }
+                Section("Library") {
+                    Text("Pinned apps and collections can be managed from the Library's options menu.").font(.subheadline)
+                    Text("Text size, contrast and reduced motion follow system preferences.").font(.footnote).foregroundStyle(.secondary)
+                }
+            case .storage:
+                Section("Backups") {
+                    plannedAction("Make a backup")
+                    plannedAction("Review restore")
+                }
+                Section("Data management") {
+                    plannedAction("Review stored data")
+                    plannedAction("Review data deletion")
+                } footer: {
+                    Text("No storage inspection or file operation takes place in this lab. Restores and deletion require their own safety review.")
+                }
+            case .privacy:
+                Section("Permissions") {
+                    LabeledContent("Local network",value:"Not checked")
+                    LabeledContent("Notifications",value:"Not checked")
+                    Text("The real app must explain the purpose of each permission before asking. This lab requests nothing.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Sharing") {
+                    Text("App and repository references are shared by choice. Credentials, signing keys and private app data are excluded from ordinary sharing.")
+                }
+            case .advanced:
+                Section("Advanced study") {
+                    Text("Technical details and privacy-preserving diagnostics are being designed separately. No safety overrides.")
+                }
+            case .about:
+                Section {
+                    LabeledContent("Build",value:"Settings design lab")
+                    Button("How Continuum works") { showGuide = true }
+                }
+                Section("Built on community work") {
+                    Text("LiveContainer")
+                    Text("SideStore")
+                    Text("BariStore")
+                    Text("The production About page will include exact dependency versions and applicable license notices.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }.navigationTitle(topic.title).navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented:$showGuide) { SettingsGuide() }
+        .sheet(isPresented:Binding(get:{actionReview != nil},set:{if !$0 {actionReview = nil}})) {
+            NavigationStack {
+                VStack(alignment:.leading,spacing:17) {
+                    Label(actionReview ?? "Review action",systemImage:"exclamationmark.shield").font(.title2.bold())
+                    Text("Not available in this design lab.").font(.headline)
+                    Text("Before changing anything, Continuum would show the exact target, a validated plan and the consequences. You would approve separately.").foregroundStyle(.secondary)
+                    Text("No account, certificate, app or data has been changed.").font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                }.padding(24).navigationTitle("Review action").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Close") { actionReview = nil } } }
+            }.tint(settingsTint)
+        }
+    }
+    func plannedAction(_ name:String) -> some View {
+        Button { actionReview = name } label: {
+            HStack {
+                Text(name).foregroundStyle(.primary)
+                Spacer()
+                Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+private struct LayoutPreview: View {
+    let layout: LayoutChoice
+    let names: Bool
+    private let marks = ["globe.americas","book","camera","scribble"]
+    private let titles = ["Atlas","Reader","Lens","Studio"]
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            if layout == .list {
+                ForEach(0..<4,id:\.self) { index in
+                    HStack { mark(index); Text(titles[index]).font(.subheadline); Spacer() }
+                }
+            } else {
+                if layout == .shelf { Text("Pinned").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(minimum:38)),count:4),spacing:12) {
+                    ForEach(0..<4,id:\.self) { index in
+                        VStack(spacing:5) {
+                            mark(index)
+                            if names { Text(titles[index]).font(.caption2).lineLimit(2) }
+                        }
+                    }
+                }.padding(layout == .shelf ? 8 : 0)
+                    .background(layout == .shelf ? settingsTint.opacity(0.08) : Color.clear,in:RoundedRectangle(cornerRadius:16))
+            }
+        }.padding(.vertical,8).accessibilityLabel("\(layout.rawValue) layout preview")
+    }
+    func mark(_ index:Int) -> some View {
+        Image(systemName:marks[index]).font(.system(size:19,weight:.medium))
+            .foregroundStyle(Color.white).frame(width:42,height:42)
+            .background([Color.teal,Color.blue,Color.orange,Color.purple][index],in:RoundedRectangle(cornerRadius:12))
+            .accessibilityHidden(true)
+    }
+}
+private struct SettingsGuide: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            TabView {
+                page("slider.horizontal.3","Make it yours","Change the Library layout, choose renewal preferences and manage reminders here.")
+                page("waveform.path","Know what is happening","Activity explains renewal status and guides recovery. Preferences don't guarantee a method is available.")
+                page("lock.shield","Stay in control","Account and data changes require a reviewed plan and separate approval. Technical diagnostics do not disable safety checks.")
+            }.tabViewStyle(.page(indexDisplayMode:.always)).indexViewStyle(.page(backgroundDisplayMode:.always))
+                .navigationTitle("Settings guide").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { dismiss() } } }
+        }.tint(settingsTint)
+    }
+    func page(_ icon:String,_ title:String,_ description:String) -> some View {
+        VStack(spacing:18) {
+            Image(systemName:icon).font(.system(size:60,weight:.light)).foregroundStyle(settingsTint)
+            Text(title).font(.system(.title,design:.rounded).weight(.bold)).multilineTextAlignment(.center)
+            Text(description).multilineTextAlignment(.center).foregroundStyle(.secondary)
+        }.padding(28)
+    }
+}
+@main struct SettingsLabApp: App {
+    var body: some Scene { WindowGroup { SettingsStudy() } }
+}
