@@ -48,8 +48,8 @@ enum Fixture: String, CaseIterable, Identifiable {
     var explanation: String {
         switch self {
         case .healthy: return "12 app signatures are ready."
-        case .sharedExpired: return "The shared signature has expired."
-        case .ownExpired: return "Terminal’s independent signature has expired."
+        case .sharedExpired: return "The apps that share Continuum need renewal."
+        case .ownExpired: return "Terminal needs renewal. Your other 11 apps aren’t affected."
         case .unknown: return "Continuum couldn’t check the shared signature. It may still be valid."
         case .uncertain: return "We’re not sure your last renewal went through. Continuum won’t send it again until it has checked the outcome."
         }
@@ -76,8 +76,18 @@ enum Fixture: String, CaseIterable, Identifiable {
         return Fixture(rawValue: arguments[i + 1]) ?? .healthy
     }
 }
-// The shared proportional Thread view will be supplied from Claude's isolated lab once
-// its interface is agreed. Until then, Activity intentionally uses no decorative divider.
+// Thread comes from Claude's pinned shared source, included separately by build.sh.
+extension SigningGroup {
+    var threadSegment: ThreadSegment {
+        let state: ThreadReadiness
+        switch readiness {
+        case .ready: state = .ready
+        case .expired: state = .expired
+        case .unknown: state = .unknown
+        }
+        return ThreadSegment(id: id, name: title, apps: count, readiness: state, unconfirmed: unconfirmedRenewal)
+    }
+}
 struct GroupStatusRows: View {
     let groups: [SigningGroup]
     var body: some View {
@@ -104,14 +114,17 @@ struct ActivityStudy: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    Text("Activity").font(.system(size: 38, weight: .bold, design: .rounded))
+                    Text("Activity").font(.system(.largeTitle, design: .rounded).weight(.bold))
                         .accessibilityAddTraits(.isHeader)
+                    let segments = fixture.groups.map(\.threadSegment)
+                    ContinuumThread(segments)
+                    // The Thread has its own accessibility label. Avoid repeating it to VoiceOver.
+                    Text(ContinuumThread.summary(segments)).font(.subheadline).accessibilityHidden(true)
                     if fixture == .healthy {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(fixture.title).font(.headline).accessibilityAddTraits(.isHeader)
                             Text("4 days").font(.system(.largeTitle, design: .rounded).weight(.semibold))
                             Text("Shared signature remaining").font(.subheadline)
-                            Text(fixture.explanation).font(.subheadline)
                             Button { detail = true } label: {
                                 Label(fixture.action, systemImage: "chevron.right").font(.subheadline.weight(.medium))
                             }.buttonStyle(.plain)
