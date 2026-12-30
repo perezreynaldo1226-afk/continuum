@@ -24,6 +24,7 @@
         "LiveContainerSwiftUI/Models/LCTab.swift": "f9efd1f8d7c079a050f711454aa63551e57b2215",
         "LiveContainerSwiftUI/Utilities/Shared.swift": "6e0ce4f306a6bda2a60e76151cea7d17088b7938",
         "LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift": "82dc67b08986d527de6cd732185b528a4d89cd56",
+        "LiveContainer/utils.h": "665eeeb6fc55928e276fd64b224f3041aba6ec54",
         "LiveContainer/LCBootstrap.m": "857a6f17c63ec7957f87259afc589f57497e2bba",
         "LiveContainer/LCSharedUtils.h": "daf7b7b852928545dcb4cf284ecb67453f65ab71",
         "LiveContainer/LCSharedUtils.m": "902ea83bf2dbd77967b0350cc3eaf712cf89b971",
