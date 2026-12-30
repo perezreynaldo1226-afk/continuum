@@ -20,14 +20,14 @@ profile or app group is asked for, and nothing is signed, uploaded, installed or
 - It is only for an iPhone on which Continuum was never installed.
 
 **One certificate per run.** The second is a separate run, with its own permission, and only after the first has been confirmed
-gone from a fresh, complete list (step 4).
+gone, on a fresh read-only inventory of the account (step 4).
 
 ## What it does
 
 | Where | What | What it doesn't do |
 | --- | --- | --- |
 | Apple | The same sign-in page as before (unchanged since `383d4a2`) and the same anisette servers. Only lists are read: teams, certificates, App IDs, devices. Each certificate's number must match the one inside it. After your two answers, everything is read again and must match. Then **one request: `revokeDevelopmentCert`**, for the one you chose. Then the whole certificate list is read again, and it must no longer be there | No other request can leave: anything else is refused first. Continuum's own certificate and anything named for Continuum or BariStore is never listed. If the answer is unclear, it is never sent again. The certificate's number is only in the request, never written down or shown |
-| iPhone | Through the pairing of the diagnostics, read only: its number, iOS version and build, start; the whole list of its apps (it must be complete), and whether a copy of Continuum is there | No upload, no install, nothing removed, no profile, no pairing file written |
+| iPhone | Through the pairing of the diagnostics, read only: its number, iOS version and build, start; the whole list of its apps (it must be complete), and whether any of them carries Continuum's marker. That is limited evidence: it doesn't prove no copy of Continuum is there, which is why your `never` is asked for too | No upload, no install, nothing removed, no profile, no pairing file written |
 | Here | In `Documents/.continuum-setup`: `prerequisites.json`, with what you agreed to (written before the request is sent), and the journal | No signing key is made. If Continuum's records show anything was ever installed from here, it refuses |
 
 ## Before
@@ -79,7 +79,8 @@ python3 -m continuum_setup.prerequisites revoke
 6. At **Type "revoke certificate" to go on:** type exactly `revoke certificate`. Anything else stops, and nothing is asked.
 7. It reads everything again. If anything changed since (the certificates, the iPhone's apps, another start of the iPhone), it stops
    and asks nothing.
-8. It asks Apple once, reads the whole certificate list again, and prints `{"done": "revoke"}` only if the one you chose is gone.
+8. It asks Apple once, reads Apple's whole certificate list again, and prints `{"done": "revoke"}` only if the one you chose is no
+   longer on that fresh list.
 
 Send only that last line. **Then stop.** Don't start the second one.
 
@@ -98,24 +99,47 @@ Until you typed `revoke certificate`, nothing was asked of your developer accoun
 | "Apple lists a certificate …" / "Apple's list … came back incomplete" / "… changed while it was read." | Apple's list couldn't be trusted | Send that line |
 | "Apple couldn't be reached, and nothing was asked." | Nothing left this iPhone | Send that line; it may be agreed to again, after the coordinator says so |
 | "Apple's answer wasn't clear. It is not sent again." / "Apple hasn't confirmed the request yet …" | Apple may or may not have done it | **Don't run `revoke` again.** Send that line and wait |
-| "That certificate was asked about before. It is never asked again." | It was asked once already | Send that line. Only `look`, when the coordinator says so |
+| "That certificate was asked about before. It is never asked again." | It was asked once already | Send that line and wait |
 | A sign-in message, or "Sign-in diagnostic …" | The sign-in stopped, nothing was asked of the account | **Don't sign in again.** Send the lines as they are |
 | Anything else | | Send that line. Don't run it again by yourself |
 
-### 4. Confirm it is gone, only when the coordinator says so
+### 4. Before the second: a fresh read-only inventory, only when the coordinator says so
+
+`{"done": "revoke"}` came from Apple's list read right after the request. Before the second certificate is even considered, the
+account is read again from scratch with the inventory you already ran for #56. It only reads: nothing is asked of the account.
+
+In the folder you made then, `inventory-8` (commit `094253629ee914964b4c2ab0aa78646a63b7beba`):
 
 ```
-python3 -m continuum_setup.prerequisites look
+cd ~/Documents/inventory-8
+python3 -c "from continuum_setup import probe; print(probe.revision())"
 ```
 
-It signs in and only reads. `"revoked": ["done"]` means a fresh, complete certificate list no longer has it. Send the last lines it
-printed. After an unclear answer, this is also how to find out; it never asks again.
+It must print exactly
+`('094253629ee914964b4c2ab0aa78646a63b7beba', 'c4540e7d44027a37b0e4edeed2e3c2516811ca81d6f5d40392b4b92065134f05')`. Then:
+
+```
+python3 -m continuum_setup.trial inventory
+```
+
+Sign in as before. Compare its summary with the earlier inventory:
+
+- `certificates: 1`, and the one listed is the one you **didn't** choose: the same kind, maker and dates as before.
+- `account: free`, `device_registered: true`, `app_ids_left: 10`, as before.
+- `setup_waits: true` is expected: that older program doesn't know the new record of the revocation and plays safe. It changes
+  nothing.
+
+If anything else differs, stop and send it. Send the summary as it is printed.
+
+**Not `prerequisites look` for this.** For a revocation already done, `look` only repeats the "done" Continuum saved; it doesn't ask
+Apple again. It reads Apple's list only for a revocation whose answer was unclear. So use `look` only after an unclear answer, and
+only when the coordinator says so; it never asks again.
 
 ### 5. The second certificate
 
-Only after the coordinator has seen step 4 and says so, and **with your own new permission for that one**. In the same `revoke-1`
-folder (the program is the same; the records stay in `.continuum-setup`), run step 2 again and choose the other one. Then step 4
-again: `"revoked": ["done", "done"]`.
+Only after the coordinator has reviewed the inventory of step 4 and says so, and **with your own new permission for that one**. In
+the same `revoke-1` folder (the program is the same; the records stay in `.continuum-setup`), check the revision as in step 1, run
+step 2 again and choose the other one. Afterwards the same fresh inventory as in step 4: `certificates: 0`.
 
 Afterwards turn the VPN off. Send nothing from `.continuum-setup` or `.continuum-diagnostic`: they have the sign-in, the pairing key
 and logs.
