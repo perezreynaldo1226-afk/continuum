@@ -7,11 +7,12 @@ import tempfile
 import threading
 import unittest
 
-from baristore.apple import anisette, gsa
+from baristore.apple import anisette, gsa, portal
 
 from continuum_setup import Stop, __main__ as program, apple
 
 EMAIL, DUMMY = "someone@example.com", "not-a-real-password-7"
+GRAND_SLAM = apple.REAL["GrandSlam"]           # BariStore's own, before any test puts a pretend one in its place.
 MAC = {"client_info": anisette.CURRENT_MAC_CLIENT_INFO, "user_agent": "akd/1.0"}
 
 
@@ -460,6 +461,243 @@ class Beneath(Case):
         text = self.said()
         self.assertIn("while getting the anisette headers", text)
         self.assertNotIn("(", text.split("headers")[-1].split("\n")[0])        # Nothing known beneath: no words for it.
+
+class Answer:
+    def __init__(self, status, body=None):
+        self.status, self.body = status, body
+
+    @property
+    def ok(self):
+        return 200 <= self.status < 300
+
+    def close(self):
+        pass
+
+    def read(self):
+        return b""
+
+    def json(self):
+        if isinstance(self.body, Exception):
+            raise self.body
+        return self.body
+
+
+class HeaderServers:
+    """Each anisette server's answer to /v3/get_headers: a status, "timeout", "dns", "unreadable" or "no headers"."""
+
+    def __init__(self, **answers):
+        self.answers, self.asked = answers, []
+
+    def post(self, url, json=None, timeout=None, redirects=0):
+        server = apple.alias(url.rsplit("/v3/", 1)[0])
+        self.asked.append(server)
+        answer = self.answers[server]
+        if answer == "timeout":
+            raise caused(gsa.http.HttpError("it did not answer in time", True), TimeoutError("timed out"))
+        if answer == "dns":
+            raise caused(gsa.http.HttpError("DNS lookup failed (nodename nor servname provided)"), apple.socket.gaierror(8, "x"))
+        if answer == "unreadable":
+            return Answer(200, ValueError("Expecting value: line 1 column 1 (char 0)"))
+        if answer == "no headers":
+            return Answer(200, {"result": "GetHeadersError", "message": "Apple's words someone@example.com"})
+        return Answer(answer)
+
+
+class AfterSignIn(Case):
+    """The sign-in finished, and the team list's anisette data couldn't be had (the owner's run on 4f70f37: "signed in", then
+    HeadersUnavailable, said as "ended at: the developer token"). BariStore's own Portal, GrandSlam.portal_headers and Anisette,
+    with pretend anisette servers."""
+
+    def teams(self, earlier=(), **answers):
+        self.assertIsNone(self.sign_in(Apple("ok")))
+        self.assertEqual(apple.record.tries[-1][2], "signed in")
+        apple.record.asked.extend(earlier)                                     # Asked during the sign-in itself.
+        identity = anisette.Anisette.__new__(anisette.Anisette)
+        identity.server = identity.via = "https://new.ani.sidestore.io"
+        identity.info, identity.keychain_id, identity.adi_pb, identity.serial = dict(MAC), b"k" * 16, b"adi", ""
+        servers = HeaderServers(**answers)
+        gs = type("Fresh", (), {"portal_headers": GRAND_SLAM.portal_headers})()
+        gs.anisette_lock, gs.recent, gs.failed_headers, gs.anisette, gs.http = threading.Lock(), None, None, identity, servers
+        account = type("Account", (), {"xcode_token": "t", "adsid": "a", "ended": False})()
+        with self.assertRaises(portal.PortalError) as caught:
+            portal.Portal(gs, account).call("listTeams")
+        return caught.exception, servers
+
+    def test_no_anisette_data_for_the_team_list(self):
+        e, servers = self.teams(earlier=[("password", "new", "HTTP 502")], new=503, io="timeout")
+        self.assertIsInstance(e, portal.HeadersUnavailable)
+        self.assertEqual(servers.asked, ["new", "io"])                       # BariStore's own order: no other server.
+        text = self.said()
+        self.assertIn("ended at: the team list", text)
+        self.assertNotIn("developer token", text)
+        self.assertIn("After the sign-in: at the team list, HeadersUnavailable (the anisette server couldn't be used).", text)
+        self.assertIn("Anisette data for it: server new: HTTP 503; server io: no answer in time.", text)
+        self.assertNotIn("502", text)
+        self.assertIn(apple.ADVICE_AFTER["HeadersUnavailable"], text)
+        with self.assertRaises(portal.PortalError):                           # A later failure doesn't take its place.
+            portal.Portal(type("Gone", (), {"portal_headers": lambda self: (_ for _ in ()).throw(RuntimeError("x")),
+                                            "http": HeaderServers()})(), None).call("listAppIds", "T")
+        later = self.said()
+        self.assertIn("ended at: the team list", later)
+        self.assertIn("After the sign-in: at the team list, HeadersUnavailable", later)
+        self.assertNotIn("developer services", later)
+
+    def test_an_unreadable_answer_and_no_name(self):
+        e, _ = self.teams(new="unreadable", io="dns")
+        self.assertIsInstance(e, portal.HeadersUnavailable)
+        self.assertIn("Anisette data for it: server new: an answer that couldn't be used; server io: the name wasn't found (DNS).",
+                      self.said())
+
+    def test_a_server_that_doesn_t_take_the_identity(self):
+        e, _ = self.teams(new=503, io="no headers")
+        self.assertIsInstance(e, portal.SessionEnded)
+        text = self.said()
+        self.assertIn("After the sign-in: at the team list, SessionEnded", text)
+        self.assertIn("server io: no headers", text)
+        self.assertIn(apple.ADVICE_AFTER["SessionEnded"], text)
+
+    def test_later_requests_are_the_developer_services(self):
+        self.assertIsNone(self.sign_in(Apple("ok")))
+        portal_ = portal.Portal(type("Gone", (), {"portal_headers": lambda self: (_ for _ in ()).throw(RuntimeError("x")), "http": HeaderServers()})(), None)
+        with self.assertRaises(portal.HeadersUnavailable):
+            portal_.call("listAppIds", "T")
+        self.assertIn("After the sign-in: at the developer services, HeadersUnavailable.", self.said())
+
+    def test_the_page_still_says_only_the_type(self):
+        from continuum_setup import signin
+        page = signin.SignIn.__new__(signin.SignIn)
+        page.cancelled = threading.Event()
+        self.assertEqual(page.explain(portal.HeadersUnavailable("https://new.ani.sidestore.io: HTTP 503")),
+                         signin.FAILED % "HeadersUnavailable")
+
+
+class Front:
+    """Continuum's client for the preflight: each host's answer to HEAD /, each anisette server's to client_info."""
+    told = {}
+
+    def __init__(self, timeout=None, fresh=None):
+        self.asked = []
+
+    def _answer(self, url):
+        host = url.split("/")[2]
+        self.asked.append(host)
+        answer = self.told.get(host, 200)
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer == "dns":
+            raise caused(gsa.http.HttpError("DNS lookup failed (nodename nor servname provided)"), apple.socket.gaierror(8, "x"))
+        if answer == "tls":
+            raise caused(gsa.http.HttpError("TLS certificate not trusted (self-signed certificate in certificate chain)"),
+                         apple.ssl.SSLCertVerificationError("self-signed certificate in certificate chain"))
+        return Answer(answer, dict(MAC))
+
+    def head(self, url, **more):
+        return self._answer(url)
+
+    def get(self, url, **more):
+        return self._answer(url)
+
+
+class Found:
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class Preflight(Case):
+    """Before the sign-in, with no Apple ID: Apple, the anisette servers, the network and the iPhone, in fixed words."""
+
+    def run_it(self, told=None, wifi=True, phone=None):
+        from baristore.pairing import netinfo
+        from continuum_setup import trial
+        Front.told = dict(told or {})
+        kept = (apple.Client, netinfo.wifi_joined, netinfo.cellular_up)
+        self.addCleanup(lambda: (setattr(apple, "Client", kept[0]), setattr(netinfo, "wifi_joined", kept[1]),
+                                 setattr(netinfo, "cellular_up", kept[2])))
+        apple.Client, netinfo.wifi_joined, netinfo.cellular_up = Front, lambda: wifi, lambda: None
+        found = Found()
+
+        def find(status):
+            if phone:
+                raise phone
+            return found
+        lines, ready = trial.preflight(lambda *a: None, find)
+        text = "\n".join(lines)
+        for secret in ("Apple's words", "sidestore", "self-signed", "nodename", EMAIL):
+            self.assertNotIn(secret, text)
+        return text, ready, found
+
+    def test_all_answer(self):
+        text, ready, found = self.run_it({"gsa.apple.com": 404, "developerservices2.apple.com": 401})
+        self.assertTrue(ready)
+        self.assertTrue(found.closed)                                         # Let go at once: the inventory finds it again.
+        for line in ("gsa.apple.com: reached (HTTP 404)", "developerservices2.apple.com: reached (HTTP 401)", "anisette new: answered",
+                     "anisette io: answered", "Wi-Fi: yes; mobile data: can't be told", "iPhone: found", "Ready for the sign-in."):
+            self.assertIn(line, text)
+
+    def test_the_name_and_tls_apart(self):
+        text, ready, _ = self.run_it({"gsa.apple.com": "dns", "developerservices2.apple.com": "tls"})
+        self.assertFalse(ready)
+        self.assertIn("gsa.apple.com: not reached (the name wasn't found (DNS))", text)
+        self.assertIn("developerservices2.apple.com: not reached (TLS: the certificate wasn't trusted)", text)
+        self.assertIn("Not ready: nothing was signed in.", text)
+
+    def test_one_anisette_server_is_enough(self):
+        text, ready, _ = self.run_it({"new.ani.sidestore.io": 503})
+        self.assertTrue(ready)
+        self.assertIn("anisette new: HTTP 503", text)
+        text, ready, _ = self.run_it({"new.ani.sidestore.io": 503, "ani.sidestore.io": "dns"})
+        self.assertFalse(ready)
+        self.assertIn("anisette io: the name wasn't found (DNS)", text)
+
+    def test_the_iphone(self):
+        from baristore.device import session
+        for wifi, fault, words in ((False, session.NoRoute(""), "not on Wi-Fi: the iPhone takes no connection on mobile data alone"),
+                                   (True, session.NoRoute(""), "the loopback VPN didn't answer: is LocalDevVPN on?"),
+                                   (True, session.OpenError(""), "its pairing service didn't answer"),
+                                   (True, TimeoutError(), "no answer in time"),
+                                   (True, Stop("There is no pairing of the diagnostics here."), "There is no pairing of the diagnostics here."),
+                                   (True, OSError("someone@example.com"), "OSError")):
+            with self.subTest(words=words):
+                text, ready, _ = self.run_it(wifi=wifi, phone=fault)
+                self.assertFalse(ready)
+                self.assertIn("iPhone: not found (%s)" % words, text)
+
+    def test_nothing_is_signed_in_unless_ready_and_agreed(self):
+        import continuum_setup
+        from continuum_setup import trial
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        kept = (continuum_setup.TRIAL_INVENTORY, trial.preflight, program.folder, program.yes, program.sign_in, program.say,
+                os.environ.get("BARISTORE_HOME"))
+
+        def back():
+            (continuum_setup.TRIAL_INVENTORY, trial.preflight, program.folder, program.yes, program.sign_in, program.say) = kept[:6]
+            os.environ.pop("BARISTORE_HOME", None) if kept[6] is None else os.environ.__setitem__("BARISTORE_HOME", kept[6])
+        self.addCleanup(back)
+        said, signed, asked = [], [], []
+        continuum_setup.TRIAL_INVENTORY = True
+        program.folder, program.say = lambda: home, said.append
+        program.sign_in = lambda *a: signed.append(a) or (_ for _ in ()).throw(AssertionError("signed in"))
+        for ready, agreed, words, end in ((False, True, "inventory", "Not ready. Nothing was signed in."),
+                                          (True, False, "inventory", "Nothing was signed in."),
+                                          (False, True, "preflight", "Not ready. Nothing was signed in."),
+                                          (True, True, "preflight", None)):
+            with self.subTest(ready=ready, agreed=agreed, words=words):
+                trial.preflight = lambda status, ready=ready: (["  line"], ready)
+                program.yes = lambda q, agreed=agreed: asked.append(q) or agreed
+                if end is None:
+                    self.assertIsNone(trial.main([words]))
+                else:
+                    with self.assertRaises(Stop) as e:
+                        trial.main([words])
+                    self.assertEqual(str(e.exception), end)
+        self.assertEqual(signed, [])
+        self.assertEqual(asked, ["Sign in to Apple now, once, to read the account?"])   # Only once ready, and never for preflight.
+        continuum_setup.TRIAL_INVENTORY = False
+        with self.assertRaisesRegex(Stop, "test build"):
+            trial.main(["preflight"])
+
 
 class Terminal(unittest.TestCase):
     def test_the_lines_follow_a_failed_sign_in_on_the_terminal_only(self):

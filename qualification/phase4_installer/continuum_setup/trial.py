@@ -1,10 +1,11 @@
-"""python3 -m continuum_setup.trial inventory [--anisette=new,io] | run PACKAGE | look | show
+"""python3 -m continuum_setup.trial inventory [--anisette=new,io] | preflight [--anisette=new,io] | run PACKAGE | look | show
 
 One first installation of a separate test app, once, to see what iOS says about an app that was just signed
 (qualification/FIRST_INSTALL_TRIAL.md). It is not Continuum: no extension, no shared storage, no shared keychain, and a
 name that no other app has. It is switched off by its own switch, TRIAL, and nothing else opens it.
 
-`inventory` signs in and only reads: the account, its certificates, App IDs and devices, and on the iPhone the number of
+`preflight` signs in to nothing: before any Apple ID is asked for, whether Apple, the anisette servers and this iPhone answer.
+`inventory` runs it first, and asks before it signs in. Then it only reads: the account, its certificates, App IDs and devices, and on the iPhone the number of
 developer-signed apps and whether an app with the test name is there. `run` shows exactly what will be asked, and after a
 yes asks for one App ID and one profile, signs with a certificate whose key is here already, and asks the iPhone once to
 install. Every request is written down before it is sent. If the iPhone restarts, or anything is interrupted, refused or
@@ -26,7 +27,7 @@ import zipfile
 from baristore import crypto, der
 from baristore.apple import gsa, portal
 from baristore.device import session
-from baristore.pairing import identity
+from baristore.pairing import identity, netinfo
 from baristore.sign import bundle, codesign
 
 from . import Stop, __main__ as program, apple, files, journal, ledger as l, package, phone, probe, trust, verify
@@ -230,6 +231,60 @@ def connect(status, kind=None):
     probe.loops(limit)
     status("Looking for this iPhone")
     return kind(pairing, probe.find(limit))
+
+
+# Before the sign-in, with no Apple ID: whether all that the inventory needs answers. Only fixed words and numbers are shown.
+
+APPLE = ("https://gsa.apple.com/", "https://developerservices2.apple.com/")
+SAID = {True: "yes", False: "no", None: "can't be told"}
+
+
+def preflight(status, find=None):
+    """(lines, ready). Nothing is signed in, sent with an Apple ID or changed: Apple's two hosts asked for their front page only
+    (HEAD), through Continuum's own client (BariStore's trust in Apple's roots; only Apple and the chosen servers); each chosen
+    anisette server asked what it is (client_info, as a sign-in asks first); the network; and this iPhone found through the
+    diagnostics' pairing, read only, and let go. `find`: connect, or a pretend one."""
+    apple.restrict()
+    commit, program_ = probe.revision()
+    lines, ready = ["Preflight (Continuum's own words; no Apple ID was asked for or sent):", "  program: %s" % program_], True
+    client = apple.Client(timeout=15, fresh=True)
+    for url in APPLE:
+        host = url.split("/")[2]
+        status("Checking %s" % host)
+        try:
+            r = client.head(url)
+            r.close()
+            lines.append("  %s: reached (HTTP %d)" % (host, r.status))
+        except Exception as e:
+            ready = False
+            lines.append("  %s: not reached (%s)" % (host, apple.network(e) or "it failed"))
+    answered = 0
+    for name in apple.CHOSEN:
+        status("Asking the anisette server %s" % name)
+        try:
+            apple.REAL["advertised"](client, apple.SERVERS[name])
+        except Exception as e:
+            lines.append("  anisette %s: %s" % (name, apple.headers_fault(e)))
+            continue
+        answered += 1
+        lines.append("  anisette %s: answered" % name)
+    ready = ready and answered > 0
+    wifi = netinfo.wifi_joined()
+    lines.append("  Wi-Fi: %s; mobile data: %s" % (SAID[wifi], SAID[netinfo.cellular_up()]))
+    try:
+        found = (find or connect)(status)
+    except Exception as e:
+        ready = False
+        lines.append("  iPhone: not found (%s)" % (
+            "not on Wi-Fi: the iPhone takes no connection on mobile data alone" if wifi is False else
+            "the loopback VPN didn't answer: is LocalDevVPN on?" if isinstance(e, session.NoRoute) else
+            "its pairing service didn't answer" if isinstance(e, session.OpenError) else
+            "no answer in time" if isinstance(e, TimeoutError) else str(e) if type(e) is Stop else type(e).__name__))
+    else:
+        found.close()
+        lines.append("  iPhone: found through the existing pairing, read only")
+    lines.append("  Ready for the sign-in." if ready else "  Not ready: nothing was signed in. Don't sign in for now: send these lines.")
+    return lines, ready
 
 
 # The trial's own record, in Setup's folder, under the lock of the account ledger.
@@ -729,11 +784,11 @@ class Trial:
 
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
-    check_trial(reading=words[:1] == ["inventory"])
-    if words[:1] == ["inventory"] and len(words) == 2 and words[1].startswith("--anisette="):
+    check_trial(reading=words[:1] in (["inventory"], ["preflight"]))
+    if words[:1] in (["inventory"], ["preflight"]) and len(words) == 2 and words[1].startswith("--anisette="):
         apple.choose_servers(words[1].split("=", 1)[1])         # Only from apple.SERVERS, one or two.
         words = words[:1]
-    if not words or words[0] not in ("inventory", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
+    if not words or words[0] not in ("inventory", "preflight", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
     home = program.folder()
@@ -745,9 +800,19 @@ def main(arguments=None):
         if kept is None:
             raise Stop("There is no report yet.")
         return program.say(kept.decode())
+    say = program.say
+    if words[0] in ("inventory", "preflight"):
+        lines, ready = preflight(program.status)
+        for line in lines:
+            say(line)
+        if not ready:
+            raise Stop("Not ready. Nothing was signed in.")
+        if words[0] == "preflight":
+            return None
+        if not program.yes("Sign in to Apple now, once, to read the account?"):
+            raise Stop("Nothing was signed in.")
     t = Trial(home, program.status)
     phone_ = account = team = None
-    say = program.say
     try:
         if words[0] == "run" and t.record.trial is not None:
             raise Stop("The trial was started before. It is never started again. Run: trial look")
