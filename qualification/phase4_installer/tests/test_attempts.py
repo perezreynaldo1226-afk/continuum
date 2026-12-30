@@ -958,7 +958,7 @@ class CachedReadiness(Case):
         from types import SimpleNamespace
         def slam(server, adv, how):
             calls.append((server, how))
-            return SimpleNamespace(anisette=anisette.Anisette.for_claim(server, adv, how))
+            return SimpleNamespace(anisette=anisette.Anisette.for_claim(server, adv, how), headers=lambda: anisette.Headers("machine", "otp", "route", "device"))
         apple.REAL["GrandSlam"] = slam
         def login(gs, email, password, ask):
             self.assertEqual(anisette.routes(apple.SERVERS["new"]), [apple.SERVERS["io"]])
@@ -984,6 +984,110 @@ class CachedReadiness(Case):
         apple.REAL["login_on"] = lambda *a: self.fail("SRP after cache change")
         apple.restrict()
         with self.assertRaisesRegex(Stop, "identity changed"):
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+
+    def fake_sessions(self):
+        """Pinned header code, fake wires. Apple account requests can only occur
+        through the separately patched login_on boundary."""
+        from types import SimpleNamespace
+        sessions = []
+        def slam(server, adv, how):
+            a = anisette.Anisette.for_claim(server, adv, how)
+            gs = SimpleNamespace(anisette=a, info=adv)
+            gs.headers = lambda: a.headers(self, gs)
+            sessions.append(server)
+            return gs
+        apple.REAL["GrandSlam"] = slam
+        return sessions
+
+    def test_header_503_after_form_selects_other_origin_before_login(self):
+        self.cache("new", b"new-only")
+        self.cache("io", b"io-only")
+        self.good("new")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        self.responses[apple.SERVERS["new"]] = Answer(503)
+        sessions = self.fake_sessions()
+        calls = []
+        def login(gs, email, password, ask):
+            calls.append(gs.anisette.server)
+            self.assertEqual(gs.headers().otp, "dummy")
+            before = len(self.asked)
+            self.assertEqual(gs.headers().otp, "dummy")
+            self.assertEqual(len(self.asked), before + 1)
+            return "account"
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.patch.object(gsa.time, "sleep"):
+            gs, account = apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+        self.assertEqual(account, "account")
+        self.assertEqual(sessions, [apple.SERVERS["new"], apple.SERVERS["io"]])
+        self.assertEqual(calls, [apple.SERVERS["io"]])
+        self.assertIn(("new", "HTTP 503"), apple.record.route_checks)
+        self.assertIn(("io", "fresh headers obtained"), apple.record.route_checks)
+        import base64
+        for url, body in self.asked:
+            self.assertEqual(base64.b64decode(body["adi_pb"]), b"new-only" if url.startswith(apple.SERVERS["new"]) else b"io-only")
+
+    def test_both_unavailable_before_account_request(self):
+        for name in ("new", "io"):
+            self.cache(name, name.encode())
+            self.good(name)
+        self.assertTrue(self.ready()[1])
+        for name in ("new", "io"):
+            self.responses[apple.SERVERS[name]] = Answer(503)
+        sessions = self.fake_sessions()
+        apple.REAL["login_on"] = lambda *a: self.fail("account request on unavailable headers")
+        apple.restrict()
+        with self.patch.object(gsa.time, "sleep"):
+            with self.assertRaisesRegex(Stop, "both approved servers"):
+                apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+        self.assertEqual(len(sessions), 2)
+        self.assertIn("server new: HTTP 503", "\n".join(apple.record.lines()))
+        self.assertIn("server io: HTTP 503", "\n".join(apple.record.lines()))
+
+    def test_no_fallback_after_login_starts(self):
+        for name in ("new", "io"):
+            self.cache(name, name.encode())
+            self.good(name)
+        self.assertTrue(self.ready()[1])
+        sessions = self.fake_sessions()
+        def login(gs, *args):
+            gs.headers()
+            raise gsa.Other("after the Apple request")
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.assertRaises(apple.AuthStopped):
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+        self.assertEqual(sessions, [apple.SERVERS["new"]])
+
+    def test_header_rate_limit_and_identity_refusal_do_not_fallback(self):
+        for response in (Answer(429), Answer(200, {"result": "GetHeadersError", "message": "-45061"})):
+            with self.subTest(response=response.status):
+                for name in ("new", "io"):
+                    self.cache(name, name.encode())
+                    self.good(name)
+                self.assertTrue(self.ready()[1])
+                self.responses[apple.SERVERS["new"]] = response
+                sessions = self.fake_sessions()
+                apple.REAL["login_on"] = lambda *a: self.fail("account request after refusal")
+                apple.restrict()
+                with self.assertRaises((anisette.Unusable, anisette.IdentityLost)):
+                    apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+                self.assertEqual(sessions, [apple.SERVERS["new"]])
+                self.assertFalse(apple.record.pre_account_unavailable)
+
+    def test_stale_header_not_delivered(self):
+        self.cache("new", b"new-only")
+        self.good("new")
+        self.assertTrue(self.ready()[1])
+        self.fake_sessions()
+        def login(gs, *args):
+            with self.patch.object(apple.time, "monotonic", return_value=10**12):
+                gs.headers()
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.assertRaisesRegex(Stop, "stale"):
             apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
 
     def test_no_form_no_attempt_record_on_readiness_failure(self):

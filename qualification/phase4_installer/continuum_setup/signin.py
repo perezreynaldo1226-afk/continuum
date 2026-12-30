@@ -64,6 +64,7 @@ CODE = re.compile(r"[0-9]{6}")
 # The guard is deliberately shared by all Setup commands and accounts on this device.
 # A crash, cancellation after submission, unreadable record, or uncertain outcome cannot reset it.
 BLOCKED = "Sign-in is blocked after an earlier failure or unfinished attempt. Check Apple Settings and send the diagnostic. Do not sign in again."
+PRE_ACCOUNT = "Authentication data was unavailable before any Apple account request. No Apple ID or password proof was sent to Apple. Check the network, and wait before signing in again."
 RETRY = "Apple explicitly reported incorrect credentials. Check your Apple Account in Settings. One deliberate retry is available; a further failure blocks sign-in."
 
 
@@ -103,6 +104,10 @@ class AuthLimit:
             state = "ready"
         elif getattr(page, "sent", None) is False:
             state = self.previous  # positively known: no credentials submitted
+        elif getattr(page, "sent", None) is True and getattr(page, "phase", None) == "failed" and getattr(page, "message", None) == PRE_ACCOUNT and \
+                getattr(record, "pre_account_unavailable", False) is True and getattr(record, "tries", None) == [] and \
+                getattr(record, "srp_steps", None) == 0 and getattr(record, "proof", "unknown") is None:
+            state = self.previous  # Positive evidence: route exhaustion before any login_on. Never clears an old blocked record.
         elif self.previous == "ready" and getattr(page, "sent", None) is True and getattr(page, "phase", None) == "failed" and getattr(page, "message", None) == WRONG and \
                 record.code == -20101 and record.failed == "password" and record.part == "proof" and \
                 record.proof == "sent" and record.srp_steps == 1:
@@ -325,6 +330,9 @@ class SignIn:
         """The words for how it ended: only this module's own texts and an error's type. Never what an error says, from BariStore,
         Apple or this program (a Stop of any kind could carry other words): it could hold what was typed."""
         from baristore.apple import gsa
+        from .apple import PreAccountUnavailable
+        if type(e) is PreAccountUnavailable and not self.cancelled.is_set():
+            return PRE_ACCOUNT
         if isinstance(e, (Ended, Refused)) and str(e) in OWN:
             return str(e)
         if type(e) is Stop and str(e) in OWN:

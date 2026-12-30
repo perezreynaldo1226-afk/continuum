@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import ssl
+import time
 import urllib.parse
 
 from baristore import crypto, der, http, state
@@ -161,6 +162,10 @@ class AuthStopped(Exception):
     """A failed login_on must not enter BariStore's automatic fallback loop."""
 
 
+class PreAccountUnavailable(Stop):
+    """Only the explicit pre-account route selection failed; no login_on was entered."""
+
+
 class ProofUnclear(AuthStopped):
     """A password proof that may have left, and an unclear end: BariStore's gsa.login doesn't catch it, so no other server or identity
     is tried, and no proof is sent again. Not a gsa.Stop: the page would say Apple refused."""
@@ -188,6 +193,8 @@ class Attempts:
         self.anisette_events = []                               # (phase, operation, server alias, fixed words)
         self.anisette_failures = []                             # Failed login_on attempt, with only its own events and proof state.
         self.provisioning = None                               # Alias during the existing provisioning call; no new request.
+        self.route_checks = []                                # Only pre-account header checks, fixed words.
+        self.pre_account_unavailable = False                  # Set only on explicit route exhaustion before login_on.
 
     def watch(self):
         """Around BariStore's own steps (the names gsa.login and gsa.login_on call): nothing else changes."""
@@ -365,8 +372,9 @@ class Attempts:
 
     def lines(self):
         """The terminal's words for a sign-in that didn't end signed in. Empty when nothing was attempted."""
+        checks = ["Pre-account authentication data: server %s: %s" % item for item in self.route_checks]
         if not self.tries:
-            return []
+            return checks
         last = self.tries[-1]
         counted = {}
         for t in self.tries:
@@ -383,6 +391,7 @@ class Attempts:
             if what != "signed in" and (part or under):
                 t = (server, how, part, under)
                 parts[t] = parts.get(t, 0) + 1
+        said += checks
         said += ["  %s× server %s%s: %s%s" % (n, server, " as %s" % how if how else "", PARTS.get(part, "at an unnamed step"),
                                               " (%s)" % under if under else "") for (server, how, part, under), n in parts.items()]
         for number, server, how, proof, events in self.anisette_failures:
@@ -579,13 +588,8 @@ def prepare_sign_in(status):
     return lines, False
 
 
-def authenticate(email, password, ask, status):
-    """Use exactly the prequalified origin and claim. The normal upstream
-    login_on protocol, not its outer server/client retry loop."""
-    global prepared
-    route, prepared = prepared, None
-    if route is None:
-        raise Stop("No authentication route was qualified. Nothing was signed in.")
+def open_cached_route(route):
+    """Only public discovery and the exact cached identity. No Apple account data."""
     server, adv, how, stamp = route
     if server not in ANISETTE:
         raise Stop("The selected authentication route changed. Nothing was signed in.")
@@ -597,9 +601,82 @@ def authenticate(email, password, ask, status):
     def no_identity_change(*a, **k):
         raise anisette.IdentityLost("The prepared identity is no longer usable.", True)
 
-    # No automatic replacement inside Anisette.headers, including a -45061
-    # response. A new identity is a separate, pre-credential recovery decision.
     gs.anisette.forget = gs.anisette._provision = no_identity_change
+    return gs
+
+
+def alternate_cached_route(original):
+    """At most one other approved origin, with its own existing identity only."""
+    for server in ANISETTE:
+        if server == original:
+            continue
+        try:
+            adv = REAL["advertised"](Client(timeout=15, fresh=True), server)
+        except Exception as e:
+            record.route_checks.append((alias(server), headers_fault(e)))
+            return None
+        for how in anisette.CLAIMS:
+            a = anisette.Anisette.for_claim(server, adv, how)
+            stamp = identity_stamp(a) if a is not None else None
+            if stamp is not None:
+                return server, dict(adv), how, stamp
+        record.route_checks.append((alias(server), "no usable cached identity"))
+    return None
+
+
+def first_headers(gs, server):
+    """Obtain the initial SRP headers just in time, before login_on is entered.
+    Never reuse the earlier readiness response. Return False only for a
+    transient HTTP outage, not identity refusal or any Apple response."""
+    record.phase = "anisette"
+    try:
+        h = gs.headers()
+    except (anisette.Unanswered, anisette.Unusable) as e:
+        reason = headers_fault(e)
+        record.route_checks.append((alias(server), reason))
+        if reason in ("HTTP 502", "HTTP 503", "HTTP 504"):
+            return False
+        raise
+    if not isinstance(h, anisette.Headers):
+        record.route_checks.append((alias(server), "an answer that couldn't be used"))
+        raise Stop("Authentication data was not usable.")
+    record.route_checks.append((alias(server), "fresh headers obtained"))
+    taken = time.monotonic()
+    real = gs.headers
+    def once():
+        nonlocal h
+        if h is None:
+            return real()
+        first, h = h, None
+        if time.monotonic() - taken > 5:
+            raise Stop("The initial authentication data became stale.")
+        # A single transfer to the first SRP step. Later requests always fetch fresh.
+        record.part = "headers"
+        return first
+    gs.headers = once
+    return True
+
+
+def authenticate(email, password, ask, status):
+    """Select a fresh-header route before any account request. Once login_on
+    starts, never change the route or repeat the sign-in automatically."""
+    global prepared
+    route, prepared = prepared, None
+    if route is None:
+        raise Stop("No authentication route was qualified. Nothing was signed in.")
+    gs = open_cached_route(route)
+    status("Getting fresh authentication data")
+    if not first_headers(gs, route[0]):
+        other = alternate_cached_route(route[0])
+        if other is None:
+            record.pre_account_unavailable = True
+            raise PreAccountUnavailable("No alternate cached authentication route is ready.")
+        route = other
+        gs = open_cached_route(route)
+        if not first_headers(gs, route[0]):
+            record.pre_account_unavailable = True
+            raise PreAccountUnavailable("Authentication data is unavailable on both approved servers.")
+    server, adv, how, stamp = route
     status("Signing in to Apple")
     account = gsa.login_on(gs, email.strip().lower(), password, ask)
     gs.route = (server, how, adv)

@@ -461,6 +461,26 @@ class RetryLimit(unittest.TestCase):
                     with self.assertRaises(Stop):
                         signin.AuthLimit(home)
 
+    def test_proven_pre_account_outage_does_not_consume_budget(self):
+        first = self.open()
+        pre = self.record(pre_account_unavailable=True, tries=[], srp_steps=0, proof=None)
+        page = self.page(message=signin.PRE_ACCOUNT)
+        self.assertIsNone(first.finish(page, pre))
+        first.close()
+        second = self.open()
+        self.assertEqual(second.previous, "ready")
+
+    def test_pre_account_text_alone_cannot_clear_budget(self):
+        page = self.page(message=signin.PRE_ACCOUNT)
+        for change in ({"pre_account_unavailable": False}, {"tries": [1]}, {"srp_steps": 1}, {"proof": "unknown"}):
+            with tempfile.TemporaryDirectory() as home:
+                guard = signin.AuthLimit(home)
+                guard.begin(lambda _: True)
+                attrs = dict(pre_account_unavailable=True, tries=[], srp_steps=0, proof=None)
+                attrs.update(change)
+                self.assertEqual(guard.finish(page, self.record(**attrs)), signin.BLOCKED)
+                guard.close()
+
     def test_cancel_before_credentials_does_not_consume_attempt(self):
         first = self.open()
         self.assertIsNone(first.finish(self.page(sent=False), self.record()))
