@@ -254,10 +254,17 @@ def preflight(status, find=None):
         try:
             r = client.head(url)
             r.close()
-            lines.append("  %s: reached (HTTP %d)" % (host, r.status))
         except Exception as e:
             ready = False
             lines.append("  %s: not reached (%s)" % (host, apple.network(e) or "it failed"))
+            continue
+        # An answer to a front page without a sign-in: 404 and 401 are what Apple's hosts give. A redirect, 429 or 5xx is not ready.
+        if 300 <= r.status < 400 or r.status == 429 or r.status >= 500:
+            ready = False
+            lines.append("  %s: reached, but not ready (HTTP %d%s)" % (
+                host, r.status, ": redirected" if r.status < 400 else ": too many requests" if r.status == 429 else ": unavailable"))
+        else:
+            lines.append("  %s: reached (HTTP %d)" % (host, r.status))
     answered = 0
     for name in apple.CHOSEN:
         status("Asking the anisette server %s" % name)
@@ -271,16 +278,22 @@ def preflight(status, find=None):
     ready = ready and answered > 0
     wifi = netinfo.wifi_joined()
     lines.append("  Wi-Fi: %s; mobile data: %s" % (SAID[wifi], SAID[netinfo.cellular_up()]))
-    try:
-        found = (find or connect)(status)
-    except Exception as e:
+    if wifi is False:                   # BariStore's own rule: iOS takes no connection on mobile data alone. Not even tried.
+        ready, found = False, None
+        lines.append("  iPhone: not tried (not on Wi-Fi: the iPhone takes no connection on mobile data alone)")
+    else:
+        try:
+            found = (find or connect)(status)
+        except Exception as e:
+            found = e
+    if isinstance(found, Exception):
+        e = found
         ready = False
         lines.append("  iPhone: not found (%s)" % (
-            "not on Wi-Fi: the iPhone takes no connection on mobile data alone" if wifi is False else
             "the loopback VPN didn't answer: is LocalDevVPN on?" if isinstance(e, session.NoRoute) else
             "its pairing service didn't answer" if isinstance(e, session.OpenError) else
             "no answer in time" if isinstance(e, TimeoutError) else str(e) if type(e) is Stop else type(e).__name__))
-    else:
+    elif found is not None:
         found.close()
         lines.append("  iPhone: found through the existing pairing, read only")
     lines.append("  Ready for the sign-in." if ready else "  Not ready: nothing was signed in. Don't sign in for now: send these lines.")
