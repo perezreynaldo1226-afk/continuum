@@ -1,138 +1,148 @@
 import SwiftUI
-// Isolated Phase 5 concept. No networking, installation, signing, account or device access.
-enum Readiness: String, CaseIterable {
+
+// Phase 5 simulator-only concept. No account, network, signing, install or device access.
+// Signature readiness and an unresolved renewal operation are different facts.
+enum Readiness: String {
     case ready, expired, unknown
     var wording: String {
-        switch self { case .ready: return "Signature ready"; case .expired: return "Renewal needed"; case .unknown: return "Status unknown" }
+        switch self {
+        case .ready: return "Signature ready"
+        case .expired: return "Renewal needed"
+        case .unknown: return "Status unavailable"
+        }
     }
     var symbol: String {
-        switch self { case .ready: return "checkmark.circle"; case .expired: return "clock.badge.exclamationmark"; case .unknown: return "questionmark.circle" }
+        switch self {
+        case .ready: return "checkmark.circle"
+        case .expired: return "clock.badge.exclamationmark"
+        case .unknown: return "questionmark.circle"
+        }
     }
 }
 struct SigningGroup: Identifiable {
     let id: String
     let title: String
     let count: Int
-    let state: Readiness
+    let readiness: Readiness
+    var unconfirmedRenewal = false
+    var statusText: String { unconfirmedRenewal ? "Last renewal unconfirmed" : readiness.wording }
+    var symbol: String { unconfirmedRenewal ? "exclamationmark.circle" : readiness.symbol }
 }
 enum Fixture: String, CaseIterable, Identifiable {
     case healthy = "Healthy", sharedExpired = "Shared expired", ownExpired = "One app expired", unknown = "Status unknown", uncertain = "Outcome unclear"
     var id: String { rawValue }
     var groups: [SigningGroup] {
         let shared: Readiness = self == .sharedExpired ? .expired : (self == .unknown || self == .uncertain ? .unknown : .ready)
-        return [.init(id: "shared", title: "Shared signature", count: 11, state: shared),
-                .init(id: "own", title: "Terminal", count: 1, state: self == .ownExpired ? .expired : .ready)]
+        return [.init(id: "shared", title: "Shared signature", count: 11, readiness: shared, unconfirmedRenewal: self == .uncertain),
+                .init(id: "own", title: "Terminal", count: 1, readiness: self == .ownExpired ? .expired : .ready)]
     }
     var title: String {
         switch self {
         case .healthy: return "Everything is on track"
         case .sharedExpired: return "11 apps need renewal"
         case .ownExpired: return "Terminal needs renewal"
-        case .unknown: return "11 app statuses unavailable"
+        case .unknown: return "Status couldn’t be checked"
         case .uncertain: return "Renewal outcome unknown"
         }
     }
-    var summary: String {
+    var explanation: String {
         switch self {
         case .healthy: return "12 app signatures are ready."
-        case .sharedExpired, .unknown, .uncertain: return "Terminal’s signature is ready independently."
-        case .ownExpired: return "Your other 11 app signatures are ready."
+        case .sharedExpired: return "The shared signature has expired."
+        case .ownExpired: return "Terminal’s independent signature has expired."
+        case .unknown: return "Continuum couldn’t check the shared signature. It may still be valid."
+        case .uncertain: return "We’re not sure your last renewal went through. Continuum won’t send it again until it has checked the outcome."
         }
     }
-    var reason: String {
+    var action: String {
         switch self {
-        case .healthy: return "No recovery needed. The shared signature has 4 days remaining in this fixture."
-        case .sharedExpired, .ownExpired: return "The selected signing group has a confirmed expiry. Check the available renewal route before making a change."
-        case .unknown: return "The status check could not finish. Expiry is not known. Check connectivity without signing in."
-        case .uncertain: return "An earlier request has no confirmed outcome. Do not resend it. Read back its recorded state first."
-        }
-    }
-    var next: String {
-        switch self {
-        case .healthy: return "View status details"
-        case .sharedExpired, .ownExpired: return "Check renewal options"
+        case .healthy: return "Signing details"
+        case .sharedExpired: return "Review renewal for 11 apps…"
+        case .ownExpired: return "Review Terminal renewal…"
         case .unknown: return "Check connection"
-        case .uncertain: return "Check recorded outcome"
+        case .uncertain: return "Check what happened"
         }
+    }
+    var recoveryExplanation: String {
+        switch self {
+        case .healthy: return "The shared and independent signing groups have ready signatures in this fixture. This does not verify actual app launches."
+        case .sharedExpired, .ownExpired: return "Continuum would first check the current account, device, signing group and any pending requests. Renewal cannot start unless those checks pass and you approve the plan."
+        case .unknown: return "Continuum would run read-only connection checks without signing in or asking Apple to change anything."
+        case .uncertain: return "Continuum would inspect the recorded request and read back its outcome. It will not repeat a request whose outcome is unclear."
+        }
+    }
+    static func initial(arguments: [String]) -> Fixture {
+        guard let i = arguments.firstIndex(of: "-fixture"), arguments.indices.contains(i + 1) else { return .healthy }
+        return Fixture(rawValue: arguments[i + 1]) ?? .healthy
     }
 }
-struct ThreadMark: View {
-    let state: Readiness
+// The shared proportional Thread view will be supplied from Claude's isolated lab once
+// its interface is agreed. Until then, Activity intentionally uses no decorative divider.
+struct GroupStatusRows: View {
+    let groups: [SigningGroup]
     var body: some View {
-        HStack(spacing: state == .ready ? 0 : 7) {
-            Capsule().fill(Color.teal).frame(height: 2)
-            Image(systemName: state.symbol).font(.caption.weight(.semibold))
-                .foregroundStyle(state == .ready ? Color.teal : Color.secondary)
-                .padding(.horizontal, 5)
-            if state == .unknown {
-                Path { p in p.move(to: .init(x: 0, y: 1)); p.addLine(to: .init(x: 110, y: 1)) }
-                    .stroke(Color.secondary, style: StrokeStyle(lineWidth: 2, dash: [4,4])).frame(width: 110, height: 2)
-            } else {
-                Capsule().fill(state == .ready ? Color.teal : Color.orange).frame(height: 2)
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(groups) { group in
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: group.symbol).font(.title3).foregroundStyle(.primary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(group.title).font(.body.weight(.medium))
+                        Text("\(group.count) \(group.count == 1 ? "app" : "apps") · \(group.statusText)")
+                            .font(.subheadline)
+                    }
+                    Spacer(minLength: 0)
+                }.accessibilityElement(children: .combine)
+                if group.id != groups.last?.id { Divider() }
             }
-        }.accessibilityHidden(true)
+        }
     }
 }
 struct ActivityStudy: View {
-    @State private var fixture: Fixture = .healthy
+    @State private var fixture: Fixture = Fixture.initial(arguments: CommandLine.arguments)
     @State private var detail = false
-    var overall: Readiness {
-        if fixture.groups.contains(where: { $0.state == .unknown }) { return .unknown }
-        if fixture.groups.contains(where: { $0.state == .expired }) { return .expired }
-        return .ready
-    }
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 24) {
                     Text("Activity").font(.system(size: 38, weight: .bold, design: .rounded))
                         .accessibilityAddTraits(.isHeader)
-                    ThreadMark(state: overall)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(fixture.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                        if fixture == .healthy {
+                    if fixture == .healthy {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(fixture.title).font(.headline).accessibilityAddTraits(.isHeader)
                             Text("4 days").font(.system(.largeTitle, design: .rounded).weight(.semibold))
-                            Text("Shared signature remaining").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        Text(fixture.summary).font(.subheadline).foregroundStyle(.secondary)
-                        if fixture != .healthy { Text(fixture.reason).font(.subheadline) }
-                        Button(fixture.next) { detail = true }.buttonStyle(.borderedProminent).tint(Color.teal)
-                    }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
-                    Text("Signing status").font(.headline).accessibilityAddTraits(.isHeader)
-                    ForEach(fixture.groups) { group in
-                        HStack(alignment: .center, spacing: 12) {
-                            Image(systemName: group.state.symbol).font(.title3).foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(group.title).font(.body.weight(.medium))
-                                Text("\(group.count) \(group.count == 1 ? "app" : "apps") · \(group.state.wording)")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if group.state == .ready && group.id == "shared" {
-                                Text("4d").font(.subheadline).monospacedDigit()
-                            }
-                        }.accessibilityElement(children: .combine)
-                        Divider()
+                            Text("Shared signature remaining").font(.subheadline)
+                            Text(fixture.explanation).font(.subheadline)
+                            Button { detail = true } label: {
+                                Label(fixture.action, systemImage: "chevron.right").font(.subheadline.weight(.medium))
+                            }.buttonStyle(.plain)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(fixture.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                            Text(fixture.explanation).font(.body)
+                            Button(fixture.action) { detail = true }.buttonStyle(.borderedProminent).tint(Color.teal)
+                        }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                        Text("Signing status").font(.headline).accessibilityAddTraits(.isHeader)
+                        GroupStatusRows(groups: fixture.groups)
                     }
-                    Text("Renewal methods").font(.headline).accessibilityAddTraits(.isHeader)
-                    Label("On-device · Not checked", systemImage: "iphone").font(.subheadline)
-                    Label("Mac companion · Future concept", systemImage: "laptopcomputer").font(.subheadline).foregroundStyle(.secondary)
                     Divider()
                     Picker("Simulated state", selection: $fixture) {
                         ForEach(Fixture.allCases) { f in Text(f.rawValue).tag(f) }
                     }
-                    Text("Simulator concept. No real status, account access, or renewal.").font(.caption).foregroundStyle(.secondary)
+                    Text("Simulator concept. No actual state, account access or renewal.").font(.caption)
                 }.padding(20)
             }
             .sheet(isPresented: $detail) {
                 NavigationStack {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(fixture.next).font(.title2.bold())
-                        Text(fixture.reason)
-                        Text("Preview only. No request was sent.").font(.subheadline).foregroundStyle(.secondary)
-                        Spacer()
-                    }.padding(24).navigationTitle("Recovery").navigationBarTitleDisplayMode(.inline)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text(fixture.action).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            Text(fixture.recoveryExplanation)
+                            if fixture == .healthy { GroupStatusRows(groups: fixture.groups) }
+                            Text("Preview only. No request was sent.").font(.subheadline)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
+                    }.navigationTitle(fixture == .healthy ? "Details" : "Recovery").navigationBarTitleDisplayMode(.inline)
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { detail = false } } }
                 }
             }
