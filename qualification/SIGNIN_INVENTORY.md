@@ -1,8 +1,8 @@
 # A read-only sign-in, with a preflight first (disposable branch, never to be merged)
 
 **Draft for review. Not to be run until the coordinator gives final readiness for the exact tested commit
-`c76d4975198382b9fbc519c4375af6d96625e940` and the owner agrees.** Use that commit's archive, not a later head of this branch. (The copy
-of this guide inside that archive still names the earlier candidate `4f70f37`; follow this one.)
+`a9d36ba29577f6c22c3ea3d43210d67e7f4c50a3` and the owner agrees.** Use that commit's archive, not a later head of this branch. (The copy
+of this guide inside that archive still names the earlier candidate `c76d497`; follow this one.)
 
 The run on `4f70f37` signed in, then stopped at the team list: BariStore couldn't get fresh anisette data for it
 (`HeadersUnavailable`), so no request went to the developer services. Its terminal said "ended at: the developer token", which was the
@@ -21,7 +21,9 @@ This branch switches on one thing: `TRIAL_INVENTORY`. `TRIAL`, `LIVE`, `PROBE`, 
   - this iPhone, through the existing pairing, read only.
 
   Each line says "reached", "answered" or "found", or why not: the name wasn't found (DNS), TLS, no answer in time, the connection, an
-  HTTP status number, the loopback VPN, or the pairing service. One anisette server answering is enough.
+  HTTP status number, the loopback VPN, or the pairing service. One anisette server answering is enough. Apple answering with
+  "too many requests" (429), "unavailable" (5xx) or a redirect is **not ready**. Without Wi-Fi it is not ready, and the iPhone isn't
+  even tried.
 - **The sign-in happens only if all of that is ready, and only after you type `yes`.** If something isn't ready, nothing is signed in.
 - **After the sign-in**, a failure names its step (the team list, or the developer services) and its error. It also lists each anisette
   server asked for that step's data, with its HTTP status or the network's part.
@@ -33,7 +35,7 @@ anisette checks work on either.
 
 ## Before
 
-- [ ] Final readiness for `c76d4975198382b9fbc519c4375af6d96625e940`, program `faaf6d63fff461f4ff0f1397eb508b0bc50b22f695127909e937aaeaae8f19cc`
+- [ ] Final readiness for `a9d36ba29577f6c22c3ea3d43210d67e7f4c50a3`, program `225b67c9451b8ac419a7dd178644b69f6d4edd66b24c79ca82b99a3571cdd187`
 - [ ] The owner allowed this one read-only sign-in. Nothing more is allowed by it.
 - [ ] The pairing of the diagnostics is still in `Documents/.continuum-diagnostic/tools`. **No new pairing.**
 - [ ] Wi-Fi is on (Auto-Lock "Never" for the run, Low Power Mode off), LocalDevVPN is on, and the iPhone is unlocked.
@@ -47,21 +49,21 @@ any error or mismatch; curl's progress lines are not errors.
 
 ```
 cd ~/Documents
-curl -L -o continuum-inventory-10.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/c76d4975198382b9fbc519c4375af6d96625e940
+curl -L -o continuum-inventory-10.tgz https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/a9d36ba29577f6c22c3ea3d43210d67e7f4c50a3
 python3 -c "import hashlib; print(hashlib.sha256(open('continuum-inventory-10.tgz','rb').read()).hexdigest())"
 ```
 
-It must print exactly `74773ea5a33330f1fc0125e509cc051abc829b72e1572821daffc99ecd1a41af`. Only then:
+It must print exactly `9eb94682e3bce48694be980553745c7b08404d728e1762fe2ade6fdf439d131c`. Only then:
 
 ```
 tar -xzf continuum-inventory-10.tgz
-python3 continuum-c76d4975198382b9fbc519c4375af6d96625e940/qualification/phase4_installer/materialize.py inventory-10
+python3 continuum-a9d36ba29577f6c22c3ea3d43210d67e7f4c50a3/qualification/phase4_installer/materialize.py inventory-10
 cd inventory-10
 python3 -c "from continuum_setup import probe; print(probe.revision())"
 ```
 
 It must print exactly
-`('c76d4975198382b9fbc519c4375af6d96625e940', 'faaf6d63fff461f4ff0f1397eb508b0bc50b22f695127909e937aaeaae8f19cc')`. Anything else:
+`('a9d36ba29577f6c22c3ea3d43210d67e7f4c50a3', '225b67c9451b8ac419a7dd178644b69f6d4edd66b24c79ca82b99a3571cdd187')`. Anything else:
 stop and send it.
 
 ### 2. The one command
@@ -80,7 +82,8 @@ preflight`.
 
 ### If it stops
 
-Before **Sign in** was tapped, nothing was sent with your Apple ID. In no case is anything asked of your developer account.
+Before **Sign in** was tapped, nothing was sent with your Apple ID. The inventory only reads: it makes no change to your developer
+account.
 
 | What you see | What to do |
 | --- | --- |
