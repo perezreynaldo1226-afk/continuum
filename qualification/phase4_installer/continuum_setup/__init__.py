@@ -18,7 +18,7 @@ PREREQUISITE_DEVICE = False
 # Off until the owner allows prerequisites.py's one request for a certificate, agreed to alone. It opens nothing else.
 PREREQUISITE_CERTIFICATE = False
 # Off until the owner allows prerequisites.py's revocation of one certificate they choose, agreed to alone. It opens nothing else.
-PREREQUISITE_REVOKE = False
+PREREQUISITE_REVOKE = True
 
 
 class Stop(Exception):
