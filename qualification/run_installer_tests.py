@@ -1,8 +1,9 @@
 """Test Continuum Setup against a pretend Apple account and iPhone. Nothing is signed for a real phone, sent or installed."""
-import argparse,ast,importlib.metadata,os,pathlib,platform,re,shutil,subprocess,sys,tempfile
+import argparse,ast,hashlib,importlib.metadata,os,pathlib,platform,re,shutil,subprocess,sys,tempfile
 sys.dont_write_bytecode=True
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument("--baristore",type=pathlib.Path,help="a repository that has the pinned commit; fetched if missing")
+p.add_argument("--keep-trial",type=pathlib.Path,help="where to keep the unsigned test app, once built twice the same; a new file")
 a=p.parse_args()
 here=pathlib.Path(__file__).resolve().parent;home=here/"phase4_installer"
 sys.path.insert(0,str(home))
@@ -74,8 +75,16 @@ with tempfile.TemporaryDirectory() as t:
             if built[0][1:]!=built[1][1:]:sys.exit("the test app is not the same twice")
             real=str(built[0][0])
             print("Test app, unsigned: size=%d sha256=%s"%built[0][1:],flush=True)
+            if a.keep_trial:
+                # The same bytes, copied out of this run's temporary folder, then read again: only this one unsigned file.
+                a.keep_trial.parent.mkdir(parents=True,exist_ok=True)
+                with open(built[0][0],"rb") as f,open(a.keep_trial,"xb") as out:out.write(f.read())
+                kept=a.keep_trial.read_bytes()
+                if (len(kept),hashlib.sha256(kept).hexdigest())!=built[0][1:]:sys.exit("the kept test app is not the one built")
+                print("Test app kept: %s size=%d sha256=%s"%((a.keep_trial,)+built[0][1:]),flush=True)
         else:
             print("Test app not built here: no iOS SDK. test_trial uses a pretend package.",flush=True)
+            if a.keep_trial:sys.exit("no test app to keep: no iOS SDK")
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
