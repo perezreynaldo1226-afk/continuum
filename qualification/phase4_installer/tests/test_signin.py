@@ -9,6 +9,7 @@ import threading
 import time
 import types
 import unittest
+import tempfile
 
 from baristore import http as bhttp
 from baristore.apple import anisette, gsa, portal
@@ -211,7 +212,7 @@ class Ends(Page):
     def test_wrong_password(self):
         self.open(Pretend(error=gsa.WrongPassword("-20101 Your Apple ID or password was incorrect")))
         self.submit()
-        self.ended("failed", "wrong", "Don't try again now")
+        self.ended("failed", "refused the credentials", "retry is only offered")
 
     def test_locked_or_throttled(self):
         self.open(Pretend(error=gsa.Stop("Too many attempts for %s; %s" % (EMAIL, DUMMY))))  # Apple's words never pass
@@ -387,6 +388,121 @@ class Words(Page):
         for typed in (DUMMY, EMAIL):
             self.assertNotIn(typed, text)
         self.assertIn("your Apple ID", text)
+
+
+class RetryLimit(unittest.TestCase):
+    def setUp(self):
+        self.home = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = pathlib.Path(self.home) / "auth-attempt.json"
+
+    def open(self, yes=lambda _: True):
+        guard = signin.AuthLimit(self.home)
+        self.addCleanup(guard.close)
+        guard.begin(yes)
+        return guard
+
+    def record(self, **changes):
+        return types.SimpleNamespace(**dict(dict(code=-20101, failed="password", part="proof", proof="sent", srp_steps=1), **changes))
+
+    def page(self, **changes):
+        return types.SimpleNamespace(**dict(dict(sent=True, phase="failed", message=signin.WRONG), **changes))
+
+    def test_one_explicit_correction_then_block_persists(self):
+        first = self.open()
+        self.assertEqual(first.finish(self.page(), self.record()), signin.RETRY)
+        first.close()
+        prompts = []
+        second = self.open(lambda text: prompts.append(text) or True)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(second.finish(self.page(), self.record()), signin.BLOCKED)
+        second.close()
+        with self.assertRaisesRegex(Stop, "blocked"):
+            signin.AuthLimit(self.home)
+        self.assertEqual(json.loads(self.path.read_text()), {"schema": 1, "state": "blocked"})
+
+    def test_declined_retry_does_not_consume_it(self):
+        first = self.open()
+        first.finish(self.page(), self.record())
+        first.close()
+        with self.assertRaisesRegex(Stop, "retry remains available"):
+            self.open(lambda _: False)
+        self.assertEqual(json.loads(self.path.read_text()), {"schema": 1, "state": "retry"})
+
+    def test_retry_success_resets_budget(self):
+        first = self.open()
+        first.finish(self.page(), self.record())
+        first.close()
+        second = self.open()
+        second.finish(self.page(), self.record(), success=True)
+        second.close()
+        third = self.open(lambda _: self.fail("unexpected retry prompt"))
+        self.assertEqual(third.previous, "ready")
+
+    def test_uncertain_and_ambiguous_do_not_offer_retry(self):
+        cases = [
+            (self.page(), self.record(code=-22406)),
+            (self.page(sent=None), self.record()),
+            (self.page(), self.record(code=-20970)),
+            (self.page(), self.record(code=-20209)),
+            (self.page(), self.record(proof="unknown")),
+            (self.page(), self.record(part="name")),
+            (self.page(), self.record(srp_steps=2)),
+            (self.page(message=signin.REFUSED), self.record()),
+            (self.page(phase="cancelled"), self.record()),
+            (self.page(message="HTTP 503"), self.record()),
+        ]
+        for page, record in cases:
+            with self.subTest(record=record, page=page):
+                with tempfile.TemporaryDirectory() as home:
+                    guard = signin.AuthLimit(home)
+                    guard.begin(lambda _: True)
+                    self.assertEqual(guard.finish(page, record), signin.BLOCKED)
+                    guard.close()
+                    with self.assertRaises(Stop):
+                        signin.AuthLimit(home)
+
+    def test_cancel_before_credentials_does_not_consume_attempt(self):
+        first = self.open()
+        self.assertIsNone(first.finish(self.page(sent=False), self.record()))
+        first.close()
+        second = self.open()
+        self.assertEqual(second.previous, "ready")
+
+    def test_pending_and_concurrent_access_fail_closed(self):
+        first = self.open()
+        with self.assertRaises(Stop):
+            signin.AuthLimit(self.home)
+        first.close()
+        with self.assertRaisesRegex(Stop, "blocked"):
+            signin.AuthLimit(self.home)
+
+    def test_terminal_enforces_retry_before_opening_page(self):
+        from unittest.mock import patch
+        created, prompts, said = [], [], []
+        class WrongPage:
+            def __init__(self, *a, **k):
+                created.append(1)
+                self.sent, self.phase, self.message = True, "failed", signin.WRONG
+            def run(self):
+                apple.record.code, apple.record.failed, apple.record.part = -20101, "password", "proof"
+                apple.record.proof, apple.record.srp_steps = "sent", 1
+                raise Stop(signin.WRONG)
+        with patch.object(program, "folder", lambda: self.home), patch.object(program, "say", said.append), \
+                patch.object(program, "yes", lambda text: prompts.append(text) or True), patch.object(signin, "SignIn", WrongPage):
+            for _ in range(2):
+                with self.assertRaisesRegex(Stop, "refused the credentials"):
+                    program.sign_in(lambda *a: None)
+            with self.assertRaisesRegex(Stop, "blocked"):
+                program.sign_in(lambda *a: None)
+        self.assertEqual(len(created), 2)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(signin.RETRY, said)
+        self.assertIn(signin.BLOCKED, said)
+
+    def test_corrupt_record_stops_before_form(self):
+        self.path.write_text('{"schema":1,"state":"ready","state":"blocked"}')
+        with self.assertRaisesRegex(Stop, "blocked"):
+            signin.AuthLimit(self.home)
 
 
 class RehearsalPage(Page):
@@ -720,6 +836,10 @@ class Run(unittest.TestCase):
 
     def test_setup_and_the_trial_sign_in_here(self):
         got = []
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        old_folder = program.folder
+        program.folder = lambda: home
+        self.addCleanup(setattr, program, "folder", old_folder)
         real = signin.SignIn.run
         signin.SignIn.run = lambda self: (got.append((self.signer, self.choose)), ("account", "team"))[1]
         self.addCleanup(setattr, signin.SignIn, "run", real)

@@ -109,7 +109,7 @@ def restrict():
 
 # What a sign-in that failed may say about itself, in the terminal (Attempts.lines): only these words and numbers. Never what Apple or
 # a server said, never a token, an identifier, a number, the Apple ID or anything typed.
-CODES = {-20101: "wrong password", -22406: "wrong password", -20970: "unknown Apple ID", -20209: "account locked",
+CODES = {-20101: "wrong password", -22406: "credentials or sign-in environment refused", -20970: "unknown Apple ID", -20209: "account locked",
          -80045: "identity refused", -80046: "identity refused", -23782: "identity refused", -22410: "identity made for another client",
          gsa.MISMATCH: "identity refused (environment mismatch)", -21669: "wrong code", -22421: "anisette resync asked"}
 PHASES = {"anisette": "asking the anisette server", "lookup": "Apple's lookup", "password": "the password step (SRP)",
@@ -119,15 +119,15 @@ AFTER = ("HeadersUnavailable", "SessionEnded", "PortalError")
 OUTCOMES = ("ProofUnclear", "WrongPassword", "UnknownAccount", "IdentityRefused", "ServiceRefused", "NoCode", "Stop", "Cancelled", "IdentityLost",
             "Refused", "Other", "Unanswered", "Unusable")
 ADVICE = {
-    "IdentityRefused": "Apple turned down the sign-in identity the anisette server made. That isn't about your password or your Apple "
-                       "ID. Don't sign in again for now: send these lines, and wait.",
+    "IdentityRefused": "Apple turned down the sign-in identity the anisette server made. This does not confirm a wrong password. "
+                       "Don't sign in again for now: send these lines, and wait.",
     "ServiceRefused": "Apple's sign-in service answered with an error (HTTP 503). Don't sign in again for now: send these lines, and "
                       "wait.",
     "Unanswered": "The anisette servers didn't answer. Check Wi-Fi and the VPN. Don't sign in again for now: send these lines, and wait.",
     "Unusable": "The anisette servers couldn't be used. Don't sign in again for now: send these lines, and wait.",
-    "WrongPassword": "Apple said the Apple ID or password is wrong. Before another try, check them at appleid.apple.com. Send these "
-                     "lines.",
-    "Stop": "Apple asked to stop for now (too many tries, or the account is locked). Don't sign in again today. Send these lines.",
+    "WrongPassword": "Apple refused the credentials. Check the account in Apple Settings. Only the persistent sign-in guard can allow one explicit retry.",
+    "UnknownAccount": "Apple did not recognize the account. Check the address in Apple Settings; do not retry here.",
+    "Stop": "Apple asked to stop for now (too many tries, or the account is locked). Do not sign in again here. Use Apple Settings or official account recovery.",
     "NoCode": "Apple didn't send a verification code. Don't sign in again for now: send these lines, and wait.",
     "ProofUnclear": "The password proof may have been sent, and what came back wasn't clear, so it wasn't sent again. Don't sign in "
                     "again for now: send these lines, and wait.",
@@ -150,7 +150,11 @@ PARTS = {"headers": "while getting the anisette headers", "name": "at Apple's fi
 PROOF = {"sent": "may have been sent", "not": "wasn't sent", "unknown": "can't be told"}
 
 
-class ProofUnclear(Exception):
+class AuthStopped(Exception):
+    """A failed login_on must not enter BariStore's automatic fallback loop."""
+
+
+class ProofUnclear(AuthStopped):
     """A password proof that may have left, and an unclear end: BariStore's gsa.login doesn't catch it, so no other server or identity
     is tried, and no proof is sent again. Not a gsa.Stop: the page would say Apple refused."""
 # What was underneath a plain Other, from the classes and BariStore 1.7.5's own fixed messages only; never Apple's or a server's words.
@@ -169,7 +173,9 @@ class Attempts:
         self.phase, self.code, self.tries, self.failed = None, None, [], None
         self.blind = False
         self.part, self.proof, self.more = None, None, []       # `more`: (part, proof, beneath) of each try; proof: PROOF or None.
-        self.stopped = False                                    # Whether ProofUnclear ended the sign-in.
+        self.stopped = False                                    # No automatic new login after a failed login_on.
+        self.unclear = False
+        self.srp_steps = 0
         self.after = None                                       # (phase, AFTER name or "Other", fixed words): after signing in.
         self.asked = []                                         # (phase, server, fixed words): each server asked for anisette data.
         self.anisette_events = []                               # (phase, operation, server alias, fixed words)
@@ -181,6 +187,8 @@ class Attempts:
         def step(name, phase, real):
             def stepped(*a, **more):
                 self.phase = phase
+                if phase == "password":
+                    self.srp_steps += 1
                 return real(*a, **more)
             setattr(gsa, name, stepped)
         for name, phase in (("srp_login", "password"), ("second_factor", "code"), ("app_token", "token")):
@@ -279,6 +287,7 @@ class Attempts:
 
         def login_on(gs, email, password, ask):
             self.code, self.part, self.proof = None, None, "unknown" if self.blind else None
+            self.srp_steps = 0
             began = len(self.anisette_events)
             try:
                 account = REAL["login_on"](gs, email, password, ask)
@@ -289,9 +298,12 @@ class Attempts:
                 events = tuple(self.anisette_events[began:])
                 if events:
                     self.anisette_failures.append((len(self.tries), alias(gs.anisette.server), claim(gs), self.proof, events))
-                if isinstance(e, gsa.Other) and self.proof in ("sent", "unknown"):
+                # Upstream also retries ServiceRefused, IdentityRefused and NoCode, including
+                # after the proof. Never allow another login_on within this submission.
+                if isinstance(e, (gsa.Other, gsa.ServiceRefused, gsa.IdentityRefused, gsa.NoCode)):
                     self.stopped = True
-                    raise ProofUnclear() from e
+                    self.unclear = isinstance(e, gsa.Other) and self.proof in ("sent", "unknown")
+                    raise (ProofUnclear() if self.unclear else AuthStopped()) from e
                 raise
             self.tries.append((alias(gs.anisette.server), claim(gs), "signed in", None))
             self.more.append((None, self.proof, None))
@@ -386,7 +398,7 @@ class Attempts:
             if servers:
                 said.append("  Anisette data for it: %s." % "; ".join(servers))
             return said + [ADVICE_AFTER.get(name, OTHER_ADVICE)]
-        return said + [ADVICE["ProofUnclear"] if stopped else ADVICE.get(last[2], OTHER_ADVICE)]
+        return said + [ADVICE["ProofUnclear"] if self.unclear else ADVICE.get(last[2], OTHER_ADVICE)]
 
 
 REAL = {"srp_login": gsa.srp_login, "second_factor": gsa.second_factor, "app_token": gsa.app_token, "GrandSlam": gsa.GrandSlam,

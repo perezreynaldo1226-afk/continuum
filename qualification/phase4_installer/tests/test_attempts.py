@@ -76,7 +76,7 @@ class Case(unittest.TestCase):
         apple.restrict()
         try:
             gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
-        except (gsa.LoginError, apple.ProofUnclear) as e:
+        except (gsa.LoginError, apple.AuthStopped) as e:
             return e
         return None
 
@@ -90,35 +90,33 @@ class Case(unittest.TestCase):
 class Refusals(Case):
     def test_environment_mismatch_on_both_servers(self):
         fake = Apple(gsa.MISMATCH)
-        self.assertIsInstance(self.sign_in(fake), gsa.IdentityRefused)
+        self.assertIsInstance(self.sign_in(fake), apple.AuthStopped)
         servers = {s for _, s in fake.asked}
-        self.assertEqual(servers, {"https://new.ani.sidestore.io", "https://ani.sidestore.io"})       # The two chosen, no other.
+        self.assertEqual(servers, {"https://new.ani.sidestore.io"})
         tries = [a for a in fake.asked if a[0] == "password"]
-        self.assertLessEqual(len(tries), 2 * gsa.IDENTITIES)                                          # No larger budget.
+        self.assertEqual(len(tries), 1)  # No fallback after the first failed login.
         self.assertEqual(len(apple.record.tries), len(tries))
         text = self.said()
         self.assertIn("%d attempt(s), ended at: the password step (SRP)" % len(tries), text)
         self.assertIn("server new as current-mac: IdentityRefused, Apple code -29004 (identity refused (environment mismatch))", text)
-        self.assertIn("server io as current-mac", text)
-        self.assertIn("isn't about your password", text)
+        self.assertNotIn("server io as current-mac", text)
+        self.assertIn("does not confirm a wrong password", text)
         self.assertIn("Don't sign in again for now", text)
 
-    def test_new_identities_carry_the_serial_then_none(self):
-        """BariStore 1.7.5: a server's first identity is made with anisette.SERIAL; once gsa.SERIAL_TRIES made with it were refused
-        (counted over the whole sign-in), new ones are made without."""
+    def test_identity_refusal_does_not_replace_the_identity(self):
         fake = Apple(gsa.MISMATCH)
         used = []
         real = fake.srp_login
-        fake.srp_login = lambda gs, email, password: used.append(gs.anisette.serial) or real(gs, email, password)
-        self.sign_in(fake)
-        used = [(a, serial == anisette.SERIAL) for (_, a), serial in zip([x for x in fake.asked if x[0] == "password"], used)]
-        new, io = "https://new.ani.sidestore.io", "https://ani.sidestore.io"
-        self.assertEqual(used, [(new, True), (new, True)] + [(new, False)] * 3 + [(io, True)] + [(io, False)] * 4)
+        fake.srp_login = lambda gs, email, password: used.append(gs.anisette) or real(gs, email, password)
+        self.assertIsInstance(self.sign_in(fake), apple.AuthStopped)
+        self.assertEqual(len(used), 1)
+        self.assertEqual(used[0].serial, anisette.SERIAL)
+        self.assertEqual(used[0].forgotten, [])
 
     def test_other_identity_refusals(self):
         for code in (-80045, -80046, -23782, -22410):
             fake = Apple(code)
-            self.assertIsInstance(self.sign_in(fake), gsa.IdentityRefused)
+            self.assertIsInstance(self.sign_in(fake), apple.AuthStopped)
             self.assertIn("Apple code %d" % code, self.said())
 
     def test_wrong_password_stops_at_once(self):
@@ -128,8 +126,8 @@ class Refusals(Case):
             self.assertEqual(len([a for a in fake.asked if a[0] == "password"]), 1)
             text = self.said()
             self.assertIn("1 attempt(s), ended at: the password step (SRP)", text)
-            self.assertIn("WrongPassword, Apple code %d (wrong password)" % code, text)
-            self.assertIn("appleid.apple.com", text)
+            self.assertIn("WrongPassword, Apple code %d (%s)" % (code, apple.CODES[code]), text)
+            self.assertIn("Apple Settings", text)
 
     def test_locked_stops_at_once(self):
         fake = Apple(-20209)
@@ -146,7 +144,8 @@ class Refusals(Case):
         self.assertNotIn("12345", text)
 
     def test_apple_503(self):
-        self.assertIsInstance(self.sign_in(Apple(503)), gsa.ServiceRefused)
+        self.assertIsInstance(self.sign_in(Apple(503)), apple.AuthStopped)
+        self.assertEqual(len(apple.record.tries), 1)
         text = self.said()
         self.assertIn("ServiceRefused", text)
         self.assertIn("HTTP 503", text)
@@ -170,7 +169,7 @@ class Refusals(Case):
 class Servers(Case):
     def test_only_the_named_servers(self):
         apple.choose_servers("io,app")
-        fake = Apple(gsa.MISMATCH)
+        fake = Apple(gsa.MISMATCH, servers={apple.SERVERS["io"]: anisette.Unanswered("offline")})
         self.sign_in(fake)
         self.assertEqual({s for _, s in fake.asked}, {"https://ani.sidestore.io", "https://ani.sidestore.app"})
         self.assertIn("server app", self.said())
@@ -281,7 +280,7 @@ class Beneath(Case):
         apple.restrict()
         try:
             gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
-        except (gsa.LoginError, apple.ProofUnclear) as e:
+        except (gsa.LoginError, apple.AuthStopped) as e:
             return e
         raise AssertionError("signed in")
 
@@ -289,11 +288,12 @@ class Beneath(Case):
         for fault, words in ((anisette.Unusable("https://new.ani.sidestore.io: Apple's words"), "the anisette server couldn't be used"),
                              (anisette.Unanswered("https://ani.sidestore.io did not answer"), "the anisette server didn't answer")):
             e = self.sign_in_with(headers=fault)
-            self.assertEqual(apple.outcome(e), "Other")                       # What the terminal said before: nothing more.
+            self.assertIsInstance(e, apple.AuthStopped)
+            self.assertEqual(apple.record.tries[-1][2], "Other")
             text = self.said()
             self.assertIn("server new as current-mac: while getting the anisette headers (%s)" % words, text)
             self.assertNotIn("password-proof request", text)                  # Never reached.
-            self.assertGreater(len(apple.record.tries), 1)                    # Nothing left: the next server is tried, as before.
+            self.assertEqual(len(apple.record.tries), 1)
 
     def test_apple_s_first_step(self):
         cases = ((caused(RuntimeError("HTTP 502 from Apple: <html>Apple's words someone@example.com</html>"), ValueError("x")), "HTTP 502 from Apple"),
@@ -320,14 +320,44 @@ class Beneath(Case):
         self.assertIn("no proof was sent again", text)
         self.assertNotIn("reached Apple", text)
 
+    def test_503_after_possible_proof_never_retries(self):
+        e = self.sign_in_with(complete=(True, RuntimeError("HTTP 503 from Apple")))
+        self.assertIsInstance(e, apple.AuthStopped)
+        self.assertEqual(len(apple.record.tries), 1)
+        self.assertEqual(apple.record.proof, "sent")
+        self.assertIn("ServiceRefused", self.said())
+
+    def test_mismatch_after_possible_proof_never_retries(self):
+        e = self.sign_in_with(complete={"Status": {"ec": gsa.MISMATCH}})
+        self.assertIsInstance(e, apple.AuthStopped)
+        self.assertEqual(len(apple.record.tries), 1)
+        self.assertEqual(apple.record.proof, "sent")
+
+    def test_503_after_account_name_never_retries(self):
+        e = self.sign_in_with(init=(True, RuntimeError("HTTP 503 from Apple")))
+        self.assertIsInstance(e, apple.AuthStopped)
+        self.assertEqual(len(apple.record.tries), 1)
+        self.assertIsNone(apple.record.proof)
+
+    def test_no_code_cannot_retry_the_full_login(self):
+        def login_on(gs, email, password, ask):
+            gsa.second_factor(gs, {}, False, False, ask)
+        apple.REAL.update(advertised=Apple("ok").advertised, GrandSlam=Slam, login_on=login_on,
+                          second_factor=lambda *a: (_ for _ in ()).throw(gsa.NoCode("no code")))
+        apple.restrict()
+        with self.assertRaises(apple.AuthStopped):
+            gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
+        self.assertEqual(len(apple.record.tries), 1)
+        self.assertIn("NoCode", self.said())
+
     def test_a_proof_that_never_left(self):
-        """It broke before a byte of it was written (the connection, TLS): not sent, so the next server may be tried, as before."""
+        """The proof broke before it was written, but the account-bearing init already ran. Do not retry."""
         self.sign_in_with(complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
         tries = len(apple.record.tries)
-        self.assertGreater(tries, 1)
+        self.assertEqual(tries, 1)
         text = self.said()
         self.assertIn("The password-proof request wasn't sent in %d attempt(s)." % tries, text)
-        self.assertNotIn("no proof was sent again", text)
+        self.assertIn("no proof was sent again", text)
 
     def test_no_counter_is_unknown_and_stops(self):
         e = self.sign_in_with(counter=False, complete=(True, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
@@ -449,7 +479,7 @@ class Beneath(Case):
                           second_factor=lambda *a: (_ for _ in ()).throw(gsa.Other("Apple's words")))
         apple.restrict()
         Slam.told = {}
-        with self.assertRaises(gsa.LoginError):
+        with self.assertRaises(apple.AuthStopped):
             gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
         text = self.said()
         self.assertIn("at the verification code", text)
@@ -556,7 +586,7 @@ class DuringSignIn(Case):
         advertised = Apple("ok", servers=advertised_fault).advertised
         apple.REAL.update(advertised=advertised, GrandSlam=AnisetteSlam, websocket=socket_)
         apple.restrict()
-        with self.assertRaises(gsa.LoginError):
+        with self.assertRaises(apple.AuthStopped):
             gsa.login(EMAIL, DUMMY, lambda p: self.fail("asked for verification"), lambda *a: None)
         self.assertTrue(all(sock.closed for sock in sockets))
         self.assertIsNone(apple.record.provisioning)
@@ -565,7 +595,7 @@ class DuringSignIn(Case):
     def test_fetch_errors_from_each_actual_server_before_srp(self):
         text, opened = self.run_fault(existing=True)
         self.assertEqual(opened, [])
-        self.assertEqual(len(apple.record.anisette_failures), 4)
+        self.assertEqual(len(apple.record.anisette_failures), 1)
         for _, server, claim_, proof, events in apple.record.anisette_failures:
             self.assertIsNone(proof)
             self.assertEqual(len(events), 2)
@@ -577,9 +607,9 @@ class DuringSignIn(Case):
 
     def test_websocket_refusal_is_distinguished_and_redacted(self):
         text, opened = self.run_fault(socket_fault=gsa.http.HttpError("no WebSocket: HTTP/1.1 503 Apple's words " + EMAIL))
-        self.assertEqual(len(opened), 4)
+        self.assertEqual(len(opened), 1)
         self.assertIn("provisioning WebSocket, server new: WebSocket HTTP 503", text)
-        self.assertIn("identity provisioning, server io: WebSocket HTTP 503", text)
+        self.assertIn("identity provisioning, server new: WebSocket HTTP 503", text)
         self.assertNotIn("header request", text)
         self.assertNotIn("HTTP/1.1", text)
 
@@ -859,6 +889,10 @@ class Preflight(Case):
 class Terminal(unittest.TestCase):
     def test_the_lines_follow_a_failed_sign_in_on_the_terminal_only(self):
         said, kept = [], (program.say, apple.Attempts)
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        old_folder = program.folder
+        program.folder = lambda: home
+        self.addCleanup(setattr, program, "folder", old_folder)
 
         class Failed:
             def __init__(self, *a, **k):

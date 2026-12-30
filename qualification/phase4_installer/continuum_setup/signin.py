@@ -12,9 +12,9 @@ for one sign-in, with stricter checks on what may talk to it:
   random token that only the page has. Other apps and websites can reach a loopback port, but not with all of these.
 * Small bodies, short waits, no request logged, no caching, a strict Content-Security-Policy (only the page's own script and
   style, no frames, no forms sent elsewhere).
-* One sign-in per run. Sent once, never again by itself: after an error or a cancel the page says what happened and what to do,
-  and has no button to try again. (BariStore's own gsa.login, pinned, may try another anisette server or client within this one
-  sign-in, but stops at once when Apple says the password is wrong: gsa.login's docstring.)
+* One sign-in per run. No automatic second login after failure; the terminal guard preserves a failure across commands.
+  Only an explicitly confirmed wrong-password response on the first proof may permit a separate, deliberate retry.
+  The page has no retry button.
 * The password goes from the page to gsa.login and nowhere else: not to the log, a file, the clipboard, a message or the page
   again. The page empties its field once it is sent.
 * How it ended is said once and stays: a cancel wins over a sign-in that ends later, which then hands on no account and asks
@@ -28,13 +28,14 @@ The terminal says where to look and how to stop: Cancel on the page, or ctrl-c i
 
 import html
 import json
+import os
 import re
 import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import GATES, Stop, prompt
+from . import GATES, Stop, files, prompt
 
 PURPOSE = "Continuum Setup signs in to your Apple developer account."
 BODY = 4096             # bytes, the most a request may send
@@ -48,8 +49,8 @@ UNSURE = ("Whether Apple finished its part isn't known: it may have counted the 
           "Don't sign in again for now. Send this message, and wait.")
 TOO_LONG = "The sign-in was stopped after %d minutes. " % (prompt.SIGN_IN // 60) + UNSURE
 CANCELLED = "The sign-in was cancelled. " + UNSURE
-WRONG = ("Apple says the Apple ID or the password is wrong. Don't try again now: more attempts can lock the Apple ID. Nothing was "
-         "asked of your developer account. Send this message, and wait.")
+WRONG = ("Apple refused the credentials. Nothing was asked of your developer account. See the terminal: a retry is only offered "
+         "when the exact failure is confirmed and the sign-in guard allows it.")
 REFUSED = ("Apple refused the sign-in for now (too many attempts, or the Apple ID is locked). Don't try again now. Nothing was asked "
            "of your developer account. Send this message.")
 FAILED = "The sign-in didn't work (%s). " + UNSURE
@@ -58,6 +59,62 @@ DONE = "Signed in. Go back to a-Shell's terminal: the rest shows there."
 OWN = {NOT_SENT, TOO_LONG, CANCELLED}
 FINAL = ("done", "failed", "cancelled")
 CODE = re.compile(r"[0-9]{6}")
+
+
+# The guard is deliberately shared by all Setup commands and accounts on this device.
+# A crash, cancellation after submission, unreadable record, or uncertain outcome cannot reset it.
+BLOCKED = "Sign-in is blocked after an earlier failure or unfinished attempt. Check Apple Settings and send the diagnostic. Do not sign in again."
+RETRY = "Apple explicitly reported incorrect credentials. Check your Apple Account in Settings. One deliberate retry is available; a further failure blocks sign-in."
+
+
+class AuthLimit:
+    """No identifiers or credentials on disk. A single exclusive lock covers the form and the final outcome."""
+
+    def __init__(self, home):
+        os.makedirs(home, mode=0o700, exist_ok=True)
+        self.path = os.path.join(home, "auth-attempt.json")
+        self.lock = files.Lock(os.path.join(home, "auth-attempt.lock"))
+        try:
+            data = files.read(self.path)
+            entry = {"schema": 1, "state": "ready"} if data is None else files.loads(data)
+            if type(entry) is not dict or set(entry) != {"schema", "state"} or type(entry["schema"]) is not int or entry["schema"] != 1 or entry["state"] not in (
+                    "ready", "retry", "pending", "blocked"):
+                raise ValueError("invalid")
+            self.previous = entry["state"]
+            if self.previous not in ("ready", "retry"):
+                raise Stop(BLOCKED)
+        except (OSError, ValueError, TypeError, KeyError):
+            self.close()
+            raise Stop(BLOCKED) from None
+        except BaseException:
+            self.close()
+            raise
+
+    def put(self, state):
+        files.write(self.path, json.dumps({"schema": 1, "state": state}).encode())
+
+    def begin(self, yes):
+        if self.previous == "retry" and not yes(RETRY + " Use your corrected credentials for that one attempt?"):
+            raise Stop("No sign-in was attempted. The one retry remains available.")
+        self.put("pending")  # durable before the page can ask for the password
+
+    def finish(self, page, record, success=False):
+        if success:
+            state = "ready"
+        elif getattr(page, "sent", None) is False:
+            state = self.previous  # positively known: no credentials submitted
+        elif self.previous == "ready" and getattr(page, "sent", None) is True and getattr(page, "phase", None) == "failed" and getattr(page, "message", None) == WRONG and \
+                record.code == -20101 and record.failed == "password" and record.part == "proof" and \
+                record.proof == "sent" and record.srp_steps == 1:
+            # -22406 is ambiguous in BariStore, -20970 is an unknown account. Neither qualifies.
+            state = "retry"
+        else:
+            state = "blocked"
+        self.put(state)
+        return RETRY if state == "retry" else BLOCKED if state == "blocked" else None
+
+    def close(self):
+        self.lock.close()
 
 
 class Ended(Exception):
@@ -274,6 +331,8 @@ class SignIn:
             return str(e)
         if self.cancelled.is_set() or isinstance(e, (gsa.Cancelled, KeyboardInterrupt)):
             return CANCELLED
+        if isinstance(e, gsa.UnknownAccount):
+            return FAILED % "UnknownAccount"
         if isinstance(e, gsa.WrongPassword):
             return WRONG
         if isinstance(e, gsa.Stop):
