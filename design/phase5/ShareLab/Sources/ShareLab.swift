@@ -73,15 +73,16 @@ struct Share: View {
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         Text("You're sending a link").font(.headline)
-                        Text("It tells the other person where \(item.app) is published, so their own Continuum can find it, check it and install it with their own account.")
+                        Text("It tells the other person where \(item.app) is published, so their own Continuum can find it, check it and install it with their own account. The source address is included as text, so it works even where the link can't open Continuum directly.")
                             .foregroundStyle(.secondary)
                     }
                     // What the message looks like, so nothing about it is a surprise.
                     VStack(alignment: .leading, spacing: 6) {
                         Text("\(item.app) on Continuum").font(.subheadline.weight(.semibold))
                         Text("\(item.line) · from \(item.source)").font(.footnote).foregroundStyle(.secondary)
-                        Text("continuum.example/app?source=\(item.host)&id=atlas").font(.caption.monospaced()).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                        Text("Source: https://\(item.host)/apps.json").font(.caption.monospaced()).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)     // Never cut: it's the part to copy.
+                        Text("In Continuum: Discover › Sources › Add, then paste this address.").font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -178,21 +179,21 @@ struct MacRecovery: View {
                         Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 44, weight: .light)).foregroundStyle(actionTint)
                             .accessibilityHidden(true)
                         Text("A Mac can help with this").font(.system(.title, design: .rounded).weight(.bold))
-                        Text("This iPhone can't re-create its connection to Continuum on its own. A Mac you own can, once, while both are together.")
+                        Text("This iPhone can't re-create its connection to Continuum on its own. A Mac you own can try, while both are together.")
                             .foregroundStyle(.secondary)
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         Text("What happens").font(.headline)
                         Step(n: 1, text: "Open Continuum for Mac and connect this iPhone with a cable.")
                         Step(n: 2, text: "Approve on both: the Mac asks, and this iPhone asks \"Trust this computer?\".")
-                        Step(n: 3, text: "The Mac re-creates the connection. Your apps and their data stay as they are.")
+                        Step(n: 3, text: "The Mac tries to re-create the connection, then this iPhone checks that it works.")
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Good to know").font(.headline)
                         Group {
-                            Label("Needed once for this repair, not for everyday use.", systemImage: "calendar")
+                            Label("Not needed for everyday use. If the connection is lost again, Activity will tell you.", systemImage: "calendar")
                             Label("Nothing happens on the Mac without your approval there.", systemImage: "hand.raised")
-                            Label("The Mac doesn't keep your Apple password.", systemImage: "key")
+                            Label("Proposed recovery: what it can repair, and what it leaves untouched, will be tested before it's offered.", systemImage: "checklist")
                         }
                         .font(.subheadline)
                     }
