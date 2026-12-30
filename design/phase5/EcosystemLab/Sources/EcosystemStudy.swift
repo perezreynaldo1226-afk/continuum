@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Simulator-only interface study. No real discovery, transport, signing, or storage.
-private let tint = Color(red:0.05, green:0.55, blue:0.55)
+private let ecosystemTint = Color(red:0.05, green:0.55, blue:0.55)
 private struct TransferApp: Identifiable, Hashable {
     let id: String
     let name: String
@@ -25,8 +25,8 @@ private struct StudyMark: View {
     var symbol: String
     var body: some View {
         Image(systemName:symbol).font(.system(size:21,weight:.medium))
-            .foregroundStyle(tint).frame(width:52,height:52)
-            .background(tint.opacity(0.12),in:RoundedRectangle(cornerRadius:15))
+            .foregroundStyle(ecosystemTint).frame(width:52,height:52)
+            .background(ecosystemTint.opacity(0.12),in:RoundedRectangle(cornerRadius:15))
             .accessibilityHidden(true)
     }
 }
@@ -66,10 +66,10 @@ private struct EcosystemStudy: View {
                                 Image(systemName:"arrow.right").font(.title2)
                                 Image(systemName:"ipad.landscape").font(.system(size:48,weight:.light))
                                 Spacer()
-                            }.foregroundStyle(tint).accessibilityHidden(true)
+                            }.foregroundStyle(ecosystemTint).accessibilityHidden(true)
                             Text("Continue on another device").font(.system(.title2,design:.rounded).weight(.bold)).foregroundStyle(.primary)
                             Text("Choose apps and supported data. Your originals stay here.").font(.subheadline).foregroundStyle(.secondary)
-                            HStack { Text("Transfer apps").fontWeight(.semibold); Spacer(); Image(systemName:"arrow.right") }.foregroundStyle(tint)
+                            HStack { Text("Transfer apps").fontWeight(.semibold); Spacer(); Image(systemName:"arrow.right") }.foregroundStyle(ecosystemTint)
                         }.frame(maxWidth:.infinity,alignment:.leading).padding(20)
                             .background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:24))
                     }.buttonStyle(.plain)
@@ -106,7 +106,7 @@ private struct EcosystemStudy: View {
                 case .mac: boundary("Mac companion",symbol:"laptopcomputer",detail:"Optional future recovery assistance. This study does not connect to a Mac or offer a live renewal method.")
                 }
             }
-        }.tint(tint)
+        }.tint(ecosystemTint)
     }
     func connection(_ name:String,_ detail:String,symbol:String,panel item:Panel) -> some View {
         Button { panel = item } label: {
@@ -128,7 +128,7 @@ private struct EcosystemStudy: View {
                 Text(detail).multilineTextAlignment(.center).foregroundStyle(.secondary)
                 Button("Done") { panel = nil }.buttonStyle(.bordered)
             }.padding(24).navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-        }.tint(tint)
+        }.tint(ecosystemTint)
     }
 }
 private struct InfoStudy: View {
@@ -142,11 +142,11 @@ private struct InfoStudy: View {
             }.tabViewStyle(.page(indexDisplayMode:.always)).indexViewStyle(.page(backgroundDisplayMode:.always))
                 .navigationTitle("How Ecosystem works").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { dismiss() } } }
-        }.tint(tint)
+        }.tint(ecosystemTint)
     }
     func page(_ icon:String,_ title:String,_ detail:String) -> some View {
         VStack(spacing:18) {
-            Image(systemName:icon).font(.system(size:65,weight:.light)).foregroundStyle(tint)
+            Image(systemName:icon).font(.system(size:65,weight:.light)).foregroundStyle(ecosystemTint)
             Text(title).font(.system(.title,design:.rounded).weight(.bold))
             Text(detail).multilineTextAlignment(.center).foregroundStyle(.secondary)
         }.padding(30)
@@ -189,7 +189,7 @@ private struct TransferStudy: View {
                     }
                 }
             }
-        }.tint(tint)
+        }.tint(ecosystemTint)
     }
     private var actionTitle:String {
         ["Choose apps","Review transfer","Preview recipient review","Confirm simulated copy","Done"][step]
@@ -215,7 +215,7 @@ private struct TransferStudy: View {
                         Text("Simulated nearby device").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Image(systemName:"checkmark.circle.fill").foregroundStyle(tint)
+                    Image(systemName:"checkmark.circle.fill").foregroundStyle(ecosystemTint)
                 }.padding(12).background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:16))
             } else {
                 Text("No devices found in this preview").font(.headline)
@@ -241,7 +241,7 @@ private struct TransferStudy: View {
                             Button {
                                 if selected.contains(app.id) { selected.remove(app.id); data.remove(app.id) } else { selected.insert(app.id) }
                             } label: {
-                                Image(systemName:selected.contains(app.id) ? "checkmark.circle.fill" : "circle").font(.title2).foregroundStyle(tint).frame(minWidth:44,minHeight:44)
+                                Image(systemName:selected.contains(app.id) ? "checkmark.circle.fill" : "circle").font(.title2).foregroundStyle(ecosystemTint).frame(minWidth:44,minHeight:44)
                             }.accessibilityLabel("Select "+app.name).accessibilityAddTraits(selected.contains(app.id) ? .isSelected : [])
                         } else {
                             Text("Unavailable").font(.caption).foregroundStyle(.secondary)
@@ -253,7 +253,7 @@ private struct TransferStudy: View {
                         } else {
                             Toggle(isOn:Binding(get:{ data.contains(app.id) },set:{ value in if value { data.insert(app.id) } else { data.remove(app.id) } })) {
                                 Text(detail).font(.subheadline)
-                            }.tint(tint)
+                            }.tint(ecosystemTint)
                         }
                     }
                 }
