@@ -126,8 +126,9 @@ Sign in as before. Compare its summary with the earlier inventory:
 
 - `certificates: 1`, and the one listed is the one you **didn't** choose: the same kind, maker and dates as before.
 - `account: free`, `device_registered: true`, `app_ids_left: 10`, as before.
-- `setup_waits: true` is expected: that older program doesn't know the new record of the revocation and plays safe. It changes
-  nothing.
+- `setup_waits: true`, and `setup_waits` in `problems`, are expected: that older program doesn't know the new record of the
+  revocation and plays safe. It changes nothing.
+- `developer_signed_apps` may stay the same: the apps are still installed, they just no longer open.
 
 If anything else differs, stop and send it. Send the summary as it is printed.
 
