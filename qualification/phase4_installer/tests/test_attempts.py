@@ -75,7 +75,7 @@ class Case(unittest.TestCase):
         apple.restrict()
         try:
             gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
-        except gsa.LoginError as e:
+        except (gsa.LoginError, apple.ProofUnclear) as e:
             return e
         return None
 
@@ -137,7 +137,9 @@ class Refusals(Case):
         self.assertIn("Apple asked to stop for now", self.said())
 
     def test_a_code_not_on_the_list_isnt_shown(self):
-        self.sign_in(Apple(-12345))
+        # This fake session can't be followed, so whether a proof left can't be told: a plain Refused then stops, no other server.
+        self.assertIsInstance(self.sign_in(Apple(-12345)), apple.ProofUnclear)
+        self.assertEqual(len(apple.record.tries), 1)
         text = self.said()
         self.assertIn("Apple code not on the known list", text)
         self.assertNotIn("12345", text)
@@ -221,8 +223,10 @@ class Slam:
         self.anisette, self.anisette_lock = Identity(server), threading.Lock()
         self.info = anisette.claim_info(how, adv)
         self.http = type("Sent", (), {})()
-        if self.counter:
+        if self.counter is True:
             self.http.written = {}
+        elif self.counter is not False:                         # A count that isn't BariStore's: as it is, a copy each time, never added to
+            self.http.written = __import__("copy").deepcopy(self.counter)
 
     def url(self, key):
         return "https://gsa.apple.com/grandslam/GsService2"
@@ -236,7 +240,11 @@ class Slam:
     def plist_post(self, url, body, extra=None):
         step = body["Request"]["o"]
         answer = self.told.get(step)
-        written = getattr(self.http, "written", None)
+        if step == "complete" and self.told.get("during"):
+            self.told["during"](self.http)                      # Something done to the count while the proof is posted
+        written = getattr(self.http, "written", None) if self.counter is True else None
+        if not isinstance(written, dict):
+            written = None
         if isinstance(answer, tuple):                           # (bytes left first?, the fault)
             if answer[0] and written is not None:
                 written["GsService2"] = written.get("GsService2", 0) + 1
@@ -324,6 +332,57 @@ class Beneath(Case):
         e = self.sign_in_with(counter=False, complete=(True, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
         self.assertIsInstance(e, apple.ProofUnclear)
         self.assertIn("The password-proof request can't be told in 1 attempt(s).", self.said())
+
+    def test_a_count_that_can_t_be_read_is_unknown_and_stops(self):
+        """Not a dict, or a value that isn't a whole number at or above zero: even a proof that would read "wasn't sent" is unknown."""
+        for counter in ("not a count", ["GsService2"], {"GsService2": -1}, {"GsService2": True}, {"GsService2": 1.0}, {"x": "1"},
+                        type("NotBariStores", (dict,), {})(GsService2=0)):
+            with self.subTest(counter=counter):
+                e = self.sign_in_with(counter=counter, complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+                self.assertIsInstance(e, apple.ProofUnclear)
+                self.assertEqual(len(apple.record.tries), 1)
+                self.assertIn("The password-proof request can't be told in 1 attempt(s).", self.said())
+
+    def test_a_count_reset_or_replaced_while_the_proof_is_posted(self):
+        for during in (lambda http: http.written.clear(),                               # Reset: lower than before.
+                       lambda http: setattr(http, "written", {"GsService2": 9}),        # Replaced, even if higher.
+                       lambda http: setattr(http, "written", dict(http.written)),       # Replaced, even if equal.
+                       lambda http: delattr(http, "written"),
+                       lambda http: http.written.update(GsService2=-5)):
+            with self.subTest():
+                e = self.sign_in_with(complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))), during=during)
+                self.assertIsInstance(e, apple.ProofUnclear)
+                self.assertEqual(len(apple.record.tries), 1)
+                self.assertIn("can't be told in 1 attempt(s)", self.said())
+        with self.subTest("unreadable before, readable after"):
+            e = self.sign_in_with(counter={"GsService2": -1}, during=lambda http: http.written.update(GsService2=5),
+                                  complete=(False, caused(RuntimeError("no answer"), gsa.http.HttpError("no answer"))))
+            self.assertIsInstance(e, apple.ProofUnclear)
+            self.assertEqual(len(apple.record.tries), 1)
+            self.assertIn("can't be told in 1 attempt(s)", self.said())
+
+    def test_a_valid_count_without_the_target_yet_is_zero(self):
+        record = apple.Attempts()
+        gs = Slam("https://new.ani.sidestore.io", dict(MAC), anisette.CURRENT_MAC)
+        gs.http.written = {"midStartProvisioning": 2}                         # Valid, and no proof counted yet.
+        Slam.told = {"complete": (False, RuntimeError("no answer"))}
+        record.follow(gs)
+        record.phase = "password"
+        with self.assertRaises(RuntimeError):
+            gs.plist_post("https://gsa.apple.com/grandslam/GsService2", {"Request": {"o": "complete"}})
+        self.assertEqual(record.proof, "not")
+
+    def test_a_session_that_can_t_be_followed_is_unknown_and_stops(self):
+        class Blind(Slam):
+            plist_post = None
+        def login_on(gs, email, password, ask):
+            raise gsa.Other("Apple's words")
+        apple.REAL.update(advertised=Apple("ok").advertised, GrandSlam=Blind, login_on=login_on)
+        apple.restrict()
+        with self.assertRaises(apple.ProofUnclear):
+            gsa.login(EMAIL, DUMMY, lambda p: None, lambda *a: None)
+        self.assertEqual(len(apple.record.tries), 1)
+        self.assertTrue(apple.record.blind)
 
     def test_apple_s_proof_doesnt_match(self):
         e = self.sign_in_with(complete={"M2": b"\0" * 32, "spd": b"x"})
