@@ -116,7 +116,7 @@ struct SettingsStudy: View {
             .sheet(isPresented:$showGuide) { SettingsGuide() }
         }.tint(settingsTint)
     }
-    func grouped(_ topics:[Topic]) -> some View {
+    private func grouped(_ topics:[Topic]) -> some View {
         VStack(spacing:0) {
             ForEach(topics) { topic in
                 NavigationLink(value:topic) {
@@ -301,7 +301,7 @@ private struct IconPicker: View {
                                 ZStack(alignment:.bottomTrailing) {
                                     IconArt(name:icon,size:76)
                                     if selection == icon {
-                                        Image(systemName:"checkmark.circle.fill").font(.title2)
+                                        Image(systemName:"checkmark.circle.fill").font(.system(size:22,weight:.semibold))
                                             .foregroundStyle(settingsTint)
                                             .background(.background,in:Circle()).offset(x:4,y:4)
                                     }
