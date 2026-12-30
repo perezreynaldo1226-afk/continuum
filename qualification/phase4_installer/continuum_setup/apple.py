@@ -3,8 +3,11 @@
 Nothing is revoked, and nothing is made without the plan the user agreed to."""
 
 import hashlib
+from http.client import HTTPException
 import os
 import re
+import socket
+import ssl
 import urllib.parse
 
 from baristore import crypto, der, http, state
@@ -110,7 +113,9 @@ CODES = {-20101: "wrong password", -22406: "wrong password", -20970: "unknown Ap
          -80045: "identity refused", -80046: "identity refused", -23782: "identity refused", -22410: "identity made for another client",
          gsa.MISMATCH: "identity refused (environment mismatch)", -21669: "wrong code", -22421: "anisette resync asked"}
 PHASES = {"anisette": "asking the anisette server", "lookup": "Apple's lookup", "password": "the password step (SRP)",
-          "code": "the verification code", "token": "the developer token", "teams": "the team list"}
+          "code": "the verification code", "token": "the developer token", "teams": "the team list", "portal": "the developer services"}
+# After a sign-in, what a developer-services request can end in (BariStore's portal errors), by name only.
+AFTER = ("HeadersUnavailable", "SessionEnded", "PortalError")
 OUTCOMES = ("ProofUnclear", "WrongPassword", "UnknownAccount", "IdentityRefused", "ServiceRefused", "NoCode", "Stop", "Cancelled", "IdentityLost",
             "Refused", "Other", "Unanswered", "Unusable")
 ADVICE = {
@@ -128,10 +133,18 @@ ADVICE = {
                     "again for now: send these lines, and wait.",
 }
 OTHER_ADVICE = "Don't sign in again for now: send these lines, and wait."
+ADVICE_AFTER = {
+    "HeadersUnavailable": "The sign-in finished. Then the anisette data the next request needs couldn't be had, so that request "
+                          "wasn't sent: nothing was asked of your developer account. Don't sign in again for now: send these lines, "
+                          "and wait.",
+    "SessionEnded": "The sign-in finished, and then the developer services didn't take it. Nothing was changed on your account. "
+                    "Don't sign in again for now: send these lines, and wait.",
+}
 # Where in the password step an attempt was, in fixed words: the anisette headers come first, then Apple's two steps.
 PARTS = {"headers": "while getting the anisette headers", "name": "at Apple's first step (the name)",
          "proof": "at Apple's second step (the password proof)", "lookup": "at Apple's lookup", "anisette": "asking the anisette server",
-         "code": "at the verification code", "token": "at the developer token", "teams": "at the team list"}
+         "code": "at the verification code", "token": "at the developer token", "teams": "at the team list",
+         "portal": "at the developer services"}
 # Whether a password-proof request left, as Continuum's Client counts it: bytes of it may have gone, none went, or it can't be told.
 # Never whether Apple received or read it.
 PROOF = {"sent": "may have been sent", "not": "wasn't sent", "unknown": "can't be told"}
@@ -157,6 +170,8 @@ class Attempts:
         self.blind = False
         self.part, self.proof, self.more = None, None, []       # `more`: (part, proof, beneath) of each try; proof: PROOF or None.
         self.stopped = False                                    # Whether ProofUnclear ended the sign-in.
+        self.after = None                                       # (phase, AFTER name or "Other", fixed words): after signing in.
+        self.asked = []                                         # (phase, server, fixed words): each server asked for anisette data.
 
     def watch(self):
         """Around BariStore's own steps (the names gsa.login and gsa.login_on call): nothing else changes."""
@@ -167,6 +182,31 @@ class Attempts:
             setattr(gsa, name, stepped)
         for name, phase in (("srp_login", "password"), ("second_factor", "code"), ("app_token", "token")):
             step(name, phase, REAL[name])
+
+        def call(portal_, endpoint, *a, **more):
+            """A developer-services request, after the sign-in: the team list first. Its phase, and how it ended if it failed."""
+            self.phase = "teams" if endpoint == "listTeams" else "portal"
+            try:
+                return REAL["call"](portal_, endpoint, *a, **more)
+            except BaseException as e:
+                if self.after is None:
+                    self.after = (self.phase, next((c.__name__ for c in type(e).__mro__ if c.__name__ in AFTER), "Other"),
+                                  beneath(e))
+                    self.failed = self.phase
+                raise
+        portal.Portal.call = call
+
+        def get_headers(anisette_, client, server, body):
+            """Each server asked for anisette data, and what it gave, in fixed words."""
+            phase = self.phase
+            try:
+                reply = REAL["_get_headers"](anisette_, client, server, body)
+            except BaseException as e:
+                self.asked.append((phase, alias(server), headers_fault(e)))
+                raise
+            self.asked.append((phase, alias(server), "headers" if reply.get("result") == "Headers" else "no headers"))
+            return reply
+        anisette.Anisette._get_headers = get_headers
         def grand_slam(server, adv, how):
             self.phase = "lookup"
             try:
@@ -283,11 +323,19 @@ class Attempts:
         stopped = self.stopped
         if stopped:
             said.append("  It stopped there: no other server or identity was tried, so no proof was sent again.")
+        if self.after:
+            phase, name, under = self.after
+            said.append("  After the sign-in: %s, %s%s." % (PARTS.get(phase, "at an unnamed step"), name, " (%s)" % under if under else ""))
+            servers = ["server %s: %s" % (server, words) for at, server, words in self.asked if at == phase]
+            if servers:
+                said.append("  Anisette data for it: %s." % "; ".join(servers))
+            return said + [ADVICE_AFTER.get(name, OTHER_ADVICE)]
         return said + [ADVICE["ProofUnclear"] if stopped else ADVICE.get(last[2], OTHER_ADVICE)]
 
 
 REAL = {"srp_login": gsa.srp_login, "second_factor": gsa.second_factor, "app_token": gsa.app_token, "GrandSlam": gsa.GrandSlam,
-        "check": gsa.check, "advertised": anisette.advertised, "login_on": gsa.login_on}
+        "check": gsa.check, "advertised": anisette.advertised, "login_on": gsa.login_on, "call": portal.Portal.call,
+        "_get_headers": anisette.Anisette._get_headers}
 record = Attempts()
 
 
@@ -321,6 +369,41 @@ def count(written, target):
     if any(type(v) is not int or v < 0 for v in written.values()):
         return None
     return written.get(target, 0)
+
+
+def network(e):
+    """What kept a connection from being made or answered, in fixed words, or None: the name (DNS), TLS, time, the connection."""
+    every = chain(e)
+    for x in every:
+        if isinstance(x, socket.gaierror) or isinstance(x, http.HttpError) and str(x).endswith(")") and " is not on the internet (" in str(x):
+            return "the name wasn't found (DNS)"
+        if isinstance(x, ssl.SSLCertVerificationError):
+            return "TLS: the certificate wasn't trusted"
+        if isinstance(x, ssl.SSLError):
+            return "TLS failed"
+    for x in every:
+        if isinstance(x, (socket.timeout, TimeoutError)) or isinstance(x, http.HttpError) and x.timeout:
+            return "no answer in time"
+        if isinstance(x, http.HttpError) and str(x) in ("this address is not allowed", "this address may not see the sign-in"):
+            return "an address Continuum doesn't allow"
+    for x in every:
+        if isinstance(x, (ConnectionError, HTTPException, http.HttpError, OSError)):
+            return "the connection failed"
+    return None
+
+
+def headers_fault(e):
+    """What one anisette server's answer for headers was, in fixed words: its HTTP status (only the number), no usable answer, or
+    the network's part."""
+    for x in chain(e):
+        status = re.fullmatch(r"HTTP ([1-5][0-9][0-9])", str(x)) if isinstance(x, http.HttpError) else None
+        if status:
+            return "HTTP %s" % status.group(1)
+    for x in chain(e):
+        if isinstance(x, (ValueError, RecursionError)) or type(x) is RuntimeError and str(x).endswith(
+                (": bad header response", ": incomplete headers")) or isinstance(x, http.HttpError) and str(x).startswith("the answer is not JSON"):
+            return "an answer that couldn't be used"
+    return network(e) or ("no answer" if any(isinstance(x, anisette.Unanswered) for x in chain(e)) else "an answer that couldn't be used")
 
 
 def beneath(e):
