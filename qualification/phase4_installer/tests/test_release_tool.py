@@ -105,7 +105,8 @@ class Tool(unittest.TestCase):
         tool.write(out, data)
         with self.assertRaisesRegex(Stop, "there already"):
             tool.write(out, b"other")
-        self.assertEqual(open(out, "rb").read(), data)
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(), data)
         for key in (self.root, self.publisher):
             raw = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
             for text in (keys, data):
@@ -114,8 +115,9 @@ class Tool(unittest.TestCase):
 
     def test_keys_are_read_only_with_their_passphrase(self):
         path = os.path.join(self.dir, "root.pem")
-        open(path, "wb").write(self.root.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                                         serialization.BestAvailableEncryption(b"right")))
+        with open(path, "wb") as f:
+            f.write(self.root.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                            serialization.BestAvailableEncryption(b"right")))
         self.assertEqual(tool.public(tool.load_private(path, b"right")), tool.public(self.root))
         with self.assertRaises(ValueError):
             tool.load_private(path, b"wrong")
