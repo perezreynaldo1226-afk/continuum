@@ -70,6 +70,11 @@ def sign_in(signer=None, choose=None, purpose=None):
     apple.record = apple.Attempts()
     limit = signin.AuthLimit(folder())
     try:
+        lines, ready = apple.prepare_sign_in(status)
+        for line in lines:
+            say(line)
+        if not ready:
+            raise Stop("Authentication data isn't ready. No Apple ID or password was requested.")
         limit.begin(yes)
         page = signin.SignIn(signer, choose, say=say, purpose=purpose or signin.PURPOSE)
         try:
@@ -84,6 +89,7 @@ def sign_in(signer=None, choose=None, purpose=None):
         limit.finish(page, apple.record, success=True)
         return result if choose is not None else result[0]
     finally:
+        apple.prepared = None
         limit.close()
 
 
