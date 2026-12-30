@@ -20,6 +20,12 @@ Simulator evidence only: no device, no real apps, nothing signed or opened.
 | c-thumb-healthy | `-variant thumb` | light, large |
 | c-thumb-query-a | `-variant thumb -query a` | light, large |
 
-The rows from `a-quiet-shared-expired-group` to `a-quiet-ax-text` were taken from the committed source. The other six
-(healthy, dark, empty, rail, thumb, thumb with "a") were taken one build earlier. That build differed only in the
-failure banner's wording and tint, and in pins at accessibility text sizes; none of those six show either.
+Builds: these six were retaken on the head that adds this note, after ChatGPT's corrections (one banner heading, legible
+names, Show Recovery instead of Try Again): a-quiet-healthy, a-quiet-100-expired-group, a-quiet-own-expired,
+a-quiet-shared-unknown, a-quiet-blocked-sheet, c-thumb-healthy. The others are from 5496c14 and still show the earlier
+banner wording, button and fainter names: a-quiet-shared-expired-group, a-quiet-shared-expired-each, a-quiet-100-expired-each.
+a-quiet-dark, a-quiet-empty, b-rail-healthy, c-thumb-query-a and a-quiet-ax-text show no banner and were taken one or two
+builds earlier.
+
+Known: with search always shown at the top, iOS draws the title inline, while the bottom-search variant keeps a large
+title. Asking for `.large` didn't change that. The comparison is not yet layout-neutral.

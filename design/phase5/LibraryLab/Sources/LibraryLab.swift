@@ -168,6 +168,7 @@ struct LibraryScreen: View {
                 .padding(.bottom, lab.variant == .thumb ? 90 : 24)
             }
             .navigationTitle("Library")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -240,19 +241,19 @@ struct StatusLine: View {
         } else {
             let single = c.expired + c.unknown == 1 ? lab.apps.first { lab.health($0) != .ready } : nil
             let tint: Color = c.expired > 0 ? .orange : .gray
-            let words = single != nil ? "Your other \(c.open) apps open" : [c.expired > 0 ? "\(c.expired) need renewal" : nil, c.unknown > 0 ? "\(c.unknown) can't be checked" : nil,
-                         "\(c.open) open"].compactMap { $0 }.joined(separator: " · ")
+            let still = c.open == 0 ? "No app can open yet" : single != nil ? "Your other " + apps(c.open) + " still work"
+                : apps(c.open) + (c.open == 1 ? " still works" : " still work")
+            let words = [c.expired > 0 && c.unknown > 0 ? apps(c.unknown) + " can't be checked" : nil, still]
+                .compactMap { $0 }.joined(separator: " · ")
             VStack(alignment: .leading, spacing: 8) {
                 Label(single.map { "\($0.name) " + (c.expired > 0 ? "needs renewal" : "can't be checked") }
-                          ?? (c.expired > 0 ? "\(c.expired) apps need renewal" : "Status can't be checked"),
+                          ?? (c.expired > 0 ? apps(c.expired) + (c.expired == 1 ? " needs renewal" : " need renewal")
+                              : apps(c.unknown) + " can't be checked"),
                       systemImage: c.expired > 0 ? "clock.badge.exclamationmark" : "questionmark.circle")
                     .font(.subheadline.weight(.semibold))
                 Text(words).font(.footnote).foregroundStyle(.secondary)
-                HStack {
-                    Button("Try Again") { lab.said = "Renewal tried (simulated: nothing was sent)." }
-                        .buttonStyle(.borderedProminent).controlSize(.small)
-                    Button("Details") { lab.showStatus = true }.buttonStyle(.bordered).controlSize(.small)
-                }
+                Button("Show Recovery") { lab.said = "Recovery in Activity (not part of this study)." }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -261,6 +262,8 @@ struct StatusLine: View {
             .accessibilityElement(children: .contain)
         }
     }
+
+    func apps(_ n: Int) -> String { n == 1 ? "1 app" : "\(n) apps" }
 }
 
 struct Rail: View {
@@ -315,8 +318,8 @@ struct StateLook: ViewModifier {
         let h = lab.health(app)
         let minority = h != lab.shared || lab.failure == .each    // An app that differs from its group is always marked.
         content
-            .saturation(h == .ready ? 1 : 0.15)
-            .opacity(h == .ready ? 1 : h == .expired ? 0.45 : 0.65)
+            .saturation(h == .ready ? 1 : 0.25)
+            .opacity(h == .ready ? 1 : h == .expired ? 0.7 : 0.8)
             .overlay {
                 if h == .unknown {
                     RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
@@ -345,7 +348,7 @@ struct Tile: View {
             VStack(spacing: 6) {
                 Icon(app: app).modifier(StateLook(app: app, side: 60))
                 Text(app.name).font(.caption).lineLimit(2).multilineTextAlignment(.center)
-                    .foregroundStyle(lab.health(app) == .ready ? .primary : .secondary)
+                    .foregroundStyle(.primary)
             }
             .frame(maxWidth: .infinity)
         }
@@ -361,7 +364,7 @@ struct Row: View {
         Button { lab.open(app) } label: {
             HStack(spacing: 12) {
                 Icon(app: app, side: 44).modifier(StateLook(app: app, side: 44))
-                Text(app.name).lineLimit(1).foregroundStyle(lab.health(app) == .ready ? .primary : .secondary)
+                Text(app.name).lineLimit(1).foregroundStyle(.primary)
                 Spacer()
                 if lab.health(app) != .ready {
                     Text(lab.health(app) == .expired ? "Needs renewal" : "Can't be checked").font(.caption).foregroundStyle(.secondary)
@@ -423,9 +426,14 @@ struct Blocked: View {
                  ? "This app keeps its own signature. Your other apps aren't affected."
                  : "This app works through Continuum's signature, like \(lab.apps.filter { !$0.signedOnItsOwn }.count - 1) other apps here.")
                 .font(.callout)
-            Button { lab.blocked = nil; lab.said = "Renewal tried (simulated: nothing was sent)." } label: {
-                Text("Try Again").frame(maxWidth: .infinity)
+            Button { lab.blocked = nil; lab.said = "Recovery in Activity (not part of this study)." } label: {
+                Text("Show Recovery").frame(maxWidth: .infinity)
             }.buttonStyle(.borderedProminent).controlSize(.large)
+            HStack {
+                Button("View Details") { lab.blocked = nil; lab.showStatus = true }
+                Spacer()
+                Button("Close") { lab.blocked = nil }
+            }
             Text("Simulated. Nothing is renewed in this study.").font(.footnote).foregroundStyle(.secondary)
         }
         .padding(24)
