@@ -15,6 +15,10 @@ struct DemoApp: Identifiable, Hashable {
     let version: String
     let symbol: String
     let tone: Int
+    var installedVersion: String? { id == "studio" ? "1.4" : id == "reader" ? "3.0" : nil }
+    var action: String { installedVersion == nil ? "Get" : installedVersion == version ? "Open" : "Update" }
+    // Fictional feed event; a real date must come from validated repository metadata.
+    var newListing: Bool { id == "atlas" }
     var source: String { DemoSource.all.first { $0.id == sourceID }?.name ?? "Unknown source" }
     var accent: Color {
         [Color(red: 0.14, green: 0.46, blue: 0.61),
@@ -24,7 +28,7 @@ struct DemoApp: Identifiable, Hashable {
     }
     static let all: [Self] = [
         .init(id:"atlas", name:"Atlas", subtitle:"Keep your favorite places close", description:"A quiet place to organize saved locations, ideas, and notes for your next adventure.", sourceID:"field", version:"2.1", symbol:"globe.americas", tone:0),
-        .init(id:"studio", name:"Studio", subtitle:"A pocket creative workspace", description:"Collect sketches and organize visual ideas in a lightweight workspace.", sourceID:"open", version:"1.4", symbol:"scribble", tone:1),
+        .init(id:"studio", name:"Studio", subtitle:"A pocket creative workspace", description:"Collect sketches and organize visual ideas in a lightweight workspace.", sourceID:"open", version:"1.5", symbol:"scribble", tone:1),
         .init(id:"reader", name:"Reader", subtitle:"A calmer reading experience", description:"Keep a personal reading list and organize your articles.", sourceID:"field", version:"3.0", symbol:"book", tone:2),
         .init(id:"orbit", name:"Orbit", subtitle:"Explore a different perspective", description:"A small experimental space for tracking projects and ideas.", sourceID:"orbit", version:"1.8", symbol:"circle.dotted.circle", tone:1),
         .init(id:"lens", name:"Lens", subtitle:"Make room for your photos", description:"A fictional photo organization tool for the Discovery concept.", sourceID:"open", version:"1.2", symbol:"camera.aperture", tone:3)
@@ -61,6 +65,7 @@ struct DiscoveryStudy: View {
     @State private var sourceID: String? = nil
     @State private var query = ""
     @State private var showSources = false
+    @State private var opened: DemoApp?
     var results: [DemoApp] {
         DemoApp.all.filter { app in
             (sourceID == nil || app.sourceID == sourceID) &&
@@ -73,93 +78,127 @@ struct DiscoveryStudy: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading, spacing:22) {
-                    HStack(alignment:.center) {
+                    HStack {
                         Text("Discover").font(.system(.largeTitle, design:.rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
                         Spacer()
                         Button { showSources = true } label: {
-                            Label("Sources", systemImage:"tray.full").font(.subheadline.weight(.medium))
-                        }.tint(actionTint)
-                    }
-                    HStack {
-                        Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Find an app",text:$query).autocorrectionDisabled().accessibilityLabel("Search apps")
-                        if !query.isEmpty {
-                            Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }.accessibilityLabel("Clear search")
-                        }
-                    }.padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:14))
-                    ScrollView(.horizontal, showsIndicators:false) {
-                        HStack(spacing:8) {
-                            sourceChip(nil, "All sources")
-                            ForEach(DemoSource.all) { source in sourceChip(source.id, source.name) }
+                            Text("\(DemoSource.all.count) Sources").font(.subheadline.weight(.medium))
                         }
                     }
-                    if isBrowsing, let featured = results.first {
-                        NavigationLink(value:featured) {
-                            VStack(alignment:.leading,spacing:0) {
-                                ZStack(alignment:.bottomLeading) {
-                                    DemoArtwork(app:featured).frame(height:196)
-                                    VStack(alignment:.leading,spacing:5) {
-                                        Text(featured.source).font(.caption.weight(.semibold))
-                                        Text(featured.name).font(.system(.largeTitle,design:.rounded).weight(.bold))
-                                        Text(featured.subtitle).font(.subheadline)
-                                    }.foregroundStyle(.white).padding(18)
-                                        .frame(maxWidth:.infinity,alignment:.leading)
-                                        .background(LinearGradient(colors:[.clear,.black.opacity(0.72)], startPoint:.top,endPoint:.bottom))
+                    if isBrowsing {
+                        let updates = results.filter { $0.action == "Update" }
+                        if !updates.isEmpty {
+                            Text("Updates for your apps").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            ForEach(updates) { app in appRow(app) }
+                        }
+                        if let newApp = results.first(where: { $0.newListing && $0.action == "Get" }) {
+                            VStack(alignment:.leading,spacing:10) {
+                                Text("New this week").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                                NavigationLink(value:newApp) {
+                                    VStack(alignment:.leading,spacing:0) {
+                                        ZStack(alignment:.bottomLeading) {
+                                            DemoArtwork(app:newApp).frame(height:210)
+                                            VStack(alignment:.leading,spacing:5) {
+                                                Text(newApp.source).font(.caption.weight(.semibold))
+                                                Text(newApp.name).font(.system(.largeTitle,design:.rounded).weight(.bold))
+                                                Text(newApp.subtitle).font(.subheadline)
+                                            }.foregroundStyle(.white).padding(18)
+                                                .frame(maxWidth:.infinity,alignment:.leading)
+                                                .background(LinearGradient(colors:[.clear,.black.opacity(0.72)], startPoint:.top,endPoint:.bottom))
+                                        }
+                                        HStack(spacing:12) {
+                                            AppMark(app:newApp)
+                                            VStack(alignment:.leading,spacing:3) {
+                                                Text(newApp.name).font(.headline)
+                                                Text("Added 2 days ago · v"+newApp.version).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Text("Get").font(.subheadline.weight(.semibold)).foregroundStyle(actionTint)
+                                                .padding(.horizontal,16).padding(.vertical,7).background(actionTint.opacity(0.13),in:Capsule())
+                                        }.padding(14).background(Color(.secondarySystemBackground))
+                                    }.clipShape(RoundedRectangle(cornerRadius:22))
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        ForEach(DemoSource.all) { source in
+                            let apps = results.filter { $0.sourceID == source.id && $0.action != "Update" && !$0.newListing }
+                            if !apps.isEmpty {
+                                VStack(alignment:.leading, spacing:14) {
+                                    Text(source.name).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                                    ForEach(apps) { app in appRow(app) }
                                 }
-                                HStack(spacing:12) {
-                                    AppMark(app:featured)
-                                    VStack(alignment:.leading,spacing:3) {
-                                        Text(featured.name).font(.headline)
-                                        Text("Version "+featured.version).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Text("View").font(.subheadline.weight(.semibold)).foregroundStyle(actionTint)
-                                }.padding(14).background(Color(.secondarySystemBackground))
-                            }.clipShape(RoundedRectangle(cornerRadius:22))
-                        }.buttonStyle(.plain).accessibilityElement(children:.combine)
-                        Text("From your repositories").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            }
+                        }
                     } else {
-                        Text(sourceID.flatMap { id in DemoSource.all.first { $0.id == id }?.name } ?? "Search results")
-                            .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        HStack {
+                            Text(sourceID.flatMap { id in DemoSource.all.first { $0.id == id }?.name } ?? "Search results")
+                                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            if sourceID != nil { Button("All sources") { sourceID = nil } }
+                        }
+                        if results.isEmpty { Text("No matching apps").foregroundStyle(.secondary) }
+                        ForEach(results) { app in appRow(app) }
                     }
-                    let visible = isBrowsing ? Array(results.dropFirst()) : results
-                    if visible.isEmpty { Text("No matching apps").foregroundStyle(.secondary) }
-                    ForEach(visible) { app in
-                        NavigationLink(value:app) {
-                            HStack(spacing:12) {
-                                AppMark(app:app)
-                                VStack(alignment:.leading,spacing:4) {
-                                    Text(app.name).font(.headline)
-                                    Text(app.subtitle).font(.subheadline).foregroundStyle(.primary)
-                                    Text(app.source+" · "+app.version).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength:4)
-                                Image(systemName:"chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                            }.frame(maxWidth:.infinity,alignment:.leading)
-                        }.buttonStyle(.plain)
-                        if app.id != visible.last?.id { Divider() }
-                    }
-                    Text("Fictional repository fixtures · illustration, not real screenshots").font(.caption).foregroundStyle(.secondary)
+                    Text("Design study · fictional apps, repository dates and illustrations").font(.caption).foregroundStyle(.secondary)
                 }.padding(20)
             }.navigationBarHidden(true)
+            .safeAreaInset(edge:.bottom,spacing:0) {
+                HStack {
+                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Find an app in your sources",text:$query).autocorrectionDisabled().accessibilityLabel("Search apps")
+                    if !query.isEmpty {
+                        Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }.accessibilityLabel("Clear search")
+                    }
+                }.padding(12).background(Color(.secondarySystemBackground),in:Capsule())
+                    .padding(.horizontal,20).padding(.vertical,8).background(.regularMaterial)
+            }
             .navigationDestination(for:DemoApp.self) { app in AppDetailStudy(app:app) }
+            .alert(item:$opened) { app in
+                Alert(title:Text("Open "+app.name),message:Text("Preview only. No app is launched."),dismissButton:.default(Text("Done")))
+            }
             .sheet(isPresented:$showSources) {
                 NavigationStack {
-                    List(DemoSource.all) { source in
-                        Button(source.name) { sourceID = source.id; showSources = false }
-                    }.navigationTitle("Your sources")
+                    List {
+                        Button("All sources") { sourceID = nil; showSources = false }
+                        ForEach(DemoSource.all) { source in
+                            Button(source.name) { sourceID = source.id; showSources = false }
+                        }
+                    }.navigationTitle("Browse by source")
                     .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { showSources = false } } }
-                    .safeAreaInset(edge:.bottom) { Text("Demo sources only. Source management is a separate study.").font(.caption).padding() }
+                    .safeAreaInset(edge:.bottom) { Text("Source management is a separate study.").font(.caption).padding() }
                 }
             }
         }.tint(actionTint)
     }
-    func sourceChip(_ id:String?,_ label:String) -> some View {
-        Button { sourceID = id } label: {
-            Text(label).font(.subheadline.weight(.medium)).padding(.horizontal,12).padding(.vertical,9)
-                .background(sourceID == id ? actionTint.opacity(0.14) : Color(.secondarySystemBackground),in:Capsule())
-                .foregroundStyle(sourceID == id ? actionTint : Color.primary)
-        }.buttonStyle(.plain).accessibilityAddTraits(sourceID == id ? .isSelected : [])
+    func appRow(_ app:DemoApp) -> some View {
+        HStack(spacing:12) {
+            NavigationLink(value:app) {
+                HStack(spacing:12) {
+                    AppMark(app:app)
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(app.name).font(.headline)
+                        if app.action == "Update", let installed = app.installedVersion {
+                            Text(installed+" → "+app.version+" · "+app.source).font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text(app.action == "Open" ? "In your Library · "+app.version : app.subtitle).font(.subheadline).foregroundStyle(.secondary)
+                            Text(app.source).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength:2)
+                }
+            }.buttonStyle(.plain)
+            if app.action == "Open" {
+                Button { opened = app } label: { actionLabel(app.action) }.buttonStyle(.plain)
+            } else {
+                NavigationLink(value:app) { actionLabel(app.action) }.buttonStyle(.plain)
+            }
+        }
+    }
+    func actionLabel(_ title:String) -> some View {
+        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(actionTint)
+            .padding(.horizontal,14).padding(.vertical,10)
+            .background(actionTint.opacity(0.13),in:Capsule())
+            .frame(minHeight:44)
     }
 }
 struct AppDetailStudy: View {
@@ -176,7 +215,7 @@ struct AppDetailStudy: View {
                         Text(app.source+" · Version "+app.version).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Button("Review installation…") { review = true }.buttonStyle(.borderedProminent).tint(actionTint)
+                
                 DemoArtwork(app:app).frame(height:220).clipShape(RoundedRectangle(cornerRadius:20))
                 Text("Illustrative demo artwork · no repository screenshots supplied").font(.caption).foregroundStyle(.secondary)
                 Text("About").font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -185,19 +224,24 @@ struct AppDetailStudy: View {
                 Text("Repository").font(.headline)
                 LabeledContent("Source",value:app.source)
                 LabeledContent("Version",value:app.version)
-                LabeledContent("Installation cost",value:"Not calculated")
-                Text("App ID and signing requirements depend on the actual package and account. This study does not fetch or install files.").font(.caption)
+                LabeledContent("Signing requirements",value:"Not checked")
+                Text("Whether this app can run inside Continuum or needs its own signature depends on the actual package and account.").font(.caption)
             }.padding(20)
         }.navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge:.bottom) {
+            Button(app.action == "Open" ? "Open (preview)" : app.action == "Update" ? "Review update…" : "Review installation…") { review = true }
+                .buttonStyle(.borderedProminent).tint(actionTint)
+                .frame(maxWidth:.infinity).padding(12).background(.regularMaterial)
+        }
         .sheet(isPresented:$review) {
             NavigationStack {
                 VStack(alignment:.leading,spacing:16) {
                     Text("Review "+app.name).font(.title2.bold())
-                    Text("Before installing, Continuum would check the selected package, its repository provenance and account requirements, then show a plan for your approval.")
-                    Text("App ID cost: Not calculated").font(.headline)
+                    Text(app.action == "Open" ? "This is a design preview. No app is launched." : "Before continuing, Continuum would check the selected package, its source and signing requirements, then show a plan for your approval.")
+                    if app.action != "Open" { Text("Signing requirements: Not checked").font(.headline) }
                     Text("Preview only. Nothing has been downloaded or signed.").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                }.padding(24).navigationTitle("Installation review")
+                }.padding(24).navigationTitle(app.action == "Open" ? "Open preview" : "Review")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Done") { review = false } } }
             }
