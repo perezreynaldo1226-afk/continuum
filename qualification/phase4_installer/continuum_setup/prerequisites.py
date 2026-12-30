@@ -28,6 +28,7 @@ CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}
 STATES = journal.PREREQUISITE_STATES
 REVOKE = "revokeDevelopmentCert"                # BariStore's Portal.revoke: the same endpoint and body. Asked for only here, once.
 PHRASE = "revoke certificate"                   # What the owner types instead of yes.
+NEVER = "never"                                 # What the owner types to say Continuum was never installed on this iPhone.
 OPEN = ("asked", "unclear")
 
 
@@ -72,10 +73,11 @@ class ReadingPhone(trial.TrialPhone):
         try:
             s.send({"Command": "Browse", "ClientOptions": {"ApplicationType": "User",
                                                             "ReturnAttributes": ["CFBundleIdentifier", "Entitlements", phone.MARKER]}})
-            out = []
+            out, listed = [], False
             while True:
                 reply = s.recv()
                 rows = reply.get("CurrentList", []) if isinstance(reply, dict) else None
+                listed = listed or isinstance(reply, dict) and "CurrentList" in reply
                 if not isinstance(rows, list) or "Error" in reply or not all(
                         isinstance(a, dict) and isinstance(a.get("CFBundleIdentifier"), str) and a["CFBundleIdentifier"] for a in rows):
                     raise bad
@@ -86,8 +88,8 @@ class ReadingPhone(trial.TrialPhone):
                     raise bad
         finally:
             s.close()
-        if len({a["CFBundleIdentifier"].lower() for a in out}) != len(out):
-            raise bad
+        if not listed or len({a["CFBundleIdentifier"].lower() for a in out}) != len(out):
+            raise bad                                   # "Complete" alone ends a list; it is no list.
         return out
 
 
@@ -317,7 +319,9 @@ class Prerequisites:
         """Revoking is only for before Continuum is ever installed with this Setup: then no copy's certificate needs protecting.
         Shown by nothing in the account ledger (no App ID asked for or found, no plan, no release or keys accepted), and by a
         whole, fresh list of the iPhone's apps that agrees with the reading agreed to and has no app with Continuum's mark.
-        A copy's mark alone is never taken as proof of which certificate it has. An open attempt already stops it all (setup_waits)."""
+        A copy's mark alone is never taken as proof of which certificate it has. An open attempt already stops it all (setup_waits).
+        Gives a digest of the whole list (each app's name, whether it is one's own, whether it has the mark), which the owner's
+        agreement is bound to: another app in place of one is another list. It stays here."""
         r = self.ledger.record
         if r["requests"] or r["found"] or r["plans"] or "accepted" in r or "keys" in r:
             raise Stop("Continuum may have been installed from here, and which certificate it uses can't be proven. Nothing was asked.")
@@ -326,6 +330,7 @@ class Prerequisites:
             raise Stop("A copy of Continuum is on this iPhone, and which certificate it uses can't be proven. Nothing was asked.")
         if sum(1 for a in apps if probe.is_own(a)) != seen["own_apps"]:
             raise Stop("This iPhone's apps changed while they were read. Nothing was asked.")
+        return hashlib.sha256(json.dumps(sorted([a["CFBundleIdentifier"].lower(), probe.is_own(a), phone.MARKER in a] for a in apps)).encode()).hexdigest()
 
     def protected(self):
         """A test of whether a listed certificate is, or may be, Continuum's: its key is here; it is the one a request here asked
@@ -356,7 +361,7 @@ class Prerequisites:
         every = entries(account, team)
         if sorted([e["fingerprint"], e["from"], e["until"]] for e in every) != seen["listed"]:
             raise Stop("Apple's list changed while it was read. Nothing was asked.")
-        self.never_installed(seen, phone_)
+        self.apps = self.never_installed(seen, phone_)
         mine = self.protected()
         shown = sorted((e for e in every if not mine(e)), key=lambda e: (e["until"], e["fingerprint"]))
         if not shown:
@@ -371,23 +376,27 @@ class Prerequisites:
                 "Every app signed with it stops opening at once. The tool that made it may stop working too, if its own app is "
                 "signed with it. Nothing here brings them back: they have to be signed and installed again by their tool.",
                 "It can't be undone. That tool may later revoke Continuum's certificate in turn.",
+                "This is only for an iPhone on which Continuum was never installed: then none of its certificates is in use.",
                 "Nothing else is asked for or changed. If Apple's answer is unclear, it is only looked for afterwards, never sent again."]
 
-    def begin_revoke(self, seen, e, typed):
+    def begin_revoke(self, seen, e, never, typed):
+        """`never`: the owner's word that Continuum was never installed on this iPhone. The apps that `choices` read go with it."""
         check("revoke")
-        if typed.strip().lower() != PHRASE:
+        if never.strip().lower() != NEVER or typed.strip().lower() != PHRASE or getattr(self, "apps", None) is None:
             raise Stop("Nothing was changed.")
-        self.mine = dict(bound(seen, "revoke"), fingerprint=e["fingerprint"])
+        self.mine = dict(bound(seen, "revoke"), fingerprint=e["fingerprint"], apps=self.apps, never=True)
 
     def run_revoke(self, account, team, phone_, agreed):
         fp = agreed["fingerprint"]
         if fp in self.record.revocations() and self.record.revocations()[fp]["state"] != "notSent":
             raise Stop("That certificate was asked about before. It is never asked again. Run: prerequisites look")
         seen = self.look(account, team, phone_)
-        if bound(seen, "revoke") != {k: v for k, v in agreed.items() if k != "fingerprint"} or \
+        if bound(seen, "revoke") != {k: v for k, v in agreed.items() if k not in ("fingerprint", "apps", "never")} or \
                 problems(seen, self.record.ops(), self.record.revocations().values()):
             raise Stop("Something changed since you agreed. Nothing was asked.")
         chosen = [e for e in self.choices(account, team, seen, phone_) if e["fingerprint"] == fp]
+        if self.apps != agreed["apps"] or agreed["never"] is not True:
+            raise Stop("Something changed since you agreed: the iPhone's apps. Nothing was asked.")
         if len(chosen) != 1 or not chosen[0]["serial"]:
             raise Stop("That certificate isn't one that may be taken off any more. Nothing was asked.")
         body = {"serialNumber": chosen[0]["serial"]}             # Only in the request: never written down or shown.
@@ -507,7 +516,8 @@ def main(arguments=None):
                 raise Stop("Nothing was changed.")
             for line in p.plan_revoke(shown[int(choice) - 1]):
                 program.say("- " + line)
-            p.begin_revoke(seen, shown[int(choice) - 1], input('Type "%s" to go on: ' % PHRASE))
+            never = input('Was Continuum ever installed on this iPhone? If it never was, type "%s": ' % NEVER)
+            p.begin_revoke(seen, shown[int(choice) - 1], never, input('Type "%s" to go on: ' % PHRASE))
             return program.say(json.dumps(p.run(account, team, phone_), indent=1))
         asked = p.plan(seen, words[0])
         for _, line in asked:

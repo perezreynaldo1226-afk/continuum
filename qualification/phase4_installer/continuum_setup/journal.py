@@ -30,7 +30,8 @@ def check_prerequisites(record):
     for fingerprint, r in record.get("revocations", {}).items():
         a = r["agreed"]
         if not (isinstance(fingerprint, str) and len(fingerprint) == 64 and r["fingerprint"] == fingerprint and a["fingerprint"] == fingerprint) or \
-                r["state"] not in PREREQUISITE_STATES or a["what"] != "revoke" or not all(isinstance(a[k], str) and a[k] for k in ("team", "udid")) or \
+                r["state"] not in PREREQUISITE_STATES or a["what"] != "revoke" or not all(isinstance(a[k], str) and a[k] for k in ("team", "udid")) or a["never"] is not True or \
+                not (isinstance(a["apps"], str) and len(a["apps"]) == 64) or \
                 isinstance(r["at"], bool) or not isinstance(r["at"], (int, float)):
             raise ValueError("damaged")
     for what in ("device", "certificate"):
