@@ -9,11 +9,14 @@ private struct TransferApp: Identifiable, Hashable {
     let source: String?
     let data: String?
     let conflict: Bool
+    let destinationIssue: String?
+    var selectable: Bool { source != nil && destinationIssue == nil }
     static let fixtures = [
-        Self(id:"atlas",name:"Atlas",symbol:"globe.americas",source:"Field Notes",data:"Saved places · 12 MB",conflict:false),
-        Self(id:"studio",name:"Studio",symbol:"scribble",source:"Open Studio",data:"Projects · 28 MB",conflict:false),
-        Self(id:"reader",name:"Reader",symbol:"book",source:"Field Notes",data:"Reading list · 4 MB",conflict:true),
-        Self(id:"notebook",name:"Notebook",symbol:"note.text",source:nil,data:nil,conflict:false)
+        Self(id:"atlas",name:"Atlas",symbol:"globe.americas",source:"Field Notes",data:"Saved places · 12 MB",conflict:false,destinationIssue:nil),
+        Self(id:"studio",name:"Studio",symbol:"scribble",source:"Open Studio",data:"Projects · 28 MB",conflict:false,destinationIssue:"The demo iPad has not confirmed compatibility."),
+        Self(id:"reader",name:"Reader",symbol:"book",source:"Field Notes",data:"Reading list · 4 MB",conflict:true,destinationIssue:nil),
+        Self(id:"notebook",name:"Notebook",symbol:"note.text",source:nil,data:nil,conflict:false,destinationIssue:"Not from a source, so it can’t be transferred this way yet."),
+        Self(id:"orbit",name:"Orbit",symbol:"circle.dotted.circle",source:"Orbit Labs",data:nil,conflict:false,destinationIssue:"This demo version is not compatible with the iPad.")
     ]
 }
 private struct TransferRecord: Identifiable {
@@ -52,7 +55,7 @@ private struct EcosystemStudy: View {
                                 Spacer()
                                 Image(systemName:"arrow.up.right").font(.title3)
                             }
-                            Text("Share something great.").font(.system(.title,design:.rounded).weight(.bold))
+                            Text("Share apps or sources").font(.system(.title,design:.rounded).weight(.bold))
                             Text("Send app, repository and collection links to someone.").font(.subheadline)
                         }.foregroundStyle(.white)
                             .frame(maxWidth:.infinity,alignment:.leading).padding(22)
@@ -84,9 +87,9 @@ private struct EcosystemStudy: View {
                             Text("Transfer history").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                             ForEach(history) { record in
                                 HStack {
-                                    StudyMark(symbol:"checkmark.circle")
+                                    StudyMark(symbol:"clock")
                                     VStack(alignment:.leading,spacing:4) {
-                                        Text("iPad · Preview completed").font(.headline)
+                                        Text("iPad · Request preview").font(.headline)
                                         Text("\(record.apps) app links · \(record.data) data selections").font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
@@ -161,7 +164,7 @@ private struct TransferStudy: View {
     @State private var data: Set<String> = []
     @State private var finished = false
     private let apps = TransferApp.fixtures
-    private var chosen:[TransferApp] { apps.filter { selected.contains($0.id) && $0.source != nil } }
+    private var chosen:[TransferApp] { apps.filter { selected.contains($0.id) && $0.selectable } }
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -170,8 +173,7 @@ private struct TransferStudy: View {
                     case 0: destination
                     case 1: selection
                     case 2: review
-                    case 3: receiver
-                    default: result
+                    default: waiting
                     }
                 }.padding(20).frame(maxWidth:600)
             }
@@ -180,7 +182,7 @@ private struct TransferStudy: View {
                     .disabled((step == 0 && !peer) || (step == 1 && chosen.isEmpty))
                     .frame(maxWidth:.infinity).padding(14).background(.regularMaterial)
             }
-            .navigationTitle(["Transfer apps","Choose apps","Review transfer","Receiving device","Preview complete"][step])
+            .navigationTitle(["Transfer apps","Choose apps","Review transfer","Waiting for iPad"][step])
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) {
@@ -192,16 +194,16 @@ private struct TransferStudy: View {
         }.tint(ecosystemTint)
     }
     private var actionTitle:String {
-        ["Choose apps","Review transfer","Preview recipient review","Confirm simulated copy","Done"][step]
+        ["Choose apps","Review transfer","Preview transfer request","Done"][step]
     }
     private func advance() {
         if step == 0 && !peer { return }
         if step == 1 && chosen.isEmpty { return }
-        if step == 3 && !finished {
+        if step == 2 && !finished {
             finished = true
             onFinish(TransferRecord(apps:chosen.count,data:chosen.filter { data.contains($0.id) && !$0.conflict && $0.data != nil }.count))
         }
-        if step == 4 { dismiss() } else { step += 1 }
+        if step == 3 { dismiss() } else { step += 1 }
     }
     private var destination:some View {
         VStack(alignment:.leading,spacing:18) {
@@ -226,8 +228,8 @@ private struct TransferStudy: View {
     }
     private var selection:some View {
         VStack(alignment:.leading,spacing:18) {
-            Text("Take what you need.").font(.system(.title,design:.rounded).bold())
-            Text("The other device gets app links. Supported data is optional and off by default.").foregroundStyle(.secondary)
+            Text("Choose what to copy").font(.system(.title,design:.rounded).bold())
+            Text("Demo iPad checks are simulated. Only eligible app links can be selected. Supported data is optional.").foregroundStyle(.secondary)
             ForEach(apps) { app in
                 VStack(alignment:.leading,spacing:12) {
                     HStack {
@@ -237,24 +239,24 @@ private struct TransferStudy: View {
                             Text(app.source ?? "No repository source").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if app.source != nil {
+                        if app.selectable {
                             Button {
                                 if selected.contains(app.id) { selected.remove(app.id); data.remove(app.id) } else { selected.insert(app.id) }
                             } label: {
                                 Image(systemName:selected.contains(app.id) ? "checkmark.circle.fill" : "circle").font(.title2).foregroundStyle(ecosystemTint).frame(minWidth:44,minHeight:44)
                             }.accessibilityLabel("Select "+app.name).accessibilityAddTraits(selected.contains(app.id) ? .isSelected : [])
                         } else {
-                            Text("Unavailable").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName:"minus.circle").foregroundStyle(.secondary).accessibilityLabel("Not selectable")
                         }
                     }
-                    if selected.contains(app.id), let detail = app.data {
-                        if app.conflict {
-                            Label("Existing data on iPad · not copied",systemImage:"exclamationmark.circle").font(.caption).foregroundStyle(.secondary)
-                        } else {
+                    if let reason = app.destinationIssue {
+                        Text(reason).font(.footnote).foregroundStyle(.secondary)
+                    } else if app.conflict {
+                        Label("Your iPad already has Reader data. It stays as it is.",systemImage:"exclamationmark.circle").font(.footnote).foregroundStyle(.secondary)
+                    } else if selected.contains(app.id), let detail = app.data {
                             Toggle(isOn:Binding(get:{ data.contains(app.id) },set:{ value in if value { data.insert(app.id) } else { data.remove(app.id) } })) {
                                 Text(detail).font(.subheadline)
                             }.tint(ecosystemTint)
-                        }
                     }
                 }
                 Divider()
@@ -278,31 +280,19 @@ private struct TransferStudy: View {
                 Label("Existing destination data will be kept. Conflicting data is excluded.",systemImage:"exclamationmark.circle").foregroundStyle(.secondary)
             }
             Divider()
-            LabeledContent("Compatibility",value:"Not checked in this preview")
+            LabeledContent("Compatibility",value:"Demo checks only")
             LabeledContent("Signing requirements",value:"Not checked")
             Text("The receiving device must review app links, package compatibility, signing requirements and data before accepting. No originals are removed.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
-    private var receiver:some View {
+    private var waiting:some View {
         VStack(alignment:.leading,spacing:16) {
-            StudyMark(symbol:"ipad.landscape")
-            Text("On the receiving device").font(.system(.title,design:.rounded).bold())
-            Text("Demo recipient review").font(.headline)
-            Text("This simulates the separate confirmation the receiver would see. No device is connected, no checks have actually run, and no data will move.").foregroundStyle(.secondary)
-            ForEach(chosen) { app in
-                LabeledContent(app.name,value:data.contains(app.id) && !app.conflict ? "Link + data" : "Link")
-            }
-            Text("Real transfers must stop if verification or compatibility is unknown.").font(.caption).foregroundStyle(.secondary)
-        }
-    }
-    private var result:some View {
-        VStack(alignment:.leading,spacing:16) {
-            StudyMark(symbol:"checkmark.circle")
-            Text("Preview complete").font(.system(.title,design:.rounded).bold())
-            Text("Nothing was transferred or installed.").foregroundStyle(.secondary)
+            StudyMark(symbol:"clock")
+            Text("Waiting for your iPad").font(.system(.title,design:.rounded).bold())
+            Text("In a real transfer, open Continuum on your iPad and review the request there. This iPhone cannot approve on its behalf.").foregroundStyle(.secondary)
             LabeledContent("App links selected",value:String(chosen.count))
             LabeledContent("Data selections",value:String(chosen.filter { data.contains($0.id) && !$0.conflict && $0.data != nil }.count))
-            Text("Your original apps and data are unchanged.").font(.subheadline).foregroundStyle(.secondary)
+            Text("Preview only. No request was sent and nothing was transferred. Your original apps and data are unchanged.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
 }
