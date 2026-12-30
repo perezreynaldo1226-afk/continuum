@@ -503,6 +503,112 @@ class HeaderServers:
         return Answer(answer)
 
 
+class AnisetteSlam(Slam):
+    """Use pinned Anisette.headers and provisioning, but every wire action is a fake."""
+    def __init__(self, server, adv, how):
+        super().__init__(server, adv, how)
+        self.anisette = anisette.Anisette(server, self.info)
+        self.anisette.adi_pb = b"test-only" if self.told.get("existing") else None
+        self.http = HeaderServers(**self.told["headers"])
+        self.http.written = {}
+
+    def headers(self):
+        return GRAND_SLAM.headers(self)
+
+    def url(self, key):
+        return "https://gsa.apple.com/" + key
+
+    def plist_post(self, url, body, extra=None):
+        assert body["Request"].get("o") is None, "SRP must not run in these failed-header fixtures"
+        if self.told.get("exchange"):
+            raise self.told["exchange"]
+        return {"spim": "dummy", "ptm": "dummy", "tk": "dummy"}
+
+
+class ProvisionSocket:
+    def __init__(self, messages):
+        self.messages, self.sent, self.closed = iter(messages), 0, False
+
+    def next_text(self, timeout):
+        item = next(self.messages)
+        return None if item is None else json.dumps(item)
+
+    def send_text(self, text):
+        self.sent += 1
+
+    def close(self):
+        self.closed = True
+
+
+class DuringSignIn(Case):
+    def run_fault(self, *, existing=False, headers=None, socket_fault=None, messages=(), exchange=None, advertised_fault=None):
+        sockets, opened = [], []
+        AnisetteSlam.told = {"existing": existing, "headers": headers or {"new": 503, "io": "timeout"}, "exchange": exchange}
+
+        def socket_(url, timeout):
+            opened.append(apple.alias("https" + url[3:].split("/v3/")[0]))
+            if socket_fault:
+                raise socket_fault
+            sock = ProvisionSocket(messages)
+            sockets.append(sock)
+            return sock
+
+        advertised = Apple("ok", servers=advertised_fault).advertised
+        apple.REAL.update(advertised=advertised, GrandSlam=AnisetteSlam, websocket=socket_)
+        apple.restrict()
+        with self.assertRaises(gsa.LoginError):
+            gsa.login(EMAIL, DUMMY, lambda p: self.fail("asked for verification"), lambda *a: None)
+        self.assertTrue(all(sock.closed for sock in sockets))
+        self.assertIsNone(apple.record.provisioning)
+        return self.said(), opened
+
+    def test_fetch_errors_from_each_actual_server_before_srp(self):
+        text, opened = self.run_fault(existing=True)
+        self.assertEqual(opened, [])
+        self.assertEqual(len(apple.record.anisette_failures), 4)
+        for _, server, claim_, proof, events in apple.record.anisette_failures:
+            self.assertIsNone(proof)
+            self.assertEqual(len(events), 2)
+            self.assertEqual({e[2]: e[3] for e in events}, {"new": "HTTP 503", "io": "no answer in time"})
+            self.assertIn("server %s as %s), anisette details:" % (server, claim_), text)
+        self.assertIn("header request, server new: HTTP 503", text)
+        self.assertIn("header request, server io: no answer in time", text)
+        self.assertIn("Password proof: proof stage not recorded.", text)
+
+    def test_websocket_refusal_is_distinguished_and_redacted(self):
+        text, opened = self.run_fault(socket_fault=gsa.http.HttpError("no WebSocket: HTTP/1.1 503 Apple's words " + EMAIL))
+        self.assertEqual(len(opened), 4)
+        self.assertIn("provisioning WebSocket, server new: WebSocket HTTP 503", text)
+        self.assertIn("identity provisioning, server io: WebSocket HTTP 503", text)
+        self.assertNotIn("header request", text)
+        self.assertNotIn("HTTP/1.1", text)
+
+    def test_websocket_opened_then_provisioning_failed(self):
+        text, _ = self.run_fault(messages=[None])
+        self.assertIn("provisioning WebSocket, server new: opened", text)
+        self.assertIn("identity provisioning, server new: an answer that couldn't be used", text)
+        self.assertNotIn("header request", text)
+
+    def test_apple_provisioning_error_not_mistaken_for_header_http(self):
+        text, _ = self.run_fault(messages=[{"result": "GiveStartProvisioningData"}],
+                                 exchange=RuntimeError("HTTP 429 from Apple: " + DUMMY))
+        self.assertIn("Apple provisioning exchange, server new: HTTP 429 from Apple", text)
+        self.assertIn("identity provisioning, server new: HTTP 429 from Apple", text)
+        self.assertNotIn("header request", text)
+
+    def test_provisioning_success_then_header_failure(self):
+        text, _ = self.run_fault(messages=[{"result": "GiveIdentifier"}, {"result": "ProvisioningSuccess", "adi_pb": "ZHVtbXk="}])
+        self.assertIn("identity provisioning, server new: completed", text)
+        self.assertIn("header request, server new: HTTP 503", text)
+        self.assertNotIn("ZHVtbXk", text)
+
+    def test_advertise_failure_does_not_shift_password_diagnostic(self):
+        text, _ = self.run_fault(existing=True, advertised_fault={apple.SERVERS["new"]: anisette.Unanswered(DUMMY)})
+        self.assertIn("server new: asking the anisette server", text)
+        self.assertIn("server io as current-mac: while getting the anisette headers", text)
+        self.assertIn("Attempt 2 (server io as current-mac), anisette details:", text)
+
+
 class AfterSignIn(Case):
     """The sign-in finished, and the team list's anisette data couldn't be had (the owner's run on 4f70f37: "signed in", then
     HeadersUnavailable, said as "ended at: the developer token"). BariStore's own Portal, GrandSlam.portal_headers and Anisette,
@@ -637,6 +743,7 @@ class Preflight(Case):
         text, ready, found = self.run_it({"gsa.apple.com": 404, "developerservices2.apple.com": 401})
         self.assertTrue(ready)
         self.assertTrue(found.closed)                                         # Let go at once: the inventory finds it again.
+        self.assertIn("client-info only; provisioning and authentication headers were not tested", text)
         for line in ("gsa.apple.com: reached (HTTP 404)", "developerservices2.apple.com: reached (HTTP 401)", "anisette new: answered",
                      "anisette io: answered", "Wi-Fi: yes; mobile data: can't be told", "iPhone: found", "Ready for the sign-in."):
             self.assertIn(line, text)
