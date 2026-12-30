@@ -24,6 +24,7 @@ rm -rf "$app" && mkdir -p "$app/IconPreviews"
 xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -parse-as-library -swift-version 5 -O \
     -D CONTINUUM_INTEGRATED \
     "$here"/Sources/*.swift \
+    "$here"/../Design/ContinuumDesign.swift \
     "$here"/../Thread/ContinuumThread.swift \
     "$here"/../LibraryLab/Sources/LibraryLab.swift \
     "$here"/../AdvancedLab/Sources/AdvancedLab.swift \
