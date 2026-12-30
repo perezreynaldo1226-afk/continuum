@@ -33,33 +33,12 @@ struct Mark: View {
     }
 }
 
-@main
-struct ShareLabApp: App {
-    let screen: String = {
-        let a = ProcessInfo.processInfo.arguments
-        guard let i = a.firstIndex(of: "-screen"), i + 1 < a.count else { return "share" }
-        return a[i + 1]
-    }()
-    var body: some Scene {
-        WindowGroup {
-            Group {
-                switch screen {
-                case "receive": Receive(known: false)
-                case "receive-known": Receive(known: true)
-                case "mac": MacRecovery()
-                default: Share()
-                }
-            }
-            .tint(actionTint)
-        }
-    }
-}
-
 // MARK: - Share: say exactly what is sent, and what isn't
 
 struct Share: View {
     let item = Item.atlas
     @State private var said = ""
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -102,6 +81,7 @@ struct Share: View {
                 .padding(20)
             }
             .navigationTitle("Share")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
@@ -122,6 +102,7 @@ struct Share: View {
 struct Receive: View {
     let known: Bool             // Whether the link's source is already one of yours.
     let item = Item.atlas
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -153,7 +134,7 @@ struct Receive: View {
             }
             .navigationTitle("Shared App")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Not Now") {} } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Not Now") { dismiss() } } }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
                     Button {} label: {
@@ -171,6 +152,7 @@ struct Receive: View {
 // MARK: - Mac-assisted recovery: what Activity offers when this iPhone can't repair something on its own
 
 struct MacRecovery: View {
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -179,7 +161,7 @@ struct MacRecovery: View {
                         Image(systemName: "laptopcomputer.and.iphone").font(.system(size: 44, weight: .light)).foregroundStyle(actionTint)
                             .accessibilityHidden(true)
                         Text("A Mac can help with this").font(.system(.title, design: .rounded).weight(.bold))
-                        Text("This iPhone can't re-create its connection to Continuum on its own. A Mac you own can try, while both are together.")
+                        Text("If this iPhone can't repair its connection to Continuum on its own, a Mac you own can try, while both are together. Activity tells you when that's the case.")
                             .foregroundStyle(.secondary)
                     }
                     VStack(alignment: .leading, spacing: 14) {
@@ -204,7 +186,7 @@ struct MacRecovery: View {
             }
             .navigationTitle("Recovery")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Back") {} } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
                     Button {} label: { Text("Show How to Get Continuum for Mac").frame(maxWidth: .infinity) }

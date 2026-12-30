@@ -11,15 +11,16 @@ installs, uses an account, a device, a file or the network.
 | Ecosystem | `EcosystemLab/Sources/EcosystemStudy.swift` at `CHATGPT_PIN` | ChatGPT |
 | Settings | `SettingsLab/Sources/SettingsStudy.swift` at `CHATGPT_PIN`, with Advanced from `../AdvancedLab` | ChatGPT, Claude |
 
-ChatGPT's files are compiled unchanged, taken by `git archive` from the pinned commit; each lab's
-`StandaloneMain.swift` is left out. The Thread is `../Thread/ContinuumThread.swift` (blob 06dc0e2, as Activity pins).
+ChatGPT's files are compiled unchanged, taken by `git archive` from the pinned commit, with `-D CONTINUUM_INTEGRATED`;
+each lab's `StandaloneMain.swift` is left out. My Share lab (`../ShareLab`) fills Ecosystem's Share, Receive and Mac slots. The Thread is `../Thread/ContinuumThread.swift` (blob 06dc0e2, as Activity pins).
 
 **Build**: `sh build.sh OUT` inside a clone with the pinned commit. `THEIRS=DIR` takes a review copy of ChatGPT's
 `design/phase5` instead, and says so. **Capture**: `sh capture.sh UDID OUT NAME light large -- -fixture "Shared expired"`.
 
 **Launch arguments**: `-fixture "Healthy" | "Shared expired" | "One app expired" | "Status unknown" | "Outcome unclear"`
 (Activity's own values, so one argument drives every tab), `-tab library|discover|activity|ecosystem|settings`,
-`-journey recover` (captures only: presses Library › Show Recovery after three seconds).
+`-journey recover|mac|icon|list|shelf|nonames` (captures only, which can't tap: after three seconds, does what the
+matching tap would: Show Recovery, Activity's Mac link, a link to App Icon, or a Library & Appearance change).
 
 ## The world (`Sources/World.swift`)
 
@@ -31,11 +32,21 @@ ChatGPT's files are compiled unchanged, taken by `git archive` from the pinned c
 - Cross-tab links: `world.show(.signingGroup(id))` goes to Activity, `.macRecovery` to Ecosystem, `.appIcon` to Settings.
   The receiving tab reads `world.focus`, shows that thing, and calls `world.settle()`.
 
-Working now: Library › Show Recovery → Activity, the Activity badge, Settings › Advanced → Claude's Advanced screens.
 
-## Status at the pin
+Settings' preferences live in the shell (`SettingsStudy(…, preferences: $preferences)`): Grid, List and Shelf and
+"Show names" change the Library, and the Library's own Grid/List menu writes back.
 
-`CHATGPT_PIN` is dca3d6b. At that commit SettingsLab doesn't compile, with its own `build.sh` or here
-(`SettingsStudy.swift:119`: `grouped(_:)` takes the private `Topic`; `fileprivate func grouped` fixes it). So the
-plain build fails; the captures were made with `THEIRS=` a review copy carrying that one word, plus a capture-only
-`-picker YES` default that opens the App Icon picker. Captures 10–13 check the icon fixes inside the combined app.
+## Checked at 593c1ec (local Xcode 27.3, simulator only, supplementary)
+
+Plain build, no review copy: no errors, no warnings. All eight labs also build with their own scripts.
+`captures/` and `contact-sheet.png`: every journey below, from launch arguments.
+
+| # | Journey | Result |
+|---|---|---|
+| 02→03 | Shared expired: Library › Show Recovery → Activity, that group | ✓ |
+| 04 | One app expired: Show Recovery → Activity, Terminal | ✓ |
+| 05→06 | Status unknown: Activity → Mac recovery in Ecosystem (sheet closes) | ✓ via `world.show(.macRecovery)`; the button's tap itself is untested |
+| 07, 08 | Discover: Compass new, Studio 1.4 → 1.5, Atlas Open, or Review when its group needs renewal; 4 sources | ✓ |
+| 09 | Ecosystem: Review a shared link (Receive slot) | ✓ |
+| 10 | Link to Settings › App Icon | ✓ |
+| 11–13 | Settings List, Shelf, no names → Library | ✓ |

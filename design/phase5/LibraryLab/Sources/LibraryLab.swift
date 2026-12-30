@@ -28,6 +28,8 @@ final class Lab: ObservableObject {
     @Published var apps: [LabApp]
     @Published var pinned: [Int]
     @Published var asList = false
+    @Published var shelf = false         // Pinned apps on a shelf (Settings › Library & Appearance › Shelf).
+    @Published var showNames = true      // Names under icons; VoiceOver still reads every name.
     @Published var query: String
     @Published var said = ""
     @Published var blocked: LabApp?
@@ -190,6 +192,12 @@ struct LibraryScreen: View {
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: columns),
                           spacing: 16) { ForEach(apps) { Tile(app: $0, limit: pinLimit) } }
+                    .padding(lab.shelf && title == "Pinned" ? 12 : 0)
+                    .background {
+                        if lab.shelf && title == "Pinned" {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.accentColor.opacity(0.08))
+                        }
+                    }
             }
         }
     }
@@ -344,8 +352,10 @@ struct Tile: View {
         Button { lab.open(app) } label: {
             VStack(spacing: 6) {
                 Icon(app: app).modifier(StateLook(app: app, side: 60))
-                Text(app.name).font(.caption).lineLimit(2).multilineTextAlignment(.center)
-                    .foregroundStyle(.primary)
+                if lab.showNames {
+                    Text(app.name).font(.caption).lineLimit(2).multilineTextAlignment(.center)
+                        .foregroundStyle(.primary)
+                }
             }
             .frame(maxWidth: .infinity)
         }
