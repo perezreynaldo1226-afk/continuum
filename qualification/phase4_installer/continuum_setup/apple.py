@@ -23,7 +23,10 @@ from . import Stop, admit, check_live, files, ledger
 # The anisette servers a sign-in may use: SideStore's own (SideStore/anisette-servers, servers.json, checked 2026-12-29:
 # "SideStore (New)" is new.ani.sidestore.io, which SideStore's troubleshooting page names first for login errors). They see that
 # someone signs in, but no name or password. Changed only with a new version of this program; no list from the web.
-SERVERS = {"new": "https://new.ani.sidestore.io", "io": "https://ani.sidestore.io", "app": "https://ani.sidestore.app"}
+# jk and jk2: jkcoxson's, which advertise a current Mac (macOS 27): Apple issues the Xcode token to macOS-library identities, and
+# since October 2026 not to Windows ones (-80046). Chosen by name only; the default stays SideStore's.
+SERVERS = {"new": "https://new.ani.sidestore.io", "io": "https://ani.sidestore.io", "app": "https://ani.sidestore.app",
+           "jk": "https://mac-ani.jkcoxson.com", "jk2": "https://ani.jkcoxson.com"}
 # Two at most at a sign-in, as before (each gets up to gsa.IDENTITIES identities): the first, then the second.
 CHOSEN = ("new", "io")
 ANISETTE = tuple(SERVERS[a] for a in CHOSEN)

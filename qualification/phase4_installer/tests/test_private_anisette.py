@@ -623,6 +623,18 @@ class SignInRoute(Check):
         self.assertEqual((apple.CHOSEN, apple.ANISETTE), (("private",), (ORIGIN,)))
 
 
+class PublicMac(unittest.TestCase):
+    def test_jk_by_name_only(self):
+        self.addCleanup(apple.choose_servers, "new,io")
+        self.assertEqual(apple.choose_servers("jk"), ("jk",))
+        self.assertEqual(apple.ANISETTE, ("https://mac-ani.jkcoxson.com",))
+        self.assertEqual(apple.choose_servers("jk,jk2"), ("jk", "jk2"))
+        apple.choose_servers("new,io")
+        self.assertEqual(apple.ANISETTE, ("https://new.ani.sidestore.io", "https://ani.sidestore.io"))
+        with self.assertRaises(Stop):
+            apple.choose_servers("jk,private")
+
+
 class TrialRoute(Check):
     def test_run_and_look_take_the_name_last(self):
         from continuum_setup import trial
