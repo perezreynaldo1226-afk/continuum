@@ -623,5 +623,21 @@ class SignInRoute(Check):
         self.assertEqual((apple.CHOSEN, apple.ANISETTE), (("private",), (ORIGIN,)))
 
 
+class TrialRoute(Check):
+    def test_run_and_look_take_the_name_last(self):
+        from continuum_setup import trial
+        for words in (["run", "pkg.zip", "--anisette=private"], ["look", "--anisette=private"]):
+            with self.subTest(words=words):
+                apple.choose_servers("new")
+                with mock.patch.object(trial, "check_trial"), mock.patch.object(trial, "Trial", side_effect=Stop("reached")):
+                    with self.assertRaisesRegex(Stop, "reached"):
+                        trial.main(words)
+                self.assertEqual(apple.CHOSEN, ("private",))
+        for words in (["run", "--anisette=private"], ["look", "x", "--anisette=private"], ["show", "--anisette=private"]):
+            with self.subTest(words=words), mock.patch.object(trial, "check_trial"):
+                with self.assertRaisesRegex(Stop, "trial inventory"):
+                    trial.main(words)
+
+
 if __name__ == "__main__":
     unittest.main()
