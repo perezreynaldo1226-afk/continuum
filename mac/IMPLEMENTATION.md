@@ -2,6 +2,8 @@
 
 **Owner direction:** get the iPhone core working first; start a separate, original Mac implementation. Minimize agent usage, rework, and dependency count. Treat this document as the working order. Research links and alternatives are in [README.md](README.md); do not repeat that survey at every milestone.
 
+**Required before implementing:** [ENGINEERING_RESEARCH.md](ENGINEERING_RESEARCH.md) is the source-audited backend decision, concrete failure taxonomy and qualification matrix. Its detailed recommendations and revised transport-first order take precedence over the generic milestone sequencing below. Do not repeat its research or use high-level sideloader convenience APIs without the required guards.
+
 ## 1. Start here (one session)
 
 - [ ] Check out the head of draft PR #92 in a separate worktree. Do not modify the iPhone patch series.
