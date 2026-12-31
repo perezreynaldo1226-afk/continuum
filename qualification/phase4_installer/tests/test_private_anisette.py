@@ -109,10 +109,11 @@ class Case(unittest.TestCase):
 
 
 class Switch(Case):
-    def test_off_by_default(self):
-        self.assertIs(continuum_setup.PRIVATE_ANISETTE, False)
+    def test_on_in_this_disposable_head(self):
+        self.assertIs(continuum_setup.PRIVATE_ANISETTE, True)
 
     def test_off_refuses_the_name_and_the_check(self):
+        continuum_setup.PRIVATE_ANISETTE = False
         setup_folder(self.folder)
         with self.assertRaisesRegex(Stop, "test build"):
             apple.choose_servers("private")
