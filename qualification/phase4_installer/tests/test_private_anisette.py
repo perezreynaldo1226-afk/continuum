@@ -143,7 +143,7 @@ class Switch(Case):
     def test_main_takes_check_only(self):
         continuum_setup.PRIVATE_ANISETTE = True
         for words in ([], ["run"], ["check", "--anisette=io"]):
-            with self.assertRaisesRegex(Stop, "private_anisette check"):
+            with self.assertRaisesRegex(Stop, "private_anisette import"):
                 pa.main(words)
 
 
@@ -221,6 +221,72 @@ class Load(unittest.TestCase):
             f.write(private_pem(OTHER.device_key))
         with self.assertRaisesRegex(Stop, "can't be used"):
             pa.load(self.folder)
+
+
+def bundle(authority=AUTHORITY, **changes):
+    ca = pem(authority.cert)
+    d = {"schema": 1, "origin": ORIGIN, "ca_sha256": hashlib.sha256(ca).hexdigest(), "ca": ca.decode(),
+         "device": pem(authority.device).decode(), "device_key": private_pem(authority.device_key).decode(), **changes}
+    return {k: v for k, v in d.items() if v is not None}
+
+
+class Take(unittest.TestCase):
+    """The Mac's one setup file: all checked before Setup's folder changes, then deleted."""
+
+    def setUp(self):
+        self.documents = self.enterContext(tempfile.TemporaryDirectory())
+        self.folder = os.path.join(self.documents, ".continuum-setup")
+        os.mkdir(self.folder)
+        self.path = os.path.join(self.documents, pa.BUNDLE)
+
+    def put(self, d):
+        with open(self.path, "w") as f:
+            f.write(d if isinstance(d, str) else json.dumps(d))
+
+    def test_good(self):
+        self.put(bundle())
+        pa.take(self.path, self.folder)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(sorted(os.listdir(self.folder)), sorted([pa.CONFIG, pa.CA, pa.CERT, pa.KEY]))
+        self.assertEqual(pa.load(self.folder).origin, ORIGIN)
+        self.assertEqual(oct(os.stat(os.path.join(self.folder, pa.KEY)).st_mode & 0o777), "0o600")
+
+    def test_nothing_changes_when_any_part_is_wrong(self):
+        setup_folder(self.folder, OTHER)
+        before = {n: open(os.path.join(self.folder, n), "rb").read() for n in os.listdir(self.folder)}
+        cases = {"not JSON": "{", "a list": [], "schema 2": bundle(schema=2), "no key": bundle(device_key=None),
+                 "an extra part": bundle(extra="x"), "a number": bundle(origin=5), "public address": bundle(origin="https://8.8.8.8:8443"),
+                 "CA not its fingerprint": bundle(ca_sha256="0" * 64), "key of another device": bundle(device_key=private_pem(OTHER.device_key).decode()),
+                 "certificate not PEM": bundle(device="nonsense")}
+        for what, d in cases.items():
+            with self.subTest(what=what):
+                self.put(d)
+                with self.assertRaises(Stop):
+                    pa.take(self.path, self.folder)
+                self.assertTrue(os.path.exists(self.path))          # Kept, to look at; Setup's folder is as it was.
+                self.assertEqual({n: open(os.path.join(self.folder, n), "rb").read() for n in os.listdir(self.folder)}, before)
+
+    def test_no_file(self):
+        with self.assertRaisesRegex(Stop, "AirDrop it from the Mac"):
+            pa.take(self.path, self.folder)
+
+    def test_main_import_then_check(self):
+        self.put(bundle())
+        continuum_setup.PRIVATE_ANISETTE = True
+        self.addCleanup(setattr, continuum_setup, "PRIVATE_ANISETTE", False)
+        kept_env = os.environ.get("BARISTORE_HOME")
+        self.addCleanup(lambda: os.environ.__setitem__("BARISTORE_HOME", kept_env) if kept_env else os.environ.pop("BARISTORE_HOME", None))
+        said = []
+        with mock.patch.object(program, "folder", return_value=self.folder), mock.patch.object(program, "say", said.append), \
+                mock.patch.object(pa, "check", return_value=True) as checked:
+            self.assertTrue(pa.main(["import"]))
+        checked.assert_called_once()
+        self.assertFalse(os.path.exists(self.path))
+        self.assertIn("the file from the Mac is deleted", said[0])
+        with mock.patch.object(program, "folder", return_value=self.folder):
+            for words in (["import", "a", "b"], ["import", "--anisette=io", "x", "y"]):
+                with self.assertRaisesRegex(Stop, "private_anisette import"):
+                    pa.main(words)
 
 
 class Server:

@@ -1,4 +1,4 @@
-"""python3 -m continuum_setup.private_anisette check
+"""python3 -m continuum_setup.private_anisette import [FILE] | check
 
 The owner's own anisette server, on the home network, in place of SideStore's: one origin the owner wrote down, its own
 certificate authority, and this iPhone's own certificate (mutual TLS). It is switched off by its own switch,
@@ -10,7 +10,11 @@ lookup, then the start and finish of machine provisioning, through the server's 
 server for headers ten times. Every request is counted against a fixed list before it is sent. It prints fixed words and
 numbers only: no header, identifier or answer.
 
-In Setup's folder (Documents/.continuum-setup), all written by the owner:
+`import` takes the one setup file the Mac made (qualification/private_anisette_mac.py; by default
+Documents/private-anisette-setup.json), checks all of it, puts its four parts in Setup's folder, deletes the file (it holds
+this iPhone's key), and runs `check`. Anything wrong in it changes nothing.
+
+In Setup's folder (Documents/.continuum-setup):
   private-anisette.json         {"origin": "https://<private IPv4>:<port>", "ca_sha256": "<64 hex digits>"}
   private-anisette-ca.pem       the server's certificate authority; its SHA-256 must be ca_sha256
   private-anisette-device.pem   this iPhone's client certificate
@@ -22,8 +26,10 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import ssl
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -33,6 +39,8 @@ NAME = "private"
 CONFIG, CA, CERT, KEY = ("private-anisette.json", "private-anisette-ca.pem", "private-anisette-device.pem",
                          "private-anisette-device.key")
 NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))   # RFC 1918
+BUNDLE = "private-anisette-setup.json"
+PARTS = {"schema", "origin", "ca_sha256", "ca", "device", "device_key"}
 HEADERS = 10
 # Where machine provisioning is, as Apple's lookup names it today. Anything else isn't asked.
 START = "https://gsa.apple.com/grandslam/MidService/startMachineProvisioning"
@@ -95,6 +103,31 @@ def load(folder):
     except (ssl.SSLError, UnicodeDecodeError, ValueError, OSError):
         raise Stop("The private server's certificates can't be used. Nothing was asked.") from None
     return Origin(origin, host, port, context)
+
+
+def take(path, folder):
+    """The Mac's setup file into Setup's folder, all checked first (load), then the file deleted. Stop changes nothing."""
+    data = files.read(path)
+    if data is None:
+        raise Stop("There is no %s here. AirDrop it from the Mac to a-Shell first. Nothing was changed." % os.path.basename(path))
+    try:
+        d = json.loads(data)
+    except ValueError:
+        d = None
+    if not isinstance(d, dict) or set(d) != PARTS or d["schema"] != 1 or not all(isinstance(d[k], str) for k in PARTS - {"schema"}):
+        raise Stop("That isn't a setup file from the Mac. Nothing was changed.")
+    staging = tempfile.mkdtemp(prefix=".private-anisette-", dir=folder)
+    try:
+        parts = {CONFIG: json.dumps({"origin": d["origin"], "ca_sha256": d["ca_sha256"]}).encode(), CA: d["ca"].encode(),
+                 CERT: d["device"].encode(), KEY: d["device_key"].encode()}
+        for name, part in parts.items():
+            files.write(os.path.join(staging, name), part)
+        load(staging)                                   # The whole of it, before anything in Setup's folder changes.
+        for name in parts:
+            os.replace(os.path.join(staging, name), os.path.join(folder, name))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    os.remove(path)                                     # This iPhone's key is now only in Setup's folder.
 
 
 def check(say, status=lambda text: None):
@@ -178,12 +211,16 @@ def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     if not PRIVATE_ANISETTE:
         raise Stop("This is a test build. It can't use a private anisette server yet.")
-    if words != ["check"]:
+    if words != ["check"] and not (words[:1] == ["import"] and len(words) <= 2):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
     home = program.folder()
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.environ["BARISTORE_HOME"] = os.path.join(home, "tools")      # Setup's own, as the sign-in uses.
+    if words[0] == "import":
+        path = words[1] if len(words) == 2 else os.path.join(os.path.dirname(home), BUNDLE)
+        take(os.path.expanduser(path), home)
+        program.say("The private server's setup is in Setup's folder; the file from the Mac is deleted.")
     return check(program.say, program.status)
 
 

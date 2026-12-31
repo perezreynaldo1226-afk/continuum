@@ -94,4 +94,7 @@ with tempfile.TemporaryDirectory() as t:
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
                        **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)
+# The Mac side of the owner's own anisette server: offline, with the Mac's own openssl and Caddy where they are.
+print(f"Running test_private_anisette_mac ({platform.system()}, Python {platform.python_version()})",flush=True)
+subprocess.run([sys.executable,"-B","-m","unittest","test_private_anisette_mac"],cwd=here,check=True,timeout=300)
 print("All Continuum Setup tests passed.")

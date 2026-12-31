@@ -16,6 +16,43 @@ What it does when it's on:
 
 It works only where the iPhone can reach the Mac: the same Wi-Fi, with the Mac on.
 
+## The short way
+
+On the Mac, in this folder (`qualification`):
+
+```
+python3 private_anisette_mac.py prepare
+python3 private_anisette_mac.py serve
+```
+
+`prepare` takes the Mac's and the iPhone's addresses from the health-only Caddyfile already in `~/.continuum-anisette`, or
+from `--mac-ip` and `--phone-ip`. It makes the device certificate authority and this iPhone's certificate (kept if
+they're there already), the Caddyfile below, and one file: `~/.continuum-anisette/private-anisette-setup.json`.
+
+AirDrop that file to the iPhone and save it in a-Shell. Then, in a-Shell:
+
+```
+python3 -m continuum_setup.private_anisette import
+```
+
+That checks the whole file, puts its four parts in Setup's folder, deletes the file (it holds the iPhone's key), and runs
+`check`. A file with anything wrong in it changes nothing.
+
+Afterwards, on the Mac:
+
+```
+python3 private_anisette_mac.py rest
+```
+
+`status` says which config runs. Tried end to end on this Mac, with a scratch folder and a separate port:
+- `prepare` and `serve`, then Continuum's own `take`, `load` and `anisette.advertised` through `apple.Client` with the
+  iPhone's certificate: client_info answered.
+- Without the certificate: `CERTIFICATE_REQUIRED`.
+- After `rest`: provisioning_session 403, client_info 200.
+- The live Caddy was untouched throughout.
+
+What the two commands do, by hand:
+
 ## On the Mac (once)
 
 These commands were tried on macOS with its own `openssl` (LibreSSL 3.3.6) and Caddy 2.11.9. Keep `-sha256`: without it,
