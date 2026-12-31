@@ -95,6 +95,10 @@ def check_signed(path, source, release, target, certificate, profiles, marker, n
         was, now_is = (plistlib.loads(i.files[part + "/Info.plist"].data) for i in (old, ipa))
         own = {"ALTCertificateID": certificate["serial"]} if part == store.dir else {
             "CFBundleIdentifier": names[part], "ALTAppGroups": [target["group"]], **({phone.MARKER: marker} if part == main.dir else {})}
+        tasks, old_id = was.get("BGTaskSchedulerPermittedIdentifiers"), was.get("CFBundleIdentifier")
+        if part != store.dir and isinstance(tasks, list) and old_id != names[part]:
+            # BariStore keeps the background tasks named by the old identifier, and adds them named by the new one: those alone.
+            own["BGTaskSchedulerPermittedIdentifiers"] = tasks + [t.replace(old_id, names[part], 1) for t in tasks if isinstance(t, str) and old_id in t]
         verify.need(now_is == dict(was, **own), "a changed description")
     with zipfile.ZipFile(path) as z:
         verify.key_file(z.read(store.dir + "/ALTCertificate.p12"), certificate)

@@ -102,12 +102,14 @@ def fat_program(*slices):
     return out.ljust(0x4000, b"\0") + body
 
 
-def make_package(path, parts=PARTS, store=True, version="1.0", build="5", keychain=("host", "liveProcess"), more=(), fat=()):
+def make_package(path, parts=PARTS, store=True, version="1.0", build="5", keychain=("host", "liveProcess"), more=(), fat=(), tasks=None):
     root, inside = "Payload/Continuum.app", list(more)
 
     def part(folder, name, identifier, kind):
         info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": name, "CFBundlePackageType": kind, "CFBundleShortVersionString": version,
                 "CFBundleVersion": build, "MinimumOSVersion": "17.0"}
+        if kind == "APPL" and tasks is not None:
+            info["BGTaskSchedulerPermittedIdentifiers"] = tasks
         inside.append((folder + "/Info.plist", plistlib.dumps(info), 0o644))
         code = program(identifier, name in keychain)
         if name in fat:

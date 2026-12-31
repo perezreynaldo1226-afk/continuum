@@ -733,6 +733,36 @@ class Signed(Case):
             self.assertIn("Signing went wrong", self.after(what))
         self.assertEqual(self.w.device.files, {})
 
+    def test_background_tasks_are_named_by_the_new_identifier_too(self):
+        """BariStore keeps an app's task names and adds them with its new identifier: that, and nothing more, is its description."""
+        names = [BASE + ".bgtask.*", BASE + ".refresh", "fixed.name"]
+        w.make_package(self.w.package, tasks=names)
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.device.faults = {}
+        self.w.begin()
+        self.assertIn("after a restart", self.w.run())
+        with zipfile.ZipFile(io.BytesIO(next(iter(self.w.device.files.values())))) as z:
+            info = plistlib.loads(z.read("Payload/Continuum.app/Info.plist"))
+        self.assertEqual(info["BGTaskSchedulerPermittedIdentifiers"], names + [HOST + ".bgtask.*", HOST + ".refresh"])
+
+    def test_no_other_background_task(self):
+        w.make_package(self.w.package, tasks=[BASE + ".refresh"])
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.device.faults = {}
+        kept = bundle._follow_watch
+        self.addCleanup(setattr, bundle, "_follow_watch", kept)
+
+        def more(b, info, ids):
+            kept(b, info, ids)
+            if "BGTaskSchedulerPermittedIdentifiers" in info:
+                info["BGTaskSchedulerPermittedIdentifiers"] = info["BGTaskSchedulerPermittedIdentifiers"] + ["other.task"]
+            return True
+        bundle._follow_watch = more
+        self.w.begin()
+        self.assertIn("Signing went wrong (a changed description)", self.w.run())
+
     def test_a_changed_program_alone(self):
         self.w.device.faults = {}
         self.w.run()
