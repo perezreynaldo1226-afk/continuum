@@ -86,12 +86,26 @@ class Case(unittest.TestCase):
 class Gate(unittest.TestCase):
     def test_off_in_a_fresh_process(self):
         """Off by itself: LIVE, TRIAL and TRIAL_INVENTORY open nothing of it."""
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\nassert continuum_setup.PREREQUISITE_DEVICE is continuum_setup.PREREQUISITE_CERTIFICATE is continuum_setup.PREREQUISITE_REVOKE is False\n"
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\nassert continuum_setup.PREREQUISITE_DEVICE is False and continuum_setup.PREREQUISITE_CERTIFICATE is continuum_setup.PREREQUISITE_REVOKE is True\n"
+                "continuum_setup.PREREQUISITE_CERTIFICATE = continuum_setup.PREREQUISITE_REVOKE = False   # This disposable head: on; closed again here.\n"
                 "continuum_setup.LIVE = continuum_setup.TRIAL = continuum_setup.TRIAL_INVENTORY = True\n"
                 "for f, a in ((pre.Prerequisites, ('/x',)), (pre.sign_in, ('a', 'b', None, None)), (pre.main, (['look'],)), (pre.main, (['device'],)),\n"
                 "             (pre.main, (['certificate'],)), (pre.main, (['revoke'],)), (pre.check, ('revoke',))):\n"
                 "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e), e\n        continue\n    raise SystemExit('open')\n"
                 "assert pre.CHANGES == {'device': 'addDevice', 'certificate': 'submitDevelopmentCSR'}\nprint('closed')\n")
+        r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+        self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
+
+
+class ThisHead(unittest.TestCase):
+    def test_device_stays_closed_in_a_fresh_process(self):
+        """This disposable head opens revoke and certificate only: registering an iPhone still can't start."""
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, prerequisites as pre\n"
+                "assert (continuum_setup.PREREQUISITE_DEVICE, continuum_setup.PREREQUISITE_CERTIFICATE, continuum_setup.PREREQUISITE_REVOKE) == (False, True, True)\n"
+                "assert continuum_setup.LIVE is continuum_setup.TRIAL is continuum_setup.TRIAL_INVENTORY is False\n"
+                "for f, a in ((pre.main, (['device'],)), (pre.check, ('device',))):\n"
+                "    try:\n        f(*a)\n    except Stop as e:\n        assert 'register an iPhone' in str(e), e\n        continue\n    raise SystemExit('open')\n"
+                "print('closed')\n")
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
         self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
 
