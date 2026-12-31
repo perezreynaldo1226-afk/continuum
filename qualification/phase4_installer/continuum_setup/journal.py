@@ -86,6 +86,20 @@ class Journal:
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the installation is damaged. Nothing was changed.") from None
 
+    def unresolved(self):
+        """The ids of updates that were ended unconfirmed and not released after a review."""
+        return [i["id"] for i in self.record.get("incidents", []) if not i.get("released")]
+
+    def keep_incident(self, a):
+        """Kept for good, also when the next attempt replaces this one."""
+        kept = {k: a.get(k) for k in ("id", "kind", "review", "reply", "boot", "udid", "before", "release", "target")}
+        self._save(lambda record: record.setdefault("incidents", []).append(dict(kept, released=False, at=files.now())))
+
+    def release_incident(self, ident):
+        if ident not in self.unresolved():
+            raise Stop("No unresolved update has that id.")
+        self._save(lambda record: [i.update(released=files.now()) for i in record["incidents"] if i["id"] == ident])
+
     @property
     def attempt(self):
         a = self.record["attempt"]

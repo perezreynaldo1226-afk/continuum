@@ -1216,7 +1216,7 @@ class UpdateEvidence(HidingExtensions):
         self.w.begin(setup.UPDATE)
         share = next(i for i in self.w.service.apps if i.endswith(w.PARTS["share"][1]))
         kept = self.w.service.apps.pop(share)
-        self.assertIn("ran out", self.go())
+        self.assertIn("App IDs or the storage of this copy changed", self.go())
         self.w.service.apps[share] = kept
         self.w.setup.cancel()
         self.w.service.calls.clear()
@@ -1237,6 +1237,46 @@ class UpdateEvidence(HidingExtensions):
         phone.Phone.upload = upload
         self.assertIn("changed at Apple in the meantime", self.go())
         self.assertEqual((self.d.installs, self.w.setup.journal.attempt["dispatched"]), (1, False))
+
+    def test_every_app_id_is_checked_again_right_before_it_is_sent(self):
+        self.w.begin(setup.UPDATE)
+        kept, service = phone.Phone.upload, self.w.service
+        self.addCleanup(setattr, phone.Phone, "upload", kept)
+        share = next(i for i in service.apps if i.endswith(w.PARTS["share"][1]))
+
+        def upload(self, *a):
+            done = kept(self, *a)
+            service.apps.pop(share)
+            return done
+        phone.Phone.upload = upload
+        self.assertIn("App IDs or the storage of this copy changed", self.go())
+        self.assertEqual((self.d.installs, self.w.setup.journal.attempt["dispatched"]), (1, False))
+
+    def test_the_answers_come_from_the_same_iphone(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        self.d.restart()
+        self.go()
+        self.d.udid = "00008130-0000000000000000"
+        self.stops("another iPhone", self.w.setup.confirmed, True, True, self.w.phone)
+        self.assertEqual(self.phase(), journal.PRESENT)
+
+    def test_the_new_copy_has_to_ask_for_what_it_was_signed_with(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        app = self.d.apps[HOST]
+        self.d.apps[HOST] = dict(app, Entitlements=dict(app["Entitlements"], more=True))
+        self.d.restart()
+        self.assertIn("can't be proven", self.go())
+
+    def test_the_installed_version_is_read_where_its_own_release_says(self):
+        """A newer release may move a part: the installed version's package is read by its own manifest."""
+        moved = dict(w.PARTS, share=("PlugIns/Sharing.appex", w.PARTS["share"][1]))
+        w.make_package(self.w.package, parts=moved, version="1.1", build="6")
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6, version="1.1", build="6", bundles=[
+            {"role": r, "path": p, "identifier": BASE + x} for r, (p, x) in moved.items()]))
+        self.w.begin(setup.UPDATE)
+        self.assertIn("after a restart", self.go())
 
     def test_only_with_the_installed_versions_own_package(self):
         self.w.begin(setup.UPDATE)
@@ -1260,9 +1300,15 @@ class UpdateEvidence(HidingExtensions):
         self.assertIn("doesn't prove", self.go())               # Looked at again: the same.
         self.stops("can't be cancelled like this", self.w.setup.cancel)
         self.stops("not finished", self.w.plan, setup.UPDATE)   # Nothing else starts.
-        self.w.setup.end_review()                               # The owner's typed decision (continuum cancel).
+        ident = self.w.setup.end_review()                       # The owner's typed decision (continuum cancel): no confirmation.
         self.assertIsNone(self.w.setup.journal.attempt)
-        self.assertEqual(self.w.setup.journal.record["attempt"]["phase"], journal.NOT_INSTALLED)
+        self.stops("may still land", self.w.plan, setup.UPDATE)  # Still held back, by this incident alone.
+        self.w.start()
+        self.assertEqual(self.w.setup.journal.unresolved(), [ident])
+        self.w.setup.release_incident(ident)                    # After a review: continuum release ID.
+        self.w.plan(setup.UPDATE)
+        self.assertEqual([i["id"] for i in self.w.setup.journal.record["incidents"]], [ident])    # Kept on record.
+        self.stops("No unresolved update", self.w.setup.release_incident, ident)
 
     def test_a_late_install_after_the_review_is_seen(self):
         self.lost()
@@ -1869,7 +1915,7 @@ def closed(f, *a):
         assert "test build" in str(e), e
         return
     raise SystemExit("open: %r %r" % (f, a))
-for words in (["install"], ["update"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"]):
+for words in (["install"], ["update"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"], ["release", "x"]):
     closed(program.main, words)
 closed(phone.Phone, None, None, False)
 closed(apple.sign_in, "a", "b", None, None)

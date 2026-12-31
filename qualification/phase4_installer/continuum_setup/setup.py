@@ -5,6 +5,8 @@ an interruption. Only the request to install is never sent twice."""
 
 import base64
 import hashlib
+import os
+import types
 import uuid
 
 from . import Stop, files, journal as j, ledger as l, package, phone as p, trust, verify
@@ -70,6 +72,9 @@ class Setup:
         """(the attempt, [what the user has to agree to]). Changes nothing."""
         if self.journal.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
+        if self.journal.unresolved():
+            raise Stop("An earlier update was ended without being confirmed, and may still land. Nothing else starts until that is "
+                       "reviewed and released: continuum release ID (%s)." % ", ".join(self.journal.unresolved()))
         if j.prerequisite_waits(self.journal.folder):
             raise Stop("The prerequisites have a request Apple hasn't confirmed, or a refusal that needs a review. Nothing was changed. "
                        "Run: prerequisites look")
@@ -114,7 +119,7 @@ class Setup:
             before = {"path": copy.path, "until": copy.until, "certificate": copy.certificate, "digest": copy.digest, "signer": copy.signer,
                       "sequence": copy.sequence}
             if kind == UPDATE:
-                # What it may access now, as iOS says it, and for a part iOS doesn't list what its profile here allowed.
+                # What it may access now, as iOS says it, and for a part iOS doesn't list what its profile here allowed; Apple's ids.
                 before.update(entitlements=dict(copy.entitlements), allowed=dict(copy.allowed_before))
             if kind == RENEW:
                 certificate = copy.certificate
@@ -124,6 +129,8 @@ class Setup:
                     raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Run: continuum repair --full")
             elif kind == UPDATE:
                 # Only what is there already: an update asks Apple for nothing but profiles.
+                if len(copies) != 1:
+                    raise Stop("More than one copy of Continuum is on this iPhone. An update needs exactly one. Nothing was changed.")
                 if release.manifest["sequence"] <= copy.sequence:
                     raise Stop("This isn't newer than the installed version. Nothing was changed.")
                 own = account.own_certificate(team)
@@ -133,6 +140,11 @@ class Setup:
                 certificate = copy.certificate
                 if not account.has_device(team, reading.udid) or account.known_group(team, copy.group) is None:
                     raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Nothing was changed.")
+                _, listed = account.app_ids(team)
+                if not all(i.lower() in listed for i in copy.bundles.values()):
+                    raise Stop("App IDs of this copy ran out. Nothing was changed.")
+                before["portal"] = {"apps": {i: listed[i.lower()].id for i in copy.bundles.values()},
+                                    "group": account.known_group(team, copy.group)}
                 ask.append(("data", "Continuum will be replaced by a newer version, over the copy you have. Apps and their data normally "
                                     "stay, but nobody can promise that, and this program can't check a backup."))
             else:
@@ -261,10 +273,8 @@ class Setup:
         """What is there already, read again right before signing: nothing is made or changed in the account. `previous`: the
         installed version's package, the one its marker names, so that each part asks for what it asked for before."""
         a = self.attempt()
-        if not self.is_previous(previous, a["before"]["digest"]):
-            raise Stop("An update needs the installed version's own release.json and Continuum.ipa (--previous), to compare what each "
-                       "part may access. Nothing was asked for or installed.")
-        old, new = package.asked_by_role(previous[1], release), package.asked_by_role(path, release)
+        old = self.previous_asked(previous, a)
+        new = package.asked_by_role(path, release)
         changed = sorted(role for role in new if old.get(role) != new[role])
         if changed:
             raise Stop("The new version asks for other permissions than the installed one (%s), so it could lose what Continuum keeps. "
@@ -275,7 +285,7 @@ class Setup:
         if not account.has_device(team, reading.udid) or account.known_group(team, a["target"]["group"]) is None:
             raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Nothing was installed. Run: continuum cancel")
         self.status("Getting permission from Apple")
-        _, apps = account.app_ids(team)
+        apps = self.same_ids(account, team)
         profiles = {}
         for role, identifier in a["target"]["bundles"].items():
             app = apps.get(identifier.lower())
@@ -295,21 +305,51 @@ class Setup:
                     account.known_group(team, a["target"]["group"]) is None:
                 raise Stop("The certificate, this iPhone or the storage changed at Apple in the meantime. Nothing was installed. "
                            "Run: continuum cancel")
+            self.same_ids(account, team)
         return self.install(phone, path, release, certificate, profiles, again)
 
-    @staticmethod
-    def is_previous(previous, digest):
-        """`previous`: (release.json, Continuum.ipa) of the installed version. The manifest is the one its marker names (Setup wrote
-        the digest of the manifest it verified then), and the package the one that manifest names."""
+    def same_ids(self, account, team):
+        """The App IDs, and the group, Apple had for this copy when it was planned: the very same ones, by their ids."""
+        a = self.attempt()
+        _, apps = account.app_ids(team)
+        planned = a["before"]["portal"]
+        if {i: getattr(apps.get(i.lower()), "id", None) for i in planned["apps"]} != planned["apps"] or \
+                account.known_group(team, a["target"]["group"]) != planned["group"]:
+            raise Stop("App IDs or the storage of this copy changed at Apple in the meantime. Nothing was installed. Run: continuum cancel")
+        return apps
+
+    def previous_asked(self, previous, a):
+        """{role: what it asked for} in the installed version's own package, its parts found where its own manifest says. That
+        manifest is the one the copy's marker names (Setup wrote the digest of the manifest it verified then), the package the one
+        it names; both read from a private copy, so that nothing changes them in between."""
+        refuse = Stop("An update needs the installed version's own release.json and Continuum.ipa (--previous), to compare what each "
+                      "part may access. Nothing was asked for or installed.")
+        if previous is None:
+            raise refuse
+        here = self.journal.staged_path("previous")
         try:
-            manifest, ipa = previous
-            payload = base64.b64decode(files.loads(files.read(manifest))["payload"], validate=True)
-            if hashlib.sha256(payload).hexdigest() != digest:
-                return False
-            artifact = files.loads(payload)["artifact"]
-            return trust.digest(ipa) == (artifact["size"], artifact["sha256"])
+            data = files.read(previous[0])
+            payload = base64.b64decode(files.loads(data)["payload"], validate=True)
+            manifest = files.loads(payload)
+            with open(previous[1], "rb") as source, open(here, "wb") as f:
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            same = hashlib.sha256(payload).hexdigest() == a["before"]["digest"] and manifest["sequence"] == a["before"]["sequence"] and \
+                trust.digest(here) == (manifest["artifact"]["size"], manifest["artifact"]["sha256"]) and \
+                sorted(b["role"] for b in manifest["bundles"]) == sorted(a["target"]["bundles"])
+            if not same:
+                raise refuse
+            return package.asked_by_role(here, types.SimpleNamespace(bundles=manifest["bundles"]))
+        except Stop:
+            raise
         except Exception:
-            return False
+            raise refuse
+        finally:
+            if os.path.exists(here):
+                os.remove(here)
 
     def continuity(self, signed, path, release):
         """An update keeps what the copy may access, and adds nothing: the main app's entitlements as iOS says them, the same;
@@ -347,9 +387,9 @@ class Setup:
     def is_before(copy, a):
         b = a["before"]
         if a["kind"] == UPDATE:
-            # Its release and signer, not where iOS keeps it or until when it opens: both may change without a replacement.
+            # Its release, signer and what iOS says it may access; not where iOS keeps it or until when it opens.
             return copy.same_identity(a["target"]) and (copy.certificate, copy.digest, copy.sequence, copy.signer) == (
-                b["certificate"], b["digest"], b["sequence"], b["signer"])
+                b["certificate"], b["digest"], b["sequence"], b["signer"]) and copy.entitlements == b["entitlements"]
         # A renewed copy only opens for longer.
         return copy.same_identity(a["target"]) and (copy.path, copy.certificate, copy.digest, copy.signer) == (
             b["path"], b["certificate"], b["digest"], b["signer"]) and (
@@ -476,6 +516,7 @@ class Setup:
             checked, code = package.check_signed(signed, path, release, t, certificate, profiles, marker, files.now())
             if self.attempt()["kind"] == UPDATE:
                 self.continuity(signed, path, release)
+                self.journal.update(signed_host=package.signed_entitlements(signed, path, release)["host"])
             # What was signed is the file that was checked.
             trust.check_package(path, release)
             self.journal.update(code=code)
@@ -534,6 +575,8 @@ class Setup:
 
     def settle_update(self, phone, a, reading):
         """An update: the one copy there is the new release, the old one, or uncertain. No pairing file is given: the copy has one."""
+        if reading.udid != a["udid"]:
+            raise Stop("This is another iPhone than the one this was started with. Nothing was changed.")
         if (reading.os, reading.build) != (a["os"], a["build"]):
             raise Stop(self.UNCERTAIN)
         if a["phase"] == j.INSTALLING and reading.boot == a["boot"]:
@@ -543,7 +586,8 @@ class Setup:
         if unclear or len(copies) != 1 or copies[0].host != a["target"]["bundles"]["host"]:
             raise Stop(self.UNCERTAIN)
         copy = copies[0]
-        new = self.is_target(copy, a, reading) and copy.signer == a["before"]["signer"]
+        new = self.is_target(copy, a, reading) and copy.signer == a["before"]["signer"] and \
+            copy.entitlements.get("host") == a.get("signed_host")
         if a["phase"] in (j.INSTALLING, j.REVIEW) and a.get("review") != "launch":
             if new:
                 self.journal.update(phase=j.PRESENT, review=None)
@@ -576,12 +620,18 @@ class Setup:
         self.journal.update(phase=j.REVIEW, review="launch")
 
     def end_review(self):
-        """The owner's typed decision to end an update that stays unconfirmed: what was seen is kept in the journal."""
+        """The owner's typed decision to stop looking at an update that stays unconfirmed. It is no confirmation: the update is kept
+        as an unresolved incident, which still holds everything else back until it is released by its id (release_incident)."""
         a = self.attempt()
         if a["kind"] != UPDATE or a["phase"] != j.REVIEW:
             raise Stop("Nothing is waiting for that decision.")
-        self.journal.update(ended="by the owner, after: " + str(a.get("review")))
+        self.journal.keep_incident(a)
         self.finish(j.NOT_INSTALLED if a.get("review") == "old" else j.NEEDS_REPAIR)
+        return a["id"]
+
+    def release_incident(self, ident):
+        """After a review: lets other things start again. The incident stays on record; an earlier update may still land."""
+        self.journal.release_incident(ident)
 
     def prove(self, reading):
         """All of the evidence again, right before something is done with the copy."""

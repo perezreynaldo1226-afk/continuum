@@ -18,8 +18,8 @@ def folder():
 
 def options(arguments):
     p = argparse.ArgumentParser(prog="continuum", description="Installs or repairs Continuum.")
-    p.add_argument("command", choices=("install", "update", "repair", "continue", "check", "cancel", "forget", "pair"))
-    p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair")
+    p.add_argument("command", choices=("install", "update", "repair", "continue", "check", "cancel", "forget", "pair", "release"))
+    p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair; an update's id, for: continuum release")
     p.add_argument("--full", action="store_true", help="install again over the copy that is there")
     p.add_argument("--copy", help="which copy to repair, if there are more")
     p.add_argument("--release", default=".", help="the folder with keys.json, release.json and Continuum.ipa")
@@ -143,12 +143,22 @@ def main(arguments=None):
                 if not yes("This update isn't confirmed. A late install by iOS can't be ruled out, and what is in Continuum wasn't "
                            "checked. End it anyway, and let other things start again?"):
                     raise Stop("Nothing was changed.")
-                s.end_review()
-                return say("Ended, as unconfirmed. Nothing was deleted. Don't remove Continuum.")
+                ident = s.end_review()
+                return say("Kept as an unresolved update, %s: it may still land. Nothing was deleted. Don't remove Continuum. Nothing "
+                           "else starts until it is reviewed and released: continuum release %s" % (ident, ident))
             left = s.cancel()
             for name in left:
                 say("If it is still there, delete this file in Files, in Continuum's folder: " + name)
             return say("Ended. Continuum is on the iPhone, but wasn't confirmed." if left else "Cancelled. Nothing was installed.")
+        if o.command == "release":
+            if not o.file or o.file not in s.journal.unresolved():
+                raise Stop("Name one of the unresolved updates: " + (", ".join(s.journal.unresolved()) or "there are none."))
+            typed = input("The update %s was never confirmed, and may still land later. Type its id again to let other things start: "
+                          % o.file).strip()
+            if typed != o.file:
+                raise Stop("Nothing was changed.")
+            s.release_incident(o.file)
+            return say("Released. It stays on record.")
         if o.command == "forget":
             s.check_nothing_waits()
             if not yes("The signing key and the pairing will be deleted here. A full repair then needs a new certificate, and pairing again. Go on?"):
