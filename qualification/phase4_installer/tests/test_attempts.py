@@ -884,6 +884,8 @@ class Preflight(Case):
         self.assertEqual(signed, [])
         self.assertEqual(asked, ["Sign in to Apple now, once, to read the account?"])   # Only once ready, and never for preflight.
         continuum_setup.TRIAL_INVENTORY = False
+        kept_trial, continuum_setup.TRIAL = continuum_setup.TRIAL, False       # On in this disposable head.
+        self.addCleanup(setattr, continuum_setup, "TRIAL", kept_trial)
         with self.assertRaisesRegex(Stop, "test build"):
             trial.main(["preflight"])
 

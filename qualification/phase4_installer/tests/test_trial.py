@@ -147,16 +147,18 @@ class Case(unittest.TestCase):
 
 class Gate(unittest.TestCase):
     def test_off_even_when_live(self):
-        """world.py switches LIVE on. The trial has its own switch."""
+        """world.py switches LIVE on. The trial has its own switch (on in this disposable head: turned off here to check it)."""
         self.assertTrue(continuum_setup.LIVE)
-        self.assertFalse(continuum_setup.TRIAL)
+        continuum_setup.TRIAL = False
         for f, a in ((trial.Trial, ("/nowhere",)), (trial.TrialPhone, (None, None)), (trial.sign_in, ("a", "b", None, None)),
                      (trial.main, (["inventory"],)), (trial.main, (["run", "x"],)), (trial.main, (["look"],)), (trial.main, (["show"],))):
             with self.assertRaisesRegex(Stop, "test build"):
                 f(*a)
 
     def test_off_in_a_fresh_process(self):
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, trial\nassert continuum_setup.TRIAL is continuum_setup.TRIAL_INVENTORY is False and trial.PACKAGE is None\n"
+        code = ("import continuum_setup\nfrom continuum_setup import Stop, trial\nassert continuum_setup.TRIAL is True and continuum_setup.TRIAL_INVENTORY is False and trial.PACKAGE == {'size': 12106, 'sha256': 'e55482c3943c698b05addf482580d51279f73296a3b8dd7d2ef4562192256e5b'}\n"
+                "assert continuum_setup.LIVE is continuum_setup.PREREQUISITE_DEVICE is continuum_setup.PREREQUISITE_CERTIFICATE is continuum_setup.PREREQUISITE_REVOKE is False\n"
+                "continuum_setup.TRIAL = False   # This disposable head: on; closed again here.\n"
                 "for f, a in ((trial.Trial, ('/x',)), (trial.TrialPhone, (None, None)), (trial.sign_in, ('a', 'b', None, None)), (trial.main, (['inventory'],))):\n"
                 "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e)\n        continue\n    raise SystemExit('open')\n"
                 "assert trial.CHANGES == {'addAppId', 'downloadTeamProvisioningProfile'} and trial.BUDGET == {'app_ids': 1, 'devices': 0, 'certificates': 0}\n"
