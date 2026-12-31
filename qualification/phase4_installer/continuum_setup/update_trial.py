@@ -110,8 +110,10 @@ class UpdatePhone(trial.TrialPhone):
         return next(iter(found.values()), None)
 
     def check_file(self, name):
-        """The test app's check file, read only, or None. Only this file, only of the test app."""
-        afc = services.app_container(self.session, name, True)
+        """The test app's check file, read only, or None. Only this file, only of the test app. Through its container
+        (VendContainer, which its get-task-allow allows): it doesn't share its Documents (no UIFileSharingEnabled), and
+        VendDocuments answered InstallationLookupFailed for it on the iPhone, 2026-12-31."""
+        afc = services.app_container(self.session, name, False)
         try:
             if CHECK_FILE not in afc.read_dir("/Documents"):
                 return None

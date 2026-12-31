@@ -248,6 +248,20 @@ class UpdateTrial(Case):
             f.write("{")
         self.assertTrue(u.unfinished(p.home))
 
+    def test_the_check_file_is_read_through_the_container(self):
+        asked, real = [], u.services.app_container
+        u.services.app_container = lambda s, name, documents: asked.append((name, documents)) or real(s, name, documents)
+        try:
+            p = self.place()
+            p.send_a()
+            p.open_app()
+            p.open().confirm_a(p.iphone, "3F2A9C", "3F2A9C")
+        finally:
+            u.services.app_container = real
+        self.assertTrue(asked)
+        self.assertEqual({d for _, d in asked}, {False})
+        self.assertEqual(p.u.record.trial["state"], "a_confirmed")
+
     def earlier(self, p, text):
         with open(os.path.join(p.home, u.EARLIER), "w") as f:
             f.write(text)
