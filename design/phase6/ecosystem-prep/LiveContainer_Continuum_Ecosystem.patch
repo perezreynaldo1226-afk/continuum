@@ -1,0 +1,243 @@
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift b/LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift
+new file mode 100644
+index 0000000..c74e662
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift
+@@ -0,0 +1,168 @@
++import SwiftUI
++import UIKit
++
++// Actual local sharing and manual receiving only. No account, app package,
++// pairing, network probe, or transfer is performed by this view.
++@available(iOS 17.0, *)
++struct ContinuumEcosystem: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    let openDiscover: () -> Void
++    let openActivity: () -> Void
++    private var discoveryAvailable: Bool { sharedModel.tabLayout.isVisible("repos") }
++
++    var body: some View {
++        NavigationStack {
++            List {
++                Section {
++                    NavigationLink {
++                        ContinuumShareSource()
++                    } label: {
++                        item("Share a repository", "Send a link, not an app or its data.", "square.and.arrow.up")
++                    }
++                    NavigationLink {
++                        ContinuumReceiveSource(discoveryAvailable: discoveryAvailable, openDiscover: openDiscover)
++                    } label: {
++                        item("Review a received link", "Check the address before adding it in Discover.", "link")
++                    }
++                } header: { Text("Sharing") }
++
++                Section {
++                    item("Transfer apps", "Device compatibility and data transfer are not available yet.", "iphone.and.arrow.forward")
++                        .foregroundStyle(.secondary)
++                    item("Your devices", "Device connections are not available yet.", "ipad.and.iphone")
++                        .foregroundStyle(.secondary)
++                    item("Mac companion", "Mac-assisted renewal and recovery are not available yet.", "macbook")
++                        .foregroundStyle(.secondary)
++                    Button(action: openActivity) {
++                        item("View renewal options", "See the options currently available in Activity.", "waveform.path.ecg")
++                    }
++                } header: { Text("Connections") }
++            }
++            .navigationTitle("Ecosystem")
++        }
++    }
++
++    private func item(_ title: String, _ detail: String, _ symbol: String) -> some View {
++        Label {
++            VStack(alignment: .leading, spacing: 4) {
++                Text(title).font(.body.weight(.medium))
++                Text(detail).font(.footnote).foregroundStyle(.secondary)
++            }
++            .frame(minHeight: 44, alignment: .leading)
++        } icon: { Image(systemName: symbol) }
++    }
++}
++
++@available(iOS 17.0, *)
++private struct ContinuumShareSource: View {
++    @Environment(\.scenePhase) private var scenePhase
++    @State private var links: [URL] = []
++    @State private var selected: URL?
++    private func refresh() {
++        links = ContinuumRepositoryLink.savedLinks(
++            UserDefaults.standard.array(forKey: ReposPolicy.defaultsKey) as? [String] ?? []
++        )
++        if let selected, !links.contains(selected) { self.selected = nil }
++    }
++
++    var body: some View {
++        List {
++            Section {
++                if links.isEmpty {
++                    Text("No shareable repository links. Add a public HTTPS repository in Discover first.")
++                        .foregroundStyle(.secondary)
++                }
++                ForEach(links, id: \.absoluteString) { link in
++                    Button {
++                        refresh()
++                        if links.contains(link) { selected = link }
++                    } label: {
++                        HStack {
++                            Text(link.absoluteString).foregroundStyle(.primary)
++                                .fixedSize(horizontal: false, vertical: true)
++                            Spacer(minLength: 8)
++                            if selected == link { Image(systemName: "checkmark").accessibilityHidden(true) }
++                        }
++                        .frame(minHeight: 44)
++                    }
++                    .accessibilityAddTraits(selected == link ? .isSelected : [])
++                }
++            } header: { Text("Saved repositories") } footer: {
++                Text("Links containing credentials, query parameters or fragments are not offered. Only share a repository address you know is public; paths can still contain private information.")
++            }
++            if let selected, links.contains(selected) {
++                Section {
++                    Text(selected.absoluteString).textSelection(.enabled)
++                    ShareLink(item: selected.absoluteString) {
++                        Label("Share link", systemImage: "square.and.arrow.up").frame(minHeight: 44)
++                    }
++                } header: { Text("What will be shared") } footer: {
++                    Text("Only the address is sent to the share sheet. The recipient can add it manually in Continuum’s Discover tab. No app, app data or account information is included by Continuum.")
++                }
++            }
++        }
++        .navigationTitle("Share a repository")
++        .onAppear(perform: refresh)
++        .onChange(of: scenePhase) { _, phase in if phase == .active { refresh() } }
++    }
++}
++
++@available(iOS 17.0, *)
++private struct ContinuumReceiveSource: View {
++    let discoveryAvailable: Bool
++    let openDiscover: () -> Void
++    @State private var entered = ""
++    @State private var reviewed: URL?
++    @State private var didReview = false
++
++    var body: some View {
++        List {
++            Section {
++                Text("Continuum cannot confirm who sent a link or whether its publisher is trustworthy.")
++                    .foregroundStyle(.secondary)
++                TextField("Repository HTTPS address", text: $entered, axis: .vertical)
++                    .textInputAutocapitalization(.never).autocorrectionDisabled()
++                    .keyboardType(.URL).lineLimit(2...5)
++                    .onChange(of: entered) { _, _ in reviewed = nil; didReview = false }
++                Button("Check address") {
++                    reviewed = ContinuumRepositoryLink.publicLink(entered)
++                    didReview = true
++                }
++                .frame(minHeight: 44)
++                .disabled(entered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++                if didReview && reviewed == nil {
++                    Text("Use a complete public HTTPS repository address without credentials, query parameters or a fragment.")
++                        .foregroundStyle(.secondary)
++                }
++            } header: { Text("Received link") }
++            if let reviewed {
++                Section {
++                    Text(reviewed.absoluteString).textSelection(.enabled)
++                    Text("Address format checked only. Nothing has been downloaded or added.")
++                        .font(.footnote).foregroundStyle(.secondary)
++                    Button {
++                        guard discoveryAvailable,
++                              ContinuumRepositoryLink.publicLink(entered) == reviewed else { return }
++                        UIPasteboard.general.setItems([[UTTypeIdentifier.plainText: reviewed.absoluteString]],
++                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
++                        openDiscover()
++                    } label: {
++                        Label("Copy link and open Discover", systemImage: "doc.on.doc").frame(minHeight: 44)
++                    }
++                    .disabled(!discoveryAvailable)
++                    if !discoveryAvailable {
++                        Text("Repositories are unavailable here. Enable them in the main Continuum first.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
++                } header: { Text("Review address") } footer: {
++                    Text("In Discover, open repository management and paste the copied address. The existing repository checks and confirmation still apply.")
++                }
++            }
++        }
++        .navigationTitle("Received link")
++    }
++}
++
++// The pasteboard is written only after the explicit Copy action; the link is
++// never automatically read, and the copy expires after five minutes.
++private enum UTTypeIdentifier { static let plainText = "public.utf8-plain-text" }
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift b/LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift
+new file mode 100644
+index 0000000..8ff0c30
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift
+@@ -0,0 +1,23 @@
++import Foundation
++
++// A link is not a package or proof of publisher identity. This adapter never
++// fetches anything; Discover remains the only repository admission path.
++enum ContinuumRepositoryLink {
++    static func publicLink(_ raw: String) -> URL? {
++        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !value.isEmpty, value.utf8.count <= 4096,
++              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
++              let parts = URLComponents(string: value),
++              parts.scheme?.lowercased() == "https",
++              parts.user == nil, parts.password == nil,
++              parts.percentEncodedQuery == nil, parts.percentEncodedFragment == nil,
++              case .compatible(let url) = ReposURLValidator.classifyStoredSourceURL(value)
++        else { return nil }
++        return url
++    }
++
++    static func savedLinks(_ values: [String]) -> [URL] {
++        var seen = Set<String>()
++        return values.compactMap(publicLink).filter { seen.insert($0.absoluteString).inserted }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+index 0113394..0557db2 100644
+--- a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
++++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+@@ -1,6 +1,6 @@
+ // Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
+ // Discover, Activity and Settings show the engine's own screens (Repos, Renewal, Settings) until their batches replace
+-// them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
++// them; Ecosystem routes repository links without doing network or install work. The tags are the engine's own where a screen is the
+ // engine's, so its links (a repository, a certificate) still land on the right tab.
+ 
+ import SwiftUI
+@@ -41,7 +41,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+                 .tabItem { Label("Discover", systemImage: "safari") }.tag("repos")
+             activity
+                 .tabItem { Label("Activity", systemImage: "waveform.path.ecg") }.tag("renewal")
+-            ContinuumEcosystemPending()
++            ContinuumEcosystem(openDiscover: { selection = "repos" }, openActivity: { selection = "renewal" })
+                 .tabItem { Label("Ecosystem", systemImage: "laptopcomputer.and.iphone") }.tag("ecosystem")
+             ContinuumSettingsHome(engineSettings: settings)
+                 .environmentObject(world)
+@@ -65,18 +65,6 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+     }
+ }
+ 
+-/// No engine work exists yet for Share, Receive or the Mac: nothing is offered that can't be done.
+-@available(iOS 17.0, *)
+-struct ContinuumEcosystemPending: View {
+-    var body: some View {
+-        NavigationStack {
+-            ContentUnavailableView("Not available yet", systemImage: "laptopcomputer.and.iphone",
+-                                   description: Text("Sharing apps, receiving them and working with a Mac come in a later version. Nothing here is connected."))
+-                .navigationTitle("Ecosystem")
+-        }
+-    }
+-}
+-
+ enum ContinuumInterface {
+     /// The Continuum tabs need iOS 17. Earlier versions keep the engine's own tabs.
+     static var isAvailable: Bool {
