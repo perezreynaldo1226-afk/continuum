@@ -1,12 +1,16 @@
-"""python3 private_anisette_mac.py prepare [--mac-ip IP] [--phone-ip IP] | serve | rest | status
+"""python3 private_anisette_mac.py prepare [--mac-ip IP] [--phone-ip IP] | add NAME [--phone-ip IP] | remove NAME | devices
+                                   | serve | rest | status
 
 The Mac side of the owner's own anisette server (PRIVATE_ANISETTE.md), in ~/.continuum-anisette. Nothing here talks to
-Apple, signs in or changes the iPhone.
+Apple, signs in or changes an iPhone.
 
-prepare  Once: a certificate authority for devices and one certificate for this iPhone (made with macOS's openssl), the
-         Caddyfile that requires that certificate, and the one file to AirDrop to a-Shell, private-anisette-setup.json.
-         Kept as they are when they're there already.
-serve    Caddy with that Caddyfile: provisioning and headers, for this iPhone's certificate only.
+prepare  Once: a certificate authority for devices, the first device (named iphone) and its setup file. Kept as they are
+         when they're there already.
+add      Another device on the same network: its own certificate (made with macOS's openssl) and its own setup file to
+         AirDrop to its a-Shell, private-anisette-setup-NAME.json. Each device makes its own identity with the server.
+remove   Takes a device off: its certificate is no longer accepted, though the same authority made it. Its files are deleted.
+devices  The devices that are accepted.
+serve    Caddy with the full Caddyfile: provisioning and headers, to the added devices' certificates only (each pinned).
 rest     Caddy with the health-only Caddyfile: client_info only. Use it whenever the iPhone isn't setting up or signing in.
 status   Which of the two runs."""
 
@@ -31,6 +35,8 @@ OPENSSL = "/usr/bin/openssl"
 # refuses servers on the Android one; the Windows backend on 6970 is kept for its health check only.
 PORT, BACKEND = int(os.environ.get("CONTINUUM_ANISETTE_PORT", "8443")), "127.0.0.1:6971"
 SERVE, REST, BUNDLE = "Caddyfile.private-anisette", "Caddyfile.client-info-only", "private-anisette-setup.json"
+DEVICES = "devices.json"
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
@@ -59,18 +65,27 @@ def known_ips():
     return (mac.group(1) if mac else None), (phone.group(1) if phone else None)
 
 
-def caddyfile(mac, phone, full):
-    """The one site, on the Mac's address. full: provisioning and headers, and this iPhone's certificate required."""
+def caddyfile(mac, phone, full, devices=None):
+    """The one site, on the Mac's address. full: provisioning and headers, and an added device's own certificate required.
+    `devices`: {name: ip or None}; by default, those added here. The address filter lists their addresses when each has one."""
     storage = HOME / "data"
-    only = "        remote_ip %s\n" % phone if phone else ""
+    if full and devices is None:
+        devices = load_devices()
+    ips = sorted(set(devices.values())) if full and devices and None not in devices.values() else [phone] if phone and not full else []
+    only = "        remote_ip %s\n" % " ".join(ips) if ips else ""
     lines = ["{", "    admin off", "    auto_https disable_redirects", "    skip_install_trust"]
     if full:
         # The iPhone connects to an address, so it sends no server name: without these, Caddy answers 421 to everything.
         lines += ["    default_sni %s" % mac, "    servers {", "        strict_sni_host insecure_off", "    }"]
     lines += ['    storage file_system "%s"' % storage, "}", "", "https://%s:%d {" % (mac, PORT), "    bind %s" % mac]
     if full:
+        if not devices:
+            raise Stop("No device is added: run prepare or add first.")
+        # The authority and, beside it, each added device's own certificate: one taken off is refused, though the authority made it.
         lines += ["    tls {", "        client_auth {", "            mode require_and_verify",
-                  "            trust_pool file %s" % (HOME / "device-ca.pem"), "        }", "    }"]
+                  "            trust_pool file %s" % (HOME / "device-ca.pem"),
+                  "            verifier leaf {"] + ["                file %s" % device_files(n)[1] for n in sorted(devices)] + [
+                  "            }", "        }", "    }"]
     get = "/v3/client_info /v3/provisioning_session" if full else "/v3/client_info"
     # No query at all: the server takes ?backend= to change the library it runs, and Continuum sends none.
     bare = '        expression {http.request.uri.query} == ""'
@@ -100,7 +115,91 @@ def write(path, data, mode=0o600):
     os.replace(temporary, path)
 
 
+def device_files(name):
+    """(key, certificate, setup file) of a device. The first one keeps the names it had before there were several."""
+    if name == "iphone":
+        return HOME / "private-anisette-device.key", HOME / "private-anisette-device.pem", HOME / BUNDLE
+    return HOME / ("device-%s.key" % name), HOME / ("device-%s.pem" % name), HOME / ("private-anisette-setup-%s.json" % name)
+
+
+def load_devices():
+    """{name: ip or None}. Before devices.json, the one iPhone that prepare made, with the address the health-only file has."""
+    try:
+        d = json.loads((HOME / DEVICES).read_text())
+    except FileNotFoundError:
+        if device_files("iphone")[1].exists():
+            return {"iphone": known_ips()[1]}
+        return {}
+    if not (isinstance(d, dict) and set(d) == {"schema", "devices"} and d["schema"] == 1 and isinstance(d["devices"], dict) and
+            all(isinstance(k, str) and NAME.match(k) and (v is None or isinstance(v, str)) for k, v in d["devices"].items())):
+        raise Stop("%s is damaged. Nothing was changed." % (HOME / DEVICES))
+    return {k: (private_ip(v, "The address of " + k) if v else None) for k, v in d["devices"].items()}
+
+
+def save_devices(devices):
+    write(HOME / DEVICES, json.dumps({"schema": 1, "devices": devices}, indent=1, sort_keys=True).encode())
+
+
+def add(name, mac, ip):
+    """A device's own certificate and setup file; the full Caddyfile again with it."""
+    if not NAME.match(name):
+        raise Stop("A device's name is lowercase letters, digits and dashes, up to 32: like iphone-2.")
+    devices = load_devices()
+    if name in devices:
+        raise Stop("%s is added already. To make it again: remove %s, then add it." % (name, name))
+    root, ca_key, ca = authority(mac, ip)
+    key, cert, bundle = device_files(name)
+    if not (key.exists() and cert.exists()):
+        ext, csr = HOME / "device.ext", HOME / "device.csr"
+        ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n")
+        openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key))
+        openssl("req", "-new", "-sha256", "-key", str(key), "-subj", "/CN=Continuum %s" % name, "-out", str(csr))
+        openssl("x509", "-req", "-sha256", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key), "-CAcreateserial",
+                "-days", "825", "-extfile", str(ext), "-out", str(cert))
+        for f in (ext, csr):
+            f.unlink()
+    devices[name] = ip
+    save_devices(devices)
+    write(HOME / SERVE, caddyfile(mac, None, True, devices).encode(), 0o644)
+    ca_bytes = root.read_bytes()
+    write(bundle, json.dumps({"schema": 1, "origin": "https://%s:%d" % (mac, PORT), "ca_sha256": hashlib.sha256(ca_bytes).hexdigest(),
+                              "ca": ca_bytes.decode("ascii"), "device": cert.read_text(), "device_key": key.read_text()}).encode())
+    return bundle
+
+
+def remove(name, mac):
+    devices = load_devices()
+    if name not in devices:
+        raise Stop("There is no device %s. Nothing was changed." % name)
+    del devices[name]
+    save_devices(devices)
+    if devices:
+        write(HOME / SERVE, caddyfile(mac, None, True, devices).encode(), 0o644)
+    else:
+        (HOME / SERVE).unlink(missing_ok=True)
+    for f in device_files(name):
+        f.unlink(missing_ok=True)
+    return devices
+
+
 def prepare(mac, phone):
+    """The first device, named iphone: as before there were several."""
+    if "iphone" in load_devices():
+        devices = load_devices()
+        devices["iphone"] = phone or devices["iphone"]
+        save_devices(devices)
+        root = authority(mac, phone)[0]
+        write(HOME / SERVE, caddyfile(mac, None, True, devices).encode(), 0o644)
+        key, cert, bundle = device_files("iphone")
+        ca_bytes = root.read_bytes()
+        write(bundle, json.dumps({"schema": 1, "origin": "https://%s:%d" % (mac, PORT), "ca_sha256": hashlib.sha256(ca_bytes).hexdigest(),
+                                  "ca": ca_bytes.decode("ascii"), "device": cert.read_text(), "device_key": key.read_text()}).encode())
+        return bundle
+    return add("iphone", mac, phone)
+
+
+def authority(mac, phone):
+    """(Caddy's root, the device authority's key and certificate), made when they aren't here."""
     os.umask(0o077)
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not (HOME / REST).exists():
@@ -114,28 +213,13 @@ def prepare(mac, phone):
             time.sleep(0.25)
         else:
             raise Stop("Caddy didn't make its certificate authority.")
-    ca_key, ca, key, cert = (HOME / n for n in ("device-ca.key", "device-ca.pem", "private-anisette-device.key",
-                                                  "private-anisette-device.pem"))
+    ca_key, ca = HOME / "device-ca.key", HOME / "device-ca.pem"
     if not (ca_key.exists() and ca.exists()):
         openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key))
         openssl("req", "-x509", "-new", "-sha256", "-key", str(ca_key), "-out", str(ca), "-days", "825",
                 "-subj", "/CN=Continuum device CA", "-addext", "basicConstraints=critical,CA:TRUE",
                 "-addext", "keyUsage=critical,keyCertSign")
-    if not (key.exists() and cert.exists()):
-        ext, csr = HOME / "device.ext", HOME / "device.csr"
-        ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n")
-        openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key))
-        openssl("req", "-new", "-sha256", "-key", str(key), "-subj", "/CN=Continuum iPhone", "-out", str(csr))
-        openssl("x509", "-req", "-sha256", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key), "-CAcreateserial",
-                "-days", "825", "-extfile", str(ext), "-out", str(cert))
-        for f in (ext, csr):
-            f.unlink()
-    write(HOME / SERVE, caddyfile(mac, phone, True).encode(), 0o644)
-    ca_bytes = root.read_bytes()
-    bundle = {"schema": 1, "origin": "https://%s:%d" % (mac, PORT), "ca_sha256": hashlib.sha256(ca_bytes).hexdigest(),
-              "ca": ca_bytes.decode("ascii"), "device": cert.read_text(), "device_key": key.read_text()}
-    write(HOME / BUNDLE, json.dumps(bundle).encode())
-    return HOME / BUNDLE
+    return root, ca_key, ca
 
 
 def caddy():
@@ -190,11 +274,31 @@ def start(name):
 
 def main(arguments=None):
     p = argparse.ArgumentParser(prog="private_anisette_mac.py", description=__doc__.split("\n")[0])
-    p.add_argument("command", choices=("prepare", "serve", "rest", "status"))
+    p.add_argument("command", choices=("prepare", "add", "remove", "devices", "serve", "rest", "status"))
+    p.add_argument("name", nargs="?")
     p.add_argument("--mac-ip")
     p.add_argument("--phone-ip")
     a = p.parse_args(arguments)
-    if a.command == "prepare":
+    if (a.name is not None) != (a.command in ("add", "remove")):
+        raise Stop("add and remove take a device's name; the others take none.")
+    if a.command in ("add", "remove"):
+        mac = private_ip(a.mac_ip or known_ips()[0] or "", "The Mac's address (--mac-ip)")
+        if a.command == "add":
+            made = add(a.name, mac, private_ip(a.phone_ip, "Its address (--phone-ip)") if a.phone_ip else None)
+            print("Added %s. AirDrop %s to it and save it in a-Shell; it runs the same import." % (a.name, made))
+        else:
+            left = remove(a.name, mac)
+            print("Removed %s. Its certificate is no longer accepted%s." % (a.name, "" if left else "; no device is left"))
+        if list(running().values()) == [SERVE] and (HOME / SERVE).exists():
+            start(SERVE)
+            print("The server was serving: it runs again with the change.")
+        elif list(running().values()) == [SERVE]:
+            start(REST)
+            print("No device is left, so the server is on rest.")
+    elif a.command == "devices":
+        for n, ip in sorted(load_devices().items()):
+            print("%s%s" % (n, " (%s)" % ip if ip else ""))
+    elif a.command == "prepare":
         mac, phone = known_ips()
         mac = private_ip(a.mac_ip or mac or "", "The Mac's address (--mac-ip)")
         phone = private_ip(a.phone_ip or phone, "The iPhone's address (--phone-ip)") if (a.phone_ip or phone) else None
@@ -203,7 +307,7 @@ def main(arguments=None):
         print("Then on the Mac: python3 private_anisette_mac.py serve")
     elif a.command == "serve":
         start(SERVE)
-        print("Serving provisioning and headers, to this iPhone's certificate only. Afterwards: rest")
+        print("Serving provisioning and headers, to the added devices' certificates only. Afterwards: rest")
     elif a.command == "rest":
         start(REST)
         print("Health check only (client_info). Provisioning and headers are refused.")

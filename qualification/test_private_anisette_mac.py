@@ -23,7 +23,7 @@ class Addresses(unittest.TestCase):
 
 class Caddyfiles(unittest.TestCase):
     def test_serve(self):
-        text = m.caddyfile("10.0.0.42", "10.0.0.43", True)
+        text = m.caddyfile("10.0.0.42", None, True, {"iphone": "10.0.0.43"})
         for part in ("default_sni 10.0.0.42", "strict_sni_host insecure_off", "mode require_and_verify", "bind 10.0.0.42",
                      "remote_ip 10.0.0.43", "path /v3/client_info /v3/provisioning_session", "path /v3/get_headers", "respond 403",
                      "admin off", "reverse_proxy 127.0.0.1:6971", '{http.request.uri.query} == ""'):
@@ -44,7 +44,7 @@ class Caddyfiles(unittest.TestCase):
                  "-sha256", "-days", "1"], capture_output=True, check=True).stdout)
             for full in (True, False):
                 path = pathlib.Path(t) / ("c%d" % full)
-                path.write_text(m.caddyfile("10.0.0.42", "10.0.0.43", full))
+                path.write_text(m.caddyfile("10.0.0.42", "10.0.0.43", full, {"iphone": "10.0.0.43", "ipad-2": "10.0.0.44"}))
                 r = subprocess.run([m.caddy(), "validate", "--config", str(path), "--adapter", "caddyfile"], capture_output=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-300:])
 
@@ -67,6 +67,34 @@ class Prepare(unittest.TestCase):
             again = m.prepare("10.0.0.42", None)              # Kept as they are: the same device certificate.
             self.assertEqual(json.loads(again.read_text())["device"], d["device"])
             self.assertFalse((pathlib.Path(t) / "device.csr").exists())
+
+
+class Devices(unittest.TestCase):
+    def test_each_pinned_and_one_taken_off(self):
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(m, "HOME", pathlib.Path(t)):
+            root = pathlib.Path(t) / "data/pki/authorities/local"
+            root.mkdir(parents=True)
+            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(root / "root.key"),
+                            "-out", str(root / "root.crt"), "-subj", "/CN=caddy", "-sha256", "-days", "1"], capture_output=True, check=True)
+            m.prepare("10.0.0.42", "10.0.0.43")
+            made = m.add("ipad-2", "10.0.0.42", None)
+            self.assertEqual(json.loads(made.read_text())["origin"], "https://10.0.0.42:%d" % m.PORT)
+            text = (pathlib.Path(t) / m.SERVE).read_text()
+            self.assertIn("device-ipad-2.pem", text)
+            self.assertIn("private-anisette-device.pem", text)
+            self.assertNotIn("remote_ip", text)                 # One has no address: the pinned certificates are the lock.
+            with self.assertRaisesRegex(m.Stop, "added already"):
+                m.add("ipad-2", "10.0.0.42", None)
+            for bad in ("iPad", "-x", "a" * 33, "a b", "../x"):
+                with self.subTest(bad=bad), self.assertRaises(m.Stop):
+                    m.add(bad, "10.0.0.42", None)
+            self.assertEqual(m.remove("ipad-2", "10.0.0.42"), {"iphone": "10.0.0.43"})
+            text = (pathlib.Path(t) / m.SERVE).read_text()
+            self.assertNotIn("ipad-2", text)
+            self.assertIn("remote_ip 10.0.0.43", text)
+            self.assertFalse((pathlib.Path(t) / "device-ipad-2.key").exists())
+            with self.assertRaisesRegex(m.Stop, "no device"):
+                m.remove("ipad-2", "10.0.0.42")
 
 
 if __name__ == "__main__":
