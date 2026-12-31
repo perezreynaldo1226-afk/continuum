@@ -46,6 +46,13 @@ for word in (".revoke(","revokedevelopment",".uninstall(","remove_profile(","por
     if word in text.lower().replace('revoke = "revokedevelopmentcert"',"",1):raise RuntimeError("not allowed here: "+word)
 if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')!=1 or ".add_app_id(" in text or text.count("services.install_profile(")!=1 or text.count('"submitDevelopmentCSR"')!=1 or text.count("self.change(CERTIFICATE_REQUEST")!=1 or \
         "CERTIFICATE_REQUEST" in text.replace('CERTIFICATE_REQUEST = "submitDevelopmentCSR"',"").replace("self.change(CERTIFICATE_REQUEST","").replace("apple.CERTIFICATE_REQUEST}","",1):raise RuntimeError("more than one place asks")
+# The owner's own anisette server: its own switch, off; read only by apple.choose_servers and its own command; no way to an account or a phone.
+pa=source["private_anisette.py"].split('"""',2)[2]
+if source["__init__.py"].count("PRIVATE_ANISETTE = False\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
+        source["apple.py"].count("PRIVATE_ANISETTE")!=3 or "check_live" in pa:
+    raise RuntimeError("the private anisette server is not switched off by itself")
+for word in ("srp_login","login_on","gsa.login","second_factor","app_token","portal","Portal","Account","account.","ask_app_id",".change(","revoke","phone","pair","install","upload","sign(","p12","LIVE","TRIAL","PREREQUISITE","ledger","journal"):
+    if word in pa:raise RuntimeError("private_anisette.py uses "+word)
 wanted=(home/"requirements.txt").read_text().split()[0].split("==")[1]
 try:python=sys.executable if importlib.metadata.version("cryptography")==wanted else None
 except importlib.metadata.PackageNotFoundError:python=None
@@ -83,7 +90,7 @@ with tempfile.TemporaryDirectory() as t:
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
-    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts","test_prerequisites"):
+    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts","test_prerequisites","test_private_anisette"):
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
                        **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)

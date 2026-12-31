@@ -269,7 +269,7 @@ def preflight(status, find=None):
     for name in apple.CHOSEN:
         status("Asking the anisette server %s" % name)
         try:
-            apple.REAL["advertised"](client, apple.SERVERS[name])
+            apple.REAL["advertised"](client, apple.url(name))
         except Exception as e:
             lines.append("  anisette %s: %s" % (name, apple.headers_fault(e)))
             continue
@@ -800,7 +800,7 @@ def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     check_trial(reading=words[:1] in (["inventory"], ["preflight"]))
     if words[:1] in (["inventory"], ["preflight"]) and len(words) == 2 and words[1].startswith("--anisette="):
-        apple.choose_servers(words[1].split("=", 1)[1])         # Only from apple.SERVERS, one or two.
+        apple.choose_servers(words[1].split("=", 1)[1])         # From apple.SERVERS, one or two; or "private" alone.
         words = words[:1]
     if not words or words[0] not in ("inventory", "preflight", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
         raise Stop(__doc__.split("\n")[0])
