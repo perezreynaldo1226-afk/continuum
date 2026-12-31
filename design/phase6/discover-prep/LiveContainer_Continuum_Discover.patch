@@ -1,0 +1,354 @@
+diff --git a/LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift b/LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift
+new file mode 100644
+index 0000000..b5f63e3
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift
+@@ -0,0 +1,26 @@
++import Foundation
++
++// Source-qualified selection. Presentation only; never downloads or installs.
++struct DiscoverPackageSelection {
++    let sourceID: String
++    let appID: String
++    let version: ReposVersionRecord
++}
++
++@MainActor
++enum DiscoverCatalogSelection {
++    static func resolve(_ selection: DiscoverPackageSelection,
++                        in allSources: [LCReposViewModel.SourceItem]) -> ReposVersionRecord? {
++        let sources = allSources.filter { $0.id == selection.sourceID }
++        guard sources.count == 1, let item = sources.first, item.isCompatible,
++              !item.isLoading, !item.isShowingCachedData, item.error == nil,
++              let source = item.source, let url = item.url,
++              ReposURLValidator.canonicalSourceKey(source.sourceURL) == ReposURLValidator.canonicalSourceKey(url) else { return nil }
++        let apps = source.apps.filter { $0.id == selection.appID }
++        guard apps.count == 1, let app = apps.first,
++              ReposURLValidator.canonicalSourceKey(app.sourceURL) == ReposURLValidator.canonicalSourceKey(url) else { return nil }
++        let versions = app.versions.filter { $0.id == selection.version.id }
++        guard versions.count == 1, versions.first == selection.version else { return nil }
++        return versions.first
++    }
++}
+diff --git a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
+index 206ce55..a24384d 100644
+--- a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
++++ b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
+@@ -1689,11 +1689,202 @@ struct LCReposView: View {
+     @State private var pendingRepoConfirmationURL: URL?
+     @State private var expandedSources: Set<String> = []
+     @State private var isManagingSources = false
++    @State private var discoverPending: DiscoverPackageSelection?
++
++    private func resolveDiscoverSelection(_ selection: DiscoverPackageSelection) -> ReposVersionRecord? {
++        DiscoverCatalogSelection.resolve(selection, in: viewModel.sources)
++    }
++
++    private func requestDiscoverInstall(_ selection: DiscoverPackageSelection) {
++        guard let version = resolveDiscoverSelection(selection) else {
++            errorMessage = "This listing changed or could not be refreshed. Open it again from Discover."
++            return
++        }
++        if case .absent = version.declaredSHA256 { discoverPending = selection }
++        requestInstall(version: version)
++    }
++
++    @available(iOS 17.0, *)
++    private var discoverContent: some View {
++        ScrollView {
++            LazyVStack(alignment: .leading, spacing: 22) {
++                HStack {
++                    Text("Discover")
++                        .font(.system(.largeTitle, design: .rounded).weight(.bold))
++                        .accessibilityAddTraits(.isHeader)
++                    Spacer()
++                    Button { isManagingSources = true } label: {
++                        Text("\(viewModel.sources.count) Sources")
++                            .font(.subheadline.weight(.semibold))
++                            .frame(minHeight: 44)
++                    }
++                    .tint(Color.continuumAction)
++                }
++                if downloader.isDownloading {
++                    HStack {
++                        ProgressView()
++                        Text(downloader.statusText ?? "Downloading package…").font(.footnote)
++                        Spacer()
++                        Button("Cancel", role: .cancel) { downloader.cancel() }
++                            .frame(minHeight: 44)
++                    }
++                }
++                if viewModel.sources.isEmpty {
++                    ContentUnavailableView("No repositories", systemImage: "link.badge.plus",
++                                           description: Text("Add an HTTPS repository to discover apps."))
++                    Button("Add Repository") { isManagingSources = true }
++                        .buttonStyle(.borderedProminent).tint(Color.continuumAction)
++                }
++                ForEach(viewModel.sources) { item in
++                    discoverSource(item)
++                }
++                if isFiltering && totalFilteredAppCount == 0 && !viewModel.sources.isEmpty {
++                    ContentUnavailableView.search(text: searchContext.query)
++                }
++            }
++            .padding(ContinuumLayout.screenInset)
++        }
++        .safeAreaInset(edge: .bottom, spacing: 0) {
++            HStack(spacing: 10) {
++                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
++                TextField("Search apps", text: $searchContext.query)
++                    .textInputAutocapitalization(.never).autocorrectionDisabled()
++                    .submitLabel(.search)
++                if !searchContext.query.isEmpty {
++                    Button { searchContext.query = "" } label: {
++                        Image(systemName: "xmark.circle.fill")
++                            .frame(width: 44, height: 44)
++                    }.buttonStyle(.plain).accessibilityLabel("Clear search")
++                }
++            }
++            .padding(.horizontal, 12)
++            .frame(minHeight: 48)
++            .background(.regularMaterial, in: ContinuumShape.rounded(20))
++            .padding(.horizontal, ContinuumLayout.screenInset)
++            .padding(.vertical, 6)
++            .background(.bar)
++        }
++    }
++
++    @available(iOS 17.0, *)
++    private func discoverSource(_ item: LCReposViewModel.SourceItem) -> some View {
++        let apps = filteredApps(for: item)
++        let unique = Dictionary(grouping: item.source?.apps ?? [], by: \.id)
++        let visible = apps.filter { unique[$0.id]?.count == 1 }
++        let ready = item.isCompatible && !item.isLoading && !item.isShowingCachedData && item.error == nil
++        return VStack(alignment: .leading, spacing: 12) {
++            HStack {
++                Text(item.displayName).font(.title2.bold()).accessibilityAddTraits(.isHeader)
++                Spacer()
++                if item.isLoading { ProgressView() }
++                else if item.isCompatible {
++                    Button { Task { await viewModel.refreshSource(item) } } label: {
++                        Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
++                    }.accessibilityLabel("Refresh repository")
++                }
++            }
++            if !item.isCompatible {
++                Text(item.incompatibilityReason ?? "Incompatible repository").font(.footnote).foregroundStyle(.secondary)
++            } else {
++                if item.isShowingCachedData {
++                    Text("Saved catalog · refresh before importing").font(.footnote).foregroundStyle(.secondary)
++                }
++                if let warning = item.cacheWarning { Text(warning).font(.footnote).foregroundStyle(.secondary) }
++                if let error = item.error { Text(error).font(.footnote).foregroundStyle(.secondary) }
++                if let source = item.source {
++                    if visible.isEmpty && !item.isLoading {
++                        Text("No matching listings").font(.subheadline).foregroundStyle(.secondary)
++                    }
++                    if !isFiltering, let featured = visible.filter({ app in
++                        guard let date = app.latestVersion?.releaseDate else { return false }
++                        let age = Date().timeIntervalSince(date)
++                        return age >= 0 && age < 7 * 86_400
++                    }).sorted(by: {
++                        let lhs = $0.latestVersion?.releaseDate ?? .distantPast
++                        let rhs = $1.latestVersion?.releaseDate ?? .distantPast
++                        return lhs == rhs ? $0.id < $1.id : lhs > rhs
++                    }).first {
++                        NavigationLink {
++                            discoverDetail(featured, source: source, item: item)
++                        } label: {
++                            VStack(alignment: .leading, spacing: 12) {
++                                Text("Recently released").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
++                                HStack {
++                                    LCRepoIconView(url: featured.iconURL)
++                                        .frame(width: 68, height: 68).clipShape(ContinuumShape.icon(side: 68))
++                                        .accessibilityHidden(true)
++                                    VStack(alignment: .leading, spacing: 4) {
++                                        Text(featured.name).font(.title2.bold()).foregroundStyle(.primary)
++                                        if let subtitle = featured.subtitle { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
++                                        if let date = featured.latestVersion?.releaseDate { Text(date, style: .date).font(.caption).foregroundStyle(.secondary) }
++                                    }
++                                    Spacer(minLength: 0)
++                                }
++                            }
++                            .padding(18).frame(maxWidth: .infinity, alignment: .leading)
++                            .background(Color.continuumAction.opacity(0.10), in: ContinuumShape.rounded(22))
++                        }.buttonStyle(.plain)
++                    }
++                    ForEach(visible.prefix(expandedSources.contains(item.id) || isFiltering ? 50 : 6)) { app in
++                        HStack(spacing: 12) {
++                            NavigationLink {
++                                discoverDetail(app, source: source, item: item)
++                            } label: {
++                                HStack(spacing: 12) {
++                                    LCRepoIconView(url: app.iconURL)
++                                        .frame(width: 52, height: 52).clipShape(ContinuumShape.icon(side: 52))
++                                        .accessibilityHidden(true)
++                                    VStack(alignment: .leading, spacing: 4) {
++                                        Text(app.name).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
++                                        Text(app.subtitle ?? app.developerName ?? app.bundleIdentifier)
++                                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
++                                    }
++                                    Spacer(minLength: 0)
++                                }
++                            }.buttonStyle(.plain)
++                            if let version = app.latestVersion {
++                                NavigationLink {
++                                    discoverDetail(app, source: source, item: item)
++                                } label: {
++                                    Text("Review").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
++                                }.tint(Color.continuumAction)
++                                .accessibilityLabel("Review \(app.name), version \(version.version)")
++                            }
++                        }
++                    }
++                    if visible.count > 6 && !isFiltering {
++                        Button(expandedSources.contains(item.id) ? "Show less" : "See more") {
++                            toggleExpansion(for: item.id)
++                        }.frame(minHeight: 44).tint(Color.continuumAction)
++                    }
++                    if visible.count > 50 && (expandedSources.contains(item.id) || isFiltering) {
++                        Text("Showing first 50 listings. Narrow results with search.").font(.caption).foregroundStyle(.secondary)
++                    }
++                    if visible.count != apps.count {
++                        Text("Ambiguous duplicate listings hidden. Refresh the repository to check again.").font(.caption).foregroundStyle(.secondary)
++                    }
++                    if !ready && item.source != nil {
++                        Text("You can view details; importing requires a current catalog.").font(.caption).foregroundStyle(.secondary)
++                    }
++                }
++            }
++        }
++    }
++
++    private func discoverDetail(_ app: ReposAppRecord, source: ReposCatalogRecord, item: LCReposViewModel.SourceItem) -> some View {
++        LCRepoAppDetailView(app: app, source: source, onInstallVersion: { version in
++            requestDiscoverInstall(.init(sourceID: item.id, appID: app.id, version: version))
++        }, downloader: downloader, canRequestInstall: { version in
++            resolveDiscoverSelection(.init(sourceID: item.id, appID: app.id, version: version)) != nil
++        })
++    }
+ 
+     var body: some View {
+         NavigationView {
+             Group {
+-                if viewModel.sources.isEmpty {
++                if #available(iOS 17.0, *), ContinuumInterface.isAvailable {
++                    discoverContent
++                } else if viewModel.sources.isEmpty {
+                     VStack(spacing: 12) {
+                         Image(systemName: "link.badge.plus")
+                             .font(.system(size: 48))
+@@ -1750,7 +1941,7 @@ struct LCReposView: View {
+                     }
+                 }
+             }
+-            .navigationTitle("Repos")
++            .navigationTitle(ContinuumInterface.isAvailable ? "" : "Repos")
+             .toolbar {
+                 ToolbarItem(placement: .topBarLeading) {
+                     if viewModel.isRefreshingAll {
+@@ -1762,8 +1953,10 @@ struct LCReposView: View {
+                     }
+                 }
+                 ToolbarItem(placement: .topBarTrailing) {
+-                    Button { isManagingSources = true } label: {
+-                        Label("Manage Repos", systemImage: "plus")
++                    if !ContinuumInterface.isAvailable {
++                        Button { isManagingSources = true } label: {
++                            Label("Manage Repos", systemImage: "plus")
++                        }
+                     }
+                 }
+             }
+@@ -1796,14 +1989,22 @@ struct LCReposView: View {
+         } message: {
+             Text("Remove \(sourcePendingRemoval?.displayName ?? "this repository") and its cached catalog?")
+         }
+-        .alert("Unverified Package", isPresented: Binding(get: { unverifiedInstallPending != nil }, set: { if !$0 { unverifiedInstallPending = nil } })) {
++        .alert("Unverified Package", isPresented: Binding(get: { unverifiedInstallPending != nil }, set: { if !$0 { unverifiedInstallPending = nil; discoverPending = nil } })) {
+             Button("Download & Import") {
+                 if let version = unverifiedInstallPending {
+                     unverifiedInstallPending = nil
++                    if ContinuumInterface.isAvailable {
++                        let selection = discoverPending
++                        discoverPending = nil
++                        guard let selection, resolveDiscoverSelection(selection) == version else {
++                            errorMessage = "The listing changed. Review it again before downloading."
++                            return
++                        }
++                    }
+                     downloader.downloadAndHandoff(version: version, sharedModel: sharedModel) { errorMessage = $0 }
+                 }
+             }
+-            Button("Cancel", role: .cancel) { unverifiedInstallPending = nil }
++            Button("Cancel", role: .cancel) { unverifiedInstallPending = nil; discoverPending = nil }
+         } message: {
+             Text("This repository did not provide a SHA-256 checksum for this version. Its integrity cannot be verified before importing.")
+         }
+@@ -1815,7 +2016,7 @@ struct LCReposView: View {
+                 ManageReposSheet(viewModel: viewModel, isPresented: $isManagingSources)
+             }
+         }
+-        .searchable(text: $searchContext.query, placement: .navigationBarDrawer(displayMode: .always))
++        .modifier(DiscoverLegacySearch(query: $searchContext.query))
+         .onAppear {
+             viewModel.loadSourcesIfNeeded()
+             consumePendingRepositoryAddress()
+@@ -1878,20 +2079,30 @@ struct LCReposView: View {
+     }
+ }
+ 
++private struct DiscoverLegacySearch: ViewModifier {
++    @Binding var query: String
++    @ViewBuilder func body(content: Content) -> some View {
++        if ContinuumInterface.isAvailable { content }
++        else { content.searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always)) }
++    }
++}
++
+ // MARK: - App Detail View
+ 
+ private struct LCRepoAppDetailView: View {
+     let app: ReposAppRecord
+     let source: ReposCatalogRecord
+     let onInstallVersion: (ReposVersionRecord) -> Void
++    let canRequestInstall: (ReposVersionRecord) -> Bool
+     @ObservedObject var downloader: ReposPackageDownloader
+     @State private var selectedVersionID: String
+ 
+-    init(app: ReposAppRecord, source: ReposCatalogRecord, onInstallVersion: @escaping (ReposVersionRecord) -> Void, downloader: ReposPackageDownloader) {
++    init(app: ReposAppRecord, source: ReposCatalogRecord, onInstallVersion: @escaping (ReposVersionRecord) -> Void, downloader: ReposPackageDownloader, canRequestInstall: @escaping (ReposVersionRecord) -> Bool = { _ in true }) {
+         self.app = app
+         self.source = source
+         self.onInstallVersion = onInstallVersion
+         self.downloader = downloader
++        self.canRequestInstall = canRequestInstall
+         _selectedVersionID = State(initialValue: app.latestVersion?.id ?? app.versions.first?.id ?? "")
+     }
+ 
+@@ -1931,21 +2142,22 @@ private struct LCRepoAppDetailView: View {
+                         }
+                         if let version = selectedVersion {
+                             let blocked = isBlockedHash(version)
++                            let current = canRequestInstall(version)
+                             Button { onInstallVersion(version) } label: {
+                                 HStack(spacing: 6) {
+                                     if downloader.isDownloading && downloader.activeVersionID == version.id {
+                                         ProgressView().tint(.white)
+                                         Text("Downloading…")
+                                     } else {
+-                                        Text(blocked ? "Blocked" : "Get \(version.version)")
++                                        Text(blocked ? "Blocked" : !current ? "Refresh first" : "Get \(version.version)")
+                                     }
+                                 }
+                                 .font(.subheadline.weight(.semibold))
+                                 .foregroundColor(.white)
+                                 .padding(.horizontal, 16).padding(.vertical, 8)
+-                                .background(Capsule().fill(blocked ? Color.gray : accentColor))
++                                .background(Capsule().fill(blocked || !current ? Color.gray : accentColor))
+                             }
+-                            .disabled(downloader.isDownloading || blocked)
++                            .disabled(downloader.isDownloading || blocked || !current)
+                             .padding(.top, 2)
+                         } else {
+                             Text("No HTTPS download available").font(.footnote).foregroundStyle(.secondary)
