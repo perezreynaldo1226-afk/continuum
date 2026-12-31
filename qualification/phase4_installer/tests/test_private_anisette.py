@@ -142,7 +142,7 @@ class Switch(Case):
 
     def test_main_takes_check_only(self):
         continuum_setup.PRIVATE_ANISETTE = True
-        for words in ([], ["run"], ["check", "--anisette=io"]):
+        for words in ([], ["run"], ["check", "--anisette=nowhere"], ["check", "--anisette=private"], ["check", "--anisette=io,new"]):
             with self.assertRaisesRegex(Stop, "private_anisette import"):
                 pa.main(words)
 
@@ -621,6 +621,48 @@ class SignInRoute(Check):
             with self.assertRaisesRegex(Stop, "Not ready"):
                 trial.main(["preflight", "--anisette=private"])
         self.assertEqual((apple.CHOSEN, apple.ANISETTE), (("private",), (ORIGIN,)))
+
+
+PUBLIC = "https://ani.example.org"
+
+
+class PublicCheck(Check):
+    """The same check with a public server by name: its own origin and socket, never the private CA."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(apple.SERVERS, {"jk": PUBLIC}))
+        self.addCleanup(apple.choose_servers, "new,io")
+
+    def wire(self, client, method, url, *a, **k):
+        if url.startswith(PUBLIC):
+            r = super().wire(client, method, ORIGIN + url[len(PUBLIC):], *a, **k)
+            self.asked[-1] = (method, url)
+            return r
+        return super().wire(client, method, url, *a, **k)
+
+    def socket(self, url, timeout=30):
+        if url.startswith("wss://10.0.0.5:"):              # The inherited checks of the private server.
+            return super().socket(url, timeout)
+        self.sockets.append((url, apple.PRIVATE is None and http.tls_context() is apple._tls()))
+        return Socket()
+
+    def test_makes_and_tests_an_identity_with_it(self):
+        self.assertTrue(pa.check(self.said.append, name="jk"))
+        self.assertEqual(self.asked, [("GET", PUBLIC + "/v3/client_info"), ("GET", gsa.URL_BAG), ("POST", pa.START),
+                                      ("POST", pa.FINISH)] + [("POST", PUBLIC + "/v3/get_headers")] * 10)
+        self.assertEqual(self.sockets, [("wss://ani.example.org/v3/provisioning_session", True)])
+        self.assertEqual(self.said[0], "Anisette server jk: answered")
+        self.assertEqual(apple.ANISETTE, (PUBLIC,))
+
+    def test_main_takes_only_a_listed_name(self):
+        with mock.patch.object(program, "folder", return_value=self.folder), mock.patch.object(pa, "check", return_value=True) as c:
+            self.assertTrue(pa.main(["check", "--anisette=jk"]))
+            self.assertEqual(c.call_args.args[2], "jk")
+            for words in (["check", "--anisette=private"], ["check", "--anisette=nowhere"], ["check", "--anisette=jk,io"],
+                          ["check", "jk"]):
+                with self.subTest(words=words), self.assertRaisesRegex(Stop, "private_anisette import"):
+                    pa.main(words)
 
 
 class PublicMac(unittest.TestCase):

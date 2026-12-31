@@ -1,4 +1,4 @@
-"""python3 -m continuum_setup.private_anisette import [FILE] | check
+"""python3 -m continuum_setup.private_anisette import [FILE] | check [--anisette=NAME]
 
 The owner's own anisette server, on the home network, in place of SideStore's: one origin the owner wrote down, its own
 certificate authority, and this iPhone's own certificate (mutual TLS). It is switched off by its own switch,
@@ -130,17 +130,21 @@ def take(path, folder):
     os.remove(path)                                     # This iPhone's key is now only in Setup's folder.
 
 
-def check(say, status=lambda text: None):
-    """Make, if there is none, and test one identity with the private server. Nothing is signed in."""
+def check(say, status=lambda text: None, name=NAME):
+    """Make, if there is none, and test one identity with the private server, or with one of apple.SERVERS by `name`, alone:
+    the identity a sign-in through it then uses. Nothing is signed in."""
     from baristore import http
     from baristore.apple import anisette, gsa
 
     from . import apple
-    apple.choose_servers(NAME)
+    if name != NAME and name not in apple.SERVERS:
+        raise Stop(__doc__.split("\n")[0])
+    apple.choose_servers(name)
     apple.restrict()
-    p = apple.PRIVATE
-    budget = {("GET", p.origin + "/v3/client_info"): 1, ("POST", p.origin + "/v3/get_headers"): HEADERS}
-    sockets = [p.websocket]
+    origin = apple.url(name)
+    what = "The private server" if name == NAME else "The anisette server %s" % name
+    budget = {("GET", origin + "/v3/client_info"): 1, ("POST", origin + "/v3/get_headers"): HEADERS}
+    sockets = [apple.PRIVATE.websocket if name == NAME else "wss://" + origin.removeprefix("https://") + "/v3/provisioning_session"]
     request, websocket = apple.Client.request, http.websocket
 
     def counted(self, method, url, *a, **more):
@@ -159,20 +163,20 @@ def check(say, status=lambda text: None):
     apple.Client.request, http.websocket = counted, one_socket
     try:
         client = apple.Client(timeout=15, fresh=True)
-        status("Asking the private anisette server what it is")
+        status("Asking %s what it is" % ("the private anisette server" if name == NAME else "the anisette server " + name))
         try:
-            adv = anisette.advertised(client, p.origin)
+            adv = anisette.advertised(client, origin)
         except Exception as e:
-            raise Stop("The private server: %s. Nothing was signed in." % apple.headers_fault(e)) from None
-        say("Private anisette server: answered")
-        a = anisette.Anisette.for_claim(p.origin, adv, anisette.ADVERTISED)
+            raise Stop("%s: %s. Nothing was signed in." % (what, apple.headers_fault(e))) from None
+        say("Private anisette server: answered" if name == NAME else "Anisette server %s: answered" % name)
+        a = anisette.Anisette.for_claim(origin, adv, anisette.ADVERTISED)
         if a is None:
-            raise Stop("The private server can't make an identity Apple accepts. Nothing was signed in.")
+            raise Stop("%s can't make an identity Apple accepts. Nothing was signed in." % what)
         if apple.identity_stamp(a) is None:
             budget.update({("GET", gsa.URL_BAG): 1, ("POST", START): 1, ("POST", FINISH): 1})
-            status("Making an identity with the private server (no Apple ID)")
+            status("Making an identity with %s (no Apple ID)" % ("the private server" if name == NAME else name))
             try:
-                gs = gsa.GrandSlam(p.origin, adv, anisette.ADVERTISED)
+                gs = gsa.GrandSlam(origin, adv, anisette.ADVERTISED)
                 gs.anisette._provision(gs)
             except Exception as e:
                 raise Stop("Making an identity: %s. Nothing was signed in." % apple.provisioning_fault(e)) from None
@@ -188,7 +192,7 @@ def check(say, status=lambda text: None):
             status("Asking for headers (%d of %d)" % (n, HEADERS))
             start = time.monotonic()
             try:
-                reply = a._get_headers(client, p.origin, body)       # BariStore's own check of the two headers.
+                reply = a._get_headers(client, origin, body)       # BariStore's own check of the two headers.
             except Exception as e:
                 raise Stop("Headers %d of %d: %s. Nothing was signed in." % (n, HEADERS, apple.headers_fault(e))) from None
             if reply.get("result") != "Headers":
@@ -211,6 +215,13 @@ def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     if not PRIVATE_ANISETTE:
         raise Stop("This is a test build. It can't use a private anisette server yet.")
+    server = NAME
+    if len(words) == 2 and words[0] == "check" and words[1].startswith("--anisette="):
+        server = words[1].split("=", 1)[1]
+        words = words[:1]
+        from . import apple
+        if server == NAME or server not in apple.SERVERS:
+            raise Stop(__doc__.split("\n")[0])
     if words != ["check"] and not (words[:1] == ["import"] and len(words) <= 2):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
@@ -221,7 +232,7 @@ def main(arguments=None):
         path = words[1] if len(words) == 2 else os.path.join(os.path.dirname(home), BUNDLE)
         take(os.path.expanduser(path), home)
         program.say("The private server's setup is in Setup's folder; the file from the Mac is deleted.")
-    return check(program.say, program.status)
+    return check(program.say, program.status, server)
 
 
 if __name__ == "__main__":
