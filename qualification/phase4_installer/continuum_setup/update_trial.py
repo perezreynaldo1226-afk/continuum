@@ -28,12 +28,12 @@ from baristore.sign import bundle, codesign
 
 from . import Stop, __main__ as program, apple, files, journal, ledger as l, package, phone, probe, trial, trust, verify
 
-BASE = "continuum.qualification.update1"
+BASE = "continuum.qualification.update2"
 EXECUTABLE = "UpdateTest"
 VERSIONS = {"a": ("1.0", "1"), "b": ("1.1", "2")}
 # Size and SHA-256 of each unsigned package that a reviewed run of trial_app/build_update.py printed. None: none is accepted.
-PACKAGES = {"a": {"size": 23167, "sha256": "4aa4eaf5abfad02c1d7ec25072fec5e29238e5251788a5b35d0464046df28925"},
-            "b": {"size": 23171, "sha256": "87d247f761168650889907515be453275a9e1efe0c8a8272cc3a08399dc08c0b"}}
+PACKAGES = {"a": {"size": 22146, "sha256": "9df5f630ec0f55a8b5c28f577d32fad7ba667d368acfad3ee742b8a900124d21"},
+            "b": {"size": 22145, "sha256": "4aac9d6de9876e02e05b2b09384546410d44de2e9771d1d0cd843600992c05f5"}}
 MARKER = "ContinuumUpdateTrialMarker"       # Added by signing: the trial's number.
 RECORD, REPORT = "update-trial.json", "update-trial-report.json"
 CHECK_FILE = "continuum-check.json"

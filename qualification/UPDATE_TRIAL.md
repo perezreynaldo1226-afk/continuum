@@ -6,7 +6,7 @@ package. Nothing in this branch signs for a device, installs, asks Apple for any
 ## The test app
 `trial_app/update_main.swift`, built unsigned by `trial_app/build_update.py` with swiftc alone, the same bytes every
 time. Two versions: A (1.0, build 1) and B (1.1, build 2, `-D CONTINUUM_UPDATE_B`). One part, no extensions, no app group,
-no keychain group; its own name `continuum.qualification.update1.<team>`, which no other app has (not the first trial's either).
+no keychain group; its own name `continuum.qualification.update2.<team>`, which no other app has (not the first trial's, nor update1's: the first attempt's A, 2026-12-31, had no scene lifecycle and iOS 27 stopped it at launch).
 - On its first start, A writes one check value, 16 random bytes and no secret, to `Documents/continuum-check.json` and to
   a keychain item of its own. It shows a code (the first 6 hex digits) for each place.
 - B only reads them. It adds "B" to the file's `seen_by`, and shows the codes it finds, or NONE.

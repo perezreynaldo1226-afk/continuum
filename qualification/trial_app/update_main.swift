@@ -74,10 +74,22 @@ func lines() -> [String] {
             fileValue != nil && fileValue == key ? "Both the same" : "Not the same"]
 }
 
+// iOS 27 refuses to start an app without the scene lifecycle (UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption,
+// the first trial app's crash): the window belongs to a scene, which Info.plist's UIApplicationSceneManifest names.
 final class Delegate: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: "Default", sessionRole: session.role)
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
+    }
+}
+
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
         let label = UILabel()
         label.text = lines().joined(separator: "\n")
         label.font = .monospacedSystemFont(ofSize: 20, weight: .regular)
@@ -92,11 +104,10 @@ final class Delegate: UIResponder, UIApplicationDelegate {
             label.centerYAnchor.constraint(equalTo: screen.view.centerYAnchor),
             label.widthAnchor.constraint(lessThanOrEqualTo: screen.view.widthAnchor, constant: -40),
         ])
-        let window = UIWindow(frame: UIScreen.main.bounds)
+        let window = UIWindow(windowScene: windowScene)
         window.rootViewController = screen
         window.makeKeyAndVisible()
         self.window = window
-        return true
     }
 }
 

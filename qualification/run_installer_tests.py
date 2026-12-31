@@ -31,7 +31,7 @@ for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApp
     if word in trial:raise RuntimeError("trial.py uses "+word)
 # The update trial: its own switch, off; no reviewed packages; no request beyond the first trial's two, which only A makes.
 upd=source["update_trial.py"].split('"""',2)[2]
-if source["__init__.py"].count("UPDATE_TRIAL = True\n")!=1 or text.count("UPDATE_TRIAL = ")!=1 or upd.count('PACKAGES = {"a": {"size": 23167, "sha256": "4aa4eaf5')!=1 or \
+if source["__init__.py"].count("UPDATE_TRIAL = True\n")!=1 or text.count("UPDATE_TRIAL = ")!=1 or upd.count('PACKAGES = {"a": {"size": 22146, "sha256": "9df5f630')!=1 or \
         "check_live" in upd or "UPDATE_TRIAL" in source["setup.py"]+source["phone.py"]+source["apple.py"]+source["trial.py"] or \
         upd.count("trial.Trial.app_id(")!=1 or upd.count("trial.Trial.profile(")!=1 or upd.count(".allow(")!=0:
     raise RuntimeError("the update trial is not switched off by itself")
