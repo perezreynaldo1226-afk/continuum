@@ -1,0 +1,282 @@
+diff --git a/LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift b/LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift
+new file mode 100644
+index 0000000..568e129
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift
+@@ -0,0 +1,62 @@
++import Foundation
++
++// Compile against the real ContinuumRenewalReport and ActivityEvidence.
++// Only reads values already produced by the engine.
++struct ActivityEngineReadout {
++    enum Maintenance: Equatable {
++        case unavailable, idle, reserved, unresolved
++    }
++
++    let evidence: ActivityEvidence
++    let managerRecordCount: Int
++    let noticeCount: Int
++    let maintenance: Maintenance
++
++    static func make(report: ContinuumRenewalReport?, maintenance: Maintenance,
++                     working: Bool, problemReported: Bool, now: Date) -> Self {
++        let report = report.flatMap { value -> ContinuumRenewalReport? in
++            guard value.schema == 1, value.finishedAt <= now,
++                  value.apps.count <= ContinuumRenewalReport.maxApps,
++                  Set(value.apps.map(\.id)).count == value.apps.count else { return nil }
++            return value
++        }
++        let managers = report?.apps.filter(\.isManager) ?? []
++        // Only the unique manager record can describe the host. Native signed
++        // app records must not stand in for the profile of the running host.
++        let manager = managers.count == 1 ? managers.first : nil
++        let notices = (report?.items.map(\.notice) ?? []) + (report?.apps.compactMap(\.held) ?? [])
++        let issues = notices.map(issue)
++        let strongest: ActivityEvidence.Issue?
++        if issues.contains(.unresolvedRenewal) {
++            strongest = .unresolvedRenewal
++        } else if issues.contains(.userAttention) {
++            strongest = .userAttention
++        } else if !issues.isEmpty || problemReported || maintenance == .unavailable || managers.count != 1 {
++            strongest = .otherNotice
++        } else {
++            strongest = nil
++        }
++
++        let observation = report.map {
++            ActivityEvidence.Observation(reportedAt: $0.finishedAt, expiry: manager?.expiry,
++                                         profileReadAt: manager?.readAt, issue: strongest)
++        }
++        return Self(evidence: ActivityEvidence.project(
++            observation: observation, working: working || maintenance == .reserved,
++            unresolved: maintenance == .unresolved, now: now, staleAfter: 86_400),
++            managerRecordCount: managers.count, noticeCount: notices.count, maintenance: maintenance)
++    }
++
++    // Exhaustive: adding a new engine notice forces a decision at compile time.
++    static func issue(_ notice: ContinuumRenewalReport.Notice) -> ActivityEvidence.Issue {
++        switch notice {
++        case .checkLastRenewal, .unverified:
++            return .unresolvedRenewal
++        case .pairAgain, .signInAgain, .closeApps, .checkClock, .newCertificate,
++             .needsAppIDs, .unknownExpiry, .unreadableChoice, .networkSignIn, .deviceConnection:
++            return .userAttention
++        case .offline, .cellular, .busy, .failed:
++            return .otherNotice
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ActivityEvidence.swift b/LiveContainerSwiftUI/Continuum/ActivityEvidence.swift
+new file mode 100644
+index 0000000..d589f8d
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ActivityEvidence.swift
+@@ -0,0 +1,65 @@
++import Foundation
++
++// Phase 6 Batch 2 preparation. Pure presentation logic; not a renewal authority.
++// No I/O, signing, credentials, scheduling, retry or mutation APIs.
++struct ActivityEvidence: Equatable {
++    enum Issue: Equatable {
++        case unresolvedRenewal, userAttention, otherNotice
++    }
++    enum State: Equatable {
++        case outcomeUnknown, inProgress, needsAttention, notChecked, recorded
++    }
++    enum Expiry: Equatable {
++        case notReported
++        case storeRecord(Date)
++        case deviceObservation(expiry: Date, observedAt: Date)
++    }
++    struct Observation: Equatable {
++        let reportedAt: Date
++        let expiry: Date?
++        let profileReadAt: Date?
++        let issue: Issue?
++    }
++    let state: State
++    let expiry: Expiry
++    let reportedAt: Date?
++    let lastReportIsStale: Bool
++
++    // 'working' is the existing engine's transient state, not a persisted
++    // pending-request indicator. The bridge must also supply unresolved.
++    static func project(
++        observation: Observation?, working: Bool, unresolved: Bool,
++        now: Date, staleAfter: TimeInterval
++    ) -> Self {
++        let valid = observation.flatMap { value -> Observation? in
++            guard value.reportedAt <= now else { return nil }
++            return value
++        }
++        let stale = valid.map { now.timeIntervalSince($0.reportedAt) > staleAfter } ?? false
++        let expiry: Expiry
++        if let value = valid, let date = value.expiry {
++            if let read = value.profileReadAt, read <= value.reportedAt {
++                expiry = .deviceObservation(expiry: date, observedAt: read)
++            } else {
++                expiry = .storeRecord(date)
++            }
++        } else {
++            expiry = .notReported
++        }
++
++        let state: State
++        if unresolved || valid?.issue == .unresolvedRenewal {
++            state = .outcomeUnknown
++        } else if working {
++            state = .inProgress
++        } else if valid?.issue == .userAttention {
++            state = .needsAttention
++        } else if valid == nil || stale || valid?.issue == .otherNotice {
++            state = .notChecked
++        } else {
++            state = .recorded
++        }
++        return Self(state: state, expiry: expiry, reportedAt: valid?.reportedAt,
++                    lastReportIsStale: stale)
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift b/LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift
+new file mode 100644
+index 0000000..1d7ee4c
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift
+@@ -0,0 +1,69 @@
++import SwiftUI
++
++// Integrate as the existing renewal screen's overview. Keep its original
++// action sections, confirmations, maintenance checks and history below it.
++@available(iOS 17.0, *)
++struct ContinuumActivityOverview: View {
++    let readout: ActivityEngineReadout
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 12) {
++            Text("Activity")
++                .font(.system(.largeTitle, design: .rounded).weight(.bold))
++                .accessibilityAddTraits(.isHeader)
++            VStack(alignment: .leading, spacing: 8) {
++                Text(title)
++                    .font(.title2.weight(.semibold))
++                    .accessibilityAddTraits(.isHeader)
++                Text(detail).font(.body)
++                if let date = readout.evidence.reportedAt {
++                    LabeledContent("Last report") { Text(date, format: .dateTime.month().day().hour().minute()) }
++                        .font(.caption)
++                }
++                expiry
++            }
++            .padding(18)
++            .frame(maxWidth: .infinity, alignment: .leading)
++            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
++        }
++        .frame(maxWidth: .infinity, alignment: .leading)
++    }
++
++    private var title: String {
++        switch readout.evidence.state {
++        case .outcomeUnknown: return "Renewal outcome unknown"
++        case .inProgress: return "Operation in progress"
++        case .needsAttention: return "Last report needs attention"
++        case .notChecked: return "Current status unavailable"
++        case .recorded: return "Last renewal report"
++        }
++    }
++
++    private var detail: String {
++        switch readout.evidence.state {
++        case .outcomeUnknown: return "An earlier operation may not have finished. Review its recorded status below."
++        case .inProgress: return "Wait for the operation to finish. A result has not been established."
++        case .needsAttention: return "Review the engine's recorded notices and available actions below."
++        case .notChecked: return "The current signature status is not established here. The signing manager may have more information."
++        case .recorded: return "A report was recorded. It does not establish the current signature status."
++        }
++    }
++
++    @ViewBuilder private var expiry: some View {
++        switch readout.evidence.expiry {
++        case .notReported:
++            Text("No host expiry reported").font(.caption).foregroundStyle(.secondary)
++        case .storeRecord(let expiry):
++            LabeledContent("Store-reported host expiry") { Text(expiry, style: .date) }
++                .font(.subheadline)
++        case .deviceObservation(let expiry, let observedAt):
++            LabeledContent("Observed host expiry") { Text(expiry, style: .date) }
++                .font(.subheadline)
++            LabeledContent("Observed at") { Text(observedAt, format: .dateTime.month().day().hour().minute()) }
++                .font(.caption)
++        }
++        if readout.evidence.lastReportIsStale {
++            Text("Report is more than a day old.").font(.caption).foregroundStyle(.secondary)
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+index f65f271..33e1a2b 100644
+--- a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
++++ b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+@@ -20,10 +20,31 @@ struct LCRenewalView: View {
+ 
+     private var sessions: [WarmSessionCoordinator.Session] { readout?.status?.sessions ?? [] }
+ 
++    // Phase 6 Activity: same engine, same existing controls, read-only presentation.
++    private var continuumActivity: ActivityEngineReadout {
++        let maintenance: ActivityEngineReadout.Maintenance
++        switch readout?.status?.maintenance {
++        case nil: maintenance = .unavailable
++        case .idle?, .recoveredBeforeDispatch?: maintenance = .idle
++        case .reserved?: maintenance = .reserved
++        case .unresolved?: maintenance = .unresolved
++        }
++        return ActivityEngineReadout.make(report: renewals.lastReport, maintenance: maintenance,
++                                          working: renewals.isWorking,
++                                          problemReported: renewals.problem != nil, now: Date())
++    }
++
+     var body: some View {
+         NavigationView {
+             List {
+-                Section(header: Text("Renewal")) {
++                if #available(iOS 17.0, *), ContinuumInterface.isAvailable {
++                    Section {
++                        ContinuumActivityOverview(readout: continuumActivity)
++                            .listRowBackground(Color.clear)
++                            .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
++                    }
++                }
++                Section(header: Text(ContinuumInterface.isAvailable ? "Device operations" : "Renewal")) {
+                     VStack(alignment: .leading, spacing: 6) {
+                         Text(summary.title).font(.title2.bold())
+                         Text(summary.detail).font(.subheadline).foregroundColor(.secondary)
+@@ -59,7 +80,7 @@ struct LCRenewalView: View {
+                         .font(.caption).foregroundColor(.secondary)
+                 }
+             }
+-            .navigationTitle("Renewal")
++            .navigationTitle(ContinuumInterface.isAvailable ? "" : "Renewal")
+         }
+         .navigationViewStyle(StackNavigationViewStyle())
+         .task { await reload() }
+@@ -92,7 +113,7 @@ struct LCRenewalView: View {
+             Toggle("Renew automatically", isOn: Binding(get: { renewals.isAllowed }, set: { isOn in
+                 if isOn { confirmAutomatic = true } else { setAutomatic(false) }
+             }))
+-            if let manager = report?.apps.first(where: \.isManager), let expiry = manager.expiry {
++            if !ContinuumInterface.isAvailable, let manager = report?.apps.first(where: \.isManager), let expiry = manager.expiry {
+                 VStack(alignment: .leading, spacing: 2) {
+                     valueRow("Continuum works until", expiry.formatted(date: .abbreviated, time: .shortened))
+                     Text(manager.readAt == nil ? "Not checked on this device" : "Checked on this device")
+@@ -127,7 +148,11 @@ struct LCRenewalView: View {
+                         await renewals.look(.user, apps: due)
+                         await reload()
+                     }
+-                }.disabled(renewals.isWorking || due.isEmpty)
++                }.disabled(renewals.isWorking || due.isEmpty ||
++                           (ContinuumInterface.isAvailable &&
++                            (continuumActivity.maintenance != .idle ||
++                             continuumActivity.evidence.state == .outcomeUnknown ||
++                             renewals.problem != nil)))
+             }
+         }
+     }
