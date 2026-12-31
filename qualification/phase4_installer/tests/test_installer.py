@@ -995,6 +995,8 @@ class FirstInstallEvidence(Case):
         self.stops("no way yet to prove", self.w.plan)
 
     def test_never_for_a_renewal_or_a_repair(self):
+        self.addCleanup(setattr, setup, "RENEWAL_EVIDENCE", setup.RENEWAL_EVIDENCE)
+        setup.RENEWAL_EVIDENCE = False          # Its own switch: RenewalEvidence.
         self.w.installed()
         for kind in (setup.RENEW, setup.REPAIR):
             with self.assertRaises(Stop):
@@ -1185,6 +1187,8 @@ class Repair(Case):
     def test_nothing_starts_that_can_not_be_proven(self):
         setup.SIGNER_CAN_BE_PROVEN = False
         self.addCleanup(setattr, setup, "SIGNER_CAN_BE_PROVEN", True)
+        self.addCleanup(setattr, setup, "RENEWAL_EVIDENCE", setup.RENEWAL_EVIDENCE)
+        setup.RENEWAL_EVIDENCE = False          # Its own switch: RenewalEvidence.
         for method in (setup.PHONE, setup.COMPUTER):
             for kind in (setup.INSTALL, setup.RENEW, setup.REPAIR):
                 self.stops("no way yet to prove", self.w.setup.plan, kind, method, self.w.keys, self.w.manifest, self.w.account, self.w.team,
