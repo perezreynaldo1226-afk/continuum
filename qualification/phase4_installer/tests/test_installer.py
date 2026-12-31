@@ -1020,8 +1020,8 @@ class FirstInstallEvidence(Case):
         self.assertIn("can't be proven", self.w.run())
 
 
-class NoExtensionListed(Case):
-    """iOS 27.3.1 lists no extension, however it is asked. setup.FIRST_INSTALL_EVIDENCE alone accepts the main app for them."""
+class HidingExtensions(Case):
+    """An iPhone like the owner's: iOS 27.3.1 lists no extension, however it is asked, and says nothing of any part's code."""
 
     def setUp(self):
         super().setUp()
@@ -1039,6 +1039,10 @@ class NoExtensionListed(Case):
         self.w.run()
         self.w.device.restart()
         return self.w.run()
+
+
+class NoExtensionListed(HidingExtensions):
+    """setup.FIRST_INSTALL_EVIDENCE alone accepts the main app for its extensions."""
 
     def test_a_first_installation_ends_opened(self):
         self.assertTrue(self.installing().endswith(".mobiledevicepairing"))
@@ -1062,6 +1066,48 @@ class NoExtensionListed(Case):
         setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = True, False
         phone.code_identities = self.kept[2]
         self.assertIn("can't be proven", self.installing())
+
+
+class RenewalEvidence(HidingExtensions):
+    """setup.RENEWAL_EVIDENCE: a renewal adds profiles alone, on the evidence a first installation had. Repair stays closed."""
+
+    def setUp(self):
+        super().setUp()
+        kept = (setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED)
+        self.addCleanup(lambda: (setattr(setup, "RENEWAL_EVIDENCE", kept[0]), setattr(setup, "REPAIR_IS_DESIGNED", kept[1])))
+        setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED = True, False
+        self.installing()
+        self.w.setup.opened(True, self.w.phone)
+        self.d = self.w.device
+        self.first, self.installs = dict(self.d.apps[HOST]), self.d.installs
+        self.w.service.calls.clear()
+        Clock.shift = 8 * DAY           # Expired.
+
+    def until(self):
+        r = self.w.phone.read()
+        r.evidence_only = True
+        return r.copies()[0][0].until
+
+    def test_an_expired_copy_opens_again(self):
+        self.assertLess(self.until(), files.now())
+        self.assertEqual(self.w.begin(setup.RENEW), ["method"])
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.w.setup.opened(True, self.w.phone)
+        self.assertGreater(self.until(), files.now() + 6 * DAY)
+        self.assertEqual((self.d.installs, self.d.apps[HOST]), (self.installs, self.first))     # The app itself: untouched.
+        self.assertEqual(self.w.service.count("addAppId") + self.w.service.count("submitDevelopmentCSR"), 0)
+
+    def test_repair_stays_closed(self):
+        self.stops("Repairing is not available", self.w.plan, setup.REPAIR)
+
+    def test_off_nothing_is_renewed(self):
+        setup.RENEWAL_EVIDENCE = False
+        self.stops("Repairing is not available", self.w.plan, setup.RENEW)
+
+    def test_a_copy_signed_with_another_certificate_is_not_renewed(self):
+        self.d.apps[HOST] = dict(self.first, **{phone.MARKER: dict(self.first[phone.MARKER], certificate="0" * 64)})
+        with self.assertRaises(Stop):
+            self.w.plan(setup.RENEW)
 
 
 class Repair(Case):

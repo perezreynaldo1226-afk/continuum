@@ -18,6 +18,9 @@ SIGNER_CAN_BE_PROVEN = False
 # the release's digest, the app group, and the very profiles of this attempt listed by iOS (#77: listed_and_same). Repairs,
 # renewals and an iPhone that has a copy keep SIGNER_CAN_BE_PROVEN.
 FIRST_INSTALL_EVIDENCE = False
+# Off until the owner allows (2026-12-31), for a renewal only, which adds new profiles and never re-signs or installs the app: the
+# same evidence for the copy that is there. Repairs and updates keep SIGNER_CAN_BE_PROVEN and REPAIR_IS_DESIGNED.
+RENEWAL_EVIDENCE = False
 # (iOS version, build) on which installing without a computer was tried from start to end. No other one is accepted.
 QUALIFIED = frozenset()
 
@@ -62,14 +65,16 @@ class Setup:
         if j.prerequisite_waits(self.journal.folder):
             raise Stop("The prerequisites have a request Apple hasn't confirmed, or a refusal that needs a review. Nothing was changed. "
                        "Run: prerequisites look")
-        if kind != INSTALL and not REPAIR_IS_DESIGNED:
+        if kind != INSTALL and not REPAIR_IS_DESIGNED and not (kind == RENEW and RENEWAL_EVIDENCE and not SIGNER_CAN_BE_PROVEN):
             raise Stop("Repairing is not available yet. Nothing was changed. Don't delete Continuum: your data is still in it.")
         if self.ledger.open(team.id):
             raise l.WrongStep()
         if any(q["flow"] != l.Ledger.FLOW for q in self.ledger.record["plans"]):
             raise Stop("An update of Continuum is not finished yet. Finish it first.")
         reading = phone.read()
-        if not SIGNER_CAN_BE_PROVEN and not (FIRST_INSTALL_EVIDENCE and kind == INSTALL and reading.copies() == ([], [])):
+        reading.evidence_only = not SIGNER_CAN_BE_PROVEN and kind == RENEW and RENEWAL_EVIDENCE
+        if not SIGNER_CAN_BE_PROVEN and not (FIRST_INSTALL_EVIDENCE and kind == INSTALL and reading.copies() == ([], [])) and \
+                not reading.evidence_only:
             raise Stop("There is no way yet to prove who signed an app on an iPhone. So nothing can be installed or repaired.")
         if method == PHONE and (reading.os, reading.build) not in QUALIFIED:
             raise Stop("Installing without a computer was not tried on iOS %s (%s) yet. Use a computer." % (reading.os, reading.build))
@@ -227,6 +232,7 @@ class Setup:
             raise Stop("This is another iPhone than the one this was started with.")
         if (reading.os, reading.build) != (a["os"], a["build"]):
             raise Stop("iOS was updated in the meantime. Run: continuum cancel, and start again.")
+        reading.evidence_only = self.evidence_only(a)
         copies, unclear = reading.copies()
         if a["kind"] == INSTALL:
             if copies or unclear or a["target"]["group"] in reading.groups():
@@ -299,8 +305,10 @@ class Setup:
                     raise Stop("App IDs of this copy ran out. Run: continuum cancel, then: continuum repair --full")
                 found = account.profile(team, app, a["target"]["group"])
                 # Nothing is changed in the account to make it fit.
-                if not package.fits(found, a["target"], identifier, a["certificate"], now, reading.udid) or \
-                        not verify.covers(found["entitlements"], copy.entitlements[role]):
+                # A part iOS doesn't list (RENEWAL_EVIDENCE): at least what its profile on the iPhone allowed.
+                asked = copy.entitlements[role] if role in copy.entitlements else copy.allowed_before.get(role)
+                if asked is None or not package.fits(found, a["target"], identifier, a["certificate"], now, reading.udid) or \
+                        not verify.covers(found["entitlements"], asked):
                     raise Stop("Apple's permission doesn't fit this copy any more. Run: continuum cancel, then: continuum repair --full")
                 new[role] = {"digest": found["digest"], "until": found["until"], "boot": None, "seen": False,
                              "data": base64.b64encode(found["data"]).decode()}
@@ -333,12 +341,16 @@ class Setup:
 
     def copy_of(self, reading):
         a = self.attempt()
-        reading.first_install = self.first_install(a)
+        reading.evidence_only = self.evidence_only(a)
         return next((c for c in reading.copies()[0] if c.host == a["target"]["bundles"]["host"]), None)
 
     def first_install(self, a):
         """Whether this attempt may rest on FIRST_INSTALL_EVIDENCE: a first installation, with no copy before."""
         return bool(FIRST_INSTALL_EVIDENCE and not SIGNER_CAN_BE_PROVEN and a["kind"] == INSTALL and a["before"] is None)
+
+    def evidence_only(self, a):
+        """Whether the copy is read on what iOS says alone: FIRST_INSTALL_EVIDENCE or RENEWAL_EVIDENCE, for their kind only."""
+        return self.first_install(a) or bool(RENEWAL_EVIDENCE and not SIGNER_CAN_BE_PROVEN and a["kind"] == RENEW)
 
     def tidy(self, phone):
         """Takes back what was uploaded: the signing key is in it. Only while no installation can use it any more."""

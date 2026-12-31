@@ -78,11 +78,15 @@ class Copy:
                  apple.has(p["devices"], reading.udid)]
         # Until when it opens: as long as every part has a profile.
         self.until = min(max([p["until"] for p in known if p["identifier"].lower() == i.lower()] or [0]) for i in self.bundles.values())
+        # For a part iOS doesn't list: what its latest profile here allows.
+        latest = {i: max((p for p in known if p["identifier"].lower() == i.lower()), key=lambda p: p["until"], default=None)
+                  for i in self.bundles.values()}
+        self.allowed_before = {r: latest[i]["entitlements"] for r, i in self.bundles.items() if latest[i] is not None}
 
     @staticmethod
     def weaker(reading, code, parts):
-        """Only for setup.FIRST_INSTALL_EVIDENCE, which the attempt sets on the reading: iOS said nothing of any part's code."""
-        return getattr(reading, "first_install", False) is True and not any(i in code for i in parts)
+        """Only for setup.FIRST_INSTALL_EVIDENCE or RENEWAL_EVIDENCE, which set it on the reading: iOS said nothing of any part's code."""
+        return getattr(reading, "evidence_only", False) is True and not any(i in code for i in parts)
 
     def same_identity(self, other):
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])

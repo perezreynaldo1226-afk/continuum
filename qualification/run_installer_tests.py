@@ -16,7 +16,8 @@ if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=
 for word in ("sign_in","package","setup","Afc","AFC","HOUSE_ARREST","LOCKDOWN","urllib","requests","portal","http","app_container","install_profile","phone.Phone","upload","link.pair","pair_with_file","flow"):
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
 if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1 or \
-        source["setup.py"].count("FIRST_INSTALL_EVIDENCE = False\n")!=1 or text.count("FIRST_INSTALL_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
+        source["setup.py"].count("FIRST_INSTALL_EVIDENCE = False\n")!=1 or text.count("FIRST_INSTALL_EVIDENCE = ")!=1 or \
+        source["setup.py"].count("RENEWAL_EVIDENCE = False\n")!=1 or text.count("RENEWAL_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 # The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
 trial=source["trial.py"].split('"""',2)[2]
