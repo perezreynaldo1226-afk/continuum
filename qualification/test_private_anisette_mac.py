@@ -26,12 +26,13 @@ class Caddyfiles(unittest.TestCase):
         text = m.caddyfile("10.0.0.42", "10.0.0.43", True)
         for part in ("default_sni 10.0.0.42", "strict_sni_host insecure_off", "mode require_and_verify", "bind 10.0.0.42",
                      "remote_ip 10.0.0.43", "path /v3/client_info /v3/provisioning_session", "path /v3/get_headers", "respond 403",
-                     "admin off", "reverse_proxy 127.0.0.1:6970"):
+                     "admin off", "reverse_proxy 127.0.0.1:6971", '{http.request.uri.query} == ""'):
             self.assertIn(part, text)
 
     def test_rest_is_client_info_only(self):
         text = m.caddyfile("10.0.0.42", None, False)
         self.assertIn("path /v3/client_info\n", text)
+        self.assertIn('{http.request.uri.query} == ""', text)
         for part in ("provisioning_session", "get_headers", "client_auth", "remote_ip"):
             self.assertNotIn(part, text)
 

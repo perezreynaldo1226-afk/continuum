@@ -16,6 +16,24 @@ What it does when it's on:
 
 It works only where the iPhone can reach the Mac: the same Wi-Fi, with the Mac on.
 
+## The backend: Apple's macOS library
+
+Since October 2026 Apple refuses the Xcode developer token (`com.apple.gs.xcode.auth`) to an identity from Apple's Windows
+ADI library: the owner's one inventory on 2026-12-31, through the Windows backend, passed the password and the code and
+then got -80046 at the token. Servers on the Android library are refused by BariStore. So the backend is anisette-server-rs
+on its macOS library (CoreADI for macOS 26), on loopback only, from the same pinned image:
+
+```
+docker run -d --name continuum-anisette-mac --restart unless-stopped --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:6971:6969 ghcr.io/fdkevin0/anisette-server-rs@sha256:e55a5e75c6f989f2ba8c04d8154eaad7cacc909a6878b44a963affdfc1337727 \
+  --backend macos --v3-only
+```
+
+It advertises a current Mac (`<MacBookPro16,2> <Mac OS X;26.7.1;…>`). On the Mac, with no Apple ID: Apple's machine
+provisioning took an identity under each of BariStore's two claims, and each gave 10 of 10 headers, one machine each. That
+says nothing yet about the token: only a sign-in shows it. The server takes `?backend=` to change library per request, so
+Caddy refuses any request with a query.
+
 ## The short way
 
 On the Mac, in this folder (`qualification`):
@@ -99,16 +117,18 @@ https://MAC_IP:8443 {
     @phoneGet {
         method GET
         path /v3/client_info /v3/provisioning_session
+        expression {http.request.uri.query} == ""
     }
     @phonePost {
         method POST
         path /v3/get_headers
+        expression {http.request.uri.query} == ""
     }
     handle @phoneGet {
-        reverse_proxy 127.0.0.1:6970
+        reverse_proxy 127.0.0.1:6971
     }
     handle @phonePost {
-        reverse_proxy 127.0.0.1:6970
+        reverse_proxy 127.0.0.1:6971
     }
     handle {
         respond 403

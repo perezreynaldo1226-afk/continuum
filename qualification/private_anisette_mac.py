@@ -26,7 +26,10 @@ import time
 
 HOME = pathlib.Path(os.environ.get("CONTINUUM_ANISETTE_HOME", pathlib.Path.home() / ".continuum-anisette"))
 OPENSSL = "/usr/bin/openssl"
-PORT, BACKEND = int(os.environ.get("CONTINUUM_ANISETTE_PORT", "8443")), "127.0.0.1:6970"
+# The backend: anisette-server-rs on Apple's macOS ADI library (--backend macos), on loopback. Since October 2026 Apple refuses
+# the Xcode developer token to an identity from the Windows library (-80046 after the password and the code), and BariStore
+# refuses servers on the Android one; the Windows backend on 6970 is kept for its health check only.
+PORT, BACKEND = int(os.environ.get("CONTINUUM_ANISETTE_PORT", "8443")), "127.0.0.1:6971"
 SERVE, REST, BUNDLE = "Caddyfile.private-anisette", "Caddyfile.client-info-only", "private-anisette-setup.json"
 NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
@@ -69,9 +72,11 @@ def caddyfile(mac, phone, full):
         lines += ["    tls {", "        client_auth {", "            mode require_and_verify",
                   "            trust_pool file %s" % (HOME / "device-ca.pem"), "        }", "    }"]
     get = "/v3/client_info /v3/provisioning_session" if full else "/v3/client_info"
-    lines += ["", "    @phoneGet {", only.rstrip("\n"), "        method GET", "        path %s" % get, "    }"]
+    # No query at all: the server takes ?backend= to change the library it runs, and Continuum sends none.
+    bare = '        expression {http.request.uri.query} == ""'
+    lines += ["", "    @phoneGet {", only.rstrip("\n"), "        method GET", "        path %s" % get, bare, "    }"]
     if full:
-        lines += ["", "    @phonePost {", only.rstrip("\n"), "        method POST", "        path /v3/get_headers", "    }"]
+        lines += ["", "    @phonePost {", only.rstrip("\n"), "        method POST", "        path /v3/get_headers", bare, "    }"]
     lines += ["", "    handle @phoneGet {", "        reverse_proxy %s" % BACKEND, "    }"]
     if full:
         lines += ["", "    handle @phonePost {", "        reverse_proxy %s" % BACKEND, "    }"]
