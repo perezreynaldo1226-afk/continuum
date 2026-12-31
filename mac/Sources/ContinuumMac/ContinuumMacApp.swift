@@ -7,7 +7,7 @@ struct ContinuumMacApp: App {
     var body: some Scene {
         WindowGroup("Continuum") {
             ReadinessView()
-                .frame(minWidth: 560, minHeight: 360)
+                .frame(minWidth: 620, minHeight: 560)
         }
     }
 }
@@ -43,6 +43,7 @@ struct ReadinessView: View {
                 }.padding(8)
             }
             DevicesBox()
+            PackageBox()
             Text("Looking for devices only reads what Xcode's device service knows. Pairing, signing and installation are not implemented.")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
@@ -121,6 +122,76 @@ struct DevicesBox: View {
         case .noResult: return "The device service gave no list"
         case .unreadable: return "The device list couldn't be read"
         case .formatNotQualified: return "A device list came back. Its format isn't checked yet, so no device is shown."
+        }
+    }
+}
+
+// Reads a package the user chooses, and only reads it: what it says about itself, and its SHA-256.
+struct PackageBox: View {
+    @State private var result: Result<PackageEvidence, PackageProblem>?
+    @State private var reading = false
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Package").font(.headline)
+                    Spacer()
+                    if reading { ProgressView().controlSize(.small) }
+                    Button("Choose package…") { choose() }.disabled(reading)
+                }
+                switch result {
+                case nil:
+                    Text("No package chosen. Choosing one only reads it.").foregroundStyle(.secondary)
+                case let .failure(problem):
+                    Text(PackageBox.words(problem)).foregroundStyle(.red)
+                case let .success(e):
+                    Grid(alignment: .leading, verticalSpacing: 4) {
+                        row("App", "\(e.displayName ?? e.appName)  ·  \(e.app.identifier)")
+                        row("Version", "\(e.app.version ?? "?") (\(e.app.build ?? "?"))  ·  iOS \(e.app.minimumOS ?? "?") or later")
+                        row("Parts", "the app" + e.extensions.map { ", " + $0.path }.joined() + "  ·  \(e.frameworks) frameworks")
+                        row("SHA-256", e.sha256)
+                        row("Size", ByteCountFormatter.string(fromByteCount: Int64(e.size), countStyle: .file))
+                    }.textSelection(.enabled)
+                    ForEach(e.notes, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary) }
+                    Text("Signatures and permissions aren't checked yet.").font(.callout).foregroundStyle(.secondary)
+                }
+            }.padding(8)
+        }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).font(label == "SHA-256" ? .system(.callout, design: .monospaced) : .body)
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "ipa")!]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        reading = true
+        Task {
+            result = await Task.detached {
+                Result { try PackageInspection.inspect(url) }.mapError { ($0 as? PackageProblem) ?? .unreadable }
+            }.value
+            reading = false
+        }
+    }
+
+    static func words(_ p: PackageProblem) -> String {
+        switch p {
+        case .unreadable: return "The file couldn't be read."
+        case .tooLarge: return "The file is larger than 2 GB."
+        case let .archive(z): return "The package isn't a safe archive: \(z)."
+        case .noApp: return "There's no app in the package."
+        case .severalApps: return "The package holds more than one app."
+        case let .info(part): return "The description of \(part) is missing or incomplete."
+        case let .executableMissing(part): return "The program of \(part) is missing."
+        case let .identifier(part): return "\(part) isn't named as a part of this app."
+        case .changedWhileRead: return "The file changed while it was read. Choose it again."
         }
     }
 }
