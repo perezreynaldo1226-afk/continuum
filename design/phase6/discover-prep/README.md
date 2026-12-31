@@ -1,0 +1,11 @@
+# Phase 6 Batch 3 — Discover candidate
+
+Base: 64886f6, Repos view blob 206ce55b54a762ee3eda27ce08e3ca4bdfdad415. Apply the candidate after Batch 1 (and compatible Activity integration). This is not yet registered in the release patch list.
+
+Implemented candidate:
+- Actual LCReposViewModel sources, catalogs, icons, descriptions, versions and source errors. A release feature appears only for a version with a reported release date within seven days; it is not a recommendation or proof of newly listed app.
+- Bottom search, source browse, expandable results, and existing app detail. Source-management sheet and pending deep links remain the engine's. No fake installs, installed-version badges, popularity claims or sources.
+- Review leads to the existing details, which route to requestInstall / guarded downloader. Recheck source, item and exact version (including declared checksum) at the tap and again after unverified-download consent. A cached, refreshing, incompatible, missing, duplicate or drifted listing cannot hand off via the new UI. Existing iOS 15/16 layout and import behavior remain.
+- Existing artwork renderer reused; no new image transport or security guarantee. Source trust and provenance changes are Claude's source-management work. Do not infer installed provenance from matching bundle ID; actual Open/Update labels need reliable persisted source/package identity and compatibility. No real update or renewal is added here.
+
+Checks run here: reconstructed exact Repos file from reviewed patch; git apply forward/reverse check and diff --check passed. No Swift compiler/iOS SDK here. Fixture source written, not executed. Native integration must compile with actual repo model types and decoder. Run helper fixtures on Mac, then clean replay/full suite and native UI validation. Exercise add/remove, deep links, zero sources, load failure/cache, search, more results, VoiceOver/large text, both verified and unverified handoff with fake downloader or existing harness, stale source while detail open and while confirmation open. Never use a physical device or account for these offline checks. Confirm old route and source-manager changes are unchanged; coordinate changes to the same LCReposView.swift file before registering either patch. No enable-switch, manifest or release modifications.
