@@ -1,8 +1,11 @@
 import Foundation
 
-// The structure of a JSON document with every value removed: field names and kinds only, so it can be shared to
-// settle a tool's format without any device's name, identifier or state. A field name that looks like an
-// identifier (a dictionary keyed by one) is replaced by "<key>". Elements of an array are merged into one shape.
+// The structure of a JSON document with every value removed: field names and kinds only, to settle a tool's format
+// without any device's name, identifier or state. A key is kept only if it reads as a schema field (camelCase ASCII
+// letters, at most two digits at the end, 40 characters or fewer); any other key, such as a device's name, an email,
+// a host name or an identifier keying a dictionary, becomes "<key>". That can't rule out a dynamic key that happens to
+// look like a field, so a report is still shown to the owner before it is copied, and treated as possibly sensitive.
+// Elements of an array are merged into one shape.
 public indirect enum JSONShape: Equatable, Sendable {
     case null, bool, number, string
     case mixed
@@ -35,7 +38,7 @@ public indirect enum JSONShape: Equatable, Sendable {
         case let d as [String: Any]:
             var fields: [String: JSONShape] = [:]
             for (k, v) in d {
-                let name = looksLikeIdentifier(k) ? "<key>" : k
+                let name = isFieldName(k) ? k : "<key>"
                 let shape = of(v, depth: depth + 1)
                 fields[name] = fields[name].map { $0.merged(with: shape) } ?? shape
             }
@@ -62,11 +65,13 @@ public indirect enum JSONShape: Equatable, Sendable {
         }
     }
 
-    // UUIDs, long hex strings and other long runs without letters beyond a-f: identifiers, not field names.
-    static func looksLikeIdentifier(_ key: String) -> Bool {
-        let hex = key.unicodeScalars.filter { CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }.count
-        let other = key.unicodeScalars.filter { !CharacterSet(charactersIn: "0123456789abcdefABCDEF-:").contains($0) }.count
-        return key.count >= 12 && other == 0 && hex >= 12
+    // A field name as a schema writes it: lowercase ASCII letter first, then letters, then at most two digits.
+    static func isFieldName(_ key: String) -> Bool {
+        guard key.count <= 40, key.unicodeScalars.allSatisfy(\.isASCII), let first = key.first, first.isLowercase,
+              first.isLetter else { return false }
+        let digits = key.reversed().prefix { $0.isNumber }.count
+        let letters = key.dropLast(digits)
+        return digits <= 2 && letters.allSatisfy { $0.isLetter }
     }
 
     // One line per field, as "path: kind"; arrays as "[n]". Sorted, so two runs compare line by line.

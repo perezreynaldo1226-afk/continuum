@@ -48,6 +48,8 @@ public struct DeviceInventory: Sendable {
             return .toolUnavailable
         case .timedOut:
             return .timedOut
+        case .outputIncomplete:
+            return .unreadable
         case let .exited(status, _, _, _) where status != 0:
             return .failed(status: status)
         case .exited:

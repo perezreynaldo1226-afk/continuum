@@ -3,12 +3,15 @@ import Dispatch
 
 // One run of a fixed program with a fixed argument list: never a shell, never interpolated text.
 // Both outputs are drained while the program runs, so it can't block on a full pipe, and each keeps
-// at most `limit` bytes. Past `timeout` the program is asked to stop, then killed.
+// at most `limit` bytes. Past `timeout` the program is asked to stop, then killed. Every wait is bounded: a program
+// that can't be reaped, or a child of it that keeps the output open, never holds the caller.
 public enum ProcessOutcome: Equatable, Sendable {
     case couldNotStart
     case timedOut
     case signaled(Int32)
     case exited(status: Int32, stdout: Data, stderr: Data, truncated: Bool)
+    // It exited, but something it started still held its output open: what was read is partial and is not returned.
+    case outputIncomplete(status: Int32)
 }
 
 public struct BoundedProcess: Sendable {
@@ -60,17 +63,25 @@ public struct BoundedProcess: Sendable {
         // This process's copies of the write ends, so the readers see the end once the program exits.
         try? out.fileHandleForWriting.close()
         try? err.fileHandleForWriting.close()
-        var timedOut = false
+        func stopReading() {
+            for pipe in [out, err] {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                try? pipe.fileHandleForReading.close()
+            }
+        }
         if exited.wait(timeout: .now() + timeout) == .timedOut {
-            timedOut = true
             process.terminate()
             if exited.wait(timeout: .now() + 2) == .timedOut {
                 kill(process.processIdentifier, SIGKILL)
-                exited.wait()
+                _ = exited.wait(timeout: .now() + 2)
             }
+            stopReading()
+            return .timedOut
         }
-        _ = drained.wait(timeout: .now() + 2)
-        if timedOut { return .timedOut }
+        if drained.wait(timeout: .now() + 2) == .timedOut {
+            stopReading()
+            return .outputIncomplete(status: process.terminationStatus)
+        }
         if process.terminationReason == .uncaughtSignal { return .signaled(process.terminationStatus) }
         return .exited(status: process.terminationStatus, stdout: outBuffer.data, stderr: errBuffer.data,
                        truncated: outBuffer.truncated || errBuffer.truncated)

@@ -68,6 +68,7 @@ struct ReadinessView: View {
 struct DevicesBox: View {
     @State private var outcome: DeviceListOutcome?
     @State private var looking = false
+    @State private var report: String?
 
     var body: some View {
         GroupBox {
@@ -76,10 +77,7 @@ struct DevicesBox: View {
                     Text("Devices").font(.headline)
                     Text(message).foregroundStyle(.secondary).accessibilityIdentifier("devicesStatus")
                     if case let .formatNotQualified(shape) = outcome {
-                        Button("Copy format report") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(shape.lines.joined(separator: "\n"), forType: .string)
-                        }
+                        Button("Review format report…") { report = shape.lines.joined(separator: "\n") }
                     }
                 }
                 Spacer()
@@ -92,6 +90,24 @@ struct DevicesBox: View {
                     }
                 }.disabled(looking)
             }.padding(8)
+        }
+        .sheet(isPresented: Binding(get: { report != nil }, set: { if !$0 { report = nil } })) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Format report").font(.headline)
+                Text("Field names and kinds only, no values. Read it before sharing: a name that is really a device's or a person's may still appear.")
+                    .font(.callout).foregroundStyle(.secondary)
+                ScrollView { Text(report ?? "").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading) }
+                HStack {
+                    Spacer()
+                    Button("Close") { report = nil }.keyboardShortcut(.cancelAction)
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report ?? "", forType: .string)
+                        report = nil
+                    }.keyboardShortcut(.defaultAction)
+                }
+            }.padding(20).frame(minWidth: 480, minHeight: 360)
         }
     }
 

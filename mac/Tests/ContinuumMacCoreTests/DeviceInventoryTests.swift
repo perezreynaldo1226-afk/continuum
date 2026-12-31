@@ -152,12 +152,34 @@ final class DeviceInventoryTests: XCTestCase {
     // MARK: JSONShape
 
     func testIdentifierKeysAreHidden() {
-        let shape = JSONShape(json: Data(#"{"devices":{"00008110001A2B3C":{"a":1},"5F1C2D3E-1111-2222-3333-444455556666":{"b":true}}}"#.utf8))!
+        let shape = JSONShape(json: Data(#"{"devices":{"00008110001A2B3C":{"a":1},"5F1C2D3E-1111-2222-3333-444455556666":{"b":true},"ZQ81":{"c":null}}}"#.utf8))!
         let text = shape.lines.joined(separator: "\n")
         XCTAssertFalse(text.contains("00008110"))
         XCTAssertFalse(text.contains("5F1C2D3E"))
         XCTAssertTrue(text.contains(".devices.<key>.a: number"))
         XCTAssertTrue(text.contains(".devices.<key>.b: bool"))
+        XCTAssertTrue(text.contains(".devices.<key>.c: null"))
+        XCTAssertFalse(text.contains("ZQ81"))
+    }
+
+    func testOnlyFieldLikeKeysAreKept() {
+        let keys = ["Rey's iPhone", "rey@example.com", "reys-mac.local", "XK7Q2P9ZRT", "R2D2", "iPhone 18 Pro", "café", "a b",
+                    "ip_192_168_1_5", String(repeating: "a", count: 41)]
+        let doc = "{" + keys.enumerated().map { "\"\($1)\":\($0)" }.joined(separator: ",") + "}"
+        let text = JSONShape(json: Data(doc.utf8))!.lines.joined(separator: "\n")
+        for k in keys { XCTAssertFalse(text.contains(k), k) }
+        XCTAssertEqual(JSONShape(json: Data(doc.utf8))!.lines, [".: object", ".<key>: number"])
+        let fields = JSONShape(json: Data(#"{"jsonVersion":1,"deviceProperties":{},"udid":"x","ipv4":"y","osVersionNumber":"z"}"#.utf8))!
+        XCTAssertEqual(fields.lines, [".: object", ".deviceProperties: object", ".ipv4: string", ".jsonVersion: number",
+                                      ".osVersionNumber: string", ".udid: string"])
+    }
+
+    func testAChildHoldingTheOutputDoesNotHoldTheCaller() throws {
+        // The program exits at once; a child it leaves behind keeps stdout open for 20 seconds.
+        let p = try program("sleep 20 & printf partial; exit 0")
+        let start = Date()
+        XCTAssertEqual(BoundedProcess(executable: p, arguments: [], timeout: 10).run(), .outputIncomplete(status: 0))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 6)
     }
 
     func testArrayElementsMerge() {
