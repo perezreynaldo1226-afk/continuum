@@ -213,10 +213,18 @@ index 0000000..1d7ee4c
 +    }
 +}
 diff --git a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
-index f65f271..33e1a2b 100644
+index f65f271..15b2ad7 100644
 --- a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
 +++ b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
-@@ -20,10 +20,31 @@ struct LCRenewalView: View {
+@@ -11,6 +11,7 @@ struct LCRenewalView: View {
+     @EnvironmentObject private var sharedModel: SharedModel
+     @ObservedObject private var renewals = ContinuumRenewalCenter.shared
+     @State private var readout: ContinuumDashboardReadout?
++    @State private var activityReport: ContinuumRenewalReport?
+     @State private var updating = false
+     @State private var closing = false
+     @State private var confirmClear = false
+@@ -20,10 +21,31 @@ struct LCRenewalView: View {
  
      private var sessions: [WarmSessionCoordinator.Session] { readout?.status?.sessions ?? [] }
  
@@ -229,7 +237,7 @@ index f65f271..33e1a2b 100644
 +        case .reserved?: maintenance = .reserved
 +        case .unresolved?: maintenance = .unresolved
 +        }
-+        return ActivityEngineReadout.make(report: renewals.lastReport, maintenance: maintenance,
++        return ActivityEngineReadout.make(report: activityReport, maintenance: maintenance,
 +                                          working: renewals.isWorking,
 +                                          problemReported: renewals.problem != nil, now: Date())
 +    }
@@ -249,7 +257,7 @@ index f65f271..33e1a2b 100644
                      VStack(alignment: .leading, spacing: 6) {
                          Text(summary.title).font(.title2.bold())
                          Text(summary.detail).font(.subheadline).foregroundColor(.secondary)
-@@ -59,7 +80,7 @@ struct LCRenewalView: View {
+@@ -59,10 +81,15 @@ struct LCRenewalView: View {
                          .font(.caption).foregroundColor(.secondary)
                  }
              }
@@ -258,7 +266,21 @@ index f65f271..33e1a2b 100644
          }
          .navigationViewStyle(StackNavigationViewStyle())
          .task { await reload() }
-@@ -92,7 +113,7 @@ struct LCRenewalView: View {
++        .onChange(of: renewals.lastReport) { _ in
++            // Read the latest persisted evidence, not a possibly superseded
++            // publisher value delayed while this view was updating.
++            if ContinuumInterface.isAvailable { activityReport = renewals.report() }
++        }
+         .onChange(of: scenePhase) { phase in
+             if phase == .active { Task { await reload() } }
+         }
+@@ -87,12 +114,12 @@ struct LCRenewalView: View {
+ 
+     @ViewBuilder
+     private var automaticSection: some View {
+-        let report = renewals.lastReport
++        let report = ContinuumInterface.isAvailable ? activityReport : renewals.lastReport
+         Section(header: Text("Automatic renewal")) {
              Toggle("Renew automatically", isOn: Binding(get: { renewals.isAllowed }, set: { isOn in
                  if isOn { confirmAutomatic = true } else { setAutomatic(false) }
              }))
@@ -267,7 +289,7 @@ index f65f271..33e1a2b 100644
                  VStack(alignment: .leading, spacing: 2) {
                      valueRow("Continuum works until", expiry.formatted(date: .abbreviated, time: .shortened))
                      Text(manager.readAt == nil ? "Not checked on this device" : "Checked on this device")
-@@ -127,7 +148,11 @@ struct LCRenewalView: View {
+@@ -127,7 +154,11 @@ struct LCRenewalView: View {
                          await renewals.look(.user, apps: due)
                          await reload()
                      }
@@ -280,3 +302,14 @@ index f65f271..33e1a2b 100644
              }
          }
      }
+@@ -343,6 +374,10 @@ struct LCRenewalView: View {
+             return ContinuumDashboardReadout(snapshot: inventory, status: try? MultitaskManager.status())
+         }.value
+         readout = next
++        // Re-read after the asynchronous status check so a concurrently published
++        // scheduler result cannot be overwritten by an earlier detached read.
++        // The engine's bounded, read-only report reader validates the file.
++        if ContinuumInterface.isAvailable { activityReport = renewals.report() }
+         return next.status
+     }
+ }
