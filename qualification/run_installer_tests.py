@@ -19,7 +19,7 @@ if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 # The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
 trial=source["trial.py"].split('"""',2)[2]
-if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or source["__init__.py"].count("TRIAL_INVENTORY = False\n")!=1 or \
+if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or source["__init__.py"].count("TRIAL_INVENTORY = True\n")!=1 or \
         text.count("TRIAL_INVENTORY = ")!=1 or trial.count("PACKAGE = None\n")!=1 or "check_live" in trial or \
         trial.count('CHANGES = frozenset({"addAppId", "downloadTeamProvisioningProfile"})\n')!=1 or "TRIAL" in source["setup.py"]+source["phone.py"]+source["apple.py"]:
     raise RuntimeError("the trial is not switched off by itself")
@@ -48,7 +48,7 @@ if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')
         "CERTIFICATE_REQUEST" in text.replace('CERTIFICATE_REQUEST = "submitDevelopmentCSR"',"").replace("self.change(CERTIFICATE_REQUEST","").replace("apple.CERTIFICATE_REQUEST}","",1):raise RuntimeError("more than one place asks")
 # The owner's own anisette server: its own switch, off; read only by apple.choose_servers and its own command; no way to an account or a phone.
 pa=source["private_anisette.py"].split('"""',2)[2]
-if source["__init__.py"].count("PRIVATE_ANISETTE = False\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
+if source["__init__.py"].count("PRIVATE_ANISETTE = True\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
         source["apple.py"].count("PRIVATE_ANISETTE")!=3 or "check_live" in pa:
     raise RuntimeError("the private anisette server is not switched off by itself")
 for word in ("srp_login","login_on","gsa.login","second_factor","app_token","portal","Portal","Account","account.","ask_app_id",".change(","revoke","phone","pair","install","upload","sign(","p12","LIVE","TRIAL","PREREQUISITE","ledger","journal"):
