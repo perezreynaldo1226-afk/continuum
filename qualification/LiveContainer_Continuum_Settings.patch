@@ -1,14 +1,17 @@
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift b/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
 new file mode 100644
-index 0000000..1eac4de
+index 0000000..0db9582
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,300 @@
 +// Continuum's Settings on the engine (Phase 6, Batch 2). The layout is the agreed Settings (Phase 5: ChatGPT's topics and
 +// search at the top, Claude's Advanced). Every switch here is the engine's own preference, under the engine's own key
 +// and store, with the engine's own words. What needs more than a switch (the certificate, storage, multitasking, add-ons,
 +// more Continuums) opens the engine's own screen for it, and the whole engine Settings stays one tap away, so nothing it
-+// offers is lost. This file signs, imports, removes and sends nothing itself.
++// offers is lost. Each is offered only where the engine offers it (main or extra Continuum, app group or none). A
++// certificate link is never opened by itself: Settings shows that one arrived, and the person opens the engine's
++// Settings to review it, where #91's staging needs a confirmation before the engine's handler runs. This file signs, imports, removes
++// and sends nothing itself.
 +
 +import SwiftUI
 +
@@ -26,7 +29,8 @@ index 0000000..1eac4de
 +                VStack(alignment: .leading, spacing: 20) {
 +                    Text("Settings").font(.system(.largeTitle, design: .rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
 +                    search
-+                    let found = ContinuumSettingsTopic.matching(query, primary: sharedModel.multiLCStatus != 2)
++                    if requestWaiting { request }
++                    let found = ContinuumSettingsTopic.matching(query, where: eligibility)
 +                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
 +                        grouped(found.filter { [.start, .account, .renewal, .appearance].contains($0) })
 +                        grouped(found.filter { [.storage, .privacy, .advanced].contains($0) })
@@ -41,21 +45,34 @@ index 0000000..1eac4de
 +            }
 +            .navigationBarHidden(true)
 +            .navigationDestination(for: ContinuumSettingsTopic.self) { topic in
-+                ContinuumSettingsPage(topic: topic, showEngine: { showEngine = true })
++                ContinuumSettingsPage(topic: topic, eligibility: eligibility, showEngine: { showEngine = true })
 +            }
 +        }
 +        .tint(.continuumAction)
-+        // The engine's Settings, whole: it handles its own links (a certificate) when it appears.
++        // The engine's Settings, whole, opened only by the person.
 +        .sheet(isPresented: $showEngine) {
 +            LCSettingsView().environmentObject(sharedModel)
 +        }
-+        .onAppear { takeLink() }
-+        .onChange(of: sharedModel.settingsDeepLink) { _, _ in takeLink() }
 +    }
 +
-+    private func takeLink() {
-+        guard sharedModel.settingsDeepLink != nil, !showEngine else { return }
-+        showEngine = true
++    private var eligibility: ContinuumSettingsEligibility {
++        ContinuumSettingsEligibility(extraCopy: sharedModel.multiLCStatus == 2, hasAppGroup: LCSharedUtils.appGroupID() != nil)
++    }
++
++    /// A certificate link waiting for the engine's Settings, where it can be reviewed. Never opened or read here.
++    private var requestWaiting: Bool {
++        sharedModel.selectedTab == "settings" && sharedModel.settingsDeepLink != nil && eligibility.signing
++    }
++
++    private var request: some View {
++        VStack(alignment: .leading, spacing: 8) {
++            Text("Certificate request received").font(.headline)
++            Text("A link asks to replace this Continuum's signing certificate. Continuum can't tell who sent it. Only continue if you just asked your signing app for it.")
++                .font(.footnote).foregroundStyle(.secondary)
++            Button("Review request…") { showEngine = true }.frame(minHeight: 44)
++        }
++        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
++        .background(Color(.secondarySystemBackground), in: ContinuumShape.rounded(15))
 +    }
 +
 +    private var search: some View {
@@ -143,7 +160,7 @@ index 0000000..1eac4de
 +        case .start: return "setup welcome steps begin pairing first"
 +        case .account: return "certificate import remove refresh sign signing sidestore password p12"
 +        case .renewal: return "renew refresh expire expiry schedule activity"
-+        case .appearance: return "grid list layout icons library"
++        case .appearance: return "grid list layout icons names library"
 +        case .storage: return "storage space data container delete clean files"
 +        case .privacy: return "hide hidden lock strict switch web page ask"
 +        case .advanced: return "multitask jit jitless diagnose add-ons addons tabs multiple continuum emulator 32-bit debugger watchdog notifications don't sign developer"
@@ -151,11 +168,33 @@ index 0000000..1eac4de
 +        }
 +    }
 +
-+    /// Topics for a search, in their order. A second Continuum has no Getting Started, as in the engine.
-+    static func matching(_ query: String, primary: Bool) -> [Self] {
++    /// Topics for a search, in their order, and only those this Continuum has.
++    static func matching(_ query: String, where e: ContinuumSettingsEligibility) -> [Self] {
 +        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-+        return allCases.filter { (primary || $0 != .start) &&
++        return allCases.filter { e.offers($0) &&
 +            (q.isEmpty || ($0.title + " " + $0.subtitle + " " + $0.keywords).localizedCaseInsensitiveContains(q)) }
++    }
++}
++
++/// What the engine's Settings offers on this copy (LCSettingsView): an extra Continuum has no setup, certificate or
++/// storage screens; managing more Continuums needs the app group, and an extra copy sees it but can't use it; the
++/// signing check is with the certificate on the main copy, and on an extra copy only with the app group.
++struct ContinuumSettingsEligibility: Equatable {
++    let extraCopy: Bool
++    let hasAppGroup: Bool
++    var gettingStarted: Bool { !extraCopy }
++    var signing: Bool { !extraCopy }
++    var storage: Bool { !extraCopy }
++    var moreContinuums: Bool { hasAppGroup }
++    var moreContinuumsUsable: Bool { hasAppGroup && !extraCopy }
++    var signingCheck: Bool { !extraCopy || hasAppGroup }
++
++    func offers(_ t: ContinuumSettingsTopic) -> Bool {
++        switch t {
++        case .start: return gettingStarted
++        case .account: return signing
++        default: return true
++        }
 +    }
 +}
 +// END CONTINUUM SETTINGS TOPICS
@@ -165,6 +204,7 @@ index 0000000..1eac4de
 +    @EnvironmentObject private var sharedModel: SharedModel
 +    @EnvironmentObject private var world: EngineWorld
 +    let topic: ContinuumSettingsTopic
++    let eligibility: ContinuumSettingsEligibility
 +    let showEngine: () -> Void
 +
 +    // The engine's own preferences: same keys, same stores (LCSettingsView).
@@ -190,7 +230,7 @@ index 0000000..1eac4de
 +            Section {
 +                Button("Certificate and Signing…", action: showEngine)
 +            } footer: {
-+                Text("Importing, refreshing or removing the certificate happens in the signing settings, which ask before they change anything.")
++                Text("Importing, refreshing or removing the certificate is done in the full signing settings.")
 +            }
 +        case .renewal:
 +            Section {
@@ -203,16 +243,17 @@ index 0000000..1eac4de
 +                    Text("List").tag(true)
 +                }
 +                .pickerStyle(.inline)
++                Toggle("Show names below icons", isOn: $world.showGridNames).disabled(world.asList)
 +            } header: { Text("Library") } footer: {
 +                Text("Pin apps from the Library itself: touch and hold an app. Text size, contrast and motion follow your iPhone's settings.")
 +            }
 +        case .storage:
 +            Section {
-+                if sharedModel.multiLCStatus != 2 {
++                if eligibility.storage {
 +                    NavigationLink { LCStorageManagementView() } label: { Text("lc.settings.storageManagement".loc) }
 +                }
 +                NavigationLink { LCDataManagementView() } label: { Text("lc.settings.dataManagement".loc) }
-+            } footer: { Text("Each screen asks before it deletes anything.") }
++            }
 +        case .privacy:
 +            Section {
 +                Toggle(isOn: $silentSwitchApp) { Text("lc.settings.silentSwitchApp".loc) }
@@ -229,10 +270,15 @@ index 0000000..1eac4de
 +        case .advanced:
 +            Section {
 +                NavigationLink { LCMultitaskSettingView() } label: { Text("lc.appBanner.multitask".loc) }
-+                NavigationLink { LCJITLessDiagnoseView() } label: { Text("lc.settings.jitlessDiagnose".loc) }
++                if eligibility.signingCheck {
++                    NavigationLink { LCJITLessDiagnoseView() } label: { Text("lc.settings.jitlessDiagnose".loc) }
++                }
 +                NavigationLink { LCAddOnsView() } label: { Text("lc.addOns.title".loc) }
-+                if sharedModel.multiLCStatus != 2 {
-+                    NavigationLink { LCMultiLCManagementView() } label: { Text("lc.settings.multiLC".loc) }
++                if eligibility.moreContinuums {
++                    NavigationLink { LCMultiLCManagementView() } label: {
++                        Text(eligibility.extraCopy ? "lc.settings.multiLCIsSecond".loc : "lc.settings.multiLC".loc)
++                    }
++                    .disabled(!eligibility.moreContinuumsUsable)
 +                }
 +            }
 +            Section {
@@ -259,21 +305,12 @@ index 0000000..1eac4de
 +    }
 +}
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
-index c964246..0c20b30 100644
+index 5f4ae3f..3589292 100644
 --- a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
-@@ -1,6 +1,6 @@
- // Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
--// Discover is Continuum's own on the engine's Repos (Batch 2). Activity and Settings show the engine's own screens
--// (Renewal, Settings) until their batches replace them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
-+// Discover and Settings are Continuum's own on the engine's Repos and preferences (Batch 2). Activity shows the
-+// engine's Renewal screen until its batch replaces it; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
- // engine's, so its links (a repository, a certificate) still land on the right tab.
- 
- import SwiftUI
-@@ -43,7 +43,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+@@ -44,7 +44,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
                  .tabItem { Label("Activity", systemImage: "waveform.path.ecg") }.tag("renewal")
-             ContinuumEcosystemPending()
+             ContinuumEcosystem(openDiscover: { selection = "repos" }, openActivity: { selection = "renewal" })
                  .tabItem { Label("Ecosystem", systemImage: "laptopcomputer.and.iphone") }.tag("ecosystem")
 -            settings
 +            settings.environmentObject(world)
@@ -293,3 +330,93 @@ index 526b23a..5957060 100644
              } tweaks: {
                  tabContent(LCTab(id: "tweaks", title: "", systemImage: ""))
              }
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift b/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift
+index e1976a7..1ee5496 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCSettingsView.swift
+@@ -71,6 +71,8 @@ struct LCSettingsView: View {
+     @EnvironmentObject private var sharedModel : SharedModel
+     
+     @State private var isViewAppeared = false
++    @State private var certificateReview = ContinuumCertificateHandoffReview()
++    @State private var showCertificateReview = false
+     
+     let storeName = LCUtils.getStoreName()
+     
+@@ -346,8 +348,30 @@ struct LCSettingsView: View {
+             )
+         }
+         .navigationViewStyle(StackNavigationViewStyle())
++        .alert("Replace signing certificate?", isPresented: $showCertificateReview, presenting: certificateReview.pending) { link in
++            Button("Replace certificate", role: .destructive) {
++                let allowed = sharedModel.selectedTab == "settings" && sharedModel.multiLCStatus != 2
++                if let reviewed = certificateReview.take(link, allowed: allowed) {
++                    applyCertificateHandoff(url: reviewed)
++                }
++            }
++            Button("Cancel", role: .cancel) { certificateReview.cancel() }
++        } message: { _ in
++            Text("Only continue if you just requested this certificate in your signing manager. Continuum cannot verify the sender of the link. Replacing signing information may affect apps that are already signed.")
++        }
++        .onDisappear {
++            certificateReview.cancel()
++            showCertificateReview = false
++        }
+         .onAppear() {
+-            if !isViewAppeared {
++            if ContinuumInterface.isAvailable {
++                // A newly opened wrapper sheet must see any pending request.
++                // Do not re-use the legacy once-per-view appearance flag.
++                if sharedModel.selectedTab == "settings", let link = sharedModel.settingsDeepLink {
++                    sharedModel.settingsDeepLink = nil
++                    handleURL(url: link)
++                }
++            } else if !isViewAppeared {
+                 guard sharedModel.selectedTab == "settings", let link = sharedModel.settingsDeepLink else { return }
+                 sharedModel.settingsDeepLink = nil
+                 handleURL(url: link)
+@@ -733,6 +757,19 @@ struct LCSettingsView: View {
+     }
+     
+     func handleURL(url: URL) {
++        if ContinuumInterface.isAvailable {
++            guard sharedModel.selectedTab == "settings", sharedModel.multiLCStatus != 2 else { return }
++            // A second link may not replace the request currently on screen.
++            if showCertificateReview { return }
++            certificateReview.cancel()
++            if certificateReview.offer(url) { showCertificateReview = true }
++            return
++        }
++        // Legacy screens retain the existing callback behavior.
++        applyCertificateHandoff(url: url)
++    }
++
++    private func applyCertificateHandoff(url: URL) {
+         if url.host == "certificate" {
+             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                 let queryItems = components.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
+@@ -747,3 +784,24 @@ struct LCSettingsView: View {
+         }
+     }
+ }
++
++// BEGIN CONTINUUM CERTIFICATE HANDOFF REVIEW
++/// Pure in-memory review state. No URL contents are displayed or persisted here.
++struct ContinuumCertificateHandoffReview {
++    private(set) var pending: URL?
++
++    mutating func offer(_ link: URL) -> Bool {
++        guard pending == nil, link.host == "certificate" else { return false }
++        pending = link
++        return true
++    }
++
++    mutating func take(_ link: URL, allowed: Bool) -> URL? {
++        defer { pending = nil }
++        guard allowed, let pending, pending.absoluteString == link.absoluteString else { return nil }
++        return pending
++    }
++
++    mutating func cancel() { pending = nil }
++}
++// END CONTINUUM CERTIFICATE HANDOFF REVIEW

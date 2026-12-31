@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift b/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift
 new file mode 100644
-index 0000000..a0240ac
+index 0000000..f537200
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,733 @@
 +// Discover on the engine's repositories (Phase 6, Batch 2). The look is the agreed Discovery (Phase 5: ChatGPT's
 +// art-led card, Claude's order and source management); the data and every network step are the engine's Repos code:
 +// LCReposViewModel reads sources, ReposPackageDownloader downloads and checks a package, and the engine's own install
@@ -35,7 +35,10 @@ index 0000000..a0240ac
 +
 +    private var installed: [DiscoverInstalled] {
 +        world.apps.compactMap { a in
-+            a.model.appInfo.relativeBundlePath.map { DiscoverInstalled(path: $0, installedAt: a.model.appInfo.installationDate) }
++            a.model.appInfo.relativeBundlePath.map {
++                DiscoverInstalled(key: ContinuumOrigins.key(path: $0, shared: a.model.appInfo.isShared),
++                                  generation: a.model.appInfo.continuumInstallGeneration)
++            }
 +        }
 +    }
 +
@@ -44,9 +47,7 @@ index 0000000..a0240ac
 +        return repos.sources.flatMap { item -> [Listing] in
 +            guard let catalog = item.source else { return [] }
 +            return catalog.apps.map { app in
-+                Listing(app: app, source: item, relation: DiscoverWorld.relation(
-+                    listing: app.bundleIdentifier, latest: app.latestVersion.map { ($0.version, $0.buildVersion) },
-+                    sourceKey: item.id, sourceIdentifier: catalog.identifier, origins: origins, installed: installed))
++                Listing(app: app, source: item, relation: DiscoverRecheck.relation(app, in: item, origins: origins, installed: installed))
 +            }
 +        }
 +    }
@@ -73,7 +74,7 @@ index 0000000..a0240ac
 +            }
 +            .navigationBarHidden(true)
 +            .navigationDestination(for: Listing.self) { l in
-+                ContinuumDiscoverDetail(listing: l, downloader: downloader, open: { open(l) }, review: { said = $0 })
++                ContinuumDiscoverDetail(listing: l, downloader: downloader, open: { open(l) }, recheck: recheck, review: { said = $0 })
 +            }
 +        }
 +        .tint(.continuumAction)
@@ -106,12 +107,23 @@ index 0000000..a0240ac
 +        adding = raw
 +    }
 +
++    /// At the tap: the one visible copy that is still the installation from this listing, or nothing.
 +    private func open(_ l: Listing) {
-+        guard let path = l.relation.path, let app = world.apps.first(where: { $0.model.appInfo.relativeBundlePath == path }) else {
-+            said = "That app is no longer in your Library."
++        let target = DiscoverRecheck.openTarget(l.relation, sourceKey: l.source.id, appID: l.app.id, sources: repos.sources,
++                                                origins: ContinuumOrigins().all(), installed: installed)
++        let copies = world.apps.filter { a in
++            a.model.appInfo.relativeBundlePath.map { ContinuumOrigins.key(path: $0, shared: a.model.appInfo.isShared) } == target
++        }
++        guard target != nil, copies.count == 1 else {
++            said = "Discover can't confirm that this is still the app installed from this listing. Open it from your Library."
 +            return
 +        }
-+        world.open(app)
++        world.open(copies[0])
++    }
++
++    /// At the tap: the origin for exactly what was reviewed, from what the engine has now, or nil.
++    private func recheck(_ r: DiscoverReviewed) -> LCRepositoryOrigin? {
++        DiscoverRecheck.download(r, sources: repos.sources, origins: ContinuumOrigins().all(), installed: installed)
 +    }
 +
 +    @ViewBuilder private var content: some View {
@@ -205,6 +217,8 @@ index 0000000..a0240ac
 +    static func line(_ l: Listing) -> String {
 +        switch l.relation {
 +        case .update(_, let from, let to): return "\(from) → \(to) · \(l.source.displayName)"
++        case .different(_, let from, let to): return "You have \(from) · the source lists \(to)"
++        case .several: return "In your Library more than once"
 +        case .inLibrary(_, let v): return "In your Library · \(v)"
 +        case .paused: return "Updates paused · this source changed"
 +        case .get: return l.app.subtitle ?? l.app.developerName ?? l.source.displayName
@@ -216,8 +230,9 @@ index 0000000..a0240ac
 +        case .inLibrary:
 +            Button { open(l) } label: { ContinuumDiscoverActionLabel(title: "Open") }.buttonStyle(.plain)
 +                .accessibilityLabel("Open \(l.app.name)")
-+        case .paused:
++        case .paused, .several, .different:
 +            NavigationLink(value: l) { ContinuumDiscoverActionLabel(title: "Review") }.buttonStyle(.plain)
++                .accessibilityLabel("Review \(l.app.name)")
 +        case .update:
 +            NavigationLink(value: l) { ContinuumDiscoverActionLabel(title: "Update") }.buttonStyle(.plain)
 +                .accessibilityLabel("Update \(l.app.name)")
@@ -351,8 +366,9 @@ index 0000000..a0240ac
 +    let listing: ContinuumDiscover.Listing
 +    @ObservedObject var downloader: ReposPackageDownloader
 +    let open: () -> Void
++    let recheck: (DiscoverReviewed) -> LCRepositoryOrigin?
 +    let review: (String) -> Void
-+    @State private var reviewing = false
++    @State private var reviewing: DiscoverReviewed?
 +
 +    var body: some View {
 +        let app = listing.app
@@ -372,6 +388,14 @@ index 0000000..a0240ac
 +                        Text("\(listing.source.displayName) now describes itself differently from when you installed \(app.name) from it. Until that's settled, Discover offers no update from it. \(app.name) stays in your Library with its data.")
 +                    } icon: { Image(systemName: "pause.circle") }
 +                    .font(.subheadline)
++                }
++                if case .several = listing.relation {
++                    Label("More than one app in your Library was installed from this listing, so Discover doesn't choose one to replace. Open them from your Library.",
++                          systemImage: "square.on.square").font(.subheadline)
++                }
++                if case .different(_, let from, let to) = listing.relation {
++                    Label("You have \(from). The source now lists \(to), and Continuum can't tell that it's newer. It may be an older version.",
++                          systemImage: "arrow.left.arrow.right").font(.subheadline)
 +                }
 +                if !app.screenshots.isEmpty {
 +                    ScrollView(.horizontal, showsIndicators: false) {
@@ -401,8 +425,9 @@ index 0000000..a0240ac
 +        }
 +        .navigationBarTitleDisplayMode(.inline)
 +        .safeAreaInset(edge: .bottom) { bottom }
-+        .sheet(isPresented: $reviewing) {
-+            ContinuumDiscoverReview(listing: listing, downloader: downloader, done: { reviewing = false }, failed: review)
++        .sheet(item: $reviewing) { reviewed in
++            ContinuumDiscoverReview(listing: listing, reviewed: reviewed, downloader: downloader, recheck: recheck,
++                                    done: { reviewing = nil }, failed: review)
 +                .environmentObject(sharedModel)
 +        }
 +    }
@@ -425,13 +450,19 @@ index 0000000..a0240ac
 +            switch listing.relation {
 +            case .inLibrary: return "Open"
 +            case .update: return "Review Update…"
++            case .different: return "Review Version…"
 +            case .get: return listing.app.latestVersion == nil ? nil : "Review…"
-+            case .paused: return nil
++            case .paused, .several: return nil
 +            }
 +        }()
 +        if let title {
 +            Button {
-+                if case .inLibrary = listing.relation { open() } else { reviewing = true }
++                if case .inLibrary = listing.relation { open() }
++                else if let v = listing.app.latestVersion {
++                    // The review is of this exact version and relation; the download checks them again at the tap.
++                    reviewing = DiscoverReviewed(sourceKey: listing.source.id, sourceIdentifier: listing.source.source?.identifier,
++                                                 appID: listing.app.id, listing: listing.app.bundleIdentifier, version: v, relation: listing.relation)
++                }
 +            } label: { Text(title).frame(maxWidth: .infinity) }
 +            .buttonStyle(.borderedProminent).controlSize(.large)
 +            .disabled(downloader.isDownloading)
@@ -445,7 +476,9 @@ index 0000000..a0240ac
 +struct ContinuumDiscoverReview: View {
 +    @EnvironmentObject private var sharedModel: SharedModel
 +    let listing: ContinuumDiscover.Listing
++    let reviewed: DiscoverReviewed
 +    @ObservedObject var downloader: ReposPackageDownloader
++    let recheck: (DiscoverReviewed) -> LCRepositoryOrigin?
 +    let done: () -> Void
 +    let failed: (String) -> Void
 +
@@ -460,7 +493,14 @@ index 0000000..a0240ac
 +    var body: some View {
 +        NavigationStack {
 +            List {
-+                if let v = listing.app.latestVersion {
++                if recheck(reviewed) == nil && !downloader.isDownloading {
++                    Section {
++                        Label("This listing has changed since you opened it, or its source couldn't be read just now. Nothing has been downloaded. Go back and look at it again.",
++                              systemImage: "arrow.triangle.2.circlepath")
++                    }
++                }
++                let v = reviewed.version
++                do {
 +                    Section {
 +                        LabeledContent("App", value: listing.app.name)
 +                        LabeledContent("Version", value: v.version)
@@ -480,13 +520,16 @@ index 0000000..a0240ac
 +                    } header: { Text("Checksum") }
 +                    Section {
 +                        Text("It's added through Continuum's usual install, which prepares it for this iPhone. If you already have an app with the same identifier, you choose whether to replace it or keep both.")
-+                        if case .update = listing.relation {
-+                            Text("Replacing keeps the app's data.")
++                        if case .different(_, let from, let to) = reviewed.relation {
++                            Text("You have \(from); this is \(to). Continuum can't tell that it's newer.")
++                        }
++                        if reviewed.relation != .get {
++                            Text("Continuum hasn't checked whether this app's data carries over to another version. Keeping both is the cautious choice.")
 +                        }
 +                    } header: { Text("What happens") }
 +                }
 +            }
-+            .navigationTitle(listing.relation == .get ? "Review" : "Review Update")
++            .navigationTitle(Self.title(reviewed.relation))
 +            .navigationBarTitleDisplayMode(.inline)
 +            .toolbar {
 +                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: done) }
@@ -499,22 +542,28 @@ index 0000000..a0240ac
 +        .presentationDetents([.medium, .large])
 +    }
 +
++    static func title(_ r: DiscoverRelation) -> String {
++        switch r {
++        case .update: return "Review Update"
++        case .different: return "Review Version"
++        default: return "Review"
++        }
++    }
++
 +    private var isUnverified: Bool {
-+        if case .absent = listing.app.latestVersion?.declaredSHA256 { return true }
++        if case .absent = reviewed.version.declaredSHA256 { return true }
 +        return false
 +    }
 +
-+    private var canDownload: Bool {
-+        guard let v = listing.app.latestVersion, !downloader.isDownloading else { return false }
-+        if case .invalid = v.declaredSHA256 { return false }
-+        return true
-+    }
++    private var canDownload: Bool { !downloader.isDownloading && recheck(reviewed) != nil }
 +
++    /// Only the reviewed version, and only if it is still exactly what the engine has now.
 +    private func download() {
-+        guard canDownload, let v = listing.app.latestVersion else { return }
-+        let origin = LCRepositoryOrigin(source: listing.source.id, sourceIdentifier: listing.source.source?.identifier,
-+                                        listing: listing.app.bundleIdentifier, version: v.version, build: v.buildVersion, sha256: "")
-+        downloader.downloadAndHandoff(version: v, sharedModel: sharedModel, origin: origin) { failed($0) }
++        guard !downloader.isDownloading, let origin = recheck(reviewed) else {
++            failed("This listing changed before the download started. Nothing was downloaded.")
++            return done()
++        }
++        downloader.downloadAndHandoff(version: reviewed.version, sharedModel: sharedModel, origin: origin) { failed($0) }
 +        done()
 +    }
 +}
@@ -595,6 +644,8 @@ index 0000000..a0240ac
 +    @State var address: String
 +    let close: () -> Void
 +    @State private var preview: ReposCatalogRecord?
++    @State private var previewed: (address: String, identity: DiscoverWorld.SourceIdentity)?
++    @State private var reads = 0
 +    @State private var problem: String?
 +    @State private var reading = false
 +    @State private var saving = false
@@ -605,7 +656,7 @@ index 0000000..a0240ac
 +                Section("Link") {
 +                    TextField("https://", text: $address).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
 +                        .onSubmit { Task { await read() } }
-+                        .onChange(of: address) { _, _ in preview = nil; problem = nil }
++                        .onChange(of: address) { _, _ in preview = nil; previewed = nil; problem = nil }
 +                    Button(reading ? "Reading…" : "Preview") { Task { await read() } }.disabled(reading || address.isEmpty)
 +                }
 +                if let problem {
@@ -640,50 +691,56 @@ index 0000000..a0240ac
 +        }
 +    }
 +
++    /// A preview belongs to the address it was read for: a later read, or a changed address, makes it nobody's.
 +    private func read() async {
++        reads += 1
++        let mine = reads, entered = address
 +        reading = true
-+        defer { reading = false }
++        defer { if reads == mine { reading = false } }
 +        preview = nil
++        previewed = nil
 +        problem = nil
 +        do {
-+            let url = try ReposURLValidator.normalizeSourceURL(from: address)
++            let url = try ReposURLValidator.normalizeSourceURL(from: entered)
 +            let key = ReposURLValidator.canonicalSourceKey(url)
 +            if repos.sources.contains(where: { $0.id == key }) {
 +                problem = ReposValidationError.duplicateSource.localizedDescription
 +                return
 +            }
 +            let data = try await ReposNetworkClient.fetchCatalogData(from: url)
-+            preview = try ReposCatalogDecoder.decode(from: data, baseURL: url)
++            let found = try ReposCatalogDecoder.decode(from: data, baseURL: url)
++            guard reads == mine, address == entered else { return }
++            preview = found
++            previewed = (entered, DiscoverWorld.SourceIdentity(key: key, identifier: found.identifier, name: found.name))
 +        } catch {
++            guard reads == mine, address == entered else { return }
 +            problem = error.localizedDescription
 +        }
 +    }
 +
++    /// The engine reads the source again when it adds it: what it stored must be what the preview showed.
 +    private func add() async {
-+        guard let p = preview else { return }
++        guard let p = preview, let shown = previewed, shown.address == address, !reading else { return }
 +        saving = true
 +        defer { saving = false }
 +        if let error = await repos.addSource(from: p.sourceURL.absoluteString) {
 +            problem = error
 +            preview = nil
-+        } else {
++            previewed = nil
++        } else if DiscoverRecheck.sameSource(shown.identity, added: repos.sources) {
 +            close()
++        } else {
++            if let item = repos.sources.first(where: { $0.id == shown.identity.key }) { repos.removeSource(item) }
++            problem = "When Continuum read the source again to add it, it wasn't what the preview showed, or couldn't be read. It wasn't kept. Preview it again."
++            preview = nil
++            previewed = nil
 +        }
 +    }
 +}
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
-index fcd3eea..c964246 100644
+index fcd3eea..d193cc4 100644
 --- a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
-@@ -1,6 +1,6 @@
- // Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
--// Discover, Activity and Settings show the engine's own screens (Repos, Renewal, Settings) until their batches replace
--// them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
-+// Discover is Continuum's own on the engine's Repos (Batch 2). Activity and Settings show the engine's own screens
-+// (Renewal, Settings) until their batches replace them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
- // engine's, so its links (a repository, a certificate) still land on the right tab.
- 
- import SwiftUI
 @@ -37,7 +37,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
          TabView(selection: $selection) {
              ContinuumLibrary().environmentObject(world)
@@ -693,33 +750,149 @@ index fcd3eea..c964246 100644
                  .tabItem { Label("Discover", systemImage: "safari") }.tag("repos")
              activity
                  .tabItem { Label("Activity", systemImage: "waveform.path.ecg") }.tag("renewal")
+diff --git a/LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift b/LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift
+new file mode 100644
+index 0000000..b5f63e3
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift
+@@ -0,0 +1,26 @@
++import Foundation
++
++// Source-qualified selection. Presentation only; never downloads or installs.
++struct DiscoverPackageSelection {
++    let sourceID: String
++    let appID: String
++    let version: ReposVersionRecord
++}
++
++@MainActor
++enum DiscoverCatalogSelection {
++    static func resolve(_ selection: DiscoverPackageSelection,
++                        in allSources: [LCReposViewModel.SourceItem]) -> ReposVersionRecord? {
++        let sources = allSources.filter { $0.id == selection.sourceID }
++        guard sources.count == 1, let item = sources.first, item.isCompatible,
++              !item.isLoading, !item.isShowingCachedData, item.error == nil,
++              let source = item.source, let url = item.url,
++              ReposURLValidator.canonicalSourceKey(source.sourceURL) == ReposURLValidator.canonicalSourceKey(url) else { return nil }
++        let apps = source.apps.filter { $0.id == selection.appID }
++        guard apps.count == 1, let app = apps.first,
++              ReposURLValidator.canonicalSourceKey(app.sourceURL) == ReposURLValidator.canonicalSourceKey(url) else { return nil }
++        let versions = app.versions.filter { $0.id == selection.version.id }
++        guard versions.count == 1, versions.first == selection.version else { return nil }
++        return versions.first
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift b/LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift
+new file mode 100644
+index 0000000..5b5776f
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift
+@@ -0,0 +1,72 @@
++// Discover's last look before it acts (Phase 6, Batch 2). Foundation only, on the engine's own source items.
++// What was reviewed is checked again against what the engine has now, at the moment of the tap: the same single
++// source, still read fresh, describing itself the same way; the same listing and the exact reviewed version, still
++// the one it lists; and the same relation to the same installed copy. Anything else stops, with nothing downloaded
++// or opened. A newer version is never picked instead of the reviewed one.
++
++import Foundation
++
++/// What a review showed: the exact listing, version and relation the person saw.
++struct DiscoverReviewed: Equatable, Identifiable {
++    var id: String { sourceKey + "|" + appID + "|" + version.id }
++    let sourceKey: String
++    let sourceIdentifier: String?
++    let appID: String
++    let listing: String
++    let version: ReposVersionRecord
++    let relation: DiscoverRelation
++}
++
++@MainActor
++enum DiscoverRecheck {
++    /// The relation of one listing to the visible Library: the one rule, for showing and for checking again.
++    static func relation(_ app: ReposAppRecord, in item: LCReposViewModel.SourceItem,
++                         origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> DiscoverRelation {
++        DiscoverWorld.relation(listing: app.bundleIdentifier, latest: app.latestVersion.map { ($0.version, $0.buildVersion) },
++                               sourceKey: item.id, sourceIdentifier: item.source?.identifier, origins: origins, installed: installed)
++    }
++
++    /// The single current source and listing, if there is exactly one of each.
++    static func current(sourceKey: String, appID: String,
++                        in sources: [LCReposViewModel.SourceItem]) -> (LCReposViewModel.SourceItem, ReposAppRecord)? {
++        let items = sources.filter { $0.id == sourceKey }
++        guard items.count == 1, let item = items.first, let catalog = item.source else { return nil }
++        let apps = catalog.apps.filter { $0.id == appID }
++        guard apps.count == 1, let app = apps.first else { return nil }
++        return (item, app)
++    }
++
++    /// The origin to hand to the engine's download, or nil: the review no longer describes what would be downloaded.
++    static func download(_ r: DiscoverReviewed, sources: [LCReposViewModel.SourceItem],
++                         origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> LCRepositoryOrigin? {
++        guard r.relation.offersDownload,
++              let version = DiscoverCatalogSelection.resolve(DiscoverPackageSelection(sourceID: r.sourceKey, appID: r.appID, version: r.version), in: sources),
++              let (item, app) = current(sourceKey: r.sourceKey, appID: r.appID, in: sources),
++              item.source?.identifier == r.sourceIdentifier, app.bundleIdentifier == r.listing,
++              app.latestVersion == version,
++              relation(app, in: item, origins: origins, installed: installed) == r.relation else { return nil }
++        if case .invalid = version.declaredSHA256 { return nil }
++        return LCRepositoryOrigin(source: r.sourceKey, sourceIdentifier: r.sourceIdentifier, listing: r.listing,
++                                  version: version.version, build: version.buildVersion, sha256: "")
++    }
++
++    /// The installed copy to open, by folder, or nil: it isn't, or isn't only, the copy the listing was about.
++    static func openTarget(_ shown: DiscoverRelation, sourceKey: String, appID: String, sources: [LCReposViewModel.SourceItem],
++                           origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> String? {
++        guard case .inLibrary(let key, _) = shown, let (item, app) = current(sourceKey: sourceKey, appID: appID, in: sources) else { return nil }
++        switch relation(app, in: item, origins: origins, installed: installed) {
++        case .inLibrary(let now, _), .update(let now, _, _), .different(let now, _, _):
++            guard now == key, installed.filter({ $0.key == key }).count == 1 else { return nil }
++            return key
++        case .get, .paused, .several:
++            return nil
++        }
++    }
++
++    /// The engine refetches a source when adding it: what it stored must be what the preview showed.
++    static func sameSource(_ preview: DiscoverWorld.SourceIdentity, added sources: [LCReposViewModel.SourceItem]) -> Bool {
++        let items = sources.filter { $0.id == preview.key }
++        guard items.count == 1, let item = items.first, let catalog = item.source, item.error == nil, !item.isShowingCachedData else { return false }
++        return DiscoverWorld.SourceIdentity(key: item.id, identifier: catalog.identifier, name: catalog.name) == preview
++    }
++}
 diff --git a/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift b/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift
 new file mode 100644
-index 0000000..5dac88d
+index 0000000..e6400a5
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,170 @@
 +// Discover on the engine's repositories (Phase 6, Batch 2): what each listing is to the Library, and in which order.
 +// Foundation only. Nothing here fetches, downloads or installs: the engine's Repos code does, unchanged.
 +//
 +// An app counts as "from" a listing only by its recorded origin: it was installed from that source's listing through
 +// Discover, and it is still that installation. Never by its name or bundle identifier, which any package can claim.
++// "Still that installation" is the generation the engine's install writes into the app's own LCAppInfo.plist: a new
++// random value for every install into any folder, written by Continuum after the package's files are in place, so
++// no package can carry one that matches a record.
 +
 +import Foundation
 +
 +// LCRepositoryOrigin, what Discover installed, is in LCRepositoryImport.swift beside the package that carries it.
 +
-+/// Origins by the app's folder (relativeBundlePath), each with the installation it belongs to.
++/// Origins by the app's folder (namespace and relativeBundlePath), each with the installation it belongs to.
 +struct ContinuumOrigins {
 +    struct Record: Codable, Equatable {
 +        let origin: LCRepositoryOrigin
-+        let installedAt: Date
++        let generation: String
 +    }
 +
-+    static let key = "ContinuumRepositoryOrigins"
++    static let key = "ContinuumRepositoryOrigins.v2"
 +    let defaults: UserDefaults
 +
 +    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
++
++    /// The folder an app is in: private (the app's own Applications) and shared (the group's) can hold the same name.
++    static func key(path: String, shared: Bool) -> String { (shared ? "shared/" : "private/") + path }
 +
 +    func all() -> [String: Record] {
 +        guard let data = defaults.data(forKey: Self.key),
@@ -727,17 +900,18 @@ index 0000000..5dac88d
 +        return found
 +    }
 +
-+    /// After an install from Discover: this folder now holds that package, installed at `installedAt`.
-+    func record(_ origin: LCRepositoryOrigin, path: String, installedAt: Date) {
++    /// After an install from Discover has finished: this folder holds that package, as installation `generation`.
++    func record(_ origin: LCRepositoryOrigin, key: String, generation: String) {
++        guard !generation.isEmpty else { return forget(key: key) }
 +        var found = all()
-+        found[path] = Record(origin: origin, installedAt: installedAt)
++        found[key] = Record(origin: origin, generation: generation)
 +        save(found)
 +    }
 +
-+    /// After any other install into this folder: whatever it was from before, it isn't now.
-+    func forget(path: String) {
++    /// Before any install replaces this folder: whatever it was from, nothing is known of what comes next.
++    func forget(key: String) {
 +        var found = all()
-+        guard found.removeValue(forKey: path) != nil else { return }
++        guard found.removeValue(forKey: key) != nil else { return }
 +        save(found)
 +    }
 +
@@ -746,26 +920,38 @@ index 0000000..5dac88d
 +    }
 +}
 +
-+/// An installed app as Discover may know it: its folder and when it was installed. Nothing else is compared.
++/// An installed, visible app as Discover may know it: its folder and installation generation. Nothing else is compared.
 +struct DiscoverInstalled: Equatable {
-+    let path: String
-+    let installedAt: Date?
++    let key: String
++    let generation: String?
 +}
 +
 +enum DiscoverRelation: Equatable {
 +    /// Not installed from this listing, as far as anything recorded shows.
 +    case get
 +    /// Installed from this listing, at the version the listing still has.
-+    case inLibrary(path: String, version: String)
-+    /// Installed from this listing; the listing now has another version.
-+    case update(path: String, from: String, to: String)
-+    /// Installed from this listing, but the source now describes itself differently: no update is offered.
-+    case paused(path: String)
++    case inLibrary(key: String, version: String)
++    /// Installed from this listing; the listing now has a version that is newer by its numbers.
++    case update(key: String, from: String, to: String)
++    /// Installed from this listing; the listing now has another version that isn't provably newer (older, or not comparable).
++    case different(key: String, from: String, to: String)
++    /// Installed from this listing, but the source now describes itself differently: no download is offered.
++    case paused(key: String)
++    /// More than one installed copy is from this listing: none is chosen for it.
++    case several
 +
-+    var path: String? {
++    var key: String? {
 +        switch self {
-+        case .get: return nil
-+        case .inLibrary(let path, _), .update(let path, _, _), .paused(let path): return path
++        case .get, .several: return nil
++        case .inLibrary(let key, _), .update(let key, _, _), .different(let key, _, _), .paused(let key): return key
++        }
++    }
++
++    /// A download can be reviewed: a new install, or another version of the one installed copy.
++    var offersDownload: Bool {
++        switch self {
++        case .get, .update, .different: return true
++        case .inLibrary, .paused, .several: return false
 +        }
 +    }
 +}
@@ -775,26 +961,67 @@ index 0000000..5dac88d
 +    /// Dates a little ahead of this device's clock still count as now; further ahead, they aren't believed.
 +    static let clockSlack: TimeInterval = 24 * 3600
 +
-+    /// The same installation: same folder, and the date the engine wrote when it installed the package, to the second.
-+    static func isSameInstallation(_ record: ContinuumOrigins.Record, _ app: DiscoverInstalled) -> Bool {
-+        guard let at = app.installedAt else { return false }
-+        return abs(at.timeIntervalSince(record.installedAt)) < 1
-+    }
-+
 +    static func relation(listing: String, latest: (version: String, build: String?)?, sourceKey: String, sourceIdentifier: String?,
 +                         origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> DiscoverRelation {
++        // A folder that appears twice can't be told apart: it is no one's.
++        var seen: [String: Int] = [:]
++        for app in installed { seen[app.key, default: 0] += 1 }
 +        let ours = installed.compactMap { app -> (DiscoverInstalled, ContinuumOrigins.Record)? in
-+            guard let r = origins[app.path], r.origin.source == sourceKey, r.origin.listing == listing,
-+                  isSameInstallation(r, app) else { return nil }
++            guard seen[app.key] == 1, let generation = app.generation, !generation.isEmpty,
++                  let r = origins[app.key], r.generation == generation,
++                  r.origin.source == sourceKey, r.origin.listing == listing else { return nil }
 +            return (app, r)
-+        }.sorted { $0.0.path < $1.0.path }
-+        guard let (app, record) = ours.first else { return .get }
-+        if record.origin.sourceIdentifier != sourceIdentifier { return .paused(path: app.path) }
-+        guard let latest else { return .inLibrary(path: app.path, version: record.origin.version) }
-+        if latest.version != record.origin.version || (latest.build ?? "") != (record.origin.build ?? "") {
-+            return .update(path: app.path, from: record.origin.version, to: latest.version)
 +        }
-+        return .inLibrary(path: app.path, version: record.origin.version)
++        if ours.count > 1 { return .several }
++        guard let (app, record) = ours.first else { return .get }
++        if record.origin.sourceIdentifier != sourceIdentifier { return .paused(key: app.key) }
++        guard let latest else { return .inLibrary(key: app.key, version: record.origin.version) }
++        switch order(installed: (record.origin.version, record.origin.build), listed: latest) {
++        case .same: return .inLibrary(key: app.key, version: record.origin.version)
++        case .newer: return .update(key: app.key, from: record.origin.version, to: latest.version)
++        case .other: return .different(key: app.key, from: record.origin.version, to: latest.version)
++        }
++    }
++
++    enum Order: Equatable { case same, newer, other }
++
++    /// Newer only when the numbers say so: dotted numbers on both sides, and the build decides only when both give one.
++    static func order(installed: (version: String, build: String?), listed: (version: String, build: String?)) -> Order {
++        if installed.version == listed.version && (installed.build ?? "") == (listed.build ?? "") { return .same }
++        guard let a = numbers(installed.version), let b = numbers(listed.version) else { return .other }
++        let v = compare(a, b)
++        if v == .orderedAscending { return .newer }
++        if v == .orderedDescending { return .other }
++        // The same version by its numbers: a build can settle it only if both are numbers.
++        guard let ib = installed.build.flatMap(numbers), let lb = listed.build.flatMap(numbers) else { return .other }
++        return compare(ib, lb) == .orderedAscending ? .newer : .other
++    }
++
++    /// "1.10.2" → [1, 10, 2]. Anything else (letters, "beta", empty parts, too many or too long) is not comparable.
++    static func numbers(_ s: String) -> [Int]? {
++        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
++        guard (1...8).contains(parts.count) else { return nil }
++        var out: [Int] = []
++        for p in parts {
++            guard (1...9).contains(p.count), p.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(p) else { return nil }
++            out.append(n)
++        }
++        return out
++    }
++
++    private static func compare(_ a: [Int], _ b: [Int]) -> ComparisonResult {
++        for i in 0..<max(a.count, b.count) {
++            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
++            if x != y { return x < y ? .orderedAscending : .orderedDescending }
++        }
++        return .orderedSame
++    }
++
++    /// What a source preview showed, and what the engine stored when it added the source: the same source, or not.
++    struct SourceIdentity: Equatable {
++        let key: String
++        let identifier: String?
++        let name: String
 +    }
 +
 +    /// Released within the last week by the listing's own date, and not in the future beyond the slack.
@@ -847,7 +1074,7 @@ index 181f5b4..1049a06 100644
  enum LCRepositoryLink {
      static func address(in link: URL) -> String? {
 diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
-index a227b74..06b7abd 100644
+index a227b74..8e55e32 100644
 --- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
 +++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
 @@ -143,7 +143,7 @@ extension LCAppListViewController {
@@ -868,21 +1095,60 @@ index a227b74..06b7abd 100644
          let fm = FileManager()
  
          let progress = Progress.discreteProgress(totalUnitCount: 100)
-@@ -293,6 +293,14 @@ extension LCAppListViewController {
+@@ -276,15 +276,24 @@ extension LCAppListViewController {
+             showError(signSuccess ? "\("lc.appList.signSuccessWithError".loc)\n\n\(signError)" : signError.loc)
+         }
+ 
++        // BEGIN CONTINUUM DISCOVER ORIGIN
++        // Before the folder changes: nothing recorded about it holds any longer (an install that fails here loses its
++        // origin, which only means Discover shows Get). Every install gets a new generation, written by Continuum.
++        let originKey = ContinuumOrigins.key(path: appRelativePath, shared: appToReplace?.appInfo.isShared ?? false)
++        ContinuumOrigins().forget(key: originKey)
++        let generation = UUID().uuidString
++        // END CONTINUUM DISCOVER ORIGIN
+         if let appToReplace {
+             try changeApp(appToReplace) {
+                 LCAppModel.copy(fromApp: appToReplace, toAppInfo: preparedApp)
++                preparedApp.continuumInstallGeneration = generation     // CONTINUUM DISCOVER ORIGIN
+                 preparedApp.installationDate = Date.now
+                 try LCAppFileChange.replace(outputFolder, with: preparedFolder)
+             }
+         } else {
+             // Enable SDK version spoofing by default.
+             preparedApp.spoofSDKVersion = true
++            preparedApp.continuumInstallGeneration = generation         // CONTINUUM DISCOVER ORIGIN
+             preparedApp.installationDate = Date.now
+             try fm.moveItem(at: preparedFolder, to: outputFolder)
+         }
+@@ -293,6 +302,13 @@ extension LCAppListViewController {
          }
          finalNewApp.relativeBundlePath = appRelativePath
          finalNewApp.isShared = appToReplace?.appInfo.isShared ?? false
 +        // BEGIN CONTINUUM DISCOVER ORIGIN
-+        // Whatever this folder held before, it holds this package now: from Discover's listing, or from nowhere Discover knows.
-+        if let origin, let installedAt = finalNewApp.installationDate {
-+            ContinuumOrigins().record(origin, path: appRelativePath, installedAt: installedAt)
-+        } else {
-+            ContinuumOrigins().forget(path: appRelativePath)
++        // The install has finished: this folder holds this package, from Discover's listing, as this generation (read
++        // back from what was written). From anywhere else, nothing is recorded.
++        if let origin, finalNewApp.continuumInstallGeneration == generation {
++            ContinuumOrigins().record(origin, key: originKey, generation: generation)
 +        }
 +        // END CONTINUUM DISCOVER ORIGIN
  
          let model = LCAppModel(appInfo: finalNewApp, delegate: self)
          if let appToReplace {
+@@ -642,3 +658,14 @@ extension LCAppListViewController {
+     }
+ 
+ }
++
++// BEGIN CONTINUUM DISCOVER ORIGIN
++extension LCAppInfo {
++    /// The installation this folder holds: a new random value written by the install above, kept in the app's own
++    /// LCAppInfo.plist with the engine's other per-app settings. It identifies an installation, never a package.
++    var continuumInstallGeneration: String? {
++        get { info()["ContinuumInstallGeneration"] as? String }
++        set { info()["ContinuumInstallGeneration"] = newValue; save() }
++    }
++}
++// END CONTINUUM DISCOVER ORIGIN
 diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
 index 884dc7f..526b23a 100644
 --- a/LiveContainerSwiftUI/Views/LCTabView.swift
