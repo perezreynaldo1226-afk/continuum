@@ -21,8 +21,8 @@ import sys
 import tarfile
 import urllib.request
 
-COMMIT = "87b7200d599e2fb96443f7ed4d4fc084a1931467"
-SHA256 = "eb231d460ad8cbc45eeff97b48296677b6b675bb025dee82c598ae7eaa6be08e"
+COMMIT = "f682d40d9d91f51d671fd0d9a4707e2b9d03420d"
+SHA256 = "5fb578a2a7c24b990c5a654bb539bf3291fc26c86929cb3885c5e555561be13e"
 URL = "https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/" + COMMIT
 MODULE = "continuum_setup.update_trial"
 STEPS = {"install-a": 2, "confirm-a": 1, "install-b": 2, "confirm-b": 1, "look": 1, "show": 1, "end": 1}
