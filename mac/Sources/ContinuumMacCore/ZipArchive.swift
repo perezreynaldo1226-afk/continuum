@@ -3,9 +3,12 @@ import Foundation
 
 // A read-only ZIP reader for app packages: the central directory, checked as a whole before anything is read, and
 // single entries inflated in memory with their size and CRC-32 checked. It never writes or extracts to disk.
-// Refused, not repaired: ZIP64, encryption, methods other than stored and deflate, several disks, anything after the
-// directory's end record, names that could leave a folder or mean two files at once, links, entries whose data overlap
-// or lie outside the file, and sizes or ratios past the limits.
+// Refused, not repaired: ZIP64, encryption, data descriptors, methods other than stored and deflate, several disks,
+// anything after the directory's end record, local headers that disagree with the directory (flags, method, sizes,
+// CRC, name), names that could leave a folder or mean two files at once, a file with the name of a folder (case and
+// Unicode folded), links, entries whose data overlap or lie outside the file, and sizes or ratios past the limits.
+// `verifyAll` reads every entry and checks its CRC-32; without it only the entries read are checked. This reader is
+// for inspection: extracting for signing is a reviewed adapter's job, on a private staged copy.
 public enum ZipProblem: Error, Equatable, Sendable {
     case notAZip
     case unsupported(String)
@@ -69,6 +72,7 @@ public struct ZipArchive: Sendable {
         var list: [ZipEntry] = []
         var names: [String: Int] = [:]
         var folded: Set<String> = []
+        var files: Set<String> = [], folders: Set<String> = []
         var total: UInt64 = 0
         var p = Int(cdOffset)
         for _ in 0..<count {
@@ -85,6 +89,7 @@ public struct ZipArchive: Sendable {
             }
             if csize == 0xFFFF_FFFF || usize == 0xFFFF_FFFF || offset == 0xFFFF_FFFF { throw ZipProblem.unsupported("ZIP64") }
             if flags & 0x0001 != 0 || flags & 0x0040 != 0 { throw ZipProblem.unsupported("encryption") }
+            if flags & 0x0008 != 0 { throw ZipProblem.unsupported("data descriptors") }
             guard method == 0 || method == 8 else { throw ZipProblem.unsupported("compression method \(method)") }
             guard startDisk == 0 else { throw ZipProblem.unsupported("several disks") }
             let isDirectory = name.hasSuffix("/")
@@ -96,15 +101,29 @@ public struct ZipArchive: Sendable {
             total += usize
             guard total <= limits.total else { throw ZipProblem.tooLarge("uncompressed size") }
             guard names[name] == nil else { throw ZipProblem.duplicate(name) }
-            let key = name.precomposedStringWithCanonicalMapping.lowercased()
-            guard folded.insert(key).inserted else { throw ZipProblem.duplicate(name) }
+            let key = (isDirectory ? String(name.dropLast()) : name).precomposedStringWithCanonicalMapping.lowercased()
+            if isDirectory {
+                guard !files.contains(key) else { throw ZipProblem.duplicate(name) }
+                folders.insert(key)
+            } else {
+                guard folded.insert(key).inserted, !folders.contains(key) else { throw ZipProblem.duplicate(name) }
+                files.insert(key)
+            }
+            var parent = Substring(key)
+            while let slash = parent.lastIndex(of: "/") {
+                parent = parent[..<slash]
+                guard !files.contains(String(parent)) else { throw ZipProblem.duplicate(name) }
+                folders.insert(String(parent))
+            }
             // Its local header: inside the file, before the directory, with the same name.
             let h = Int(offset)
             guard offset + 30 <= cdOffset, data.u32(h) == 0x0403_4B50 else { throw ZipProblem.damaged("local header of \(name)") }
             let ln = Int(data.u16(h + 26)), le = Int(data.u16(h + 28))
             let start = offset + 30 + UInt64(ln) + UInt64(le)
             guard start + csize <= cdOffset, data.subdata(in: h + 30 ..< h + 30 + ln) == data.subdata(in: p + 46 ..< p + 46 + nameLength),
-                  data.u16(h + 8) == method else { throw ZipProblem.damaged("local header of \(name)") }
+                  data.u16(h + 6) == flags, data.u16(h + 8) == method, data.u32(h + 14) == crc,
+                  UInt64(data.u32(h + 18)) == csize, UInt64(data.u32(h + 22)) == usize
+            else { throw ZipProblem.damaged("local header of \(name)") }
             names[name] = list.count
             list.append(ZipEntry(name: name, isDirectory: isDirectory, method: method, crc: crc, compressedSize: csize, size: usize,
                                  headerOffset: offset, dataOffset: start))
@@ -129,6 +148,11 @@ public struct ZipArchive: Sendable {
     }
 
     public func entry(_ name: String) -> ZipEntry? { byName[name].map { entries[$0] } }
+
+    // Every file entry read in full, its size and CRC-32 checked: the whole archive, not only what was looked at.
+    public func verifyAll() throws {
+        for e in entries where !e.isDirectory { _ = try read(e) }
+    }
 
     // The bytes of one entry, its size and CRC-32 checked.
     public func read(_ entry: ZipEntry) throws -> Data {

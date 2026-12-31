@@ -1,9 +1,10 @@
 import CryptoKit
 import Foundation
 
-// What an app package (.ipa) says about itself, read from the file alone: no device, account or signing. The file is
-// only read, and its size and SHA-256 are of its bytes as they were read. Read again afterwards to see it unchanged.
-// Signatures, profiles and entitlements are not looked at here; they are their own step.
+// Metadata inspection of an app package (.ipa), from the file alone: no device, account or signing. What its parts say
+// about themselves, the SHA-256 of the bytes read, and every entry's CRC-32 checked in memory. Nothing is extracted:
+// this is not the validation of an extracted copy, which signing will need on a private staged snapshot. The file is
+// only read; its size and date are compared afterwards. Signatures, profiles and entitlements are their own step.
 public struct BundleEvidence: Equatable, Sendable {
     public enum Kind: String, Sendable { case app, appExtension }
     public let kind: Kind
@@ -58,6 +59,7 @@ public enum PackageInspection {
         let zip: ZipArchive
         do { zip = try ZipArchive(data: data, limits: limits) } catch let p as ZipProblem { throw PackageProblem.archive(p) }
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        do { try zip.verifyAll() } catch let p as ZipProblem { throw PackageProblem.archive(p) }
 
         var notes: [String] = []
         let apps = Set(zip.entries.compactMap { e -> String? in

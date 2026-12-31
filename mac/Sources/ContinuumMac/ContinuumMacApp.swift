@@ -155,7 +155,7 @@ struct PackageBox: View {
                         row("Size", ByteCountFormatter.string(fromByteCount: Int64(e.size), countStyle: .file))
                     }.textSelection(.enabled)
                     ForEach(e.notes, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary) }
-                    Text("Signatures and permissions aren't checked yet.").font(.callout).foregroundStyle(.secondary)
+                    Text("Every file's checksum matched. Nothing was extracted, and signatures and permissions aren't checked yet.").font(.callout).foregroundStyle(.secondary)
                 }
             }.padding(8)
         }

@@ -14,6 +14,7 @@ struct ZipFixture {
         var size: UInt32?
         var localName: String?
         var claimedCompressed: UInt32?
+        var localFlags: UInt16?, localCRC: UInt32?, localSize: UInt32?
     }
 
     var items: [Item] = []
@@ -46,8 +47,8 @@ struct ZipFixture {
             let name = Data(item.name.utf8), local = Data((item.localName ?? item.name).utf8)
             let offset = out.count
             let compressed = item.claimedCompressed ?? UInt32(packed.count)
-            out.le32(0x0403_4B50); out.le16(20); out.le16(item.flags); out.le16(item.method); out.le16(0); out.le16(0)
-            out.le32(crc); out.le32(compressed); out.le32(size); out.le16(UInt16(local.count)); out.le16(0)
+            out.le32(0x0403_4B50); out.le16(20); out.le16(item.localFlags ?? item.flags); out.le16(item.method); out.le16(0); out.le16(0)
+            out.le32(item.localCRC ?? crc); out.le32(compressed); out.le32(item.localSize ?? size); out.le16(UInt16(local.count)); out.le16(0)
             out.append(local); out.append(packed)
             directory.le32(0x0201_4B50); directory.le16(0x031E); directory.le16(20); directory.le16(item.flags)
             directory.le16(item.method); directory.le16(0); directory.le16(0); directory.le32(crc)
@@ -203,6 +204,40 @@ final class PackageInspectionTests: XCTestCase {
         var z = ZipFixture.good()
         z.items[3].localName = "Payload/Example.app/Other"
         refused(z, .archive(.damaged("local header of Payload/Example.app/App")))
+    }
+
+    func testLocalHeadersMustAgreeWithTheDirectory() {
+        for change in [{ (i: inout ZipFixture.Item) in i.localFlags = 0 }, { $0.localCRC = 7 }, { $0.localSize = 1 }] {
+            var z = ZipFixture.good()
+            change(&z.items[3])
+            refused(z, .archive(.damaged("local header of Payload/Example.app/App")))
+        }
+    }
+
+    func testDataDescriptorsAreRefused() {
+        var z = ZipFixture.good()
+        z.items[3].flags |= 0x0008
+        refused(z, .archive(.unsupported("data descriptors")))
+    }
+
+    func testAFileWithAFoldersName() {
+        for (a, b) in [("Payload/Example.app/x", "Payload/Example.app/x/y"), ("Payload/Example.app/x/y", "Payload/Example.app/x"),
+                       ("Payload/Example.app/X", "Payload/Example.app/x/y"), ("Payload/Example.app/Info.plist/z", nil)] {
+            var z = ZipFixture.good()
+            z.add(a)
+            if let b { z.add(b) }
+            refused(z, .archive(.duplicate(b ?? a)))
+        }
+        var folder = ZipFixture.good()
+        folder.add("Payload/Example.app/x")
+        folder.folder("Payload/Example.app/x/")
+        refused(folder, .archive(.duplicate("Payload/Example.app/x/")))
+    }
+
+    func testEveryEntryIsChecked() {
+        var z = ZipFixture.good()
+        z.items[8].crc = 99            // The framework's file, which inspection doesn't otherwise read.
+        refused(z, .archive(.damaged("checksum of Payload/Example.app/Frameworks/Kit.framework/Kit")))
     }
 
     func testOverlappingEntries() {

@@ -7,7 +7,10 @@ import Foundation
 // - The record says "dispatchRecorded" on disk before the request is sent, and the request is never sent again.
 // - Only the iPhone's own inventory, read afterwards, settles the outcome; a tool's exit status is not evidence.
 // - An outcome that can't be settled stays "unresolved", and while any operation is open no other may change anything.
-// - A damaged or unknown record counts as open.
+// - A damaged or unknown record counts as open, and so does a journal that can't be read.
+// - The record on disk is the truth. Every change takes the journal's lock (flock, across processes), reads the record
+//   again, refuses a copy that isn't exactly it (a stale copy can't send twice), and writes durably: the file synced,
+//   renamed, and its folder synced.
 // Device and account work is done by adapters; this file holds no credential, pairing or key, and stores none.
 
 public struct ResourceBudget: Codable, Equatable, Sendable {
@@ -72,6 +75,8 @@ public enum OperationError: Error, Equatable, Sendable {
     case anotherOperationIsOpen
     case damagedRecord(String)
     case recordNotWritten
+    case staleRecord
+    case journalUnreadable
 }
 
 public struct OperationRecord: Codable, Equatable, Sendable {
@@ -91,6 +96,7 @@ public struct OperationRecord: Codable, Equatable, Sendable {
     public let id: UUID
     public let plan: InstallPlan
     public let planDigest: String
+    public internal(set) var revision = 0       // Raised by one with every write.
     public private(set) var state: OperationState
     public private(set) var consentDigest: String?
     public private(set) var consentUsed = false
@@ -118,6 +124,21 @@ public struct OperationRecord: Codable, Equatable, Sendable {
         consentDigest = digest
     }
 
+    // What every record read from disk must satisfy.
+    var isConsistent: Bool {
+        guard schema == OperationRecord.schema, plan.digest == planDigest, let first = steps.first, first.state == .inspected,
+              steps.last?.state == state, revision >= steps.count - 1 else { return false }
+        for (a, b) in zip(steps, steps.dropFirst()) where OperationState.next[a.state]?.contains(b.state) != true { return false }
+        let states = Set(steps.map(\.state))
+        if states.contains(.authorized) {
+            guard consentDigest == planDigest else { return false }
+        } else if consentDigest != nil || consentUsed {
+            return false
+        }
+        if states.contains(.staged), !consentUsed { return false }
+        return true
+    }
+
     mutating func useConsent() throws {
         guard consentDigest == planDigest else { throw OperationError.consentForAnotherPlan }
         guard !consentUsed else { throw OperationError.consentAlreadyUsed }
@@ -125,7 +146,8 @@ public struct OperationRecord: Codable, Equatable, Sendable {
     }
 }
 
-// One file per operation in a private folder (0700), each written whole (0600) and then renamed into place.
+// One file per operation in a private folder (0700), each written whole (0600), synced, renamed into place, and the
+// folder synced. All changes go through `create` and `update`, under the journal's lock.
 public struct OperationJournal: Sendable {
     public let folder: URL
 
@@ -140,12 +162,43 @@ public struct OperationJournal: Sendable {
 
     func url(_ id: UUID) -> URL { folder.appendingPathComponent(id.uuidString + ".json") }
 
-    public func write(_ record: OperationRecord) throws {
+    // The journal's lock, held for `body`: one change at a time, in this process and any other.
+    func locked<T>(_ body: () throws -> T) throws -> T {
+        let fd = Darwin.open(folder.appendingPathComponent(".lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw OperationError.journalUnreadable }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw OperationError.journalUnreadable }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    // A new record, only while nothing else is open.
+    public func create(_ record: OperationRecord) throws {
+        try locked {
+            guard open.isEmpty else { throw OperationError.anotherOperationIsOpen }
+            try write(record)
+        }
+    }
+
+    // `change` applied to the record as it is on disk, if `copy` is exactly that record; written with the next revision.
+    public func update(_ copy: OperationRecord, _ change: (inout OperationRecord) throws -> Void) throws -> OperationRecord {
+        try locked {
+            guard let disk = try? read(copy.id).get() else { throw OperationError.damagedRecord(copy.id.uuidString) }
+            guard disk == copy else { throw OperationError.staleRecord }
+            var next = disk
+            try change(&next)
+            next.revision = disk.revision + 1
+            try write(next)
+            return next
+        }
+    }
+
+    func write(_ record: OperationRecord) throws {
         let e = JSONEncoder()
         e.outputFormatting = [.sortedKeys, .prettyPrinted]
         e.dateEncodingStrategy = .iso8601
         let temp = folder.appendingPathComponent(".\(record.id.uuidString).\(UUID().uuidString).tmp")
-        let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw OperationError.recordNotWritten }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
@@ -157,19 +210,27 @@ public struct OperationJournal: Sendable {
             try? FileManager.default.removeItem(at: temp)
             throw OperationError.recordNotWritten
         }
+        let dir = Darwin.open(folder.path, O_RDONLY | O_CLOEXEC)
+        guard dir >= 0 else { throw OperationError.recordNotWritten }
+        defer { Darwin.close(dir) }
+        guard fsync(dir) == 0 else { throw OperationError.recordNotWritten }
     }
 
-    // Every record; one that can't be read is reported as damaged, and counts as open.
-    public func all() -> [Result<OperationRecord, OperationError>] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    func read(_ id: UUID) -> Result<OperationRecord, OperationError> { read(name: id.uuidString + ".json") }
+
+    func read(name: String) -> Result<OperationRecord, OperationError> {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
-        return names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted().map { name in
-            guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
-                  let r = try? d.decode(OperationRecord.self, from: data), r.schema == OperationRecord.schema,
-                  r.planDigest == r.plan.digest, name == r.id.uuidString + ".json" else { return .failure(.damagedRecord(name)) }
-            return .success(r)
-        }
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
+              let r = try? d.decode(OperationRecord.self, from: data), r.isConsistent,
+              name == r.id.uuidString + ".json" else { return .failure(.damagedRecord(name)) }
+        return .success(r)
+    }
+
+    // Every record; one that can't be read is damaged, and a folder that can't be listed is one damaged entry.
+    public func all() -> [Result<OperationRecord, OperationError>] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [.failure(.journalUnreadable)] }
+        return names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted().map { read(name: $0) }
     }
 
     public var open: [Result<OperationRecord, OperationError>] {
@@ -197,54 +258,60 @@ public struct OperationCoordinator: Sendable {
     }
 
     public func begin(_ plan: InstallPlan) throws -> OperationRecord {
-        guard journal.open.isEmpty else { throw OperationError.anotherOperationIsOpen }
         let r = OperationRecord(plan: plan)
-        try journal.write(r)
+        try journal.create(r)
         return r
     }
 
-    public func review(_ r: inout OperationRecord) throws { try r.move(to: .reviewed); try journal.write(r) }
+    public func review(_ r: inout OperationRecord) throws { r = try journal.update(r) { try $0.move(to: .reviewed) } }
 
-    public func authorize(_ r: inout OperationRecord, digest: String) throws { try r.authorize(digest: digest); try journal.write(r) }
+    public func authorize(_ r: inout OperationRecord, digest: String) throws { r = try journal.update(r) { try $0.authorize(digest: digest) } }
 
-    public func withdraw(_ r: inout OperationRecord) throws { try r.move(to: .withdrawn); try journal.write(r) }
+    public func withdraw(_ r: inout OperationRecord) throws { r = try journal.update(r) { try $0.move(to: .withdrawn) } }
 
-    // Stage, record, send once, then look. Returns the state it ends in.
+    // Claim the yes, stage, record the dispatch, send once, then look. Returns the state it ends in.
     public func run(_ r: inout OperationRecord) throws -> OperationState {
-        guard r.state == .authorized else { throw OperationError.notAllowed(from: r.state, to: .staged) }
-        guard journal.open.allSatisfy({ (try? $0.get().id) == r.id }) else { throw OperationError.anotherOperationIsOpen }
-        try r.useConsent()
+        // The claim: under the lock, from the record on disk, with no other operation open. A second claim finds the
+        // yes used, or the copy stale, and stops.
+        r = try journal.update(r) { disk in
+            guard disk.state == .authorized else { throw OperationError.notAllowed(from: disk.state, to: .staged) }
+            guard journal.open.allSatisfy({ (try? $0.get().id) == disk.id }) else { throw OperationError.anotherOperationIsOpen }
+            try disk.useConsent()
+        }
         guard (try? adapter.stageAndVerify(r.plan)) == true else {
-            try r.move(to: .withdrawn, note: "staging failed; nothing was sent")
-            try journal.write(r)
+            r = try journal.update(r) { try $0.move(to: .withdrawn, note: "staging failed; nothing was sent") }
             return r.state
         }
-        try r.move(to: .staged)
-        try journal.write(r)
-        try r.move(to: .dispatchRecorded)
-        try journal.write(r)                   // On disk before the request exists. If this throws, nothing is sent.
-        switch adapter.submitOnce(r.plan) {
-        case let .refused(why):
-            try r.move(to: .refused, note: why)
-        case .accepted:
-            try r.move(to: .awaitingEvidence, note: "the tool reported acceptance")
-        case let .unknown(why):
-            try r.move(to: .awaitingEvidence, note: why)
+        // On disk, synced, before the request exists. If this throws, nothing is sent.
+        r = try journal.update(r) { try $0.move(to: .staged); try $0.move(to: .dispatchRecorded) }
+        let result = adapter.submitOnce(r.plan)
+        r = try journal.update(r) { disk in
+            switch result {
+            case let .refused(why): try disk.move(to: .refused, note: why)
+            case .accepted: try disk.move(to: .awaitingEvidence, note: "the tool reported acceptance")
+            case let .unknown(why): try disk.move(to: .awaitingEvidence, note: why)
+            }
         }
-        try journal.write(r)
         if r.state == .awaitingEvidence { return try settle(&r) }
         return r.state
     }
 
-    // Reads the iPhone again. Never sends anything.
+    // Reads the iPhone again; never sends. Also the way on after an interruption that left `dispatchRecorded`.
     public func settle(_ r: inout OperationRecord) throws -> OperationState {
-        guard r.state == .awaitingEvidence || r.state == .unresolved else { throw OperationError.notAllowed(from: r.state, to: .corroborated) }
-        switch adapter.reconcile(r.plan) {
-        case .matchesPlan: try r.move(to: .corroborated)
-        case .unchanged, .different: if r.state != .unresolved { try r.move(to: .unresolved, note: "the iPhone doesn't show the planned app") }
-        case .unknown: if r.state == .awaitingEvidence { try r.move(to: .awaitingEvidence, note: "no answer yet") }
+        guard [.dispatchRecorded, .awaitingEvidence, .unresolved].contains(r.state) else {
+            throw OperationError.notAllowed(from: r.state, to: .corroborated)
         }
-        try journal.write(r)
+        let found = adapter.reconcile(r.plan)
+        r = try journal.update(r) { disk in
+            if disk.state == .dispatchRecorded { try disk.move(to: .awaitingEvidence, note: "after an interruption; nothing was sent again") }
+            switch found {
+            case .matchesPlan: try disk.move(to: .corroborated)
+            case .unchanged, .different:
+                if disk.state != .unresolved { try disk.move(to: .unresolved, note: "the iPhone doesn't show the planned app") }
+            case .unknown:
+                if disk.state == .awaitingEvidence { try disk.move(to: .awaitingEvidence, note: "no answer yet") }
+            }
+        }
         return r.state
     }
 }

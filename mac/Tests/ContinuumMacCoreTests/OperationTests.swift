@@ -177,4 +177,86 @@ final class OperationTests: XCTestCase {
         XCTAssertFalse(OperationState.next[.unresolved]!.contains(.withdrawn))
         XCTAssertFalse(OperationState.next.values.contains { $0.contains(.staged) && $0.contains(.dispatchRecorded) })
     }
+
+    // MARK: The record on disk is the truth
+
+    func testAStaleCopyCantSendAgain() throws {
+        var r = try ready()
+        let old = r
+        XCTAssertEqual(try coordinator.run(&r), .corroborated)
+        var copy = old
+        XCTAssertThrowsError(try coordinator.run(&copy)) { XCTAssertEqual($0 as? OperationError, .staleRecord) }
+        XCTAssertEqual(device.submits, 1)
+        XCTAssertEqual(try stored(r).state, .corroborated)
+        XCTAssertThrowsError(try coordinator.withdraw(&copy))
+    }
+
+    func testTwoClaimsAtOnceSendOnce() throws {
+        let r = try ready()
+        let other = OperationCoordinator(journal: try OperationJournal(folder: folder), adapter: device)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var outcomes: [Result<OperationState, Error>] = []
+        for c in [coordinator!, other] {
+            group.enter()
+            DispatchQueue.global().async {
+                var mine = r
+                let o = Result { try c.run(&mine) }
+                lock.lock(); outcomes.append(o); lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        XCTAssertEqual(device.submits, 1)
+        XCTAssertEqual(outcomes.filter { (try? $0.get()) == .corroborated }.count, 1)
+        XCTAssertEqual(outcomes.filter { if case let .failure(e) = $0 { return e as? OperationError == .staleRecord }; return false }.count, 1)
+    }
+
+    func testAnUnreadableJournalBlocks() throws {
+        _ = try coordinator.begin(OperationTests.plan)
+        let r = try XCTUnwrap(coordinator.journal.all().first.flatMap { try? $0.get() })
+        var copy = r
+        try coordinator.withdraw(&copy)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        XCTAssertEqual(coordinator.journal.open.count, 1)
+        XCTAssertThrowsError(try coordinator.begin(OperationTests.plan))
+    }
+
+    func testSettleFromDispatchRecordedNeverSends() throws {
+        // A record that stops at dispatchRecorded, written as a crash would leave it.
+        var r = try ready()
+        let stop = SimulatedDevice()
+        stop.staged = true
+        var reached: OperationRecord?
+        let id = r.id, journal = coordinator.journal
+        stop.atSubmit = { reached = try? journal.read(id).get() }
+        stop.submit = .unknown("x")
+        stop.answers = []
+        _ = try OperationCoordinator(journal: coordinator.journal, adapter: stop).run(&r)
+        let snapshot = try XCTUnwrap(reached)
+        XCTAssertEqual(snapshot.state, .dispatchRecorded)
+        try coordinator.journal.write(snapshot)          // Back to how the crash left it.
+        var loaded = snapshot
+        let after = OperationCoordinator(journal: try OperationJournal(folder: folder), adapter: device)
+        XCTAssertThrowsError(try after.run(&loaded))     // Nothing can send it again.
+        XCTAssertEqual(try after.settle(&loaded), .corroborated)
+        XCTAssertEqual(loaded.steps.suffix(2).map(\.state), [.awaitingEvidence, .corroborated])
+        XCTAssertEqual(device.submits, 0)
+    }
+
+    func testInconsistentRecordsAreDamaged() throws {
+        let r = try coordinator.begin(OperationTests.plan)
+        let url = coordinator.journal.url(r.id)
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        json["state"] = "dispatchRecorded"                // A state its history never reached.
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        guard case .failure(.damagedRecord) = coordinator.journal.all().first else { return XCTFail() }
+        var consent = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        consent["state"] = "inspected"
+        consent["consentUsed"] = true                     // A yes used that was never given.
+        try JSONSerialization.data(withJSONObject: consent).write(to: url)
+        guard case .failure(.damagedRecord) = coordinator.journal.all().first else { return XCTFail() }
+        XCTAssertThrowsError(try coordinator.begin(OperationTests.plan))
+    }
 }
