@@ -1,0 +1,295 @@
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift b/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
+new file mode 100644
+index 0000000..1eac4de
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
+@@ -0,0 +1,254 @@
++// Continuum's Settings on the engine (Phase 6, Batch 2). The layout is the agreed Settings (Phase 5: ChatGPT's topics and
++// search at the top, Claude's Advanced). Every switch here is the engine's own preference, under the engine's own key
++// and store, with the engine's own words. What needs more than a switch (the certificate, storage, multitasking, add-ons,
++// more Continuums) opens the engine's own screen for it, and the whole engine Settings stays one tap away, so nothing it
++// offers is lost. This file signs, imports, removes and sends nothing itself.
++
++import SwiftUI
++
++@available(iOS 17.0, *)
++struct ContinuumSettings: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    @EnvironmentObject private var world: EngineWorld
++    @State private var query = ""
++    @State private var path: [ContinuumSettingsTopic] = []
++    @State private var showEngine = false
++
++    var body: some View {
++        NavigationStack(path: $path) {
++            ScrollView {
++                VStack(alignment: .leading, spacing: 20) {
++                    Text("Settings").font(.system(.largeTitle, design: .rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
++                    search
++                    let found = ContinuumSettingsTopic.matching(query, primary: sharedModel.multiLCStatus != 2)
++                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++                        grouped(found.filter { [.start, .account, .renewal, .appearance].contains($0) })
++                        grouped(found.filter { [.storage, .privacy, .advanced].contains($0) })
++                        grouped(found.filter { $0 == .about })
++                    } else if found.isEmpty {
++                        Text("No matching settings").foregroundStyle(.secondary).padding(.vertical, 24)
++                    } else {
++                        grouped(found)
++                    }
++                }
++                .padding(ContinuumLayout.screenInset).frame(maxWidth: 660)
++            }
++            .navigationBarHidden(true)
++            .navigationDestination(for: ContinuumSettingsTopic.self) { topic in
++                ContinuumSettingsPage(topic: topic, showEngine: { showEngine = true })
++            }
++        }
++        .tint(.continuumAction)
++        // The engine's Settings, whole: it handles its own links (a certificate) when it appears.
++        .sheet(isPresented: $showEngine) {
++            LCSettingsView().environmentObject(sharedModel)
++        }
++        .onAppear { takeLink() }
++        .onChange(of: sharedModel.settingsDeepLink) { _, _ in takeLink() }
++    }
++
++    private func takeLink() {
++        guard sharedModel.settingsDeepLink != nil, !showEngine else { return }
++        showEngine = true
++    }
++
++    private var search: some View {
++        HStack {
++            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
++            TextField("Search settings", text: $query).autocorrectionDisabled()
++            if !query.isEmpty {
++                Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Clear search")
++            }
++        }
++        .padding(12).background(Color(.secondarySystemBackground), in: ContinuumShape.rounded(15))
++    }
++
++    @ViewBuilder private func grouped(_ topics: [ContinuumSettingsTopic]) -> some View {
++        if !topics.isEmpty {
++            VStack(spacing: 0) {
++                ForEach(topics) { topic in
++                    NavigationLink(value: topic) {
++                        HStack(spacing: 12) {
++                            Image(systemName: topic.symbol).font(.system(size: 20, weight: .medium)).foregroundStyle(Color.continuumAction)
++                                .frame(width: 40, height: 40).background(Color.continuumAction.opacity(0.11), in: ContinuumShape.rounded(12))
++                                .accessibilityHidden(true)
++                            VStack(alignment: .leading, spacing: 4) {
++                                Text(topic.title).font(.headline).foregroundStyle(.primary)
++                                Text(topic.subtitle).font(.caption).foregroundStyle(.secondary)
++                            }
++                            Spacer(minLength: 8)
++                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
++                        }
++                        .padding(13).frame(minHeight: 68).contentShape(Rectangle())
++                    }
++                    .buttonStyle(.plain)
++                    if topic != topics.last { Divider().padding(.leading, 65) }
++                }
++            }
++            .background(Color(.secondarySystemBackground), in: ContinuumShape.rounded(20))
++        }
++    }
++}
++
++// BEGIN CONTINUUM SETTINGS TOPICS (Foundation only)
++/// The topics, and the words each one can be found by.
++enum ContinuumSettingsTopic: String, CaseIterable, Identifiable, Hashable {
++    case start, account, renewal, appearance, storage, privacy, advanced, about
++    var id: String { rawValue }
++
++    var title: String {
++        switch self {
++        case .start: return "Getting Started"
++        case .account: return "Signing"
++        case .renewal: return "Renewal"
++        case .appearance: return "Library & Appearance"
++        case .storage: return "Storage & Data"
++        case .privacy: return "Privacy"
++        case .advanced: return "Advanced"
++        case .about: return "About Continuum"
++        }
++    }
++    var subtitle: String {
++        switch self {
++        case .start: return "The steps that make Continuum work"
++        case .account: return "Certificate and signing"
++        case .renewal: return "Shown in Activity"
++        case .appearance: return "Layout of the Library"
++        case .storage: return "Space used, app data and containers"
++        case .privacy: return "Hiding, opening and switching apps"
++        case .advanced: return "Multitasking, JIT, add-ons and more"
++        case .about: return "Version and the projects it's built on"
++        }
++    }
++    var symbol: String {
++        switch self {
++        case .start: return "checklist"
++        case .account: return "person.badge.key"
++        case .renewal: return "arrow.clockwise"
++        case .appearance: return "square.grid.2x2"
++        case .storage: return "externaldrive"
++        case .privacy: return "lock.shield"
++        case .advanced: return "slider.horizontal.3"
++        case .about: return "info.circle"
++        }
++    }
++    var keywords: String {
++        switch self {
++        case .start: return "setup welcome steps begin pairing first"
++        case .account: return "certificate import remove refresh sign signing sidestore password p12"
++        case .renewal: return "renew refresh expire expiry schedule activity"
++        case .appearance: return "grid list layout icons library"
++        case .storage: return "storage space data container delete clean files"
++        case .privacy: return "hide hidden lock strict switch web page ask"
++        case .advanced: return "multitask jit jitless diagnose add-ons addons tabs multiple continuum emulator 32-bit debugger watchdog notifications don't sign developer"
++        case .about: return "version licence license credits livecontainer sidestore baristore github"
++        }
++    }
++
++    /// Topics for a search, in their order. A second Continuum has no Getting Started, as in the engine.
++    static func matching(_ query: String, primary: Bool) -> [Self] {
++        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
++        return allCases.filter { (primary || $0 != .start) &&
++            (q.isEmpty || ($0.title + " " + $0.subtitle + " " + $0.keywords).localizedCaseInsensitiveContains(q)) }
++    }
++}
++// END CONTINUUM SETTINGS TOPICS
++
++@available(iOS 17.0, *)
++struct ContinuumSettingsPage: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    @EnvironmentObject private var world: EngineWorld
++    let topic: ContinuumSettingsTopic
++    let showEngine: () -> Void
++
++    // The engine's own preferences: same keys, same stores (LCSettingsView).
++    @AppStorage("LCSwitchAppWithoutAsking") private var silentSwitchApp = false
++    @AppStorage("LCOpenWebPageWithoutAsking") private var silentOpenWebPage = false
++    @AppStorage("LCStrictHiding", store: LCUtils.appGroupUserDefault) private var strictHiding = false
++
++    var body: some View {
++        List { content }
++            .navigationTitle(topic.title)
++            .navigationBarTitleDisplayMode(.inline)
++    }
++
++    @ViewBuilder private var content: some View {
++        switch topic {
++        case .start:
++            Section {
++                NavigationLink { LCSetupView() } label: {
++                    LabeledContent("Getting started", value: LCSetup(sharedModel: sharedModel).progress)
++                }
++            } footer: { Text("Each step says what it needs and why. Nothing is changed until you choose it.") }
++        case .account:
++            Section {
++                Button("Certificate and Signing…", action: showEngine)
++            } footer: {
++                Text("Importing, refreshing or removing the certificate happens in the signing settings, which ask before they change anything.")
++            }
++        case .renewal:
++            Section {
++                Button("Open Activity") { sharedModel.selectedTab = "renewal" }
++            } footer: { Text("When your apps were last renewed, and what to do if a renewal couldn't finish, are in Activity.") }
++        case .appearance:
++            Section {
++                Picker("Layout", selection: $world.asList) {
++                    Text("Grid").tag(false)
++                    Text("List").tag(true)
++                }
++                .pickerStyle(.inline)
++            } header: { Text("Library") } footer: {
++                Text("Pin apps from the Library itself: touch and hold an app. Text size, contrast and motion follow your iPhone's settings.")
++            }
++        case .storage:
++            Section {
++                if sharedModel.multiLCStatus != 2 {
++                    NavigationLink { LCStorageManagementView() } label: { Text("lc.settings.storageManagement".loc) }
++                }
++                NavigationLink { LCDataManagementView() } label: { Text("lc.settings.dataManagement".loc) }
++            } footer: { Text("Each screen asks before it deletes anything.") }
++        case .privacy:
++            Section {
++                Toggle(isOn: $silentSwitchApp) { Text("lc.settings.silentSwitchApp".loc) }
++            } footer: { Text("lc.settings.silentSwitchAppDesc".loc) }
++            Section {
++                Toggle(isOn: $silentOpenWebPage) { Text("lc.settings.silentOpenWebPage".loc) }
++            } footer: { Text("lc.settings.silentOpenWebPageDesc".loc) }
++            // As in the engine: only while hidden apps are unlocked.
++            if sharedModel.isHiddenAppUnlocked {
++                Section {
++                    Toggle(isOn: $strictHiding) { Text("lc.settings.strictHiding".loc) }
++                } footer: { Text("lc.settings.strictHidingDesc".loc) }
++            }
++        case .advanced:
++            Section {
++                NavigationLink { LCMultitaskSettingView() } label: { Text("lc.appBanner.multitask".loc) }
++                NavigationLink { LCJITLessDiagnoseView() } label: { Text("lc.settings.jitlessDiagnose".loc) }
++                NavigationLink { LCAddOnsView() } label: { Text("lc.addOns.title".loc) }
++                if sharedModel.multiLCStatus != 2 {
++                    NavigationLink { LCMultiLCManagementView() } label: { Text("lc.settings.multiLC".loc) }
++                }
++            }
++            Section {
++                Button("All Settings…", action: showEngine)
++            } footer: {
++                Text("Every option Continuum's engine has, as it has them: JIT, the 32-bit emulator, signing and developer options. Most people can leave them alone.")
++            }
++            Section("This Copy") {
++                LabeledContent("Version", value: LCUtils.getVersionInfo())
++                LabeledContent("Interface", value: "Continuum (iOS 17 and later)")
++                LabeledContent("Kind", value: sharedModel.multiLCStatus == 2 ? "An extra Continuum" : "The main Continuum")
++            }
++        case .about:
++            Section {
++                LabeledContent("Version", value: LCUtils.getVersionInfo())
++            }
++            Section {
++                Link("LiveContainer", destination: URL(string: "https://github.com/LiveContainer/LiveContainer")!)
++                Link("SideStore", destination: URL(string: "https://github.com/SideStore/SideStore")!)
++            } header: { Text("Built on") } footer: {
++                Text("Continuum is LiveContainer and SideStore with Continuum's changes, and is installed with BariStore. Each keeps its own licence.")
++            }
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+index c964246..0c20b30 100644
+--- a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
++++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+@@ -1,6 +1,6 @@
+ // Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
+-// Discover is Continuum's own on the engine's Repos (Batch 2). Activity and Settings show the engine's own screens
+-// (Renewal, Settings) until their batches replace them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
++// Discover and Settings are Continuum's own on the engine's Repos and preferences (Batch 2). Activity shows the
++// engine's Renewal screen until its batch replaces it; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
+ // engine's, so its links (a repository, a certificate) still land on the right tab.
+ 
+ import SwiftUI
+@@ -43,7 +43,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+                 .tabItem { Label("Activity", systemImage: "waveform.path.ecg") }.tag("renewal")
+             ContinuumEcosystemPending()
+                 .tabItem { Label("Ecosystem", systemImage: "laptopcomputer.and.iphone") }.tag("ecosystem")
+-            settings
++            settings.environmentObject(world)
+                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag("settings")
+         }
+         .tint(.continuumAction)
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 526b23a..5957060 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -43,7 +43,7 @@ struct LCTabView: View {
+             } activity: {
+                 tabContent(LCTab(id: "renewal", title: "", systemImage: ""))
+             } settings: {
+-                tabContent(LCTab(id: "settings", title: "", systemImage: ""))
++                ContinuumSettings()     // CONTINUUM SETTINGS: the engine's own preferences and screens; LCSettingsView stays, one tap away and for iOS 15-16.
+             } tweaks: {
+                 tabContent(LCTab(id: "tweaks", title: "", systemImage: ""))
+             }

@@ -32,7 +32,8 @@
     "LiveContainer_Phase3_Followups.patch",
     "LiveContainer_Scheduled_Renewal.patch",
     "LiveContainer_Continuum_Shell.patch",
-    "LiveContainer_Continuum_Discover.patch"
+    "LiveContainer_Continuum_Discover.patch",
+    "LiveContainer_Continuum_Settings.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",

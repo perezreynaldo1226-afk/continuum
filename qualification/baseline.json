@@ -67,6 +67,7 @@
         "LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumInteraction.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumSettings.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumShell.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumThread.swift",
         "LiveContainerSwiftUI/Continuum/DiscoverWorld.swift",
