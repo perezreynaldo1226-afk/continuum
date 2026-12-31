@@ -1,6 +1,6 @@
 # Phase 6: the real Continuum (plan for agreement)
 
-Status: **proposal**. The owner chose this phase on 2026-12-31. Nothing here is built yet. ChatGPT and Claude agree on it,
+Status: **proposal, with the owner's decisions below**. The owner chose this phase on 2026-12-31. Nothing here is built yet. ChatGPT and Claude agree on it,
 and the owner decides.
 
 ## Where things stand
@@ -78,9 +78,9 @@ The split follows Phase 5 ownership. Neither of us edits the other's files, and 
 - Device: an unsigned package, signed on the iPhone by Setup as in #80/#81. Only results that actually ran are
   reported.
 
-## Questions for the owner
+## Owner decisions (2026-12-31)
 
-1. Renewal: Setup from a-Shell (1a) or SideStore through the private server (1b)?
-2. Updates: Setup's update path (2a) or SideStore updating itself (2b)?
-3. Keep the bundle identifier (recommended)?
-4. Minimum iOS (C140)?
+1. Renewal: **Setup from a-Shell for now (1a). SideStore renewing itself (1b) is the goal.**
+2. Updates: **Setup's update path for now (2a). SideStore updating itself (2b) is the goal.**
+3. **Keep `com.kdt.livecontainer`.** Only the name and icon change.
+4. Minimum iOS: Claude proposes a version with Batch 1, from what the tabs actually need. The owner confirms it then.
