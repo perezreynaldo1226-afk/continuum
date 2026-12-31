@@ -1,0 +1,16 @@
+# Phase 6 Batch 4 — Settings candidate
+
+Base: reviewed Batch 1 at 64886f6. Scope is iOS 17+ Continuum shell only; old engine tabs unchanged. This patch is not yet registered in the qualification manifest.
+
+- Implements the approved seven-category Settings layout and top search, with rounded typography, 44-point actions, a swipable informational guide, and real version information.
+- Appearance binds directly to the same EngineWorld as Library; there is no second model. Grid/list uses existing ContinuumLibraryAsList, and the new ContinuumLibraryShowGridNames key defaults to true, persists, and hides labels only on grid tiles. VoiceOver names remain. List and search always retain names. Shelf and alternate Home Screen icons are explicitly not included in this candidate. No simulated toggles.
+- Account: Getting started retains the existing multi-LC restriction; certificates/signing uses the complete existing engine settings view, with its exact handlers, alerts and file import UI. No direct account mutation is introduced. Activity link changes the tab through world.showRecovery. Renewal itself stays in Activity, not a new scheduler or permission prompt.
+- Storage links to the existing management pages with the same multi-LC restriction. No backup/restore claims. Privacy opens the OS's own app settings only on explicit tap. Advanced opens original engine settings or existing Tweaks sheet. Existing engine settings stay accessible as a modal with Done; no embedded duplicate signing or recovery logic. Claude's Advanced and source management remain separate work.
+- Credits identify LiveContainer, SideStore and BariStore; preserve upstream licenses and add exact full notices in release review. No new network operations except user-tapped upstream links.
+
+## Validation
+Reconstructed ContinuumLibrary.swift, ContinuumShell.swift and EngineWorld.swift from the exact reviewed Batch 1 patch; Git blob IDs match the pinned post-patch files. Forward/reverse git apply checks and diff --check passed. Current environment lacks Swift and iOS SDK; no compilation, simulator testing or full clean replay claimed. Standalone SettingsPreferencesTests.swift can be compiled with the real candidate EngineWorld.swift and existing ContinuumShellStubs.swift using the same imports/conditional extraction as run_continuum_shell_tests.py. Review against latest native base before adding the patch and updating manifest.
+
+Required native checks: Settings changes update the very same Library in both directions, persist across restart, VoiceOver retains name when names hidden, search works at large text, old device routes unchanged, account/setup/engine settings sheet and alerts still visible, Storage restrictions preserved for secondary container, Activity tab handoff and Tweaks sheet work from Settings, all seven routes accessible without credentials. No actual destructive action, backup export, signing, permission change or device operation in offline tests. Verify no additional sheet/nav state conflict in combined candidate. No new release flags.
+
+Backup coverage: if the owner wants these new non-secret Library preferences in the partial backup, add only these exact reviewed keys to its allowlist, not entire preferences/pin arrays. Coordinate this separately with Claude; don't change the backup from this branch.
