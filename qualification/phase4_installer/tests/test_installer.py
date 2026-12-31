@@ -1165,7 +1165,7 @@ class UpdateEvidence(HidingExtensions):
         self.assertNotEqual(self.staged(), [])
 
     def test_a_newer_release_replaces_the_copy(self):
-        self.assertEqual(sorted(self.w.begin(setup.UPDATE)), ["data", "method"])
+        self.assertEqual(sorted(self.w.begin(setup.UPDATE)), ["data", "method", "parts"])
         self.assertIn("after a restart", self.go())
         self.d.restart()
         self.assertIsNone(self.go())                    # No pairing file: the copy has one.
@@ -1173,6 +1173,18 @@ class UpdateEvidence(HidingExtensions):
         self.assertIsNone(self.w.setup.journal.attempt)
         self.assertEqual(self.d.apps[HOST][phone.MARKER]["sequence"], 6)
         self.assertEqual((self.changes(), self.staged()), (0, []))
+
+    def test_the_plan_names_every_part_and_asks_for_no_app_id(self):
+        attempt, asked = self.w.plan(setup.UPDATE)
+        said = dict(asked)["parts"]
+        bundles = attempt["target"]["bundles"]
+        self.assertGreater(len(bundles), 1)
+        self.assertIn("Its %d parts keep the App IDs" % len(bundles), said)
+        for role, identifier in bundles.items():
+            self.assertIn("%s %s" % (role, identifier), said)
+        self.assertEqual(attempt["register"], [])
+        self.assertFalse([c for c, _ in asked if c.startswith("app-id:") or c in ("certificate", "device", "exclusive")])
+        self.assertEqual(self.changes(), 0)
 
     def test_never_the_same_or_an_older_release(self):
         for sequence in (5, 4):         # The ledger refuses another package for a sequence it accepted, or an older one; the plan, too.

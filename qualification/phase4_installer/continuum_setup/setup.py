@@ -176,6 +176,12 @@ class Setup:
         if len({i.lower() for i in missing} | {i for i in self.ledger.reserved(team.id) if not portal.has(i)}) > portal.remaining:
             raise l.NotEnough()
         ask += [("app-id:" + i, "Apple will be asked for the App ID %s." % i) for i in missing]
+        if kind == UPDATE:
+            # Each part by name, so that the owner sees before agreeing that nothing new is asked of Apple.
+            parts = ", ".join("%s %s" % (role, target["bundles"][role]) for role in sorted(target["bundles"]))
+            ask.append(("parts", "Its %d parts keep the App IDs they have at Apple: %s. No App ID is asked for, and %d stay left. "
+                                 "Each part's profile is fetched again for its App ID, the storage %s and this iPhone, with the "
+                                 "same certificate." % (len(target["bundles"]), parts, portal.remaining, target["group"])))
         if kind not in (RENEW, UPDATE):
             ask.append(("exclusive", "Until this is finished, nothing else may ask for App IDs with this Apple ID: no SideStore, AltStore, Xcode "
                                      "or Continuum, on any device. This program can't see what they have asked for."))
