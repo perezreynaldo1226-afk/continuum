@@ -32,7 +32,8 @@ BASE = "continuum.qualification.update1"
 EXECUTABLE = "UpdateTest"
 VERSIONS = {"a": ("1.0", "1"), "b": ("1.1", "2")}
 # Size and SHA-256 of each unsigned package that a reviewed run of trial_app/build_update.py printed. None: none is accepted.
-PACKAGES = None
+PACKAGES = {"a": {"size": 23167, "sha256": "4aa4eaf5abfad02c1d7ec25072fec5e29238e5251788a5b35d0464046df28925"},
+            "b": {"size": 23171, "sha256": "87d247f761168650889907515be453275a9e1efe0c8a8272cc3a08399dc08c0b"}}
 MARKER = "ContinuumUpdateTrialMarker"       # Added by signing: the trial's number.
 RECORD, REPORT = "update-trial.json", "update-trial-report.json"
 CHECK_FILE = "continuum-check.json"

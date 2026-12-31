@@ -98,13 +98,11 @@ class Case(unittest.TestCase):
 
 class Gate(unittest.TestCase):
     def test_off_in_a_fresh_process(self):
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, update_trial as u\n"
-                "assert continuum_setup.UPDATE_TRIAL is False and u.PACKAGES is None\n"
-                "for f, a in ((u.UpdateTrial, ('/x',)), (u.UpdatePhone, (None, None)), (u.sign_in, ('a', 'b', None, None)), (u.main, (['look'],))):\n"
-                "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e)\n        continue\n    raise SystemExit('open')\n"
-                "print('closed')\n")
+        # Disposable branch: the update trial is switched on, with the two reviewed packages. Nothing here reaches an iPhone.
+        code = ("import continuum_setup\nfrom continuum_setup import update_trial as u\n"
+                "assert continuum_setup.UPDATE_TRIAL is True and sorted(u.PACKAGES) == ['a', 'b']\nu.check()\nprint('open')\n")
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
-        self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
+        self.assertEqual((r.stdout, r.returncode), ("open\n", 0), r.stderr[-600:])
 
     def test_the_first_trial_doesnt_open_it(self):
         p = Place()
