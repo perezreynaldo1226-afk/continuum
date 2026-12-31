@@ -43,7 +43,10 @@ for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApp
 bak=source["backup.py"].split('"""',2)[2]
 if source["__init__.py"].count("BACKUP = False\n")!=1 or text.count("BACKUP = ")!=1 or "check_live" in bak or \
         "BACKUP" in source["setup.py"]+source["phone.py"]+source["apple.py"]+source["trial.py"]+source["update_trial.py"] or \
-        bak.count("services.app_container(")!=1 or bak.count("services.app_container(self.session, name, True)")!=1 or "services.Afc" in bak or \
+        bak.count("services.app_container(")!=2 or bak.count("services.app_container(self.session, name, True)")!=1 or "services.Afc" in bak or \
+        bak.count("services.app_container(self.session, name, False)")!=1 or bak.count('path = "/Library/Preferences/%s.plist" % name\n')!=1 or \
+        bak.count("afc.read_file(path, size + 1)")!=1 or bak.count("return chosen(afc.read_file(path, size + 1))")!=1 or \
+        any(w in bak.split("SETTINGS_KEYS = frozenset(",1)[1].split(")",1)[0] for w in ("Certificate","Password","UDID","Address","Bookmark","Scheme")) or \
         len(re.findall(r"\._op\(",bak))!=1 or bak.count("self._afc._op(GET_FILE_INFO,")!=1 or bak.count("GET_FILE_INFO = 0x0A\n")!=1:
     raise RuntimeError("the backup is not switched off by itself, or reads more than it may")
 for word in ("write_file",".install(","install_","upload","sign_in","sign(","Account","portal","apple.","give_pairing","take_back_pairing","add_profile",

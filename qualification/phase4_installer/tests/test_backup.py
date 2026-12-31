@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -11,9 +12,14 @@ import time
 import unittest
 
 import continuum_setup
+from baristore.device import services
 from continuum_setup import Stop, backup as b, files, journal, phone, probe
 
 HOST = "com.kdt.livecontainer.TEAM"
+SECRET = b"PRETEND-P12-CERTIFICATE"
+PREFERENCES = plistlib.dumps({"LCCertificateData": SECRET, "LCCertificatePassword": "pretend-password", "LCDeviceUDID": "UDID-1",
+                              "LCSideJITServerAddress": "http://10.0.0.2", "LCSwitchAppWithoutAsking": True, "BKNoWatchdogs": False, "LCStrictHiding": True,
+                              "LCWaitForDebugger": "yes", "LCAddOnsEnabled": True, "LCLaunchExtensionFileBookmark": b"bookmark"})
 
 
 class Afc:
@@ -22,7 +28,7 @@ class Afc:
 
     def __init__(self, tree, links=()):
         self.files = {p: d for p, d in tree.items()}
-        self.dirs = {"/Documents"}
+        self.dirs = {"/Documents", "/Library"}
         for p in list(self.files) + list(links):
             parts = p.split("/")
             for i in range(3, len(parts)):
@@ -74,8 +80,10 @@ class Afc:
 
 
 class Phone:
-    def __init__(self, afc, marker=True, others=0):
+    def __init__(self, afc, marker=True, others=0, container=True):
         self.afc, self.marker, self.others, self.boots, self.session = afc, marker, others, "boot-1", None
+        self.container = Afc({"/Library/Preferences/%s.plist" % HOST: PREFERENCES}) if container is True else container
+        self.opened = []
 
     def boot(self):
         return self.boots
@@ -92,9 +100,27 @@ class Phone:
         finally:
             probe.looked_up = real
 
+    def vend(self, session, name, documents):
+        self.opened.append((name, documents))
+        if documents:
+            return self.afc
+        if self.container is None:
+            raise services.ServiceError("cannot open the container")
+        return self.container
+
     def documents(self, name):
-        assert name == HOST
-        return b.Reader(self.afc)
+        return self.through(b.BackupPhone.documents, name)
+
+    def settings(self, name):
+        return self.through(b.BackupPhone.settings, name)
+
+    def through(self, f, name):
+        real = services.app_container
+        services.app_container = self.vend
+        try:
+            return f(self, name)
+        finally:
+            services.app_container = real
 
 
 def tree():
@@ -162,7 +188,8 @@ class Backup(Case):
         self.assertEqual((afc.writes, afc.closed), (0, True))
         listed = json.loads(open(os.path.join(self.where, report["name"], b.LIST)).read())
         self.assertEqual((listed["complete"], len(listed["files"]), listed["never_included"]), (True, 5, b.NOT_INCLUDED))
-        self.assertEqual(b.verify(os.path.join(self.where, report["name"])), {"result": "same", "files": 5, "missing": 0, "extra": 0, "different": 0})
+        self.assertEqual(b.verify(os.path.join(self.where, report["name"])),
+                         {"result": "same", "files": 5, "missing": 0, "extra": 0, "different": 0, "settings": "same"})
         self.assertEqual(b.backups(self.where), ([report["name"]], []))
 
     def test_data_only_keeps_each_apps_info(self):
@@ -220,6 +247,30 @@ class Backup(Case):
         self.stops("changed while they were copied", self.backup().take, Phone(afc))
         self.assertEqual(b.backups(self.where)[0], [])
 
+    def test_only_the_named_settings_and_never_the_certificate(self):
+        p = Phone(Afc(tree()))
+        report = self.backup().take(p)
+        base = os.path.join(self.where, report["name"])
+        self.assertEqual(json.loads(open(os.path.join(base, b.SETTINGS)).read()), {"LCSwitchAppWithoutAsking": True, "BKNoWatchdogs": False, "LCAddOnsEnabled": True})
+        self.assertEqual(report["settings"], 3)
+        for d, _, names in os.walk(base):
+            for n in names:
+                data = open(os.path.join(d, n), "rb").read()
+                for private in (SECRET, b"pretend-password", b"UDID-1", b"10.0.0.2", b"bookmark", PREFERENCES):
+                    self.assertNotIn(private, data, n)
+        self.assertEqual(p.opened, [(HOST, True), (HOST, False)])
+        self.assertEqual((p.container.writes, p.afc.writes), (0, 0))
+
+    def test_settings_out_of_reach_leave_a_complete_backup(self):
+        x = self.backup()
+        for container in (None, Afc({})):
+            report = x.take(Phone(Afc(tree()), container=container))
+            self.assertEqual((report["result"], report["settings"]), ("complete", "not reachable"))
+            base = os.path.join(self.where, report["name"])
+            self.assertFalse(os.path.exists(os.path.join(base, b.SETTINGS)))
+            self.assertEqual(b.verify(base)["settings"], "none")
+            time.sleep(1.05)                # The next backup's name has the next second.
+
     def test_links_are_never_followed(self):
         afc = Afc(tree(), links={"/Documents/Data/Application/1111/Documents/elsewhere"})
         report = self.backup().take(Phone(afc))
@@ -261,13 +312,23 @@ class Backup(Case):
         self.assertEqual(b.verify(os.path.join(self.where, first["name"]))["result"], "same")
 
     def test_check_finds_a_changed_backup(self):
-        report = self.backup().take(Phone(Afc(tree())))
+        x = self.backup()
+        report = x.take(Phone(Afc(tree())))
         base = os.path.join(self.where, report["name"])
         with open(os.path.join(base, "Documents/Tweaks/one.dylib"), "wb") as f:
             f.write(b"tweaK")
         os.remove(os.path.join(base, "Documents/Data/Application/1111/Library/Preferences/app.plist"))
         open(os.path.join(base, "Documents/stray"), "wb").close()
-        self.assertEqual(b.verify(base), {"result": "not the same", "files": 5, "missing": 1, "extra": 1, "different": 1})
+        self.assertEqual(b.verify(base), {"result": "not the same", "files": 5, "missing": 1, "extra": 1, "different": 1, "settings": "same"})
+        with open(os.path.join(base, b.SETTINGS), "w") as f:
+            f.write("{}")
+        self.assertEqual(b.verify(base)["settings"], "not the same")
+        time.sleep(1.05)                    # The next backup's name has the next second.
+        fresh = x.take(Phone(Afc(tree())))  # Only its settings changed, and that alone is enough.
+        fresh_base = os.path.join(self.where, fresh["name"])
+        with open(os.path.join(fresh_base, b.SETTINGS), "w") as f:
+            f.write("{}")
+        self.assertEqual(b.verify(fresh_base)["result"], "not the same")
 
     def test_the_look_changes_nothing(self):
         afc = Afc(tree())

@@ -4,8 +4,13 @@ Copies what the installed Continuum keeps in its Documents to this device, befor
 What is in Documents: the apps added to Continuum (Applications), their data (Data), and tweaks (Tweaks). `--data-only` leaves out
 the apps themselves, except for each app's Info.plist, which says which data is whose.
 
-It isn't in a backup, and the report says so: apps kept in the shared storage, Continuum's settings, and any passwords
-(the keychain). Nothing reads those through this way, and nothing here puts a backup back on the iPhone.
+Also Continuum's own on/off preferences, by name, from its settings file (settings.json). That file also holds Continuum's
+signing certificate and its password: it is read in memory, only the named on/off values are kept, and the file itself
+is never written anywhere.
+
+It isn't in a backup, and the report says so: apps kept in the shared storage, the settings kept there (most of them),
+any passwords (the keychain), and the signing certificate. Nothing reads the first three this way, and nothing here puts
+a backup back on the iPhone.
 
 A backup is complete only if every file was read in full, the folder on the iPhone was the same before and after, and its list
 was written last. The folder name it gets then is the only sign that it is complete."""
@@ -13,6 +18,7 @@ was written last. The folder name it gets then is the only sign that it is compl
 import hashlib
 import json
 import os
+import plistlib
 import sys
 import time
 import unicodedata
@@ -27,7 +33,16 @@ LIST = "backup.json"
 ROOT = "/Documents"
 APPS = ROOT + "/Applications"
 # What a backup never has, in fixed words.
-NOT_INCLUDED = ["apps kept in the shared storage", "Continuum's settings", "passwords (keychain)"]
+NOT_INCLUDED = ["apps kept in the shared storage", "settings kept in the shared storage", "passwords (keychain)",
+                "the signing certificate"]
+SETTINGS = "settings.json"
+# Continuum's own preferences that are on/off or a number, and nothing else: never the certificate, its password, an
+# address, a device's identifier, a bookmark or a state of the moment. From @AppStorage without a store, at the pinned base.
+SETTINGS_KEYS = frozenset({"BKNoWatchdogs", "dynamicColors", "LCAddOnsEnabled", "LCFrameShortcutIcons", "LCIgnoreJITOnLaunch",
+                           "LCKeepSelectedWhenQuit", "LCLaunchInMultitaskMode", "LCLaunchMultitaskMaximized", "LCMultiAllowGameCategory",
+                           "LCMultiAllowGameMode", "LCOpenWebPageWithoutAsking", "LCSharePrivateDataWithLiveProcess",
+                           "LCSwitchAppWithoutAsking", "LCWaitForDebugger"})
+MOST_SETTINGS = 4 << 20
 MARGIN = 256 << 20                      # Free space kept on this device beyond the backup.
 CHUNK = 4 << 20
 MOST_FILES, DEEPEST = 200_000, 40
@@ -112,6 +127,35 @@ class BackupPhone:
     def documents(self, name):
         check()
         return Reader(services.app_container(self.session, name, True))
+
+    def settings(self, name):
+        """The named on/off preferences of Continuum's settings file, or None. Only that one file of its container is read."""
+        check()
+        path = "/Library/Preferences/%s.plist" % name
+        try:
+            afc = Reader(services.app_container(self.session, name, False))
+        except services.ServiceError:
+            return None
+        try:
+            kind, size, _ = afc.info(path)
+            if kind != "S_IFREG" or size > MOST_SETTINGS:
+                return None
+            return chosen(afc.read_file(path, size + 1))
+        except (Stop, services.ServiceError):
+            return None
+        finally:
+            afc.close()
+
+
+def chosen(data):
+    """Only SETTINGS_KEYS, only true/false or a number. The rest of the file, the certificate in it, is dropped here."""
+    try:
+        found = plistlib.loads(data)
+    except Exception:
+        return None
+    if not isinstance(found, dict):
+        return None
+    return {k: v for k, v in found.items() if k in SETTINGS_KEYS and type(v) in (bool, int, float)}
 
 
 def connect(status):
@@ -245,8 +289,16 @@ def verify(base):
                     h.update(block)
                     n += len(block)
             different += (n, h.hexdigest()) != (size, digest)
-    ok = not (missing or extra or different)
-    return {"result": "same" if ok else "not the same", "files": len(entries), "missing": len(missing), "extra": len(extra), "different": different}
+    s = listed.get("settings")
+    at = os.path.join(base, SETTINGS)
+    if s is None:
+        settings = "none" if not os.path.lexists(at) else "not listed"
+    else:
+        data = files.read(at) if os.path.isfile(at) and not os.path.islink(at) else None
+        settings = "same" if data is not None and hashlib.sha256(data).hexdigest() == s.get("sha256") else "not the same"
+    ok = not (missing or extra or different) and settings in ("none", "same")
+    return {"result": "same" if ok else "not the same", "files": len(entries), "missing": len(missing), "extra": len(extra), "different": different,
+            "settings": settings}
 
 
 # The two runs.
@@ -310,15 +362,21 @@ class Backup:
                 raise Changed()
         finally:
             afc.close()
+        kept_settings = phone_.settings(name)
+        if kept_settings is not None:
+            files.publish(os.path.join(base, SETTINGS), json.dumps(kept_settings, indent=1, sort_keys=True).encode())
         record = {"schema": 1, "complete": True, "continuum": version, "data_only": data_only, "made": files.now(),
-                  "files": kept, "not_copied": [{"path": p, "why": w} for p, w in skipped], "never_included": NOT_INCLUDED}
+                  "files": kept, "not_copied": [{"path": p, "why": w} for p, w in skipped], "never_included": NOT_INCLUDED,
+                  "settings": None if kept_settings is None else {"file": SETTINGS, "count": len(kept_settings),
+                                                                  "sha256": hashlib.sha256(json.dumps(kept_settings, indent=1, sort_keys=True).encode()).hexdigest()}}
         files.publish(os.path.join(base, LIST), json.dumps(record, indent=1, sort_keys=True).encode())
         for d, _, _ in os.walk(base, topdown=False):
             sync(d)
         os.rename(base, final)              # The one step that makes it complete. It fails if anything has the name.
         sync(self.where)
         return {"result": "complete", "name": os.path.basename(final), "continuum": version, "files": len(kept), "size": done,
-                "not_copied": len(skipped), "never_included": NOT_INCLUDED}
+                "not_copied": len(skipped), "settings": "not reachable" if kept_settings is None else len(kept_settings),
+                "never_included": NOT_INCLUDED}
 
 
 def show(report):
