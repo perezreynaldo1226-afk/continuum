@@ -11,6 +11,7 @@ Steps (the update trial, on the disposable branch of PR #94):
   install-b PACKAGE   install version B over it (no sign-in)
   confirm-b           after opening version B
   look | show         read only
+  end                 end an unfinished trial where it is (you type END); it stays on record
 PACKAGE is a file name in a-Shell's top folder, for example UpdateTest-A-unsigned.ipa."""
 
 import hashlib
@@ -20,11 +21,11 @@ import sys
 import tarfile
 import urllib.request
 
-COMMIT = "5d07f864c28c75f42cf0834fbed8ef7cab0b2d66"
-SHA256 = "194ed758aa0331b8576a7c5d758de02ad981ef557f8d4562eabc485dabac2a5b"
+COMMIT = "87b7200d599e2fb96443f7ed4d4fc084a1931467"
+SHA256 = "eb231d460ad8cbc45eeff97b48296677b6b675bb025dee82c598ae7eaa6be08e"
 URL = "https://codeload.github.com/perezreynaldo1226-afk/continuum/tar.gz/" + COMMIT
 MODULE = "continuum_setup.update_trial"
-STEPS = {"install-a": 2, "confirm-a": 1, "install-b": 2, "confirm-b": 1, "look": 1, "show": 1}
+STEPS = {"install-a": 2, "confirm-a": 1, "install-b": 2, "confirm-b": 1, "look": 1, "show": 1, "end": 1}
 PRIVATE = ("install-a",)                     # The steps that sign in: through the owner's private server only.
 
 
