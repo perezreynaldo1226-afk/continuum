@@ -10,7 +10,7 @@ LIVE = False
 # Off until the owner allows the look of probe.py at a real phone. It opens nothing else.
 PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.
-TRIAL = False
+TRIAL = True
 # Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
 TRIAL_INVENTORY = False
 # Off until the owner allows prerequisites.py's request to register this iPhone, agreed to alone. It opens nothing else.
@@ -20,7 +20,7 @@ PREREQUISITE_CERTIFICATE = False
 # Off until the owner allows prerequisites.py's revocation of one certificate they choose, agreed to alone. It opens nothing else.
 PREREQUISITE_REVOKE = False
 # Off until the owner allows the owner's own anisette server (private_anisette.py), used alone. It opens nothing else: no sign-in.
-PRIVATE_ANISETTE = False
+PRIVATE_ANISETTE = True
 
 
 class Stop(Exception):

@@ -36,7 +36,8 @@ from . import Stop, __main__ as program, apple, files, journal, ledger as l, pac
 BASE = "continuum.qualification.trial1"
 EXECUTABLE = "Trial"
 # Size and SHA-256 of the unsigned package that the reviewed CI run built. None: no package is accepted.
-PACKAGE = None
+# This disposable head only: the owner's Mac built it (trial_app/build.py, Xcode 27.3), not the pinned CI (27.2 gives 12104 bytes).
+PACKAGE = {"size": 12106, "sha256": "e55482c3943c698b05addf482580d51279f73296a3b8dd7d2ef4562192256e5b"}
 CONTROL = "ContinuumTrialControl"       # In the package before signing.
 MARKER = "ContinuumTrialMarker"         # Added by signing: the attempt's number.
 RECORD, REPORT = "trial.json", "trial-report.json"
