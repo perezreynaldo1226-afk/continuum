@@ -58,9 +58,9 @@ class Copy:
             parts = {e["CFBundleIdentifier"]: e for e in [app] + inside}
             good = good and isinstance(self.signer, str) and self.signer != "" and len(parts) == len(inside) + 1 and \
                 set(parts) == set(self.bundles.values()) and all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
-                all(code[i]["certificate"] == self.certificate for i in parts) and \
+                (all(code[i]["certificate"] == self.certificate for i in parts) if not self.weaker(reading, code, parts) else True) and \
                 bool(app["Container"]) and self.group in app["GroupContainers"]
-            self.code = {r: code[i]["cdhash"] for r, i in self.bundles.items()} if good else {}
+            self.code = {} if self.weaker(reading, code, parts) else {r: code[i]["cdhash"] for r, i in self.bundles.items()} if good else {}
             self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items()} if good else {}
             # No other app has this storage.
             good = good and all(self.group in e[apple.GROUPS] for e in self.entitlements.values()) and \
@@ -73,6 +73,11 @@ class Copy:
                  apple.has(p["devices"], reading.udid)]
         # Until when it opens: as long as every part has a profile.
         self.until = min(max([p["until"] for p in known if p["identifier"].lower() == i.lower()] or [0]) for i in self.bundles.values())
+
+    @staticmethod
+    def weaker(reading, code, parts):
+        """Only for setup.FIRST_INSTALL_EVIDENCE, which the attempt sets on the reading: iOS said nothing of any part's code."""
+        return getattr(reading, "first_install", False) is True and not any(i in code for i in parts)
 
     def same_identity(self, other):
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])

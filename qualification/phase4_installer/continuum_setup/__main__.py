@@ -1,4 +1,4 @@
-"""continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]"""
+"""continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]   [--anisette=NAME]"""
 
 import argparse
 import os
@@ -23,6 +23,7 @@ def options(arguments):
     p.add_argument("--full", action="store_true", help="install again over the copy that is there")
     p.add_argument("--copy", help="which copy to repair, if there are more")
     p.add_argument("--release", default=".", help="the folder with keys.json, release.json and Continuum.ipa")
+    p.add_argument("--anisette", help="the anisette server for this sign-in, by name: one or two of apple.SERVERS, or private alone")
     return p.parse_args(arguments)
 
 
@@ -119,6 +120,9 @@ def read(path):
 def main(arguments=None):
     o = options(arguments)
     check_live()
+    if o.anisette is not None:
+        from . import apple
+        apple.choose_servers(o.anisette)        # Stops, before anything, for a name that isn't one.
     os.umask(0o077)
     home = folder()
     os.makedirs(home, mode=0o700, exist_ok=True)

@@ -15,7 +15,8 @@ if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=
 # It has no way to an account, to signing, or to change a phone.
 for word in ("sign_in","package","setup","Afc","AFC","HOUSE_ARREST","LOCKDOWN","urllib","requests","portal","http","app_container","install_profile","phone.Phone","upload","link.pair","pair_with_file","flow"):
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
-if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1:raise RuntimeError("a way was opened without review")
+if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1 or \
+        source["setup.py"].count("FIRST_INSTALL_EVIDENCE = False\n")!=1 or text.count("FIRST_INSTALL_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
 if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
 # The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
 trial=source["trial.py"].split('"""',2)[2]
@@ -94,6 +95,10 @@ with tempfile.TemporaryDirectory() as t:
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
                        **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)
+    # The owner's release keys and signed files, against Setup's own trust.py: with the same pinned cryptography.
+    print(f"Running test_continuum_release ({platform.system()}, Python {platform.python_version()})",flush=True)
+    subprocess.run([python,"-B","-m","unittest","test_continuum_release"],cwd=here,env={**os.environ,"PYTHONPATH":str(root)+os.pathsep+str(here)},
+                   check=True,timeout=300)
 # The Mac side of the owner's own anisette server: offline, with the Mac's own openssl and Caddy where they are.
 print(f"Running test_private_anisette_mac ({platform.system()}, Python {platform.python_version()})",flush=True)
 subprocess.run([sys.executable,"-B","-m","unittest","test_private_anisette_mac"],cwd=here,check=True,timeout=300)

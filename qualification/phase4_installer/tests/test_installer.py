@@ -943,6 +943,53 @@ class Signed(Case):
             self.assertIn("Signing went wrong", self.w.run())
 
 
+class FirstInstallEvidence(Case):
+    """setup.FIRST_INSTALL_EVIDENCE: what a real iPhone says, with no word of any part's code, for a first installation only."""
+
+    def setUp(self):
+        super().setUp()
+        kept = (setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE, phone.code_identities)
+        self.addCleanup(lambda: (setattr(setup, "SIGNER_CAN_BE_PROVEN", kept[0]), setattr(setup, "FIRST_INSTALL_EVIDENCE", kept[1]),
+                                 setattr(phone, "code_identities", kept[2])))
+        setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = False, True
+        phone.code_identities = lambda session: {}            # As every iPhone: nothing.
+
+    def test_a_first_installation_ends_opened(self):
+        file = self.w.installed()                            # The pairing file Continuum was given: the end of a first installation.
+        self.assertTrue(file.endswith(".mobiledevicepairing"), file)
+        self.assertIsNone(self.w.setup.journal.attempt)
+        self.assertIn(HOST, self.w.device.apps)
+
+    def test_off_nothing_starts(self):
+        setup.FIRST_INSTALL_EVIDENCE = False
+        self.stops("no way yet to prove", self.w.plan)
+
+    def test_never_for_a_renewal_or_a_repair(self):
+        self.w.installed()
+        for kind in (setup.RENEW, setup.REPAIR):
+            with self.assertRaises(Stop):
+                self.w.plan(kind)
+
+    def test_not_when_a_copy_is_there(self):
+        self.w.installed()
+        self.stops("no way yet to prove", self.w.plan)       # A copy is there: never over it on this evidence.
+
+    def test_the_marker_has_to_name_the_certificate_it_was_signed_with(self):
+        self.w.begin()
+        self.w.run()
+        d = self.w.device
+        d.apps[HOST] = dict(d.apps[HOST], **{phone.MARKER: dict(d.apps[HOST][phone.MARKER], certificate="0" * 64)})
+        self.w.device.restart()
+        self.assertIn("can't be proven", self.w.run())
+
+    def test_the_profiles_have_to_be_listed(self):
+        self.w.begin()
+        self.w.run()
+        self.w.device.profiles = []
+        self.w.device.restart()
+        self.assertIn("can't be proven", self.w.run())
+
+
 class Repair(Case):
     def setUp(self):
         super().setUp()

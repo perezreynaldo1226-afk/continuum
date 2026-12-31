@@ -13,6 +13,11 @@ from . import Stop, files, journal as j, ledger as l, package, phone as p, trust
 REPAIR_IS_DESIGNED = False
 # Off until phone.code_identities can ask an iPhone: what can't be proven afterwards is not started, with or without a computer.
 SIGNER_CAN_BE_PROVEN = False
+# Off until the owner allows, for a first installation only (no copy of Continuum on the iPhone before), what iOS does say in
+# place of each part's signer and code: Setup's own marker with the certificate it signed with, the same signer on every part,
+# the release's digest, the app group, and the very profiles of this attempt listed by iOS (#77: listed_and_same). Repairs,
+# renewals and an iPhone that has a copy keep SIGNER_CAN_BE_PROVEN.
+FIRST_INSTALL_EVIDENCE = False
 # (iOS version, build) on which installing without a computer was tried from start to end. No other one is accepted.
 QUALIFIED = frozenset()
 
@@ -63,9 +68,9 @@ class Setup:
             raise l.WrongStep()
         if any(q["flow"] != l.Ledger.FLOW for q in self.ledger.record["plans"]):
             raise Stop("An update of Continuum is not finished yet. Finish it first.")
-        if not SIGNER_CAN_BE_PROVEN:
-            raise Stop("There is no way yet to prove who signed an app on an iPhone. So nothing can be installed or repaired.")
         reading = phone.read()
+        if not SIGNER_CAN_BE_PROVEN and not (FIRST_INSTALL_EVIDENCE and kind == INSTALL and reading.copies() == ([], [])):
+            raise Stop("There is no way yet to prove who signed an app on an iPhone. So nothing can be installed or repaired.")
         if method == PHONE and (reading.os, reading.build) not in QUALIFIED:
             raise Stop("Installing without a computer was not tried on iOS %s (%s) yet. Use a computer." % (reading.os, reading.build))
         _, release = self.verify(keys, manifest, reading.os)
@@ -327,8 +332,13 @@ class Setup:
         raise Stop("The iPhone hasn't confirmed permission %d of %d. It is not sent again. Nothing was lost. %s" % (n, len(roles), RESTART))
 
     def copy_of(self, reading):
-        host = self.attempt()["target"]["bundles"]["host"]
-        return next((c for c in reading.copies()[0] if c.host == host), None)
+        a = self.attempt()
+        reading.first_install = self.first_install(a)
+        return next((c for c in reading.copies()[0] if c.host == a["target"]["bundles"]["host"]), None)
+
+    def first_install(self, a):
+        """Whether this attempt may rest on FIRST_INSTALL_EVIDENCE: a first installation, with no copy before."""
+        return bool(FIRST_INSTALL_EVIDENCE and not SIGNER_CAN_BE_PROVEN and a["kind"] == INSTALL and a["before"] is None)
 
     def tidy(self, phone):
         """Takes back what was uploaded: the signing key is in it. Only while no installation can use it any more."""
@@ -405,8 +415,9 @@ class Setup:
             set(a["profiles"]) == set(copy.bundles) and all(reading.has_profile(q["digest"]) for q in a["profiles"].values())
         if a["kind"] == RENEW:
             return bool(good and self.is_before(copy, a))
+        code = copy.code == {} and self.first_install(a) or all(copy.code[r] in a["code"].get(r, []) for r in copy.bundles)
         return bool(good and copy.digest == a["release"]["digest"] and (b is None or copy.path != b["path"] or copy.until > b["until"]) and
-                    all(copy.code[r] in a["code"].get(r, []) for r in copy.bundles))
+                    code)
 
     def opened(self, works, phone):
         """The user's answer: Continuum opens, and has taken the pairing file."""
