@@ -17,9 +17,9 @@ SIGNER_CAN_BE_PROVEN = False
 # place of each part's signer and code: Setup's own marker with the certificate it signed with, the same signer on every part,
 # the release's digest, the app group, and the very profiles of this attempt listed by iOS (#77: listed_and_same). Repairs,
 # renewals and an iPhone that has a copy keep SIGNER_CAN_BE_PROVEN.
-FIRST_INSTALL_EVIDENCE = False
+FIRST_INSTALL_EVIDENCE = True
 # (iOS version, build) on which installing without a computer was tried from start to end. No other one is accepted.
-QUALIFIED = frozenset()
+QUALIFIED = frozenset({("27.3.1", "24C101")})
 
 INSTALL, RENEW, REPAIR = "install", "renew", "repair"
 PHONE, COMPUTER = "phone", "computer"

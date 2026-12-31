@@ -77,7 +77,7 @@ class Trust(Case):
                        {"bundles": both("widget", "PlugIns/X.appex", "com.other.X")}, {"bundles": both("widget", "PlugIns/X.appex", BASE + ".share")},
                        {"artifact": {"size": 0, "sha256": "a" * 64}}, {"version": "1.x"}, {"sources": {}}):
             self.stops("damaged release", verify, None, m(**change))
-        self.assertEqual(trust.ROOT_KEYS, {})
+        self.assertEqual(trust.ROOT_KEYS, {"root-1": bytes.fromhex("b77c3888b342c57955bc3285fbbff813e87d77e19b376a4a4164c23bc1d6d8d3")})     # Disposable: the owner's one root key.
 
     def test_never_an_older_one(self):
         first = self.w.manifest
@@ -1549,7 +1549,9 @@ def offline(*_):
 socket.socket.connect = socket.socket.connect_ex = socket.socket.sendto = socket.create_connection = socket.getaddrinfo = offline
 from baristore.device import services, session
 from continuum_setup import Stop, __main__ as program, apple, phone, probe, setup, trust
-assert (continuum_setup.LIVE, setup.REPAIR_IS_DESIGNED, setup.SIGNER_CAN_BE_PROVEN, setup.QUALIFIED, trust.ROOT_KEYS) == (False, False, False, frozenset(), {})
+# Disposable: install is open for the owner's one iPhone, a first installation only; repair and the proof of a signer stay closed.
+assert (continuum_setup.LIVE, setup.REPAIR_IS_DESIGNED, setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE, setup.QUALIFIED, trust.ROOT_KEYS) == \
+    (True, False, False, True, frozenset({("27.3.1", "24C101")}), {"root-1": bytes.fromhex("b77c3888b342c57955bc3285fbbff813e87d77e19b376a4a4164c23bc1d6d8d3")})
 assert phone.code_identities(None) == {}
 home = tempfile.mkdtemp()
 program.folder = lambda: home
@@ -1560,10 +1562,7 @@ def closed(f, *a):
         assert "test build" in str(e), e
         return
     raise SystemExit("open: %r %r" % (f, a))
-for words in (["install"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"]):
-    closed(program.main, words)
-closed(phone.Phone, None, None, False)
-closed(apple.sign_in, "a", "b", None, None)
+program.check_live()
 assert set(probe.QUESTIONS) == {services.INSTALL, services.MISAGENT} and len(probe.QUESTIONS[services.INSTALL]) == 3
 assert {q.get("Command") or q["MessageType"] for v in probe.QUESTIONS.values() for q in v} == {"Browse", "Lookup", "CopyAll"}
 assert probe.Look.__mro__[1] is session.Session and session.Session.connect is not probe.Look.connect
