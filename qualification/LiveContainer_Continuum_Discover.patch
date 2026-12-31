@@ -1,0 +1,923 @@
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift b/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift
+new file mode 100644
+index 0000000..a0240ac
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift
+@@ -0,0 +1,667 @@
++// Discover on the engine's repositories (Phase 6, Batch 2). The look is the agreed Discovery (Phase 5: ChatGPT's
++// art-led card, Claude's order and source management); the data and every network step are the engine's Repos code:
++// LCReposViewModel reads sources, ReposPackageDownloader downloads and checks a package, and the engine's own install
++// (the Apps screen's import of a Repos download) adds it. Discover itself never writes an app, a file or a signature.
++
++import SwiftUI
++
++@available(iOS 17.0, *)
++struct ContinuumDiscover: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    @EnvironmentObject private var world: EngineWorld
++    @StateObject private var repos = LCReposViewModel()
++    @StateObject private var downloader = ReposPackageDownloader()
++    @State private var query = ""
++    @State private var sourceFilter: String?
++    @State private var showSources = false
++    @State private var adding: String?          // The address to preview, "" for an empty field.
++    @State private var said: String?
++    @State private var origins: [String: ContinuumOrigins.Record] = [:]
++
++    struct Listing: Identifiable, Hashable {
++        let app: ReposAppRecord
++        let source: LCReposViewModel.SourceItem
++        let relation: DiscoverRelation
++        var id: String { source.id + "|" + app.id }
++        static func == (a: Listing, b: Listing) -> Bool { a.id == b.id && a.relation == b.relation }
++        func hash(into h: inout Hasher) { h.combine(id) }
++    }
++
++    private var installed: [DiscoverInstalled] {
++        world.apps.compactMap { a in
++            a.model.appInfo.relativeBundlePath.map { DiscoverInstalled(path: $0, installedAt: a.model.appInfo.installationDate) }
++        }
++    }
++
++    private var listings: [Listing] {
++        let installed = installed
++        return repos.sources.flatMap { item -> [Listing] in
++            guard let catalog = item.source else { return [] }
++            return catalog.apps.map { app in
++                Listing(app: app, source: item, relation: DiscoverWorld.relation(
++                    listing: app.bundleIdentifier, latest: app.latestVersion.map { ($0.version, $0.buildVersion) },
++                    sourceKey: item.id, sourceIdentifier: catalog.identifier, origins: origins, installed: installed))
++            }
++        }
++    }
++
++    private var results: [Listing] {
++        listings.filter { l in
++            (sourceFilter == nil || l.source.id == sourceFilter) &&
++            DiscoverWorld.matches(query, [l.app.name, l.app.subtitle, l.app.developerName, l.source.displayName])
++        }
++    }
++
++    private var isBrowsing: Bool { query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sourceFilter == nil }
++
++    var body: some View {
++        NavigationStack {
++            Group {
++                if repos.sources.isEmpty {
++                    empty
++                } else {
++                    ScrollView { content.padding(ContinuumLayout.screenInset) }
++                        .refreshable { await repos.refreshAllSources() }
++                        .safeAreaInset(edge: .bottom, spacing: 0) { searchField }
++                }
++            }
++            .navigationBarHidden(true)
++            .navigationDestination(for: Listing.self) { l in
++                ContinuumDiscoverDetail(listing: l, downloader: downloader, open: { open(l) }, review: { said = $0 })
++            }
++        }
++        .tint(.continuumAction)
++        .sheet(isPresented: $showSources) {
++            ContinuumSources(repos: repos, filter: $sourceFilter, adding: $adding, isPresented: $showSources)
++        }
++        .sheet(item: Binding(get: { adding.map(AddressBox.init) }, set: { adding = $0?.text })) { box in
++            ContinuumAddSource(repos: repos, address: box.text) { adding = nil }
++        }
++        .alert("Discover", isPresented: Binding(get: { said != nil }, set: { if !$0 { said = nil } })) {
++            Button("OK", role: .cancel) { said = nil }
++        } message: { Text(said ?? "") }
++        .onAppear {
++            origins = ContinuumOrigins().all()
++            repos.loadSourcesIfNeeded()
++            takeLink()
++        }
++        // The engine records an origin when its install finishes; read again whenever the Library changes.
++        .onChange(of: world.apps.map(\.id)) { _, _ in origins = ContinuumOrigins().all() }
++        .onChange(of: sharedModel.pendingRepositoryAddress) { _, _ in takeLink() }
++        .onChange(of: repos.sources.map(\.id)) { _, ids in
++            if let f = sourceFilter, !ids.contains(f) { sourceFilter = nil }
++        }
++    }
++
++    // A livecontainer://source link: shown as a preview first, never added unasked.
++    private func takeLink() {
++        guard let raw = sharedModel.pendingRepositoryAddress else { return }
++        sharedModel.pendingRepositoryAddress = nil
++        adding = raw
++    }
++
++    private func open(_ l: Listing) {
++        guard let path = l.relation.path, let app = world.apps.first(where: { $0.model.appInfo.relativeBundlePath == path }) else {
++            said = "That app is no longer in your Library."
++            return
++        }
++        world.open(app)
++    }
++
++    @ViewBuilder private var content: some View {
++        VStack(alignment: .leading, spacing: 22) {
++            HStack(alignment: .firstTextBaseline) {
++                Text("Discover").font(.system(.largeTitle, design: .rounded).weight(.bold)).accessibilityAddTraits(.isHeader)
++                Spacer()
++                Button { showSources = true } label: {
++                    Text(repos.sources.count == 1 ? "1 Source" : "\(repos.sources.count) Sources").font(.subheadline.weight(.medium))
++                }
++            }
++            if downloader.isDownloading { progress }
++            if isBrowsing { browse } else { filtered }
++        }
++    }
++
++    private var progress: some View {
++        HStack(spacing: 10) {
++            ProgressView()
++            Text(downloader.statusText ?? "Downloading…").font(.footnote)
++            Spacer()
++            Button("Cancel", role: .cancel) { downloader.cancel() }.font(.footnote.weight(.semibold))
++        }
++        .padding(14).background(Color(.secondarySystemBackground), in: ContinuumShape.rounded(14))
++    }
++
++    @ViewBuilder private var browse: some View {
++        let all = results
++        let updates = all.filter { if case .update = $0.relation { return true }; return false }
++        let now = Date()
++        let new = all.filter { $0.relation == .get && DiscoverWorld.isNew($0.app.latestVersion?.releaseDate, now: now) }
++            .sorted { ($0.app.latestVersion?.releaseDate ?? .distantPast) > ($1.app.latestVersion?.releaseDate ?? .distantPast) }
++        let shown = Set(updates.map(\.id) + new.prefix(1).map(\.id))
++        if !updates.isEmpty {
++            Text("Updates for your apps").font(.title2.bold()).accessibilityAddTraits(.isHeader)
++            ForEach(updates) { row($0) }
++        }
++        if let first = new.first {
++            Text("New this week").font(.title2.bold()).accessibilityAddTraits(.isHeader)
++            NavigationLink(value: first) { ContinuumDiscoverCard(listing: first) }.buttonStyle(.plain)
++        }
++        ForEach(repos.sources) { item in
++            let apps = all.filter { $0.source.id == item.id && !shown.contains($0.id) }
++                .sorted { $0.app.name.localizedCaseInsensitiveCompare($1.app.name) == .orderedAscending }
++            VStack(alignment: .leading, spacing: 12) {
++                VStack(alignment: .leading, spacing: 2) {
++                    Text(item.displayName).font(.title2.bold()).accessibilityAddTraits(.isHeader)
++                    if let note = Self.note(item) { Text(note).font(.footnote).foregroundStyle(.secondary) }
++                }
++                ForEach(apps) { row($0) }
++            }
++        }
++    }
++
++    @ViewBuilder private var filtered: some View {
++        HStack {
++            Text(sourceFilter.flatMap { id in repos.sources.first { $0.id == id }?.displayName } ?? "Search results")
++                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
++            Spacer()
++            if sourceFilter != nil { Button("All Sources") { sourceFilter = nil } }
++        }
++        let found = results
++        if found.isEmpty { Text("No matching apps").foregroundStyle(.secondary) }
++        ForEach(found) { row($0) }
++    }
++
++    /// What a source's shelf says about itself, in plain words: only when something isn't as usual.
++    static func note(_ item: LCReposViewModel.SourceItem) -> String? {
++        if let reason = item.incompatibilityReason { return "Can't be used: \(reason)" }
++        if item.isLoading && item.source == nil { return "Reading…" }
++        if item.error != nil { return item.source == nil ? "Couldn't be read." : "Couldn't be reached. Showing what it listed when last read." }
++        return nil
++    }
++
++    private func row(_ l: Listing) -> some View {
++        HStack(spacing: 12) {
++            NavigationLink(value: l) {
++                HStack(spacing: 12) {
++                    ContinuumRepoIcon(url: l.app.iconURL, tint: l.app.tintColorHex, size: 52)
++                    VStack(alignment: .leading, spacing: 3) {
++                        Text(l.app.name).font(.headline).lineLimit(1)
++                        Text(Self.line(l)).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
++                    }
++                    Spacer(minLength: 2)
++                }.contentShape(Rectangle())
++            }.buttonStyle(.plain)
++            action(l)
++        }
++    }
++
++    static func line(_ l: Listing) -> String {
++        switch l.relation {
++        case .update(_, let from, let to): return "\(from) → \(to) · \(l.source.displayName)"
++        case .inLibrary(_, let v): return "In your Library · \(v)"
++        case .paused: return "Updates paused · this source changed"
++        case .get: return l.app.subtitle ?? l.app.developerName ?? l.source.displayName
++        }
++    }
++
++    @ViewBuilder private func action(_ l: Listing) -> some View {
++        switch l.relation {
++        case .inLibrary:
++            Button { open(l) } label: { ContinuumDiscoverActionLabel(title: "Open") }.buttonStyle(.plain)
++                .accessibilityLabel("Open \(l.app.name)")
++        case .paused:
++            NavigationLink(value: l) { ContinuumDiscoverActionLabel(title: "Review") }.buttonStyle(.plain)
++        case .update:
++            NavigationLink(value: l) { ContinuumDiscoverActionLabel(title: "Update") }.buttonStyle(.plain)
++                .accessibilityLabel("Update \(l.app.name)")
++        case .get:
++            NavigationLink(value: l) { ContinuumDiscoverActionLabel(title: "Get") }.buttonStyle(.plain)
++                .accessibilityLabel("Get \(l.app.name)")
++        }
++    }
++
++    private var empty: some View {
++        ContentUnavailableView {
++            Label("Apps come from sources you choose", systemImage: "safari")
++        } description: {
++            Text("A source is a list of apps someone publishes. Add one from a link you trust, and its apps appear here. Adding a source installs nothing.")
++        } actions: {
++            Button("Add a Source") { adding = "" }.buttonStyle(.borderedProminent)
++        }
++    }
++
++    private var searchField: some View {
++        HStack {
++            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
++            TextField("Find an app in your sources", text: $query).autocorrectionDisabled().textInputAutocapitalization(.never)
++                .accessibilityLabel("Search apps")
++            if !query.isEmpty {
++                Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Clear search")
++            }
++        }
++        .padding(12).background(Color(.secondarySystemBackground), in: Capsule())
++        .padding(.horizontal, ContinuumLayout.screenInset).padding(.vertical, 8).background(.regularMaterial)
++    }
++}
++
++private struct AddressBox: Identifiable {
++    let text: String
++    var id: String { text }
++}
++
++@available(iOS 17.0, *)
++struct ContinuumDiscoverActionLabel: View {
++    let title: String
++    var body: some View {
++        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.continuumAction)
++            .padding(.horizontal, 14).padding(.vertical, 10)
++            .background(Color.continuumAction.opacity(0.13), in: Capsule())
++            .frame(minHeight: 44)
++    }
++}
++
++/// An app's icon from its listing (an https address the catalog decoder accepted), or a plain mark in its own colour.
++@available(iOS 17.0, *)
++struct ContinuumRepoIcon: View {
++    let url: URL?
++    let tint: String?
++    var size: CGFloat = 52
++    var body: some View {
++        let shape = ContinuumShape.icon(side: size)
++        ZStack {
++            shape.fill(ContinuumRepoIcon.color(tint).gradient)
++            Image(systemName: "app.dashed").font(.system(size: size * 0.42, weight: .light)).foregroundStyle(.white.opacity(0.9))
++            if let url {
++                AsyncImage(url: url) { phase in
++                    if case .success(let image) = phase { image.resizable().scaledToFill() }
++                }
++            }
++        }
++        .frame(width: size, height: size).clipShape(shape)
++        .accessibilityHidden(true)
++    }
++
++    static func color(_ hex: String?) -> Color {
++        guard var h = hex?.trimmingCharacters(in: .whitespaces), !h.isEmpty else { return .gray }
++        if h.hasPrefix("#") { h.removeFirst() }
++        guard h.count == 6, let v = UInt32(h, radix: 16) else { return .gray }
++        return Color(red: Double(v >> 16 & 0xFF) / 255, green: Double(v >> 8 & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
++    }
++}
++
++/// The art-led card for the newest listing: its first screenshot if the source gives one, otherwise its own colour.
++@available(iOS 17.0, *)
++struct ContinuumDiscoverCard: View {
++    let listing: ContinuumDiscover.Listing
++    var body: some View {
++        let app = listing.app
++        VStack(alignment: .leading, spacing: 0) {
++            ZStack(alignment: .bottomLeading) {
++                ZStack {
++                    LinearGradient(colors: [ContinuumRepoIcon.color(app.tintColorHex), ContinuumRepoIcon.color(app.tintColorHex).opacity(0.45),
++                                            Color(red: 0.08, green: 0.16, blue: 0.23)], startPoint: .topLeading, endPoint: .bottomTrailing)
++                    if let shot = app.screenshots.first?.url {
++                        AsyncImage(url: shot) { phase in
++                            if case .success(let image) = phase { image.resizable().scaledToFill() }
++                        }
++                    } else {
++                        ContinuumRepoIcon(url: app.iconURL, tint: app.tintColorHex, size: 84)
++                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).padding(18)
++                    }
++                }
++                .frame(height: 210).frame(maxWidth: .infinity).clipped()
++                VStack(alignment: .leading, spacing: 5) {
++                    Text(listing.source.displayName).font(.caption.weight(.semibold))
++                    Text(app.name).font(.system(.largeTitle, design: .rounded).weight(.bold)).lineLimit(1).minimumScaleFactor(0.6)
++                    if let s = app.subtitle { Text(s).font(.subheadline).lineLimit(2) }
++                }
++                .foregroundStyle(.white).padding(18).frame(maxWidth: .infinity, alignment: .leading)
++                .background(LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom))
++            }
++            HStack(spacing: 12) {
++                if let v = app.latestVersion {
++                    Text(Self.released(v)).font(.caption).foregroundStyle(.secondary)
++                }
++                Spacer()
++                ContinuumDiscoverActionLabel(title: "Get")
++            }
++            .padding(14).background(Color(.secondarySystemBackground))
++        }
++        .clipShape(ContinuumShape.rounded(22))
++        .accessibilityElement(children: .combine)
++    }
++
++    static func released(_ v: ReposVersionRecord) -> String {
++        guard let date = v.releaseDate else { return "Version \(v.version)" }
++        return "Released \(date.formatted(.relative(presentation: .named))) · v\(v.version)"
++    }
++}
++
++/// One listing: what the source says about it, and the one thing to do next.
++@available(iOS 17.0, *)
++struct ContinuumDiscoverDetail: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    let listing: ContinuumDiscover.Listing
++    @ObservedObject var downloader: ReposPackageDownloader
++    let open: () -> Void
++    let review: (String) -> Void
++    @State private var reviewing = false
++
++    var body: some View {
++        let app = listing.app
++        ScrollView {
++            VStack(alignment: .leading, spacing: 20) {
++                HStack(alignment: .top, spacing: 15) {
++                    ContinuumRepoIcon(url: app.iconURL, tint: app.tintColorHex, size: 76)
++                    VStack(alignment: .leading, spacing: 5) {
++                        Text(app.name).font(.system(.title, design: .rounded).weight(.bold))
++                        if let s = app.subtitle { Text(s).font(.subheadline) }
++                        Text([app.developerName, listing.source.displayName].compactMap { $0 }.joined(separator: " · "))
++                            .font(.caption).foregroundStyle(.secondary)
++                    }
++                }
++                if case .paused = listing.relation {
++                    Label {
++                        Text("\(listing.source.displayName) now describes itself differently from when you installed \(app.name) from it. Until that's settled, Discover offers no update from it. \(app.name) stays in your Library with its data.")
++                    } icon: { Image(systemName: "pause.circle") }
++                    .font(.subheadline)
++                }
++                if !app.screenshots.isEmpty {
++                    ScrollView(.horizontal, showsIndicators: false) {
++                        HStack(spacing: 10) {
++                            ForEach(app.screenshots.prefix(8)) { shot in
++                                AsyncImage(url: shot.url) { phase in
++                                    if case .success(let image) = phase { image.resizable().scaledToFit() }
++                                    else { Color(.secondarySystemBackground) }
++                                }
++                                .frame(height: 260).clipShape(ContinuumShape.rounded(14))
++                            }
++                        }
++                    }
++                    .accessibilityLabel("Screenshots from the source")
++                }
++                if let d = app.latestVersion?.localizedDescription ?? app.localizedDescription {
++                    Text("About").font(.title2.bold()).accessibilityAddTraits(.isHeader)
++                    Text(d)
++                }
++                Divider()
++                Text("From the source").font(.headline)
++                facts(app)
++                Text("Whether it runs inside Continuum, or needs its own signature, depends on the app itself. Continuum checks when it's added.")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
++            .padding(ContinuumLayout.screenInset)
++        }
++        .navigationBarTitleDisplayMode(.inline)
++        .safeAreaInset(edge: .bottom) { bottom }
++        .sheet(isPresented: $reviewing) {
++            ContinuumDiscoverReview(listing: listing, downloader: downloader, done: { reviewing = false }, failed: review)
++                .environmentObject(sharedModel)
++        }
++    }
++
++    @ViewBuilder private func facts(_ app: ReposAppRecord) -> some View {
++        if let v = app.latestVersion {
++            LabeledContent("Version", value: v.buildVersion.map { "\(v.version) (\($0))" } ?? v.version)
++            if let d = v.releaseDate { LabeledContent("Released", value: d.formatted(date: .abbreviated, time: .omitted)) }
++            if let s = v.size { LabeledContent("Size", value: ByteCountFormatter.string(fromByteCount: s, countStyle: .file)) }
++            if let os = v.osRequirementText { LabeledContent("Needs", value: os) }
++            LabeledContent("Checksum", value: ContinuumDiscoverReview.checksum(v))
++        } else {
++            Text("The source lists no version that can be installed.").foregroundStyle(.secondary)
++        }
++        LabeledContent("Source", value: listing.source.url?.host ?? listing.source.displayName)
++    }
++
++    @ViewBuilder private var bottom: some View {
++        let title: String? = {
++            switch listing.relation {
++            case .inLibrary: return "Open"
++            case .update: return "Review Update…"
++            case .get: return listing.app.latestVersion == nil ? nil : "Review…"
++            case .paused: return nil
++            }
++        }()
++        if let title {
++            Button {
++                if case .inLibrary = listing.relation { open() } else { reviewing = true }
++            } label: { Text(title).frame(maxWidth: .infinity) }
++            .buttonStyle(.borderedProminent).controlSize(.large)
++            .disabled(downloader.isDownloading)
++            .padding(12).background(.regularMaterial)
++        }
++    }
++}
++
++/// Before anything is downloaded: what will happen, what is known about the package, and one button.
++@available(iOS 17.0, *)
++struct ContinuumDiscoverReview: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    let listing: ContinuumDiscover.Listing
++    @ObservedObject var downloader: ReposPackageDownloader
++    let done: () -> Void
++    let failed: (String) -> Void
++
++    static func checksum(_ v: ReposVersionRecord) -> String {
++        switch v.declaredSHA256 {
++        case .valid: return "Given (SHA-256)"
++        case .absent: return "Not given"
++        case .invalid: return "Not valid"
++        }
++    }
++
++    var body: some View {
++        NavigationStack {
++            List {
++                if let v = listing.app.latestVersion {
++                    Section {
++                        LabeledContent("App", value: listing.app.name)
++                        LabeledContent("Version", value: v.version)
++                        LabeledContent("From", value: listing.source.url?.host ?? listing.source.displayName)
++                        if let s = v.size { LabeledContent("Download", value: ByteCountFormatter.string(fromByteCount: s, countStyle: .file)) }
++                    }
++                    Section {
++                        switch v.declaredSHA256 {
++                        case .valid:
++                            Text("The source gives a checksum for this package. Continuum checks the download against it, and doesn't add it if they differ.")
++                        case .absent:
++                            Label("The source gives no checksum. Continuum can't check that the download is the package the source meant to publish.",
++                                  systemImage: "exclamationmark.triangle")
++                        case .invalid:
++                            Label("The source's checksum for this package isn't valid, so it can't be downloaded.", systemImage: "xmark.octagon")
++                        }
++                    } header: { Text("Checksum") }
++                    Section {
++                        Text("It's added through Continuum's usual install, which prepares it for this iPhone. If you already have an app with the same identifier, you choose whether to replace it or keep both.")
++                        if case .update = listing.relation {
++                            Text("Replacing keeps the app's data.")
++                        }
++                    } header: { Text("What happens") }
++                }
++            }
++            .navigationTitle(listing.relation == .get ? "Review" : "Review Update")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: done) }
++                ToolbarItem(placement: .confirmationAction) {
++                    Button(isUnverified ? "Download Anyway" : "Download") { download() }
++                        .disabled(!canDownload)
++                }
++            }
++        }
++        .presentationDetents([.medium, .large])
++    }
++
++    private var isUnverified: Bool {
++        if case .absent = listing.app.latestVersion?.declaredSHA256 { return true }
++        return false
++    }
++
++    private var canDownload: Bool {
++        guard let v = listing.app.latestVersion, !downloader.isDownloading else { return false }
++        if case .invalid = v.declaredSHA256 { return false }
++        return true
++    }
++
++    private func download() {
++        guard canDownload, let v = listing.app.latestVersion else { return }
++        let origin = LCRepositoryOrigin(source: listing.source.id, sourceIdentifier: listing.source.source?.identifier,
++                                        listing: listing.app.bundleIdentifier, version: v.version, build: v.buildVersion, sha256: "")
++        downloader.downloadAndHandoff(version: v, sharedModel: sharedModel, origin: origin) { failed($0) }
++        done()
++    }
++}
++
++/// Every source: what it is, whether it could be read, and what can be done with it. Removing never removes apps.
++@available(iOS 17.0, *)
++struct ContinuumSources: View {
++    @ObservedObject var repos: LCReposViewModel
++    @Binding var filter: String?
++    @Binding var adding: String?
++    @Binding var isPresented: Bool
++    @State private var removing: LCReposViewModel.SourceItem?
++
++    var body: some View {
++        NavigationStack {
++            List {
++                Section {
++                    Button("All Sources") { filter = nil; isPresented = false }
++                    ForEach(repos.sources) { item in
++                        Button { filter = item.id; isPresented = false } label: {
++                            HStack(spacing: 12) {
++                                ContinuumRepoIcon(url: item.primaryIconURL, tint: item.source?.tintColorHex, size: 40)
++                                VStack(alignment: .leading, spacing: 2) {
++                                    Text(item.displayName).foregroundStyle(.primary)
++                                    Text(Self.summary(item)).font(.footnote).foregroundStyle(.secondary)
++                                }
++                                Spacer()
++                                if item.isLoading { ProgressView() }
++                            }
++                        }
++                        .contextMenu {
++                            if let url = item.url { ShareLink(item: url) { Label("Share Link", systemImage: "square.and.arrow.up") } }
++                            Button("Check Now", systemImage: "arrow.clockwise") { Task { await repos.refreshSource(item) } }
++                            Button("Remove Source…", systemImage: "minus.circle", role: .destructive) { removing = item }
++                        }
++                        .swipeActions {
++                            Button("Remove", role: .destructive) { removing = item }
++                        }
++                    }
++                } footer: {
++                    Text("Removing a source never removes apps you already have. They stay in your Library.")
++                }
++            }
++            .navigationTitle("Sources")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Done") { isPresented = false } }
++                ToolbarItem(placement: .primaryAction) {
++                    Button("Add", systemImage: "plus") {
++                        isPresented = false
++                        // One sheet at a time: Add opens once this one has gone.
++                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { adding = "" }
++                    }
++                }
++            }
++            .confirmationDialog("Remove \(removing?.displayName ?? "this source")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
++                                titleVisibility: .visible) {
++                Button("Remove Source", role: .destructive) {
++                    if let item = removing { repos.removeSource(item) }
++                    removing = nil
++                }
++            } message: { Text("Its apps disappear from Discover. Apps you already have stay in your Library.") }
++        }
++    }
++
++    static func summary(_ item: LCReposViewModel.SourceItem) -> String {
++        let host = item.url?.host ?? item.rawStoredURL
++        if let note = ContinuumDiscover.note(item) { return "\(host) · \(note)" }
++        let n = item.source?.apps.count ?? 0
++        return "\(host) · \(n == 1 ? "1 app" : "\(n) apps")"
++    }
++}
++
++/// Adding a source: a preview first, read through the engine's own checks; added only on Add.
++@available(iOS 17.0, *)
++struct ContinuumAddSource: View {
++    @ObservedObject var repos: LCReposViewModel
++    @State var address: String
++    let close: () -> Void
++    @State private var preview: ReposCatalogRecord?
++    @State private var problem: String?
++    @State private var reading = false
++    @State private var saving = false
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section("Link") {
++                    TextField("https://", text: $address).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
++                        .onSubmit { Task { await read() } }
++                        .onChange(of: address) { _, _ in preview = nil; problem = nil }
++                    Button(reading ? "Reading…" : "Preview") { Task { await read() } }.disabled(reading || address.isEmpty)
++                }
++                if let problem {
++                    Section { Label(problem, systemImage: "exclamationmark.triangle") } header: { Text("Can't be added") }
++                }
++                if let p = preview {
++                    Section {
++                        HStack(spacing: 12) {
++                            ContinuumRepoIcon(url: p.iconURL, tint: p.tintColorHex, size: 44)
++                            VStack(alignment: .leading) {
++                                Text(p.name).font(.headline)
++                                Text(p.sourceURL.host ?? "").font(.footnote).foregroundStyle(.secondary)
++                            }
++                        }
++                        LabeledContent("Apps", value: "\(p.apps.count)")
++                        LabeledContent("Connection", value: "Secure (https)")
++                        if p.skippedAppCount > 0 { LabeledContent("Not usable", value: "\(p.skippedAppCount) listings") }
++                    } header: { Text("Preview") } footer: {
++                        Text("Adding a source only shows its apps in Discover. Nothing is downloaded or installed until you choose an app and review it.")
++                    }
++                }
++            }
++            .navigationTitle("Add Source")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close) }
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("Add") { Task { await add() } }.disabled(preview == nil || saving)
++                }
++            }
++            .task { if !address.isEmpty { await read() } }
++        }
++    }
++
++    private func read() async {
++        reading = true
++        defer { reading = false }
++        preview = nil
++        problem = nil
++        do {
++            let url = try ReposURLValidator.normalizeSourceURL(from: address)
++            let key = ReposURLValidator.canonicalSourceKey(url)
++            if repos.sources.contains(where: { $0.id == key }) {
++                problem = ReposValidationError.duplicateSource.localizedDescription
++                return
++            }
++            let data = try await ReposNetworkClient.fetchCatalogData(from: url)
++            preview = try ReposCatalogDecoder.decode(from: data, baseURL: url)
++        } catch {
++            problem = error.localizedDescription
++        }
++    }
++
++    private func add() async {
++        guard let p = preview else { return }
++        saving = true
++        defer { saving = false }
++        if let error = await repos.addSource(from: p.sourceURL.absoluteString) {
++            problem = error
++            preview = nil
++        } else {
++            close()
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+index fcd3eea..c964246 100644
+--- a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
++++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+@@ -1,6 +1,6 @@
+ // Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
+-// Discover, Activity and Settings show the engine's own screens (Repos, Renewal, Settings) until their batches replace
+-// them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
++// Discover is Continuum's own on the engine's Repos (Batch 2). Activity and Settings show the engine's own screens
++// (Renewal, Settings) until their batches replace them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
+ // engine's, so its links (a repository, a certificate) still land on the right tab.
+ 
+ import SwiftUI
+@@ -37,7 +37,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+         TabView(selection: $selection) {
+             ContinuumLibrary().environmentObject(world)
+                 .tabItem { Label("Library", systemImage: "square.grid.2x2") }.tag("library")
+-            discover
++            discover.environmentObject(world)
+                 .tabItem { Label("Discover", systemImage: "safari") }.tag("repos")
+             activity
+                 .tabItem { Label("Activity", systemImage: "waveform.path.ecg") }.tag("renewal")
+diff --git a/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift b/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift
+new file mode 100644
+index 0000000..5dac88d
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift
+@@ -0,0 +1,110 @@
++// Discover on the engine's repositories (Phase 6, Batch 2): what each listing is to the Library, and in which order.
++// Foundation only. Nothing here fetches, downloads or installs: the engine's Repos code does, unchanged.
++//
++// An app counts as "from" a listing only by its recorded origin: it was installed from that source's listing through
++// Discover, and it is still that installation. Never by its name or bundle identifier, which any package can claim.
++
++import Foundation
++
++// LCRepositoryOrigin, what Discover installed, is in LCRepositoryImport.swift beside the package that carries it.
++
++/// Origins by the app's folder (relativeBundlePath), each with the installation it belongs to.
++struct ContinuumOrigins {
++    struct Record: Codable, Equatable {
++        let origin: LCRepositoryOrigin
++        let installedAt: Date
++    }
++
++    static let key = "ContinuumRepositoryOrigins"
++    let defaults: UserDefaults
++
++    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
++
++    func all() -> [String: Record] {
++        guard let data = defaults.data(forKey: Self.key),
++              let found = try? JSONDecoder().decode([String: Record].self, from: data) else { return [:] }
++        return found
++    }
++
++    /// After an install from Discover: this folder now holds that package, installed at `installedAt`.
++    func record(_ origin: LCRepositoryOrigin, path: String, installedAt: Date) {
++        var found = all()
++        found[path] = Record(origin: origin, installedAt: installedAt)
++        save(found)
++    }
++
++    /// After any other install into this folder: whatever it was from before, it isn't now.
++    func forget(path: String) {
++        var found = all()
++        guard found.removeValue(forKey: path) != nil else { return }
++        save(found)
++    }
++
++    private func save(_ found: [String: Record]) {
++        if let data = try? JSONEncoder().encode(found) { defaults.set(data, forKey: Self.key) }
++    }
++}
++
++/// An installed app as Discover may know it: its folder and when it was installed. Nothing else is compared.
++struct DiscoverInstalled: Equatable {
++    let path: String
++    let installedAt: Date?
++}
++
++enum DiscoverRelation: Equatable {
++    /// Not installed from this listing, as far as anything recorded shows.
++    case get
++    /// Installed from this listing, at the version the listing still has.
++    case inLibrary(path: String, version: String)
++    /// Installed from this listing; the listing now has another version.
++    case update(path: String, from: String, to: String)
++    /// Installed from this listing, but the source now describes itself differently: no update is offered.
++    case paused(path: String)
++
++    var path: String? {
++        switch self {
++        case .get: return nil
++        case .inLibrary(let path, _), .update(let path, _, _), .paused(let path): return path
++        }
++    }
++}
++
++enum DiscoverWorld {
++    static let week: TimeInterval = 7 * 24 * 3600
++    /// Dates a little ahead of this device's clock still count as now; further ahead, they aren't believed.
++    static let clockSlack: TimeInterval = 24 * 3600
++
++    /// The same installation: same folder, and the date the engine wrote when it installed the package, to the second.
++    static func isSameInstallation(_ record: ContinuumOrigins.Record, _ app: DiscoverInstalled) -> Bool {
++        guard let at = app.installedAt else { return false }
++        return abs(at.timeIntervalSince(record.installedAt)) < 1
++    }
++
++    static func relation(listing: String, latest: (version: String, build: String?)?, sourceKey: String, sourceIdentifier: String?,
++                         origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> DiscoverRelation {
++        let ours = installed.compactMap { app -> (DiscoverInstalled, ContinuumOrigins.Record)? in
++            guard let r = origins[app.path], r.origin.source == sourceKey, r.origin.listing == listing,
++                  isSameInstallation(r, app) else { return nil }
++            return (app, r)
++        }.sorted { $0.0.path < $1.0.path }
++        guard let (app, record) = ours.first else { return .get }
++        if record.origin.sourceIdentifier != sourceIdentifier { return .paused(path: app.path) }
++        guard let latest else { return .inLibrary(path: app.path, version: record.origin.version) }
++        if latest.version != record.origin.version || (latest.build ?? "") != (record.origin.build ?? "") {
++            return .update(path: app.path, from: record.origin.version, to: latest.version)
++        }
++        return .inLibrary(path: app.path, version: record.origin.version)
++    }
++
++    /// Released within the last week by the listing's own date, and not in the future beyond the slack.
++    static func isNew(_ released: Date?, now: Date) -> Bool {
++        guard let released else { return false }
++        return released <= now.addingTimeInterval(clockSlack) && released > now.addingTimeInterval(-week)
++    }
++
++    static func matches(_ query: String, _ fields: [String?]) -> Bool {
++        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !q.isEmpty else { return true }
++        return fields.contains { $0?.localizedCaseInsensitiveContains(q) ?? false }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
+index 181f5b4..1049a06 100644
+--- a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
++++ b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
+@@ -9,6 +9,10 @@ struct LCRepositoryPackage: Equatable, Sendable {
+     // SHA-256 of the downloaded bytes, computed by Repos during the download
+     // and already compared with the hash the repository declares, if any.
+     let sha256: String
++    // BEGIN CONTINUUM DISCOVER ORIGIN
++    // The listing it was downloaded from, through Discover, with `sha256` as its package. Nil from anywhere else.
++    var origin: LCRepositoryOrigin? = nil
++    // END CONTINUUM DISCOVER ORIGIN
+ 
+     enum ImportError: LocalizedError, Equatable {
+         case notLocalPackage, unreadable, changed
+@@ -61,6 +65,21 @@ struct LCRepositoryPackage: Equatable, Sendable {
+     }
+ }
+ 
++// BEGIN CONTINUUM DISCOVER ORIGIN
++/// What Discover installed: the listing it came from and the exact package. Kept by Continuum, never in the app's bundle.
++struct LCRepositoryOrigin: Codable, Equatable, Sendable {
++    /// The source's canonical key (ReposURLValidator.canonicalSourceKey).
++    let source: String
++    /// What the source said it was when the app was installed (its `identifier`), if anything.
++    let sourceIdentifier: String?
++    /// The listing in that source: its bundleIdentifier field, as the source lists it.
++    let listing: String
++    let version: String
++    let build: String?
++    let sha256: String
++}
++// END CONTINUUM DISCOVER ORIGIN
++
+ // livecontainer://source?url=<address>, as existing repository links use it.
+ enum LCRepositoryLink {
+     static func address(in link: URL) -> String? {
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+index a227b74..06b7abd 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListOperations.swift
+@@ -143,7 +143,7 @@ extension LCAppListViewController {
+         do {
+             let root = attempt.folder
+             let claimed = try await Task.detached { try package.claim(in: root) }.value
+-            try await installIpaFile(claimed, attempt: attempt)
++            try await installIpaFile(claimed, attempt: attempt, origin: package.origin)
+         } catch {
+             showError(error.localizedDescription)
+         }
+@@ -153,7 +153,7 @@ extension LCAppListViewController {
+         extract(path, destination, progress)
+     }
+ 
+-    private func installIpaFile(_ url:URL, attempt: LCInstallAttempt) async throws {
++    private func installIpaFile(_ url:URL, attempt: LCInstallAttempt, origin: LCRepositoryOrigin? = nil) async throws {
+         let fm = FileManager()
+ 
+         let progress = Progress.discreteProgress(totalUnitCount: 100)
+@@ -293,6 +293,14 @@ extension LCAppListViewController {
+         }
+         finalNewApp.relativeBundlePath = appRelativePath
+         finalNewApp.isShared = appToReplace?.appInfo.isShared ?? false
++        // BEGIN CONTINUUM DISCOVER ORIGIN
++        // Whatever this folder held before, it holds this package now: from Discover's listing, or from nowhere Discover knows.
++        if let origin, let installedAt = finalNewApp.installationDate {
++            ContinuumOrigins().record(origin, path: appRelativePath, installedAt: installedAt)
++        } else {
++            ContinuumOrigins().forget(path: appRelativePath)
++        }
++        // END CONTINUUM DISCOVER ORIGIN
+ 
+         let model = LCAppModel(appInfo: finalNewApp, delegate: self)
+         if let appToReplace {
+diff --git a/LiveContainerSwiftUI/Views/LCTabView.swift b/LiveContainerSwiftUI/Views/LCTabView.swift
+index 884dc7f..526b23a 100644
+--- a/LiveContainerSwiftUI/Views/LCTabView.swift
++++ b/LiveContainerSwiftUI/Views/LCTabView.swift
+@@ -35,7 +35,7 @@ struct LCTabView: View {
+         if #available(iOS 17.0, *), ContinuumInterface.isAvailable {
+             ContinuumShell(selection: $sharedModel.selectedTab, showApps: { showHiddenAppsPage = true }) {
+                 if sharedModel.tabLayout.isVisible("repos") {
+-                    tabContent(LCTab(id: "repos", title: "", systemImage: ""))
++                    ContinuumDiscover()     // CONTINUUM DISCOVER: on the engine's Repos code, which stays for iOS 15-16.
+                 } else {
+                     ContentUnavailableView(sharedModel.multiLCStatus == 0 ? "Repositories are turned off in Settings" : "Repositories are only in the main Continuum",
+                                            systemImage: "safari")
+diff --git a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
+index 206ce55..b3f421d 100644
+--- a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
++++ b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
+@@ -1612,6 +1612,7 @@ final class ReposPackageDownloader: ObservableObject {
+     func downloadAndHandoff(
+         version: ReposVersionRecord,
+         sharedModel: SharedModel,
++        origin: LCRepositoryOrigin? = nil,      // CONTINUUM DISCOVER ORIGIN: its sha256 is replaced by the download's.
+         onError: @escaping (String) -> Void
+     ) {
+         guard !state.isDownloading else { return }
+@@ -1657,7 +1658,11 @@ final class ReposPackageDownloader: ObservableObject {
+                     }
+                     sharedModel.repositoryImport = LCRepositoryPackage(
+                         file: package.localURL,
+-                        sha256: package.sha256
++                        sha256: package.sha256,
++                        origin: origin.map {
++                            LCRepositoryOrigin(source: $0.source, sourceIdentifier: $0.sourceIdentifier, listing: $0.listing,
++                                               version: $0.version, build: $0.build, sha256: package.sha256)
++                        }
+                     )
+                     return true
+                 }

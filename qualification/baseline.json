@@ -64,10 +64,12 @@
         "LiveContainerSwiftUI/Views/Repos/LCReposView.swift",
         "LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumDesign.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumInteraction.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumShell.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumThread.swift",
+        "LiveContainerSwiftUI/Continuum/DiscoverWorld.swift",
         "LiveContainerSwiftUI/Continuum/EngineWorld.swift",
         "LiveContainerSwiftUI/Continuum/Library.xcstrings"
       ],
