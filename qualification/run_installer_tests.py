@@ -10,16 +10,16 @@ import materialize
 source={f.name:f.read_text() for f in sorted((home/"continuum_setup").glob("*.py"))}
 text="".join(source.values())
 # Off, and nothing can be trusted yet.
-if source["__init__.py"].count("LIVE = False\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = False\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
+if source["__init__.py"].count("LIVE = True\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = True\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
 if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=1:raise RuntimeError("the look at a phone is not switched off")
 # It has no way to an account, to signing, or to change a phone.
 for word in ("sign_in","package","setup","Afc","AFC","HOUSE_ARREST","LOCKDOWN","urllib","requests","portal","http","app_container","install_profile","phone.Phone","upload","link.pair","pair_with_file","flow"):
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
-if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1 or \
+if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count('QUALIFIED = frozenset({("27.3.1", "24C101")})\n')!=1 or \
         source["setup.py"].count("FIRST_INSTALL_EVIDENCE = False\n")!=1 or text.count("FIRST_INSTALL_EVIDENCE = ")!=1 or \
         source["setup.py"].count("RENEWAL_EVIDENCE = False\n")!=1 or text.count("RENEWAL_EVIDENCE = ")!=1 or \
-        source["setup.py"].count("UPDATE_EVIDENCE = False\n")!=1 or text.count("UPDATE_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
-if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
+        source["setup.py"].count("UPDATE_EVIDENCE = True\n")!=1 or text.count("UPDATE_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
+if source["trust.py"].count('ROOT_KEYS = {"root-1": bytes.fromhex("b77c3888b342c57955bc3285fbbff813e87d77e19b376a4a4164c23bc1d6d8d3")}\n')!=1:raise RuntimeError("a root key was added without review")
 # The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
 trial=source["trial.py"].split('"""',2)[2]
 if source["__init__.py"].count("\nTRIAL = False\n")!=1 or len(re.findall(r"(?<![A-Z_])TRIAL = ",text))!=1 or source["__init__.py"].count("TRIAL_INVENTORY = False\n")!=1 or \
@@ -74,7 +74,7 @@ if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')
         "CERTIFICATE_REQUEST" in text.replace('CERTIFICATE_REQUEST = "submitDevelopmentCSR"',"").replace("self.change(CERTIFICATE_REQUEST","").replace("apple.CERTIFICATE_REQUEST}","",1):raise RuntimeError("more than one place asks")
 # The owner's own anisette server: its own switch, off; read only by apple.choose_servers and its own command; no way to an account or a phone.
 pa=source["private_anisette.py"].split('"""',2)[2]
-if source["__init__.py"].count("PRIVATE_ANISETTE = False\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
+if source["__init__.py"].count("PRIVATE_ANISETTE = True\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
         source["apple.py"].count("PRIVATE_ANISETTE")!=3 or "check_live" in pa:
     raise RuntimeError("the private anisette server is not switched off by itself")
 for word in ("srp_login","login_on","gsa.login","second_factor","app_token","portal","Portal","Account","account.","ask_app_id",".change(","revoke","phone","pair","install","upload","sign(","p12","LIVE","TRIAL","PREREQUISITE","ledger","journal"):

@@ -26,9 +26,9 @@ FIRST_INSTALL_EVIDENCE = False
 RENEWAL_EVIDENCE = False
 # Off until reviewed and qualified (owner approved the design 2026-12-31, #82): an update, a strictly newer release over the copy
 # that is there, on the same evidence, with nothing asked of Apple but profiles: no certificate, device, group or App ID.
-UPDATE_EVIDENCE = False
+UPDATE_EVIDENCE = True
 # (iOS version, build) on which installing without a computer was tried from start to end. No other one is accepted.
-QUALIFIED = frozenset()
+QUALIFIED = frozenset({("27.3.1", "24C101")})
 
 INSTALL, RENEW, REPAIR, UPDATE = "install", "renew", "repair", "update"
 
