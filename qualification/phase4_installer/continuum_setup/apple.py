@@ -657,6 +657,43 @@ def first_headers(gs, server):
     return True
 
 
+def keep_headers_available(gs, route, status):
+    """For the active login only, wait for its original header service.
+    No Apple requests, proof repeats, new identities, cross-origin fallback,
+    resync replay, or retry of a 429/refusal. The pinned parser still owns
+    every header response. Two extra calls across the entire session."""
+    server, _, _, stamp = route
+    a = gs.anisette
+    real = a._get_headers
+    delays = iter((5, 10))
+
+    def fetch(client, origin, body):
+        while True:
+            try:
+                return real(client, origin, body)
+            except RuntimeError as e:
+                if record.phase not in ("password", "code", "token", "teams") or origin != server or \
+                        identity_stamp(a) != stamp or anisette.routes(server) != [server] or \
+                        not isinstance(body, dict) or set(body) != {"identifier", "adi_pb"} or \
+                        body != {"identifier": base64.b64encode(a.keychain_id).decode(),
+                                 "adi_pb": base64.b64encode(a.adi_pb).decode()} or \
+                        headers_fault(e) not in ("HTTP 502", "HTTP 503", "HTTP 504"):
+                    raise
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                status("Authentication server is busy. Waiting for fresh data; not signing in again.")
+                for _ in range(delay):
+                    admit()
+                    time.sleep(1)
+                admit()
+                # Recheck the binding after waiting; never send a different
+                # cached identity or a new request after cancellation.
+                if identity_stamp(a) != stamp or anisette.routes(server) != [server]:
+                    raise Stop("The active authentication route changed.")
+    a._get_headers = fetch
+
+
 def authenticate(email, password, ask, status):
     """Select a fresh-header route before any account request. Once login_on
     starts, never change the route or repeat the sign-in automatically."""
@@ -677,6 +714,7 @@ def authenticate(email, password, ask, status):
             record.pre_account_unavailable = True
             raise PreAccountUnavailable("Authentication data is unavailable on both approved servers.")
     server, adv, how, stamp = route
+    keep_headers_available(gs, route, status)
     status("Signing in to Apple")
     account = gsa.login_on(gs, email.strip().lower(), password, ask)
     gs.route = (server, how, adv)
