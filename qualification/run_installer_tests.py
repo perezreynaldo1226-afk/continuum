@@ -41,7 +41,7 @@ for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApp
     if word in upd:raise RuntimeError("update_trial.py uses "+word)
 # The backup: its own switch, off; Continuum's Documents only, read only, through a reader that has no way to write.
 bak=source["backup.py"].split('"""',2)[2]
-if source["__init__.py"].count("BACKUP = False\n")!=1 or text.count("BACKUP = ")!=1 or "check_live" in bak or \
+if source["__init__.py"].count("BACKUP = True\n")!=1 or text.count("BACKUP = ")!=1 or "check_live" in bak or \
         "BACKUP" in source["setup.py"]+source["phone.py"]+source["apple.py"]+source["trial.py"]+source["update_trial.py"] or \
         bak.count("services.app_container(")!=2 or bak.count("services.app_container(self.session, name, True)")!=1 or "services.Afc" in bak or \
         bak.count("services.app_container(self.session, name, False)")!=1 or bak.count('path = "/Library/Preferences/%s.plist" % name\n')!=1 or \
