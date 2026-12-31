@@ -133,10 +133,10 @@ index 0000000..1917fde
 +}
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift b/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift
 new file mode 100644
-index 0000000..55380d3
+index 0000000..475af85
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,294 @@
 +// Continuum's Library on the engine (Phase 6, Batch 1): the Phase 5 Library (design/phase5/LibraryLab, the thumb
 +// variant the owner chose: search at the bottom), over EngineWorld instead of pretend apps. Every action is real or
 +// isn't shown: open (the engine's launch), pin, and the engine's own Apps and Tweaks screens for everything else.
@@ -251,42 +251,25 @@ index 0000000..55380d3
 +@available(iOS 17.0, *)
 +struct LibraryStatus: View {
 +    @EnvironmentObject var world: EngineWorld
-+    /// One signature for all of them: Continuum's own.
-+    var ready: String { (world.apps.count == 1 ? "1 app" : "\(world.apps.count) apps") + " · signature valid" }
++    var count: String { world.apps.count == 1 ? "1 app" : "\(world.apps.count) apps" }
 +
++    /// Facts only: how many apps, and when Continuum opened. Whether the signature is valid now is Activity's to say.
 +    var body: some View {
-+        switch world.state {
-+        case .valid:
-+            Button { world.showStatus = true } label: {
-+                HStack(spacing: 6) {
-+                    Text(ready).foregroundStyle(.secondary)
-+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-+                }
-+                .font(.subheadline)
-+                .continuumTouchArea(vertical: 13.5)
++        let words = [count, world.signature.opened.map { "Continuum opened " + $0.formatted(date: .omitted, time: .shortened) }]
++            .compactMap { $0 }.joined(separator: " · ")
++        Button { world.showStatus = true } label: {
++            HStack(spacing: 6) {
++                Text(words).foregroundStyle(.secondary)
++                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
 +            }
-+            .buttonStyle(.plain)
-+            .continuumKeepLayout(vertical: 13.5)
-+            .accessibilityLabel(ready + ". Signing details")
-+        case .unknown:
-+            VStack(alignment: .leading, spacing: 8) {
-+                Label("Continuum's signature can't be checked here", systemImage: "questionmark.circle")
-+                    .font(.subheadline.weight(.semibold))
-+                Text("Apps may still open. Renewal shows what is known.").font(.footnote).foregroundStyle(.secondary)
-+                HStack {
-+                    Button("Show Renewal") { world.showRecovery() }.buttonStyle(.borderedProminent).controlSize(.small)
-+                    Button("Details") { world.showStatus = true }.controlSize(.small)
-+                }
-+            }
-+            .padding(12)
-+            .frame(maxWidth: .infinity, alignment: .leading)
-+            .background(ContinuumShape.rounded(14).fill(Color.gray.opacity(0.12)))
-+            .overlay(ContinuumShape.rounded(14).strokeBorder(Color.gray.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-+            .accessibilityElement(children: .contain)
++            .font(.subheadline)
++            .continuumTouchArea(vertical: 13.5)
 +        }
++        .buttonStyle(.plain)
++        .continuumKeepLayout(vertical: 13.5)
++        .accessibilityLabel(words + ". Renewal status isn't known here. Signing details")
 +    }
 +}
-+
 +
 +@available(iOS 17.0, *)
 +struct LibraryStatusDetail: View {
@@ -294,18 +277,15 @@ index 0000000..55380d3
 +    var body: some View {
 +        NavigationStack {
 +            List {
-+                switch world.state {
-+                case .valid(let opened):
-+                    LabeledContent("Signature", value: "Valid when Continuum opened")
-+                    LabeledContent("Opened", value: opened.formatted(date: .abbreviated, time: .shortened))
-+                case .unknown:
-+                    LabeledContent("Signature", value: "Can't be checked here")
++                LabeledContent("Renewal status", value: "Not known here")
++                if let opened = world.signature.opened {
++                    LabeledContent("Continuum opened", value: opened.formatted(date: .abbreviated, time: .shortened))
 +                }
 +                if let built = world.signature.builtIn {
 +                    LabeledContent("Profile in this copy", value: "until " + built.formatted(date: .abbreviated, time: .omitted))
 +                }
 +                LabeledContent("Apps inside Continuum", value: "\(world.apps.count)")
-+                Text("Every app here runs under Continuum's signature. iOS only opens Continuum while that signature is valid. A renewal installs a newer profile without changing this copy, so the profile in this copy may be older than the one in use. Activity shows renewals.")
++                Text("Every app here runs under Continuum's signature. That Continuum opened shows it could open then, not that it still can. A renewal installs a newer profile without changing this copy, so the profile in this copy may be older than the one in use. Activity shows renewals.")
 +                    .font(.footnote).foregroundStyle(.secondary)
 +            }
 +            .navigationTitle("Signing")
@@ -331,23 +311,15 @@ index 0000000..55380d3
 +    }
 +}
 +
-+/// Nothing while it opens. Unknown: dimmed a little, with a dashed outline, so it doesn't look like an expiry.
++/// No per-app state: nothing here knows one, so an app looks as it does, and the dashed Thread says it for all of them.
++/// Only while the engine is opening it, a progress mark.
 +@available(iOS 17.0, *)
 +struct LibraryStateLook: ViewModifier {
 +    @EnvironmentObject var world: EngineWorld
 +    let app: EngineApp
 +    let side: CGFloat
 +    func body(content: Content) -> some View {
-+        let h = world.health(app)
 +        content
-+            .saturation(h == .ready ? 1 : 0.25)
-+            .opacity(h == .ready ? 1 : 0.8)
-+            .overlay {
-+                if h == .unknown {
-+                    ContinuumShape.icon(side: side)
-+                        .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])).foregroundStyle(.secondary)
-+                }
-+            }
 +            .overlay {
 +                if world.opening == app.id { ProgressView().tint(.white) }
 +            }
@@ -383,9 +355,6 @@ index 0000000..55380d3
 +                LibraryIcon(app: app, side: 44).modifier(LibraryStateLook(app: app, side: 44))
 +                Text(app.name).lineLimit(1).foregroundStyle(.primary)
 +                Spacer()
-+                if world.health(app) != .ready {
-+                    Text("Can't be checked").font(.caption).foregroundStyle(.secondary)
-+                }
 +            }
 +            .padding(.vertical, 8)
 +            .contentShape(Rectangle())
@@ -403,7 +372,6 @@ index 0000000..55380d3
 +    let limit: Int
 +    func body(content: Content) -> some View {
 +        let pinned = world.pinned.contains(app.id)
-+        let h = world.health(app)
 +        content
 +            .contextMenu {
 +                Button(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin") { world.togglePin(app, limit: limit) }
@@ -412,7 +380,7 @@ index 0000000..55380d3
 +            } preview: {
 +                VStack(spacing: 8) { LibraryIcon(app: app, side: 84); Text(app.name).font(.headline) }.padding(24)
 +            }
-+            .accessibilityLabel(app.name + (h == .ready ? "" : ", status can't be checked"))
++            .accessibilityLabel(app.name)
 +            .accessibilityHint("Opens the app")
 +            .accessibilityAction(named: pinned ? "Unpin" : "Pin") { world.togglePin(app, limit: limit) }
 +            .accessibilityAction(named: "Manage in Apps") { world.showApps() }
@@ -465,10 +433,10 @@ index 0000000..55380d3
 +func library(_ key: String.LocalizationValue) -> String { String(localized: key, table: "Library") }
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
 new file mode 100644
-index 0000000..143c665
+index 0000000..fcd3eea
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,85 @@
 +// Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
 +// Discover, Activity and Settings show the engine's own screens (Repos, Renewal, Settings) until their batches replace
 +// them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
@@ -481,7 +449,6 @@ index 0000000..143c665
 +    @Binding var selection: String
 +    @StateObject private var world: EngineWorld
 +    @State private var showTweaks = false
-+    @Environment(\.scenePhase) private var phase
 +    let showApps: () -> Void
 +    let discover: Discover
 +    let activity: Activity
@@ -527,13 +494,11 @@ index 0000000..143c665
 +        }
 +        .onChange(of: selection) { _, tab in
 +            // What the engine asks for by its own tab names: Apps is the Library; Tweaks opens as a sheet. An AddOn's
-+            // tab has no place here yet: the Library is shown instead.
++            // tab has no place here yet (until Settings gives them one): the Library is shown instead. On iOS 15-16
++            // the engine's own tabs, AddOns included, are unchanged.
 +            guard !Self.tags.contains(tab) else { return }
 +            selection = "library"
 +            if tab == "tweaks" { showTweaks = true }
-+        }
-+        .onChange(of: phase) { _, now in
-+            if now == .active { world.refresh() }
 +        }
 +    }
 +}
@@ -733,10 +698,10 @@ index 0000000..06dc0e2
 +#endif
 diff --git a/LiveContainerSwiftUI/Continuum/EngineWorld.swift b/LiveContainerSwiftUI/Continuum/EngineWorld.swift
 new file mode 100644
-index 0000000..390e2b8
+index 0000000..444cd49
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/EngineWorld.swift
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,152 @@
 +// Continuum on the engine (Phase 6, Batch 1): what the Library shows, read from LiveContainer itself. It only reads:
 +// the apps the engine has loaded, and the expiry date in this app's own provisioning profile. Opening an app goes
 +// through the engine's own launch, as its Apps screen does. Nothing here signs, installs, renews or uses the network.
@@ -745,30 +710,18 @@ index 0000000..390e2b8
 +import SwiftUI
 +
 +// BEGIN CONTINUUM ENGINE SIGNATURE
-+/// What is known about the signature every app inside Continuum runs under. Renewal can install a newer profile
-+/// without touching the app, so the profile built into this copy is only a historical fact: never proof that the
-+/// signature has expired, and never a reason not to open an app (the engine's own launch decides that). The one
-+/// current evidence is that iOS opened Continuum at all, which it only does while a valid profile is installed.
++/// Two facts, neither of them the current signing state. Renewal can install a newer profile without touching the app,
++/// so the profile built into this copy is only history; and that iOS started Continuum shows it could open then, not
++/// that it still can. Neither is a reason to refuse an app (the engine's own launch decides) or to call one ready or
++/// expired: until there is current, qualified evidence, the Library says the renewal status isn't known here.
 +struct EngineSignature: Equatable {
-+    /// When this process started: iOS let Continuum open then.
++    /// When this process started.
 +    let opened: Date?
 +    /// The ExpirationDate of the profile built into this copy, if it could be read.
 +    let builtIn: Date?
 +
-+    enum State: Equatable {
-+        case valid(opened: Date)     // Opened while the built-in profile was still valid, or after it ran out (so a newer one is installed).
-+        case unknown                 // Nothing current proves it: the built-in profile ran out while Continuum stayed open, or nothing could be read.
-+    }
-+
-+    func state(now: Date) -> State {
-+        guard let opened, opened <= now else { return .unknown }
-+        guard let builtIn else { return .unknown }
-+        // Ran out before Continuum opened: iOS opened it anyway, so a newer profile was installed (a renewal).
-+        // Still valid now: as far as anything here can tell, it is. Ran out while open: it may or may not be renewed.
-+        return builtIn <= opened || builtIn > now ? .valid(opened: opened) : .unknown
-+    }
-+
-+    var readiness: ThreadReadiness { state(now: Date()) == .unknown ? .unknown : .ready }
++    /// Whatever the facts: nothing here proves whether the signature holds now.
++    var readiness: ThreadReadiness { .unknown }
 +
 +    static func read(profile: URL? = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
 +                     opened: Date? = processStart()) -> EngineSignature {
@@ -811,8 +764,6 @@ index 0000000..390e2b8
 +final class EngineWorld: ObservableObject {
 +    @Published private(set) var apps: [EngineApp] = []
 +    @Published private(set) var signature = EngineSignature(opened: nil, builtIn: nil)
-+    /// Read again when Continuum comes back to the front, and when the built-in profile's date passes.
-+    @Published private(set) var now = Date()
 +    @Published var pinned: [String] {
 +        didSet { defaults.set(pinned, forKey: Self.pinsKey) }
 +    }
@@ -835,36 +786,28 @@ index 0000000..390e2b8
 +    private var watching: AnyCancellable?
 +
 +    init(model: SharedModel = DataManager.shared.model, defaults: UserDefaults = .standard,
-+         signature: @escaping () -> EngineSignature = { EngineSignature.read() }, clock: @escaping () -> Date = Date.init) {
++         signature: @escaping () -> EngineSignature = { EngineSignature.read() }) {
 +        self.defaults = defaults
 +        pinned = defaults.stringArray(forKey: Self.pinsKey) ?? []
 +        asList = defaults.bool(forKey: Self.listKey)
 +        self.signature = signature()
-+        self.clock = clock
-+        now = clock()
++        source = model
 +        // The engine's list, in its own order; it changes when an app is added, removed or hidden there. Hidden apps
 +        // are in another list, which the Library never shows, also not in search.
 +        watching = model.$apps.receive(on: RunLoop.main).sink { [weak self] list in
 +            self?.apps = list.map { EngineApp(id: $0.gridIdentifier, model: $0) }
 +        }
-+        // The state can only change when the built-in date passes: then look again.
-+        ticking = Timer.publish(every: 60, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.refresh() }
 +    }
 +
-+    private let clock: () -> Date
-+    private var ticking: AnyCancellable?
++    private let source: SharedModel
 +
-+    func refresh() { now = clock() }
++    /// In the engine's own list as it is now (not the copy the Library last drew): a removed or hidden app isn't opened.
++    func isListed(_ model: LCAppModel) -> Bool { source.apps.contains { $0 === model } }
 +
-+    /// The very model the engine lists now: an app removed or hidden after the Library drew it isn't opened.
-+    func isListed(_ model: LCAppModel) -> Bool { apps.contains { $0.model === model } }
-+
-+    var state: EngineSignature.State { signature.state(now: now) }
-+
-+    func health(_ app: EngineApp) -> ThreadReadiness { state == .unknown ? .unknown : .ready }
++    func health(_ app: EngineApp) -> ThreadReadiness { signature.readiness }
 +
 +    var segments: [ThreadSegment] {
-+        [ThreadSegment(id: "engine", name: "Continuum's signature", apps: apps.count, readiness: state == .unknown ? .unknown : .ready)]
++        [ThreadSegment(id: "engine", name: "Continuum's signature", apps: apps.count, readiness: signature.readiness)]
 +    }
 +
 +
@@ -902,7 +845,8 @@ index 0000000..390e2b8
 +                if model.appInfo.isLocked || model.appInfo.isHidden {
 +                    guard try await LCUtils.authenticateUser() else { return }
 +                }
-+                guard isListed(model) else { return }       // Removed or hidden meanwhile.
++                // Authentication takes time: removed, hidden, started or being signed meanwhile.
++                guard isListed(model), !model.isAppRunning, !model.isSigningInProgress else { return }
 +                try await model.runApp()
 +            } catch {
 +                said = error.localizedDescription

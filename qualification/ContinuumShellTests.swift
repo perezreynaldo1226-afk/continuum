@@ -18,18 +18,13 @@ struct ContinuumShellTests {
     @MainActor static func main() async throws {
         let day: TimeInterval = 86_400
         let now = Date(timeIntervalSince1970: 2_000_000_000)
-        func state(opened: Date?, builtIn: Date?) -> EngineSignature.State { EngineSignature(opened: opened, builtIn: builtIn).state(now: now) }
-
-        // The case renewal makes: the profile in this copy ran out, and iOS opened Continuum after that.
-        try require(state(opened: now - day, builtIn: now - 3 * day) == .valid(opened: now - day),
-                    "renewed without reinstalling: the old profile in this copy doesn't make it expired")
-        try require(state(opened: now - day, builtIn: now + 3 * day) == .valid(opened: now - day), "opened, profile still valid: valid")
-        try require(state(opened: now - 3 * day, builtIn: now - day) == .unknown, "ran out while open: unknown, not expired")
-        try require(state(opened: nil, builtIn: now + 3 * day) == .unknown, "a future date without the opening: unknown")
-        try require(state(opened: now - day, builtIn: nil) == .unknown, "no profile date: unknown")
-        try require(state(opened: now + day, builtIn: now + 3 * day) == .unknown, "an opening after now: unknown")
-        try require(EngineSignature(opened: now - 3 * day, builtIn: now - day).state(now: now - 2 * day) == .valid(opened: now - 3 * day),
-                    "the same facts before the date passed: valid")
+        // Every combination of the two facts: an old profile in this copy, a newer one, none; opened or not.
+        for opened in [now - 3 * day, now - day, nil] as [Date?] {
+            for builtIn in [now - 5 * day, now - 2 * day, now + 3 * day, nil] as [Date?] {
+                try require(EngineSignature(opened: opened, builtIn: builtIn).readiness == .unknown,
+                            "opened \(opened.map { "\(Int(($0.timeIntervalSince(now)) / day))d" } ?? "?"), profile \(builtIn.map { "\(Int(($0.timeIntervalSince(now)) / day))d" } ?? "none"): neither valid nor expired")
+            }
+        }
 
         try require(EngineSignature.expiry(in: profile("<key>ExpirationDate</key><date>2033-05-20T00:00:00Z</date>")) != nil, "the date is read")
         try require(EngineSignature.expiry(in: profile("<key>Name</key><string>x</string>")) == nil, "no date: none")
@@ -45,15 +40,11 @@ struct ContinuumShellTests {
         let defaults = UserDefaults(suiteName: "continuum-shell-tests-\(getpid())")!
         let apps = (0..<6).map { LCAppModel("App \($0)", "com.example.\($0)") }
         model.apps = apps
-        var clock = now
         let world = EngineWorld(model: model, defaults: defaults,
-                                signature: { EngineSignature(opened: now - 3 * day, builtIn: now - day / 2) }, clock: { clock })
+                                signature: { EngineSignature(opened: now - day, builtIn: now - 3 * day) })   // Renewed: old profile, opened later.
         try await Task.sleep(nanoseconds: 50_000_000)
         try require(world.apps.map(\.id) == apps.map(\.gridIdentifier), "the engine's apps, in its order")
-        try require(world.health(world.apps[0]) == .unknown, "ran out while open: every app unknown")
-        clock = now - day
-        world.refresh()
-        try require(world.health(world.apps[0]) == .ready, "looked at again: the state follows the clock")
+        try require(world.segments.map(\.readiness) == [.unknown], "the Thread doesn't claim a state")
 
         for a in world.apps.prefix(4) { world.togglePin(a, limit: 4) }
         world.togglePin(world.apps[4], limit: 4)
@@ -85,11 +76,27 @@ struct ContinuumShellTests {
         try await Task.sleep(nanoseconds: 50_000_000)
         try require(present.model.launches == 1, "locked and authenticated: opened once")
         present.model.appInfo.isLocked = false
-        clock = now
-        world.refresh()
-        world.open(present)                                    // Unknown is no reason to refuse: the engine decides.
+        world.open(present)                                    // An old profile in this copy is no reason to refuse.
         try await Task.sleep(nanoseconds: 50_000_000)
-        try require(present.model.launches == 2 && world.said == "launch error", "opened when unknown; the engine's error is shown")
+        try require(present.model.launches == 2 && world.said == "launch error", "opened with an old profile in this copy; the engine's error is shown")
+
+        // The engine's own list decides, not the copy the Library drew last: removed just now, before it was delivered.
+        let last = world.apps.first { $0.model === apps[5] }!
+        model.apps.removeAll { $0 === apps[5] }
+        try require(!world.isListed(apps[5]) && world.apps.contains { $0.model === apps[5] },
+                    "the engine's list counts before the Library's copy has caught up")
+        world.open(last)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try require(apps[5].launches == 0, "removed from the engine's list just now: not opened")
+
+        // Started while authentication was asked.
+        let slow = world.apps.first { $0.model === apps[4] }!
+        slow.model.appInfo.isLocked = true
+        LCUtils.whileAsking = { slow.model.running = true }
+        world.open(slow)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        try require(slow.model.launches == 0, "started while authenticating: not opened again")
+        LCUtils.whileAsking = {}
         defaults.removePersistentDomain(forName: "continuum-shell-tests-\(getpid())")
     }
 }

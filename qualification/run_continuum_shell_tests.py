@@ -18,7 +18,7 @@ for f in sorted((root/"Continuum").glob("*.swift")):
     if f.name!="EngineWorld.swift" and "runApp" in s:raise RuntimeError(f"{f.name} launches on its own")
 # Nothing may refuse an app on a date, or call a signature expired.
 library=(root/"Continuum/ContinuumLibrary.swift").read_text()
-for word in (".expired","Needs renewal","blocked"):
+for word in (".expired",".ready","Needs renewal","blocked","signature valid"):
     if word in library or word in world:raise RuntimeError(f"a date-based claim is back: {word}")
 print("Shell wiring present; the Continuum files only read and launch through the engine.",flush=True)
 if not shutil.which("swiftc"):p.error("Swift compiler unavailable")

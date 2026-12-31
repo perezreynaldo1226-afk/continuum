@@ -25,5 +25,6 @@ final class SharedModel: ObservableObject { @Published var apps: [LCAppModel] = 
 final class DataManager { static let shared = DataManager(); let model = SharedModel() }
 enum LCUtils {
     nonisolated(unsafe) static var allow = true
-    static func authenticateUser() async throws -> Bool { allow }
+    nonisolated(unsafe) static var whileAsking: () -> Void = {}
+    static func authenticateUser() async throws -> Bool { whileAsking(); return allow }
 }
