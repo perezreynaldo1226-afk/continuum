@@ -39,6 +39,16 @@ for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApp
              ".give_pairing(",".take_back_pairing(","write_file","pair_with_file","link.pair","p12","account.certificate(","account.device(",
              "account.group(","account.profile(","ask_app_id(","SIGNER_CAN_BE_PROVEN","import_certificate"):
     if word in upd:raise RuntimeError("update_trial.py uses "+word)
+# The backup: its own switch, off; Continuum's Documents only, read only, through a reader that has no way to write.
+bak=source["backup.py"].split('"""',2)[2]
+if source["__init__.py"].count("BACKUP = False\n")!=1 or text.count("BACKUP = ")!=1 or "check_live" in bak or \
+        "BACKUP" in source["setup.py"]+source["phone.py"]+source["apple.py"]+source["trial.py"]+source["update_trial.py"] or \
+        bak.count("services.app_container(")!=1 or bak.count("services.app_container(self.session, name, True)")!=1 or "services.Afc" in bak or \
+        len(re.findall(r"\._op\(",bak))!=1 or bak.count("self._afc._op(GET_FILE_INFO,")!=1 or bak.count("GET_FILE_INFO = 0x0A\n")!=1:
+    raise RuntimeError("the backup is not switched off by itself, or reads more than it may")
+for word in ("write_file",".install(","install_","upload","sign_in","sign(","Account","portal","apple.","give_pairing","take_back_pairing","add_profile",
+             "pair_with_file","link.pair","p12","VendContainer","os.remove","shutil.rmtree","os.unlink","ledger.keep","journal.update"):
+    if word in bak:raise RuntimeError("backup.py uses "+word)
 # The prerequisites: their own switch, off; only the two requests they were designed for, through Continuum's one way to each.
 pre=source["prerequisites.py"].split('"""',2)[2]
 if any(source["__init__.py"].count(s+" = False\n")!=1 or text.count(s+" = ")!=1 for s in ("PREREQUISITE_DEVICE","PREREQUISITE_CERTIFICATE","PREREQUISITE_REVOKE")) or "check_live" in pre or \
@@ -109,7 +119,7 @@ with tempfile.TemporaryDirectory() as t:
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
-    for f in ("test_installer","test_exchange","test_trial","test_update_trial","test_prompt","test_signin","test_attempts","test_prerequisites","test_private_anisette"):
+    for f in ("test_installer","test_exchange","test_trial","test_update_trial","test_backup","test_prompt","test_signin","test_attempts","test_prerequisites","test_private_anisette"):
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
                        **({"TRIAL_IPA":real} if real else {}),**updates},check=True,timeout=300)
