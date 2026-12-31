@@ -17,6 +17,7 @@ cp "$here"/Sources/*.swift "$here"/../Design/ContinuumDesign.swift "$here"/../Th
 [ -f "$here/../Design/ContinuumInteraction.swift" ] && cp "$here/../Design/ContinuumInteraction.swift" "$proj/App/"
 cp -R "$theirs/SettingsLab/IconPreviews" "$proj/IconPreviews"
 cp "$here/Info.plist" "$proj/Info.plist"
+cp "$here/../LibraryLab/Resources/Library.xcstrings" "$proj/App/"   # Xcode compiles the catalog itself here.
 cp "$here"/UITests/*.swift "$proj/UITests/"
 cat > "$proj/Continuum.xcodeproj/project.pbxproj" <<'PBX'
 // !$*UTF8*$!

@@ -175,8 +175,8 @@ struct LibraryScreen: View {
                 }
             }
             .sensoryFeedback(.selection, trigger: lab.pinned)
-            .sheet(item: $lab.blocked) { app in Blocked(app: app).presentationDetents([.medium]) }
-            .sheet(isPresented: $lab.showStatus) { StatusDetail().presentationDetents([.medium]) }
+            .sheet(item: $lab.blocked) { app in Blocked(app: app).continuumSheetHeight() }
+            .sheet(isPresented: $lab.showStatus) { StatusDetail().continuumSheetHeight() }
             .onAppear {
                 guard !appeared else { return }
                 appeared = true
@@ -249,14 +249,13 @@ struct StatusLine: View {
         } else {
             let single = c.expired + c.unknown == 1 ? lab.apps.first { lab.health($0) != .ready } : nil
             let tint: Color = c.expired > 0 ? .continuumRenewal : .gray
-            let still = c.open == 0 ? "No app has a ready signature" : single != nil ? "Your other " + apps(c.open) + " aren't affected"
-                : apps(c.open) + (c.open == 1 ? " isn't affected" : " aren't affected")
-            let words = [c.expired > 0 && c.unknown > 0 ? apps(c.unknown) + " can't be checked" : nil, still]
+            let still = c.open == 0 ? library("No app has a ready signature")
+                : single != nil ? library("Your other \(c.open) apps aren't affected") : library("\(c.open) apps aren't affected")
+            let words = [c.expired > 0 && c.unknown > 0 ? library("\(c.unknown) apps can't be checked") : nil, still]
                 .compactMap { $0 }.joined(separator: " · ")
             VStack(alignment: .leading, spacing: 8) {
-                Label(single.map { "\($0.name) " + (c.expired > 0 ? "needs renewal" : "can't be checked") }
-                          ?? (c.expired > 0 ? apps(c.expired) + (c.expired == 1 ? " needs renewal" : " need renewal")
-                              : apps(c.unknown) + " can't be checked"),
+                Label(single.map { c.expired > 0 ? library("\($0.name) needs renewal") : library("\($0.name) can't be checked") }
+                          ?? (c.expired > 0 ? library("\(c.expired) apps need renewal") : library("\(c.unknown) apps can't be checked")),
                       systemImage: c.expired > 0 ? "clock.badge.exclamationmark" : "questionmark.circle")
                     .font(.subheadline.weight(.semibold))
                 Text(words).font(.footnote).foregroundStyle(.secondary)
@@ -271,8 +270,11 @@ struct StatusLine: View {
         }
     }
 
-    func apps(_ n: Int) -> String { n == 1 ? "1 app" : "\(n) apps" }
 }
+
+/// The Library's counted and composed sentences, from Library.xcstrings: whole sentences with native plural forms,
+/// never words glued together, so another language can order and inflect them its own way.
+func library(_ key: String.LocalizationValue) -> String { String(localized: key, table: "Library") }
 
 struct Rail: View {
     var body: some View {
@@ -422,6 +424,14 @@ struct AppActions: ViewModifier {
 struct Blocked: View {
     @EnvironmentObject var lab: Lab
     let app: LabApp
+    var details: some View {
+        Button { lab.blocked = nil; lab.showStatus = true } label: { Text("View Details").continuumTouchArea(vertical: 13) }
+            .continuumKeepLayout(vertical: 13)
+    }
+    var close: some View {
+        Button { lab.blocked = nil } label: { Text("Close").continuumTouchArea(horizontal: 2, vertical: 13) }
+            .continuumKeepLayout(horizontal: 2, vertical: 13)
+    }
     var body: some View {
         let h = lab.health(app)
         VStack(alignment: .leading, spacing: 14) {
@@ -433,23 +443,22 @@ struct Blocked: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
-            Text(app.signedOnItsOwn
-                 ? "This app keeps its own signature. Your other apps aren't affected."
-                 : "This app works through Continuum's signature, like \(lab.apps.filter { !$0.signedOnItsOwn }.count - 1) other apps here.")
+            let others = lab.apps.filter { !$0.signedOnItsOwn }.count - 1
+            Text(app.signedOnItsOwn ? "This app keeps its own signature. Your other apps aren't affected."
+                 : others == 0 ? library("This app works through Continuum's signature.")
+                 : library("This app works through Continuum's signature, like \(others) other apps here."))
                 .font(.callout)
             Button { lab.blocked = nil; lab.showRecovery() } label: {
                 Text("Show Recovery").frame(maxWidth: .infinity)
             }.buttonStyle(.borderedProminent).controlSize(.large)
-            HStack {
-                Button { lab.blocked = nil; lab.showStatus = true } label: { Text("View Details").continuumTouchArea(vertical: 13) }
-                    .continuumKeepLayout(vertical: 13)
-                Spacer()
-                Button { lab.blocked = nil } label: { Text("Close").continuumTouchArea(horizontal: 2, vertical: 13) }
-                    .continuumKeepLayout(horizontal: 2, vertical: 13)
+            ViewThatFits(in: .horizontal) {
+                HStack { details; Spacer(); close }
+                VStack(alignment: .leading, spacing: 0) { details; close }
             }
             Text("Simulated. Nothing is renewed in this study.").font(.footnote).foregroundStyle(.secondary)
         }
         .padding(24)
+        .continuumFitsOrScrolls()
     }
 }
 
@@ -465,7 +474,7 @@ struct ThumbSearch: View {
             if !lab.query.isEmpty {
                 VStack(spacing: 0) {
                     if found.count > 5 {
-                        Text("\(found.count - 5) more: keep typing").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 6)
+                        Text(library("\(found.count - 5) more: keep typing")).font(.footnote).foregroundStyle(.secondary).padding(.vertical, 6)
                     }
                     if found.isEmpty { Text("No app matches").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 10) }
                     ForEach(found.prefix(5).reversed()) { app in        // The best match ends up nearest the field.
@@ -479,7 +488,7 @@ struct ThumbSearch: View {
                 TextField("Find an app", text: $lab.query)
                     .focused($focused)
                     .submitLabel(.go)
-                    .onSubmit { if found.count == 1 { lab.open(found[0]) } else if found.count > 1 { lab.said = "\(found.count) apps match: choose one." } }
+                    .onSubmit { if found.count == 1 { lab.open(found[0]) } else if found.count > 1 { lab.said = library("\(found.count) apps match: choose one.") } }
                 if !lab.query.isEmpty {
                     Button { lab.query = "" } label: { Image(systemName: "xmark.circle.fill").continuumTouchArea(horizontal: 12.5, vertical: 12.5) }
                         .continuumKeepLayout(horizontal: 12.5, vertical: 12.5)

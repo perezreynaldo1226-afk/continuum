@@ -226,4 +226,44 @@ final class ContinuumUITests: XCTestCase {
         XCTAssertEqual((find.value as? String)?.lowercased(), "atl")
         XCTAssertTrue(app.buttons["Atlas"].waitForExistence(timeout: 3), "the search should find Atlas")
     }
+
+    // MARK: - 1C: plural forms come from the packaged Library catalog. Without it the text would read "1 apps aren't affected".
+
+    func text(_ app: XCUIApplication, _ words: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", words)).firstMatch
+    }
+
+    func testPluralsFromPackagedCatalog() {
+        var app = launch(["-fixture", "Shared expired"])
+        XCTAssertTrue(text(app, "11 apps need renewal").waitForExistence(timeout: 8))
+        XCTAssertTrue(text(app, "1 app isn't affected").exists, "the catalog's singular form should be used")
+        XCTAssertFalse(text(app, "1 apps aren't affected").exists)
+        app.buttons["Atlas, needs renewal"].tap()
+        XCTAssertTrue(text(app, "This app works through Continuum's signature, like 10 other apps here.").waitForExistence(timeout: 5))
+        app.terminate()
+        app = launch(["-fixture", "One app expired"])
+        let single = app.descendants(matching: .any).matching(NSPredicate(format: "label ENDSWITH ' needs renewal'")).firstMatch
+        XCTAssertTrue(single.waitForExistence(timeout: 8))
+        XCTAssertTrue(text(app, "Your other 11 apps aren't affected").exists)
+    }
+
+    // MARK: - 1C: at the largest text size the blocked sheet opens full height and every button can be reached.
+
+    func testBlockedSheetAtLargestText() {
+        let app = launch(["-fixture", "Shared expired", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        let atlas = app.buttons["Atlas, needs renewal"]; XCTAssertTrue(atlas.waitForExistence(timeout: 8)); atlas.tap()
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 5))
+        for name in ["Show Recovery", "View Details", "Close"] {
+            // The banner behind the sheet has its own Show Recovery; only the sheet's can be reached.
+            func reachable() -> XCUIElement? {
+                app.buttons.matching(NSPredicate(format: "label == %@", name)).allElementsBoundByIndex.first { $0.isHittable }
+            }
+            var tries = 0
+            while reachable() == nil && tries < 4 { app.swipeUp(); tries += 1 }
+            guard let b = reachable() else { XCTFail("\(name) should be reachable at the largest text size"); continue }
+            XCTAssertGreaterThanOrEqual(b.frame.height, 44, "\(name) is \(b.frame.height) pt tall")
+        }
+        app.buttons.matching(NSPredicate(format: "label == 'Close'")).allElementsBoundByIndex.first { $0.isHittable }?.tap()
+        XCTAssertFalse(app.buttons["View Details"].waitForExistence(timeout: 2), "Close should close the sheet")
+    }
 }

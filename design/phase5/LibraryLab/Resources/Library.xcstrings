@@ -1,0 +1,164 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "%@ can't be checked": {},
+    "%@ needs renewal": {},
+    "%lld apps aren't affected": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld app isn't affected"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld apps aren't affected"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld apps can't be checked": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld app can't be checked"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld apps can't be checked"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld apps match: choose one.": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld app matches: choose one."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld apps match: choose one."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld apps need renewal": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld app needs renewal"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld apps need renewal"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld more: keep typing": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more: keep typing"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more: keep typing"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "No app has a ready signature": {},
+    "This app works through Continuum's signature, like %lld other apps here.": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "This app works through Continuum's signature, like 1 other app here."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "This app works through Continuum's signature, like %lld other apps here."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "This app works through Continuum's signature.": {},
+    "Your other %lld apps aren't affected": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Your other app isn't affected"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Your other %lld apps aren't affected"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

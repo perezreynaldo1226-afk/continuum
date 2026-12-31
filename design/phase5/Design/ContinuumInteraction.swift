@@ -48,4 +48,19 @@ extension View {
     func continuumKeepLayout(horizontal: CGFloat = 0, vertical: CGFloat = 0) -> some View {
         padding(.horizontal, -horizontal).padding(.vertical, -vertical)
     }
+
+    /// A half-height sheet, full height at accessibility text sizes, where half a screen can't hold its text.
+    func continuumSheetHeight() -> some View { modifier(ContinuumSheetHeight()) }
+
+    /// Lays a sheet's content out as it is when it fits; scrolls it only when it doesn't (large text, small screens).
+    func continuumFitsOrScrolls() -> some View {
+        ViewThatFits(in: .vertical) { self; ScrollView { self } }
+    }
+}
+
+struct ContinuumSheetHeight: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var size
+    func body(content: Content) -> some View {
+        content.presentationDetents(size.isAccessibilitySize ? [.large] : [.medium])
+    }
 }

@@ -115,3 +115,45 @@ Show Recovery (125×28) is left as it is. iOS already accepts taps 16 pt beyond 
   - Settings root rows (40, inside iOS's list, possibly acceptable);
   - the Discover and Settings clear × (20×20).
 - The Share and Mac recovery Close buttons (68×36) are iOS's own glass toolbar buttons, so they're left alone.
+
+## Batch 1C: readable status (Claude's Library)
+
+**Plurals, done natively.** The Library's counted sentences live in `LibraryLab/Resources/Library.xcstrings`:
+- They're whole sentences with English one/other forms, so a translation can order and inflect them its own way.
+- They live in their own table (`Library`), so they can't collide with strings in ChatGPT's tabs.
+- `library(_:)` looks them up with `String(localized:table:)`.
+
+Fixed along the way:
+- One app: "like 0 other apps here" now reads "This app works through Continuum's signature."
+- Two apps: "like 1 other apps here" now reads "like 1 other app here."
+
+**Packaging, tested on both build routes.**
+- The swiftc builds compile the catalog with `xcstringstool` into `en.lproj/Library.stringsdict`, as Xcode does.
+- The Xcode project in `uitest.sh` compiles it itself.
+- Both Info.plists now state `CFBundleDevelopmentRegion` `en`.
+- If the catalog went missing, the text would fall back to the plural key and read "1 apps aren't affected". `testPluralsFromPackagedCatalog` checks for exactly that.
+
+**Sheets at large text.**
+- `continuumSheetHeight()`: half height as before, full height at accessibility text sizes.
+- `continuumFitsOrScrolls()`: content keeps its layout when it fits and scrolls only when it doesn't.
+- The blocked sheet's View Details and Close stack vertically when they don't fit side by side.
+
+Before this, the largest size truncated every line ("Needs rene…", "Show Rec…", "View D…") and cut the status sheet off.
+
+No status changes are animated in this batch.
+
+## Result of 1C (local Xcode 27.3, iPhone 14 simulator, supplementary)
+
+**Pixels** (standalone Library, 13 screens):
+- Banners at 2 and 9 apps, the default-size sheets, and dark mode: identical, or the tab bar only at 1/255.
+- Intended changes:
+  - the corrected sentence at 1 and 2 apps;
+  - both sheets at the two accessibility sizes, which now open full height. See `after-1c/before-after.png`.
+
+**Real taps:** 11 passed, 0 failed, 1 skipped. New since 1B:
+- `testPluralsFromPackagedCatalog`: "1 app isn't affected", "Your other 11 apps aren't affected" and "like 10 other apps here." appear.
+- `testBlockedSheetAtLargestText`: at Accessibility XXXL, Show Recovery, View Details and Close can all be reached, are ≥44 pt tall, and Close closes the sheet.
+
+**Builds:** Library, Share, Advanced and the prototype: no errors or warnings. `ContinuumDesign.swift` (5466819) and `ContinuumThread.swift` (06dc0e2) are unchanged.
+
+**Open, shared:** `ContinuumThread.summary` says "1 app need renewal". It's the Thread's own text, shown in Library's healthy status line and in Activity. Fixing it means a new Thread blob, which Activity pins, so it's proposed on #65 first. Not tested: other languages (only English exists), VoiceOver by hand, a real device, iPhone SE width.
