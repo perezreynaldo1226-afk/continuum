@@ -205,6 +205,15 @@ class Phone:
         finally:
             afc.close()
 
+    def staged(self, names):
+        """Those of `names` whose upload is still on the iPhone."""
+        afc = services.Afc.open(self.session)
+        try:
+            there = afc.read_dir(services.STAGING)
+        finally:
+            afc.close()
+        return [n for n in names if self.remote(n).rsplit("/", 1)[1] in there]
+
     def upload(self, path, name, checked, status):
         """Sends the package, and reads it back. `checked`: what trust.digest gave for the one that was checked.
         Can be done again at any time, under another name: nothing uses the file yet."""

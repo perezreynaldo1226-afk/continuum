@@ -21,10 +21,13 @@ FIRST_INSTALL_EVIDENCE = False
 # Off until the owner allows (2026-12-31), for a renewal only, which adds new profiles and never re-signs or installs the app: the
 # same evidence for the copy that is there. Repairs and updates keep SIGNER_CAN_BE_PROVEN and REPAIR_IS_DESIGNED.
 RENEWAL_EVIDENCE = False
+# Off until reviewed and qualified (owner approved the design 2026-12-31, #82): an update, a strictly newer release over the copy
+# that is there, on the same evidence, with nothing asked of Apple but profiles: no certificate, device, group or App ID.
+UPDATE_EVIDENCE = False
 # (iOS version, build) on which installing without a computer was tried from start to end. No other one is accepted.
 QUALIFIED = frozenset()
 
-INSTALL, RENEW, REPAIR = "install", "renew", "repair"
+INSTALL, RENEW, REPAIR, UPDATE = "install", "renew", "repair", "update"
 PHONE, COMPUTER = "phone", "computer"
 GROUP = "group.com.SideStore.SideStore."      # The one Continuum looks for (LCSharedUtils.m).
 FREE_APPS = 3
@@ -65,14 +68,15 @@ class Setup:
         if j.prerequisite_waits(self.journal.folder):
             raise Stop("The prerequisites have a request Apple hasn't confirmed, or a refusal that needs a review. Nothing was changed. "
                        "Run: prerequisites look")
-        if kind != INSTALL and not REPAIR_IS_DESIGNED and not (kind == RENEW and RENEWAL_EVIDENCE and not SIGNER_CAN_BE_PROVEN):
+        if kind != INSTALL and not REPAIR_IS_DESIGNED and not (kind == RENEW and RENEWAL_EVIDENCE and not SIGNER_CAN_BE_PROVEN) and \
+                not (kind == UPDATE and UPDATE_EVIDENCE and not SIGNER_CAN_BE_PROVEN):
             raise Stop("Repairing is not available yet. Nothing was changed. Don't delete Continuum: your data is still in it.")
         if self.ledger.open(team.id):
             raise l.WrongStep()
         if any(q["flow"] != l.Ledger.FLOW for q in self.ledger.record["plans"]):
             raise Stop("An update of Continuum is not finished yet. Finish it first.")
         reading = phone.read()
-        reading.evidence_only = not SIGNER_CAN_BE_PROVEN and kind == RENEW and RENEWAL_EVIDENCE
+        reading.evidence_only = not SIGNER_CAN_BE_PROVEN and (kind == RENEW and RENEWAL_EVIDENCE or kind == UPDATE and UPDATE_EVIDENCE)
         if not SIGNER_CAN_BE_PROVEN and not (FIRST_INSTALL_EVIDENCE and kind == INSTALL and reading.copies() == ([], [])) and \
                 not reading.evidence_only:
             raise Stop("There is no way yet to prove who signed an app on an iPhone. So nothing can be installed or repaired.")
@@ -102,19 +106,33 @@ class Setup:
                     copy.bundles[b["role"]] != copy.host + release.suffix(b) for b in release.bundles):
                 raise Stop("This version of Continuum has other parts than the installed one. Get a matching version. Nothing was changed.")
             target = {"team": copy.team, "group": copy.group, "bundles": copy.bundles}
-            before = {"path": copy.path, "until": copy.until, "certificate": copy.certificate, "digest": copy.digest, "signer": copy.signer}
+            before = {"path": copy.path, "until": copy.until, "certificate": copy.certificate, "digest": copy.digest, "signer": copy.signer,
+                      "sequence": copy.sequence}
             if kind == RENEW:
                 certificate = copy.certificate
                 if certificate not in account.certificates(team):
                     raise Stop("The certificate of this copy doesn't work any more. Run: continuum repair --full")
                 if not account.has_device(team, reading.udid) or account.known_group(team, copy.group) is None:
                     raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Run: continuum repair --full")
+            elif kind == UPDATE:
+                # Only what is there already: an update asks Apple for nothing but profiles.
+                if release.manifest["sequence"] <= copy.sequence:
+                    raise Stop("This isn't newer than the installed version. Nothing was changed.")
+                own = account.own_certificate(team)
+                if own is None or own["fingerprint"] != copy.certificate:
+                    raise Stop("The certificate this copy was signed with isn't usable here. An update never asks for another one. "
+                               "Nothing was changed.")
+                certificate = copy.certificate
+                if not account.has_device(team, reading.udid) or account.known_group(team, copy.group) is None:
+                    raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Nothing was changed.")
+                ask.append(("data", "Continuum will be replaced by a newer version, over the copy you have. Apps and their data normally "
+                                    "stay, but nobody can promise that, and this program can't check a backup."))
             else:
                 if release.manifest["sequence"] < copy.sequence:
                     raise Stop("The installed version is newer than the downloaded one. Download it again first.")
                 ask.append(("data", "Continuum will be installed over the copy you have. Your apps and their data normally stay, but nobody can "
                                     "promise that, and this program can't check a backup. You may have to sign in to apps again."))
-        if kind != RENEW:
+        if kind not in (RENEW, UPDATE):
             own = account.own_certificate(team)
             if own is None:
                 ask.append(("certificate", "Apple will be asked for one new signing certificate. This Apple ID has %d that still work. If "
@@ -123,18 +141,18 @@ class Setup:
             elif before and own["fingerprint"] != before["certificate"]:
                 ask.append(("certificate", "Continuum will be signed with another certificate of the same Apple ID."))
             certificate = own["fingerprint"] if own else None
-        if kind != RENEW and not account.has_device(team, reading.udid):
+        if kind not in (RENEW, UPDATE) and not account.has_device(team, reading.udid):
             ask.append(("device", "Apple will be asked to register this iPhone (%s, iOS %s (%s), its number ending in %s) to this "
                                   "Apple ID. It can't be taken off again before the membership year ends." % (
                                       reading.model or DEVICE_NAME, reading.os, reading.build, reading.udid[-8:])))
         portal, _ = account.app_ids(team)
         missing = [i for i in target["bundles"].values() if not portal.has(i)]
-        if missing and kind == RENEW:
+        if missing and kind in (RENEW, UPDATE):
             raise Stop("App IDs of this copy ran out. Run: continuum repair --full")
         if len({i.lower() for i in missing} | {i for i in self.ledger.reserved(team.id) if not portal.has(i)}) > portal.remaining:
             raise l.NotEnough()
         ask += [("app-id:" + i, "Apple will be asked for the App ID %s." % i) for i in missing]
-        if kind != RENEW:
+        if kind not in (RENEW, UPDATE):
             ask.append(("exclusive", "Until this is finished, nothing else may ask for App IDs with this Apple ID: no SideStore, AltStore, Xcode "
                                      "or Continuum, on any device. This program can't see what they have asked for."))
         ask.append(("method", "Doing this on the iPhone alone has not been proven on every iPhone and iOS version." if method == PHONE else
@@ -207,6 +225,8 @@ class Setup:
             return self.renew(account, team, phone, reading)
         trust.check_package(path, release)
         package.inspect(path, release)              # Before anything is asked for.
+        if a["kind"] == UPDATE:
+            return self.update(account, team, phone, path, release, reading)
         if "device" not in a["agreed"] and not account.has_device(team, reading.udid):      # Before anything is asked for.
             raise Stop("Apple doesn't know this iPhone any more, and registering it wasn't agreed to. Run: continuum cancel")
         certificate = self.certificate(account, team)
@@ -220,6 +240,27 @@ class Setup:
             app = apps[identifier.lower()]
             found = account.profile(team, app, a["target"]["group"], group, self.journal,
                                     self.attempt().get("made", {}).get(identifier) == app.id and app.identifier == identifier)
+            if not package.fits(found, a["target"], identifier, certificate["fingerprint"], files.now(), reading.udid):
+                raise Stop("Apple's permission doesn't match this iPhone. Nothing was installed. Try again later.")
+            profiles[role] = found
+        return self.install(phone, path, release, certificate, profiles)
+
+    def update(self, account, team, phone, path, release, reading):
+        """What is there already, read again right before signing: nothing is made or changed in the account."""
+        a = self.attempt()
+        certificate = account.own_certificate(team)
+        if certificate is None or certificate["fingerprint"] != a["certificate"]:
+            raise Stop("The signing certificate changed in the meantime. Nothing was installed. Run: continuum cancel")
+        if not account.has_device(team, reading.udid) or account.known_group(team, a["target"]["group"]) is None:
+            raise Stop("Apple doesn't know this iPhone or the storage of this copy any more. Nothing was installed. Run: continuum cancel")
+        self.status("Getting permission from Apple")
+        _, apps = account.app_ids(team)
+        profiles = {}
+        for role, identifier in a["target"]["bundles"].items():
+            app = apps.get(identifier.lower())
+            if app is None:
+                raise Stop("App IDs of this copy ran out. Nothing was installed. Run: continuum cancel")
+            found = account.profile(team, app, a["target"]["group"])
             if not package.fits(found, a["target"], identifier, certificate["fingerprint"], files.now(), reading.udid):
                 raise Stop("Apple's permission doesn't match this iPhone. Nothing was installed. Try again later.")
             profiles[role] = found
@@ -247,6 +288,10 @@ class Setup:
     @staticmethod
     def is_before(copy, a):
         b = a["before"]
+        if a["kind"] == UPDATE:
+            # Its release and signer, not where iOS keeps it or until when it opens: both may change without a replacement.
+            return copy.same_identity(a["target"]) and (copy.certificate, copy.digest, copy.sequence, copy.signer) == (
+                b["certificate"], b["digest"], b["sequence"], b["signer"])
         # A renewed copy only opens for longer.
         return copy.same_identity(a["target"]) and (copy.path, copy.certificate, copy.digest, copy.signer) == (
             b["path"], b["certificate"], b["digest"], b["signer"]) and (
@@ -350,7 +395,8 @@ class Setup:
 
     def evidence_only(self, a):
         """Whether the copy is read on what iOS says alone: FIRST_INSTALL_EVIDENCE or RENEWAL_EVIDENCE, for their kind only."""
-        return self.first_install(a) or bool(RENEWAL_EVIDENCE and not SIGNER_CAN_BE_PROVEN and a["kind"] == RENEW)
+        return self.first_install(a) or bool(not SIGNER_CAN_BE_PROVEN and (
+            RENEWAL_EVIDENCE and a["kind"] == RENEW or UPDATE_EVIDENCE and a["kind"] == UPDATE))
 
     def tidy(self, phone):
         """Takes back what was uploaded: the signing key is in it. Only while no installation can use it any more."""
@@ -402,6 +448,17 @@ class Setup:
             copy, unclear = self.copy_of(reading), reading.copies()[1]
             if copy and self.is_target(copy, a, reading):
                 self.journal.update(phase=j.PRESENT)
+            elif a["kind"] == UPDATE and not unclear and copy is not None and self.is_before(copy, a):
+                # The old release after a restart is an end only once the package is off the iPhone: then nothing is left to install late.
+                names = list(self.journal.record["uploads"])
+                phone.remove(names)
+                if phone.staged(names):
+                    raise Stop("The iPhone still reports the old version, but the package couldn't be taken back from it. Nothing more is "
+                               "done. Don't delete Continuum. Run: continuum continue")
+                self.journal.removed(names)
+                self.finish(j.NOT_INSTALLED)
+                raise Stop("The iPhone still reports the old version after a restart, and the package was taken back from it, so it can't "
+                           "be installed later. The update isn't confirmed. You can start it again.")
             elif not unclear and (copy is not None and self.is_before(copy, a) if a["before"] else
                                   not any(reading.app(i) for i in a["target"]["bundles"].values())):
                 self.finish(j.NOT_INSTALLED)
@@ -427,9 +484,11 @@ class Setup:
             set(a["profiles"]) == set(copy.bundles) and all(reading.has_profile(q["digest"]) for q in a["profiles"].values())
         if a["kind"] == RENEW:
             return bool(good and self.is_before(copy, a))
-        code = copy.code == {} and self.first_install(a) or all(copy.code[r] in a["code"].get(r, []) for r in copy.bundles)
-        return bool(good and copy.digest == a["release"]["digest"] and (b is None or copy.path != b["path"] or copy.until > b["until"]) and
-                    code)
+        code = copy.code == {} and self.evidence_only(a) or all(copy.code[r] in a["code"].get(r, []) for r in copy.bundles)
+        moved = b is None or copy.path != b["path"] or copy.until > b["until"]
+        if a["kind"] == UPDATE:
+            moved = copy.sequence == a["release"]["sequence"] > b["sequence"] and copy.digest != b["digest"]
+        return bool(good and copy.digest == a["release"]["digest"] and moved and code)
 
     def opened(self, works, phone):
         """The user's answer: Continuum opens, and has taken the pairing file."""

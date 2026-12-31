@@ -1,4 +1,4 @@
-"""continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]   [--anisette=NAME]"""
+"""continuum install | update | repair [--full] | continue | check | cancel | forget | pair [FILE]   [--anisette=NAME]"""
 
 import argparse
 import os
@@ -18,7 +18,7 @@ def folder():
 
 def options(arguments):
     p = argparse.ArgumentParser(prog="continuum", description="Installs or repairs Continuum.")
-    p.add_argument("command", choices=("install", "repair", "continue", "check", "cancel", "forget", "pair"))
+    p.add_argument("command", choices=("install", "update", "repair", "continue", "check", "cancel", "forget", "pair"))
     p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair")
     p.add_argument("--full", action="store_true", help="install again over the copy that is there")
     p.add_argument("--copy", help="which copy to repair, if there are more")
@@ -164,7 +164,7 @@ def main(arguments=None):
         if o.command != "continue" or (waiting and not waiting["dispatched"] and waiting["phase"] != journal.PRESENT):
             account, team = sign_in(choose=lambda account, pick: account.team(pick))
         if o.command != "continue":
-            kind = setup.INSTALL if o.command == "install" else setup.REPAIR if o.full else setup.RENEW
+            kind = setup.INSTALL if o.command == "install" else setup.UPDATE if o.command == "update" else setup.REPAIR if o.full else setup.RENEW
             attempt, asked = s.plan(kind, setup.PHONE if local else setup.COMPUTER, read(os.path.join(o.release, "keys.json")),
                                     read(os.path.join(o.release, "release.json")), account, team, phone, o.copy)
             for _, text in asked:

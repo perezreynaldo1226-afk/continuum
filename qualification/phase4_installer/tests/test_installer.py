@@ -1110,6 +1110,105 @@ class RenewalEvidence(HidingExtensions):
             self.w.plan(setup.RENEW)
 
 
+class UpdateEvidence(HidingExtensions):
+    """setup.UPDATE_EVIDENCE: a strictly newer release over the copy, on the first installation's evidence, asking Apple for
+    nothing but profiles. Its end: the new release, or the old one after a restart with the package off the iPhone."""
+    CHANGES = ("addAppId", "submitDevelopmentCSR", "addDevice", "addApplicationGroup", "assignApplicationGroupToAppId", "updateAppId",
+               "revokeDevelopmentCert")
+
+    def setUp(self):
+        super().setUp()
+        kept = (setup.UPDATE_EVIDENCE, setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED)
+        self.addCleanup(lambda: (setattr(setup, "UPDATE_EVIDENCE", kept[0]), setattr(setup, "RENEWAL_EVIDENCE", kept[1]),
+                                 setattr(setup, "REPAIR_IS_DESIGNED", kept[2])))
+        setup.UPDATE_EVIDENCE, setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED = True, False, False
+        self.installing()
+        self.w.setup.opened(True, self.w.phone)
+        self.d = self.w.device
+        self.first = dict(self.d.apps[HOST])
+        w.make_package(self.w.package, version="1.1", build="6")
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6, version="1.1", build="6"))
+        self.w.service.calls.clear()
+
+    def changes(self):
+        return sum(self.w.service.count(e) for e in self.CHANGES)
+
+    def staged(self):
+        return [p for p in self.d.files if p.startswith(services.STAGING)]
+
+    def test_a_newer_release_replaces_the_copy(self):
+        self.assertEqual(sorted(self.w.begin(setup.UPDATE)), ["data", "method"])
+        self.assertIn("after a restart", self.w.run())
+        self.d.restart()
+        self.assertTrue(self.w.run().endswith(".mobiledevicepairing"))
+        self.w.setup.opened(True, self.w.phone)
+        self.assertEqual(self.d.apps[HOST][phone.MARKER]["sequence"], 6)
+        self.assertEqual((self.changes(), self.staged()), (0, []))
+
+    def test_never_the_same_or_an_older_release(self):
+        for sequence in (5, 4):         # The ledger refuses another package for a sequence it accepted, or an older one; the plan, too.
+            self.w.manifest = w.release(w.manifest(self.w.package, sequence=sequence, version="1.1", build="6"))
+            with self.assertRaises(Stop):
+                self.w.plan(setup.UPDATE)
+        self.assertEqual(self.changes(), 0)
+
+    def test_off_nothing_is_updated(self):
+        setup.UPDATE_EVIDENCE = False
+        self.stops("Repairing is not available", self.w.plan, setup.UPDATE)
+
+    def test_only_with_the_certificate_it_was_signed_with(self):
+        self.d.apps[HOST] = dict(self.first, **{phone.MARKER: dict(self.first[phone.MARKER], certificate="0" * 64)})
+        self.stops("never asks for another one", self.w.plan, setup.UPDATE)
+
+    def test_no_app_id_is_asked_for(self):
+        del self.w.service.apps[next(i for i in self.w.service.apps if i.endswith(w.PARTS["share"][1]))]
+        self.stops("ran out", self.w.plan, setup.UPDATE)
+        self.assertEqual(self.changes(), 0)
+
+    def test_nothing_is_made_again_after_the_plan(self):
+        """Gone between the plan and the run: an App ID or the group. Install's steps would ask Apple again; an update stops."""
+        self.w.begin(setup.UPDATE)
+        share = next(i for i in self.w.service.apps if i.endswith(w.PARTS["share"][1]))
+        kept = self.w.service.apps.pop(share)
+        self.assertIn("ran out", self.w.run())
+        self.w.service.apps[share] = kept
+        self.w.setup.cancel()
+        self.w.service.calls.clear()
+        self.w.begin(setup.UPDATE)
+        self.w.service.groups.clear()
+        self.assertIn("storage of this copy", self.w.run())
+        self.assertEqual((self.changes(), self.d.installs), (0, 1))
+
+    def test_the_old_release_ends_it_only_with_the_package_gone(self):
+        self.w.begin(setup.UPDATE)
+        self.d.faults = {"never": True}
+        self.w.run()
+        self.assertNotEqual(self.staged(), [])
+        self.d.restart()
+        self.assertIn("can't be installed later", self.w.run())
+        self.assertEqual((self.staged(), self.d.apps[HOST], self.w.setup.journal.attempt), ([], self.first, None))
+
+    def test_the_old_release_with_the_package_still_there_is_not_an_end(self):
+        self.w.begin(setup.UPDATE)
+        self.d.faults = {"never": True}
+        self.w.run()
+        self.d.restart()
+        kept = phone.Phone.remove
+        self.addCleanup(setattr, phone.Phone, "remove", kept)
+        phone.Phone.remove = lambda self, names: None
+        self.assertIn("couldn't be taken back", self.w.run())
+        self.assertIsNotNone(self.w.setup.journal.attempt)
+
+    def test_a_marker_that_is_neither_is_uncertain(self):
+        self.w.begin(setup.UPDATE)
+        self.d.faults = {"never": True}
+        self.w.run()
+        self.d.apps[HOST] = dict(self.first, **{phone.MARKER: dict(self.first[phone.MARKER], sequence=6)})     # The old digest.
+        self.d.restart()
+        self.assertIn("can't be proven", self.w.run())
+        self.assertNotEqual(self.staged(), [])          # Nothing is taken away while it is uncertain.
+
+
 class Repair(Case):
     def setUp(self):
         super().setUp()
@@ -1650,7 +1749,7 @@ def closed(f, *a):
         assert "test build" in str(e), e
         return
     raise SystemExit("open: %r %r" % (f, a))
-for words in (["install"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"]):
+for words in (["install"], ["update"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"]):
     closed(program.main, words)
 closed(phone.Phone, None, None, False)
 closed(apple.sign_in, "a", "b", None, None)
