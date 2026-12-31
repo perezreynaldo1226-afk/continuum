@@ -42,6 +42,8 @@ class Caddyfiles(unittest.TestCase):
             (pathlib.Path(t) / "device-ca.pem").write_bytes(subprocess.run(
                 ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", os.path.join(t, "k"), "-subj", "/CN=t",
                  "-sha256", "-days", "1"], capture_output=True, check=True).stdout)
+            for name in ("private-anisette-device.pem", "device-ipad-2.pem"):    # The pinned ones are read as Caddy starts.
+                shutil.copy(pathlib.Path(t) / "device-ca.pem", pathlib.Path(t) / name)
             for full in (True, False):
                 path = pathlib.Path(t) / ("c%d" % full)
                 path.write_text(m.caddyfile("10.0.0.42", "10.0.0.43", full, {"iphone": "10.0.0.43", "ipad-2": "10.0.0.44"}))
