@@ -56,12 +56,17 @@ class Copy:
             self.signer, code = app["SignerIdentity"], reading.code
             inside = [e for e in reading.extensions if self.path and str(e.get("Path")).startswith(self.path + "/")]
             parts = {e["CFBundleIdentifier"]: e for e in [app] + inside}
+            # A first installation on an iPhone that lists no extension at all (iOS 27.3.1 lists none, however asked): the main app
+            # alone, whose signature iOS checked at the installation seals its extensions; each of them still needs its profile below.
+            unseen = self.weaker(reading, code, parts) and not inside and \
+                not any(e.get("CFBundleIdentifier") in self.bundles.values() for e in reading.extensions)
             good = good and isinstance(self.signer, str) and self.signer != "" and len(parts) == len(inside) + 1 and \
-                set(parts) == set(self.bundles.values()) and all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
+                (set(parts) == set(self.bundles.values()) or unseen and set(parts) == {self.host}) and \
+                all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
                 (all(code[i]["certificate"] == self.certificate for i in parts) if not self.weaker(reading, code, parts) else True) and \
                 bool(app["Container"]) and self.group in app["GroupContainers"]
             self.code = {} if self.weaker(reading, code, parts) else {r: code[i]["cdhash"] for r, i in self.bundles.items()} if good else {}
-            self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items()} if good else {}
+            self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items() if i in parts} if good else {}
             # No other app has this storage.
             good = good and all(self.group in e[apple.GROUPS] for e in self.entitlements.values()) and \
                 set(reading.groups()[self.group]) == set(parts)

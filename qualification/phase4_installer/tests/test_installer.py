@@ -1020,6 +1020,50 @@ class FirstInstallEvidence(Case):
         self.assertIn("can't be proven", self.w.run())
 
 
+class NoExtensionListed(Case):
+    """iOS 27.3.1 lists no extension, however it is asked. setup.FIRST_INSTALL_EVIDENCE alone accepts the main app for them."""
+
+    def setUp(self):
+        super().setUp()
+        self.kept = kept = (setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE, phone.code_identities, phone.listed)
+        self.addCleanup(lambda: (setattr(setup, "SIGNER_CAN_BE_PROVEN", kept[0]), setattr(setup, "FIRST_INSTALL_EVIDENCE", kept[1]),
+                                 setattr(phone, "code_identities", kept[2]), setattr(phone, "listed", kept[3])))
+        setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = False, True
+        phone.code_identities = lambda session: {}
+        self.shown = None           # Which extensions iOS lists: None for none at all.
+        phone.listed = lambda session, kind, *more: kept[3](session, kind, *more) if kind != "PluginKitPlugin" else \
+            [e for e in kept[3](session, kind, *more) if self.shown is not None and e["CFBundleIdentifier"] in self.shown]
+
+    def installing(self):
+        self.w.begin()
+        self.w.run()
+        self.w.device.restart()
+        return self.w.run()
+
+    def test_a_first_installation_ends_opened(self):
+        self.assertTrue(self.installing().endswith(".mobiledevicepairing"))
+        self.w.setup.opened(True, self.w.phone)
+        self.assertIsNone(self.w.setup.journal.attempt)
+
+    def test_every_part_still_needs_its_profile(self):
+        self.w.begin()
+        self.w.run()
+        d = self.w.device
+        d.profiles = d.profiles[:-1]
+        d.restart()
+        self.assertIn("can't be proven", self.w.run())
+
+    def test_not_when_ios_lists_some_of_them(self):
+        self.shown = {HOST + w.PARTS["share"][1]}
+        self.assertIn("can't be proven", self.installing())
+
+    def test_not_without_the_switch(self):
+        """With a proven signer, as every other test has it, the main app alone is not the whole copy."""
+        setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = True, False
+        phone.code_identities = self.kept[2]
+        self.assertIn("can't be proven", self.installing())
+
+
 class Repair(Case):
     def setUp(self):
         super().setUp()
