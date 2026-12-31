@@ -248,6 +248,30 @@ class UpdateTrial(Case):
             f.write("{")
         self.assertTrue(u.unfinished(p.home))
 
+    def earlier(self, p, text):
+        with open(os.path.join(p.home, u.EARLIER), "w") as f:
+            f.write(text)
+
+    def test_an_open_first_attempt_holds_everything_back(self):
+        for text in ('{"schema": 1, "trial": {"state": "a_sent"}}', "{", '{"schema": 1}'):
+            p = self.place()
+            self.earlier(p, text)
+            self.assertTrue(u.unfinished(p.home))
+            u_ = p.open()
+            seen = u_.look(p.signed_in(), p.team, p.iphone)
+            asked = [c for c, _ in u_.plan_a(seen)]
+            self.stops("first update trial", u_.begin, seen, asked)
+            self.assertEqual(p.changes(), [])
+
+    def test_an_ended_first_attempt_lets_this_one_start(self):
+        for state in ("ended", "done"):
+            p = self.place()
+            self.earlier(p, '{"schema": 1, "trial": {"state": "%s"}}' % state)
+            self.assertFalse(u.unfinished(p.home))
+            p.send_a()
+            self.assertEqual(p.changes(), ["addAppId", "downloadTeamProvisioningProfile"])
+            self.assertTrue(os.path.exists(os.path.join(p.home, u.RECORD)))
+
     def test_it_waits_for_setups_unresolved_update(self):
         p = self.place()
         j = journal.Journal(p.home)

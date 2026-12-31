@@ -35,7 +35,10 @@ VERSIONS = {"a": ("1.0", "1"), "b": ("1.1", "2")}
 PACKAGES = {"a": {"size": 22146, "sha256": "9df5f630ec0f55a8b5c28f577d32fad7ba667d368acfad3ee742b8a900124d21"},
             "b": {"size": 22145, "sha256": "4aac9d6de9876e02e05b2b09384546410d44de2e9771d1d0cd843600992c05f5"}}
 MARKER = "ContinuumUpdateTrialMarker"       # Added by signing: the trial's number.
-RECORD, REPORT = "update-trial.json", "update-trial-report.json"
+RECORD, REPORT = "update-trial-2.json", "update-trial-2-report.json"
+# The first attempt (update1, 2026-12-31): its A installed and iOS 27 stopped it at launch (no scene lifecycle). Its record
+# stays as it is, and it has to be ended or done (by the code that made it) before this attempt starts or counts as closed.
+EARLIER = "update-trial.json"
 CHECK_FILE = "continuum-check.json"
 BUDGET = {"app_ids": 1, "profiles": 1, "devices": 0, "certificates": 0}
 STATES = ("agreed", "a_sent", "a_confirmed", "b_sent", "done", "ended")
@@ -218,9 +221,20 @@ class Record:
         self.data = data
 
 
+def earlier_closed(folder):
+    """The first attempt's record: none, or ended or done. Anything else, a damaged one too, is open."""
+    try:
+        data = files.read(os.path.join(folder, EARLIER))
+        return data is None or files.loads(data)["trial"]["state"] in ("done", "ended")
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def unfinished(folder):
     """Whether an update trial holds everything else back: started and not ended or done. Setup's plan asks this. A record that
-    can't be read holds it back, too."""
+    can't be read holds it back, too, and so does the first attempt's while it is open."""
+    if not earlier_closed(folder):
+        return True
     try:
         t = Record(folder).trial
     except Stop:
@@ -282,6 +296,8 @@ class UpdateTrial:
 
     def begin(self, seen, agreed):
         check()
+        if not earlier_closed(self.folder):
+            raise Stop("The first update trial (update1) is still open. End it with the program that started it. Nothing was changed.")
         asked = sorted(c for c, _ in self.plan_a(seen))
         if sorted(agreed) != asked:
             raise Stop("Nothing was changed.")
