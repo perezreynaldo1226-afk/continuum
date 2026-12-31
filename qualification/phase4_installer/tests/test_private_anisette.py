@@ -590,5 +590,38 @@ class Check(Case):
         self.assertEqual(contexts, {"gsa.apple.com": {False}, HOST: {True}})
 
 
+class SignInRoute(Check):
+    """After `check`, the sign-in's own readiness step (apple.prepare_sign_in) picks the private server's identity, alone."""
+
+    def test_prepared_route_is_the_private_identity(self):
+        self.check()
+        self.asked = []
+        apple.choose_servers("private")
+        lines, ready = apple.prepare_sign_in(lambda *a: None)
+        self.assertTrue(ready, lines)
+        server, adv, how, stamp = apple.prepared
+        self.assertEqual((server, how), (ORIGIN, anisette.ADVERTISED))
+        self.assertIn("  private as advertised: usable headers; selected for one sign-in", lines)
+        self.assertTrue(all(u.startswith(ORIGIN) for _, u in self.asked), self.asked)     # Only the private server; no Apple.
+        gs = apple.open_cached_route(apple.prepared)
+        with self.assertRaises(anisette.IdentityLost):
+            gs.anisette._provision(gs)                       # The sign-in never makes a new identity.
+
+    def test_without_an_identity_nothing_is_asked_of_apple(self):
+        apple.choose_servers("private")
+        lines, ready = apple.prepare_sign_in(lambda *a: None)
+        self.assertFalse(ready)
+        self.assertEqual(self.asked, [("GET", ORIGIN + "/v3/client_info")])
+        self.assertIn("No credentials were requested", lines[-1])
+
+    def test_trial_takes_the_name(self):
+        from continuum_setup import trial
+        with mock.patch.object(trial, "check_trial"), mock.patch.object(trial, "preflight", return_value=(["x"], False)), \
+                mock.patch.object(program, "say"):
+            with self.assertRaisesRegex(Stop, "Not ready"):
+                trial.main(["preflight", "--anisette=private"])
+        self.assertEqual((apple.CHOSEN, apple.ANISETTE), (("private",), (ORIGIN,)))
+
+
 if __name__ == "__main__":
     unittest.main()
