@@ -1090,6 +1090,161 @@ class CachedReadiness(Case):
         with self.assertRaisesRegex(Stop, "stale"):
             apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
 
+    def test_active_code_stage_503_recovers_without_another_login(self):
+        for name in ("new", "io"):
+            self.cache(name, name.encode())
+            self.good(name)
+        apple.choose_servers("io,new")
+        self.assertTrue(self.ready()[1])
+        sessions = self.fake_sessions()
+        calls, status = [], []
+        good = self.responses[apple.SERVERS["io"]]
+        def login(gs, email, password, ask):
+            calls.append(gs.anisette.server)
+            gs.headers()  # first fresh handoff
+            apple.record.phase, apple.record.proof = "code", "sent"
+            self.assertEqual(gs.headers().otp, "dummy")
+            outcomes = iter((Answer(503), Answer(503), good))
+            original = self.post
+            def post(url, **kw):
+                self.asked.append((url, kw["json"]))
+                return next(outcomes)
+            self.post = post
+            try:
+                self.assertEqual(gs.headers().otp, "dummy")
+            finally:
+                self.post = original
+            return "account"
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.patch.object(gsa.time, "sleep"):
+            self.assertEqual(apple.authenticate(EMAIL, DUMMY, None, status.append)[1], "account")
+        self.assertEqual(sessions, [apple.SERVERS["io"]])
+        self.assertEqual(calls, sessions)
+        self.assertEqual(apple.record.proof, "sent")
+        self.assertTrue(any("not signing in again" in x for x in status))
+        self.assertEqual(len(self.asked), 6)
+        self.assertTrue(all(url.startswith(apple.SERVERS["io"] + "/") for url, _ in self.asked))
+
+    def test_active_header_outage_budget_and_no_new_route(self):
+        self.cache("io", b"io")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        sessions = self.fake_sessions()
+        calls = []
+        def login(gs, *a):
+            calls.append(1)
+            gs.headers()
+            apple.record.phase, apple.record.proof = "code", "sent"
+            self.responses[apple.SERVERS["io"]] = Answer(503)
+            gs.headers()
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        before = len(self.asked)
+        with self.patch.object(gsa.time, "sleep"):
+            with self.assertRaises(anisette.Unusable):
+                apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+        self.assertEqual(calls, [1])
+        self.assertEqual(sessions, [apple.SERVERS["io"]])
+        self.assertEqual(len(self.asked) - before, 7)  # fresh initial + 3 pinned calls of 2 each
+
+    def test_active_header_rate_limit_never_retried(self):
+        self.cache("io", b"io")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        self.fake_sessions()
+        def login(gs, *a):
+            gs.headers()
+            apple.record.phase, apple.record.proof = "code", "sent"
+            before = len(self.asked)
+            self.responses[apple.SERVERS["io"]] = Answer(429)
+            with self.assertRaises(anisette.Unusable):
+                gs.headers()
+            self.assertEqual(len(self.asked), before + 1)
+            return "account"
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.patch.object(gsa.time, "sleep") as sleep:
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+        sleep.assert_not_called()
+
+    def test_active_resync_request_is_not_retried_by_new_waiter(self):
+        self.cache("io", b"io")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        self.fake_sessions()
+        def login(gs, *a):
+            gs.headers()
+            apple.record.phase, apple.record.proof = "code", "sent"
+            before = len(self.asked)
+            self.responses[apple.SERVERS["io"]] = Answer(503)
+            # A resync has extra payload; never add recovery retries to it.
+            with self.assertRaises(anisette.Unusable):
+                gs.anisette.headers(self, gs, sim="dummy")
+            self.assertEqual(len(self.asked) - before, 2)  # pinned retry only
+            return "account"
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.patch.object(gsa.time, "sleep") as sleep:
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+        sleep.assert_called_once_with(1)
+
+    def test_active_header_budget_shared_across_successive_requests(self):
+        self.cache("io", b"io")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        self.fake_sessions()
+        good = self.responses[apple.SERVERS["io"]]
+        def login(gs, *a):
+            gs.headers()
+            apple.record.phase, apple.record.proof = "code", "sent"
+            original = self.post
+            for _ in range(2):
+                outcomes = iter((Answer(503), Answer(503), good))
+                def post(url, **kw):
+                    self.asked.append((url, kw["json"]))
+                    return next(outcomes)
+                self.post = post
+                self.assertEqual(gs.headers().otp, "dummy")
+            self.post = original
+            self.responses[apple.SERVERS["io"]] = Answer(503)
+            before = len(self.asked)
+            with self.assertRaises(anisette.Unusable):
+                gs.headers()
+            self.assertEqual(len(self.asked) - before, 2)
+            return "account"
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        with self.patch.object(gsa.time, "sleep"):
+            apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+
+    def test_cancel_during_extra_header_wait_no_next_request(self):
+        from continuum_setup import signin
+        self.cache("io", b"io")
+        self.good("io")
+        self.assertTrue(self.ready()[1])
+        self.fake_sessions()
+        def login(gs, *a):
+            gs.headers()
+            apple.record.phase, apple.record.proof = "code", "sent"
+            self.responses[apple.SERVERS["io"]] = Answer(503)
+            gs.headers()
+        apple.REAL["login_on"] = login
+        apple.restrict()
+        before = len(self.asked)
+        def gate():
+            if len(self.asked) >= before + 3:
+                raise signin.Refused("cancelled")
+        from continuum_setup import GATES
+        GATES.append(gate)
+        try:
+            with self.patch.object(gsa.time, "sleep"):
+                with self.assertRaises(signin.Refused):
+                    apple.authenticate(EMAIL, DUMMY, None, lambda *a: None)
+            self.assertEqual(len(self.asked) - before, 3)
+        finally:
+            GATES.remove(gate)
+
     def test_no_form_no_attempt_record_on_readiness_failure(self):
         from continuum_setup import signin
         home = self.enterContext(tempfile.TemporaryDirectory())
