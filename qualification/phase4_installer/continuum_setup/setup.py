@@ -72,6 +72,10 @@ class Setup:
         """(the attempt, [what the user has to agree to]). Changes nothing."""
         if self.journal.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
+        from . import update_trial          # Here: it imports the program, which imports this.
+        if update_trial.unfinished(self.journal.folder):
+            raise Stop("The update trial isn't finished. Nothing else starts until it is done or ended: "
+                       "python3 -m continuum_setup.update_trial look")
         if self.journal.unresolved():
             raise Stop("An earlier update was ended without being confirmed, and may still land. Nothing else starts until that is "
                        "reviewed and released: continuum release ID (%s)." % ", ".join(self.journal.unresolved()))
