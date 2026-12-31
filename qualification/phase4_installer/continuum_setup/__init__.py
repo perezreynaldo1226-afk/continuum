@@ -6,7 +6,7 @@ What may happen, and in which order, is decided here, by the same rules as
 phase4_bootstrap/BootstrapCoordinator.swift."""
 
 # Off until the owner allows a test with a real account and a real phone.
-LIVE = False
+LIVE = True
 # Off until the owner allows the look of probe.py at a real phone. It opens nothing else.
 PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.

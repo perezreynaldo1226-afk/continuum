@@ -10,7 +10,7 @@ from . import Stop, files
 KEYS_CONTEXT = b"Continuum publisher keys v1\n"
 RELEASE_CONTEXT = b"Continuum release manifest v1\n"
 # The public halves of the owner's root keys. None exist yet, so nothing can be installed.
-ROOT_KEYS = {}
+ROOT_KEYS = {"root-1": bytes.fromhex("b77c3888b342c57955bc3285fbbff813e87d77e19b376a4a4164c23bc1d6d8d3")}
 CHANNEL = "beta"
 ROLES = ("host", "launchApp", "liveProcess", "share", "widget")
 MAX_PACKAGE = 1024 * 1024 * 1024
