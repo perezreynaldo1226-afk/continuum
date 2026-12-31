@@ -336,6 +336,36 @@ final class PackageInspectionTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["CONTINUUM_TEST_IPA"] else { throw XCTSkip("no real package given") }
         let e = try PackageInspection.inspect(URL(fileURLWithPath: path))
         if let sha = ProcessInfo.processInfo.environment["CONTINUUM_TEST_SHA256"] { XCTAssertEqual(e.sha256, sha) }
+        // Each part's claims against Apple's codesign on the same program's bytes.
+        let zip = try ZipArchive(data: Data(contentsOf: URL(fileURLWithPath: path)))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("real-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for b in [e.app] + e.extensions {
+            let name = "Payload/\(e.appName)/" + (b.path.isEmpty ? "" : b.path + "/") + b.executable
+            let file = dir.appendingPathComponent(b.executable)
+            try zip.read(try XCTUnwrap(zip.entry(name))).write(to: file)
+            if case .failure(.unsigned)? = e.claims[b.path] {
+                // codesign must agree that there is no signature.
+                XCTAssertThrowsError(try Tools.codesign(file), b.path)
+                print("PART", b.path.isEmpty ? "(app)" : b.path, "unsigned")
+                continue
+            }
+            let claims = try XCTUnwrap(try e.claims[b.path]?.get())
+            let (identifier, cdhash, ents) = try Tools.codesign(file)
+            XCTAssertEqual(claims.identifier, identifier, b.path)
+            XCTAssertTrue(claims.cdhashes.contains(cdhash), b.path)
+            let mine = claims.entitlements.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? NSDictionary }
+            let theirs = ents.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? NSDictionary }
+            if claims.kind == .codeDirectoryOnly {
+                // Observed: codesign reports no entitlements for a program with only a code directory, whatever it states.
+                XCTAssertNil(theirs, b.path)
+            } else {
+                XCTAssertEqual(mine, theirs, b.path)
+            }
+            print("PART", b.path.isEmpty ? "(app)" : b.path, claims.identifier, claims.kind.rawValue, claims.cdhashes.count,
+                  "slices", claims.entitlementKeys.count, "entitlement keys")
+        }
         print("REAL", e.appName, e.app.identifier, e.app.version ?? "-", e.app.build ?? "-", e.app.minimumOS ?? "-",
               e.extensions.map(\.path), e.frameworks, e.notes, e.size)
     }

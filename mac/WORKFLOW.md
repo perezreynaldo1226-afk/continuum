@@ -6,7 +6,7 @@ qualified and the owner approves it.
 
 | # | Step | What it establishes | Code |
 | --- | --- | --- | --- |
-| 1 | Choose a package | Metadata inspection: bundle, parts, versions, executables, SHA-256, every entry's CRC-32. The file is only read; nothing is extracted. | `PackageInspection` (built) |
+| 1 | Choose a package | Metadata inspection: bundle, parts, versions, executables, SHA-256, every entry's CRC-32, and what each program's signature claims (kind, identifier, team, cdhash per slice, entitlements). Claims, not verification. The file is only read; nothing is extracted. | `PackageInspection`, `CodeSignatureReader` (built) |
 | 2 | Choose the iPhone | One exact device, chosen from Apple's device list, never "the first one" | `DeviceInventory` (format to be qualified on one authorized USB run) |
 | 3 | Read the iPhone | What is installed now (for an update: the same app, team and groups) | **not built** (CoreDevice app list, to qualify) |
 | 4 | Read the account | Certificates and whether each one's key is here, App IDs left, device registered | `AccountPlanning`, `SigningKeyCheck` (built); backend **not built** |

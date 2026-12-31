@@ -25,6 +25,8 @@ public struct PackageEvidence: Equatable, Sendable {
     public let extensions: [BundleEvidence]
     public let frameworks: Int
     public let notes: [String]            // Worth knowing, not reasons to refuse.
+    // What each part's program claims about its signature, by part path ("" for the app). Claims, not verification.
+    public let claims: [String: Result<SignatureClaims, SignatureProblem>]
 }
 
 public enum PackageProblem: Error, Equatable, Sendable {
@@ -75,6 +77,12 @@ public enum PackageInspection {
         if !outside.isEmpty { notes.append("Also in the package, outside the app: " + outside.sorted().joined(separator: ", ")) }
 
         let (app, info) = try part(zip, root: root, path: "", kind: .app)
+        func claimed(_ b: BundleEvidence) throws -> Result<SignatureClaims, SignatureProblem> {
+            let dir = root + (b.path.isEmpty ? "" : b.path + "/")
+            let bytes: Data
+            do { bytes = try zip.read(zip.entry(dir + b.executable)!) } catch let p as ZipProblem { throw PackageProblem.archive(p) }
+            return Result { try CodeSignatureReader.claims(bytes) }.mapError { $0 as! SignatureProblem }
+        }
         var seen: Set<String> = [app.identifier]
         var extensions: [BundleEvidence] = []
         let extensionDirs = Set(zip.entries.compactMap { e -> String? in
@@ -95,9 +103,11 @@ public enum PackageInspection {
         }).count
         if zip.entries.contains(where: { $0.name.hasPrefix(root + "Watch/") }) { notes.append("It contains a Watch app.") }
         if app.minimumOS == nil { notes.append("The app doesn't say which iOS it needs.") }
+        var claims: [String: Result<SignatureClaims, SignatureProblem>] = [:]
+        for b in [app] + extensions { claims[b.path] = try claimed(b) }
         return PackageEvidence(size: data.count, sha256: digest, appName: appName,
                                displayName: (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String),
-                               app: app, extensions: extensions, frameworks: frameworks, notes: notes)
+                               app: app, extensions: extensions, frameworks: frameworks, notes: notes, claims: claims)
     }
 
     static func part(_ zip: ZipArchive, root: String, path: String, kind: BundleEvidence.Kind) throws -> (BundleEvidence, [String: Any]) {

@@ -151,6 +151,7 @@ struct PackageBox: View {
                         row("App", "\(e.displayName ?? e.appName)  ·  \(e.app.identifier)")
                         row("Version", "\(e.app.version ?? "?") (\(e.app.build ?? "?"))  ·  iOS \(e.app.minimumOS ?? "?") or later")
                         row("Parts", "the app" + e.extensions.map { ", " + $0.path }.joined() + "  ·  \(e.frameworks) frameworks")
+                        row("Signatures", PackageBox.claimed(e) + "  (claimed, not verified)")
                         row("SHA-256", e.sha256)
                         row("Size", ByteCountFormatter.string(fromByteCount: Int64(e.size), countStyle: .file))
                     }.textSelection(.enabled)
@@ -180,6 +181,17 @@ struct PackageBox: View {
             }.value
             reading = false
         }
+    }
+
+    static func claimed(_ e: PackageEvidence) -> String {
+        ([""] + e.extensions.map(\.path)).map { path -> String in
+            let name = path.isEmpty ? "app" : String(path.split(separator: "/").last ?? "")
+            switch e.claims[path] {
+            case let .success(c)?: return "\(name): " + ["adhoc": "ad hoc", "cms": "signed", "codeDirectoryOnly": "no signature"][c.kind.rawValue]!
+            case .failure(.unsigned)?: return "\(name): unsigned"
+            default: return "\(name): unreadable"
+            }
+        }.joined(separator: ", ")
     }
 
     static func words(_ p: PackageProblem) -> String {
