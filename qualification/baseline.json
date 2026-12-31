@@ -48,7 +48,10 @@
         "LiveContainerSwiftUI/Views/Settings/DataManagement/LCDataManagementView.swift": "8af714c276a6f5eae4816b1da654ea621de5e391",
         "TweakLoader/TweakLoader.m": "31e151075f36c336872b12ef59b8c685622dc5a1",
         "LiveContainer/Info.plist": "0ea3bf1effc4f832e54e2ac4cad1df9e2115775a",
-        "LiveContainerSwiftUI/App/AppDelegate.swift": "6cced7781120624b6330ca6acb51368f39c9bbdc"
+        "LiveContainerSwiftUI/App/AppDelegate.swift": "6cced7781120624b6330ca6acb51368f39c9bbdc",
+        "Resources/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png": "b204acdcd6812c01224c6d71de61a8f375e4987a",
+        "Resources/Assets.xcassets/AppIcon.appiconset/AppIconDark1024 1.png": "43910df47aa2e64c8b71736167c7cf91301a6346",
+        "Resources/Assets.xcassets/AppIcon.appiconset/AppIconDark1024.png": "3d7baa28ee78044a4fb02786047b856d48124398"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
@@ -59,7 +62,14 @@
         "LiveContainerSwiftUI/Views/Settings/LCSetupView.swift",
         "LiveContainerSwiftUI/Models/LCTweakCompatibility.swift",
         "LiveContainerSwiftUI/Views/Repos/LCReposView.swift",
-        "LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift"
+        "LiveContainerSwiftUI/Utilities/LCRenewalScheduler.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumDesign.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumInteraction.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumShell.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumThread.swift",
+        "LiveContainerSwiftUI/Continuum/EngineWorld.swift",
+        "LiveContainerSwiftUI/Continuum/Library.xcstrings"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"

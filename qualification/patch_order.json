@@ -30,7 +30,8 @@
     "LiveContainer_Tweaks_Safety_And_Compatibility.patch",
     "LiveContainer_Phase3_Integration.patch",
     "LiveContainer_Phase3_Followups.patch",
-    "LiveContainer_Scheduled_Renewal.patch"
+    "LiveContainer_Scheduled_Renewal.patch",
+    "LiveContainer_Continuum_Shell.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
