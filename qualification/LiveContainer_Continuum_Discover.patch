@@ -1,9 +1,9 @@
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift b/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift
 new file mode 100644
-index 0000000..f537200
+index 0000000..b76bb71
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumDiscover.swift
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,729 @@
 +// Discover on the engine's repositories (Phase 6, Batch 2). The look is the agreed Discovery (Phase 5: ChatGPT's
 +// art-led card, Claude's order and source management); the data and every network step are the engine's Repos code:
 +// LCReposViewModel reads sources, ReposPackageDownloader downloads and checks a package, and the engine's own install
@@ -385,7 +385,7 @@ index 0000000..f537200
 +                }
 +                if case .paused = listing.relation {
 +                    Label {
-+                        Text("\(listing.source.displayName) now describes itself differently from when you installed \(app.name) from it. Until that's settled, Discover offers no update from it. \(app.name) stays in your Library with its data.")
++                        Text("\(listing.source.displayName) now gives a different name or identifier from when you installed \(app.name) from it. Until that's settled, Discover offers no update from it. \(app.name) stays in your Library with its data.")
 +                    } icon: { Image(systemName: "pause.circle") }
 +                    .font(.subheadline)
 +                }
@@ -461,7 +461,7 @@ index 0000000..f537200
 +                else if let v = listing.app.latestVersion {
 +                    // The review is of this exact version and relation; the download checks them again at the tap.
 +                    reviewing = DiscoverReviewed(sourceKey: listing.source.id, sourceIdentifier: listing.source.source?.identifier,
-+                                                 appID: listing.app.id, listing: listing.app.bundleIdentifier, version: v, relation: listing.relation)
++                                                 sourceName: listing.source.source?.name ?? "", appID: listing.app.id, listing: listing.app.bundleIdentifier, version: v, relation: listing.relation)
 +                }
 +            } label: { Text(title).frame(maxWidth: .infinity) }
 +            .buttonStyle(.borderedProminent).controlSize(.large)
@@ -644,7 +644,7 @@ index 0000000..f537200
 +    @State var address: String
 +    let close: () -> Void
 +    @State private var preview: ReposCatalogRecord?
-+    @State private var previewed: (address: String, identity: DiscoverWorld.SourceIdentity)?
++    @State private var previewed: (address: String, data: Data, catalog: ReposCatalogRecord)?
 +    @State private var reads = 0
 +    @State private var problem: String?
 +    @State private var reading = false
@@ -711,29 +711,25 @@ index 0000000..f537200
 +            let found = try ReposCatalogDecoder.decode(from: data, baseURL: url)
 +            guard reads == mine, address == entered else { return }
 +            preview = found
-+            previewed = (entered, DiscoverWorld.SourceIdentity(key: key, identifier: found.identifier, name: found.name))
++            previewed = (entered, data, found)
 +        } catch {
 +            guard reads == mine, address == entered else { return }
 +            problem = error.localizedDescription
 +        }
 +    }
 +
-+    /// The engine reads the source again when it adds it: what it stored must be what the preview showed.
++    /// What is added is the catalog the preview showed, as the engine checks and stores it in one step: no second
++    /// fetch, so nothing unseen is ever saved, and nothing has to be taken back.
 +    private func add() async {
-+        guard let p = preview, let shown = previewed, shown.address == address, !reading else { return }
++        guard let shown = previewed, shown.address == address, shown.catalog == preview, !reading else { return }
 +        saving = true
 +        defer { saving = false }
-+        if let error = await repos.addSource(from: p.sourceURL.absoluteString) {
++        if let error = repos.addSource(previewed: shown.data, catalog: shown.catalog, from: shown.address) {
 +            problem = error
 +            preview = nil
 +            previewed = nil
-+        } else if DiscoverRecheck.sameSource(shown.identity, added: repos.sources) {
-+            close()
 +        } else {
-+            if let item = repos.sources.first(where: { $0.id == shown.identity.key }) { repos.removeSource(item) }
-+            problem = "When Continuum read the source again to add it, it wasn't what the preview showed, or couldn't be read. It wasn't kept. Preview it again."
-+            preview = nil
-+            previewed = nil
++            close()
 +        }
 +    }
 +}
@@ -784,15 +780,15 @@ index 0000000..b5f63e3
 +}
 diff --git a/LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift b/LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift
 new file mode 100644
-index 0000000..5b5776f
+index 0000000..6934c0a
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,67 @@
 +// Discover's last look before it acts (Phase 6, Batch 2). Foundation only, on the engine's own source items.
-+// What was reviewed is checked again against what the engine has now, at the moment of the tap: the same single
-+// source, still read fresh, describing itself the same way; the same listing and the exact reviewed version, still
-+// the one it lists; and the same relation to the same installed copy. Anything else stops, with nothing downloaded
-+// or opened. A newer version is never picked instead of the reviewed one.
++// What was reviewed is revalidated against the engine's current catalog at the moment of the tap (no new fetch):
++// the same single source, its last read successful and not from the offline cache, stating the same identifier and
++// name; the same listing and the exact reviewed version, still the one it lists; and the same relation to the same
++// installed copy. Anything else stops, with nothing downloaded or opened. A newer version is never picked instead.
 +
 +import Foundation
 +
@@ -801,6 +797,7 @@ index 0000000..5b5776f
 +    var id: String { sourceKey + "|" + appID + "|" + version.id }
 +    let sourceKey: String
 +    let sourceIdentifier: String?
++    let sourceName: String
 +    let appID: String
 +    let listing: String
 +    let version: ReposVersionRecord
@@ -813,7 +810,8 @@ index 0000000..5b5776f
 +    static func relation(_ app: ReposAppRecord, in item: LCReposViewModel.SourceItem,
 +                         origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> DiscoverRelation {
 +        DiscoverWorld.relation(listing: app.bundleIdentifier, latest: app.latestVersion.map { ($0.version, $0.buildVersion) },
-+                               sourceKey: item.id, sourceIdentifier: item.source?.identifier, origins: origins, installed: installed)
++                               sourceKey: item.id, sourceIdentifier: item.source?.identifier, sourceName: item.source?.name,
++                               origins: origins, installed: installed)
 +    }
 +
 +    /// The single current source and listing, if there is exactly one of each.
@@ -832,11 +830,11 @@ index 0000000..5b5776f
 +        guard r.relation.offersDownload,
 +              let version = DiscoverCatalogSelection.resolve(DiscoverPackageSelection(sourceID: r.sourceKey, appID: r.appID, version: r.version), in: sources),
 +              let (item, app) = current(sourceKey: r.sourceKey, appID: r.appID, in: sources),
-+              item.source?.identifier == r.sourceIdentifier, app.bundleIdentifier == r.listing,
++              item.source?.identifier == r.sourceIdentifier, item.source?.name == r.sourceName, app.bundleIdentifier == r.listing,
 +              app.latestVersion == version,
 +              relation(app, in: item, origins: origins, installed: installed) == r.relation else { return nil }
 +        if case .invalid = version.declaredSHA256 { return nil }
-+        return LCRepositoryOrigin(source: r.sourceKey, sourceIdentifier: r.sourceIdentifier, listing: r.listing,
++        return LCRepositoryOrigin(source: r.sourceKey, sourceIdentifier: r.sourceIdentifier, sourceName: r.sourceName, listing: r.listing,
 +                                  version: version.version, build: version.buildVersion, sha256: "")
 +    }
 +
@@ -852,20 +850,13 @@ index 0000000..5b5776f
 +            return nil
 +        }
 +    }
-+
-+    /// The engine refetches a source when adding it: what it stored must be what the preview showed.
-+    static func sameSource(_ preview: DiscoverWorld.SourceIdentity, added sources: [LCReposViewModel.SourceItem]) -> Bool {
-+        let items = sources.filter { $0.id == preview.key }
-+        guard items.count == 1, let item = items.first, let catalog = item.source, item.error == nil, !item.isShowingCachedData else { return false }
-+        return DiscoverWorld.SourceIdentity(key: item.id, identifier: catalog.identifier, name: catalog.name) == preview
-+    }
 +}
 diff --git a/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift b/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift
 new file mode 100644
-index 0000000..e6400a5
+index 0000000..c7e684e
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/DiscoverWorld.swift
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,167 @@
 +// Discover on the engine's repositories (Phase 6, Batch 2): what each listing is to the Library, and in which order.
 +// Foundation only. Nothing here fetches, downloads or installs: the engine's Repos code does, unchanged.
 +//
@@ -935,7 +926,7 @@ index 0000000..e6400a5
 +    case update(key: String, from: String, to: String)
 +    /// Installed from this listing; the listing now has another version that isn't provably newer (older, or not comparable).
 +    case different(key: String, from: String, to: String)
-+    /// Installed from this listing, but the source now describes itself differently: no download is offered.
++    /// Installed from this listing, but the source now states another identifier or name: no download is offered.
 +    case paused(key: String)
 +    /// More than one installed copy is from this listing: none is chosen for it.
 +    case several
@@ -962,7 +953,7 @@ index 0000000..e6400a5
 +    static let clockSlack: TimeInterval = 24 * 3600
 +
 +    static func relation(listing: String, latest: (version: String, build: String?)?, sourceKey: String, sourceIdentifier: String?,
-+                         origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> DiscoverRelation {
++                         sourceName: String?, origins: [String: ContinuumOrigins.Record], installed: [DiscoverInstalled]) -> DiscoverRelation {
 +        // A folder that appears twice can't be told apart: it is no one's.
 +        var seen: [String: Int] = [:]
 +        for app in installed { seen[app.key, default: 0] += 1 }
@@ -974,7 +965,11 @@ index 0000000..e6400a5
 +        }
 +        if ours.count > 1 { return .several }
 +        guard let (app, record) = ours.first else { return .get }
-+        if record.origin.sourceIdentifier != sourceIdentifier { return .paused(key: app.key) }
++        // The source as it stated itself when the app came from it: its identifier and its name. Either changed, or
++        // a name never recorded, and nothing is offered from it until that's settled.
++        if record.origin.sourceIdentifier != sourceIdentifier || record.origin.sourceName == nil || record.origin.sourceName != sourceName {
++            return .paused(key: app.key)
++        }
 +        guard let latest else { return .inLibrary(key: app.key, version: record.origin.version) }
 +        switch order(installed: (record.origin.version, record.origin.build), listed: latest) {
 +        case .same: return .inLibrary(key: app.key, version: record.origin.version)
@@ -1017,13 +1012,6 @@ index 0000000..e6400a5
 +        return .orderedSame
 +    }
 +
-+    /// What a source preview showed, and what the engine stored when it added the source: the same source, or not.
-+    struct SourceIdentity: Equatable {
-+        let key: String
-+        let identifier: String?
-+        let name: String
-+    }
-+
 +    /// Released within the last week by the listing's own date, and not in the future beyond the slack.
 +    static func isNew(_ released: Date?, now: Date) -> Bool {
 +        guard let released else { return false }
@@ -1037,7 +1025,7 @@ index 0000000..e6400a5
 +    }
 +}
 diff --git a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
-index 181f5b4..1049a06 100644
+index 181f5b4..9963141 100644
 --- a/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
 +++ b/LiveContainerSwiftUI/Models/LCRepositoryImport.swift
 @@ -9,6 +9,10 @@ struct LCRepositoryPackage: Equatable, Sendable {
@@ -1051,7 +1039,7 @@ index 181f5b4..1049a06 100644
  
      enum ImportError: LocalizedError, Equatable {
          case notLocalPackage, unreadable, changed
-@@ -61,6 +65,21 @@ struct LCRepositoryPackage: Equatable, Sendable {
+@@ -61,6 +65,23 @@ struct LCRepositoryPackage: Equatable, Sendable {
      }
  }
  
@@ -1062,6 +1050,8 @@ index 181f5b4..1049a06 100644
 +    let source: String
 +    /// What the source said it was when the app was installed (its `identifier`), if anything.
 +    let sourceIdentifier: String?
++    /// The name the source gave itself then. A record without one (older, or damaged) is treated as changed.
++    let sourceName: String?
 +    /// The listing in that source: its bundleIdentifier field, as the source lists it.
 +    let listing: String
 +    let version: String
@@ -1163,10 +1153,50 @@ index 884dc7f..526b23a 100644
                      ContentUnavailableView(sharedModel.multiLCStatus == 0 ? "Repositories are turned off in Settings" : "Repositories are only in the main Continuum",
                                             systemImage: "safari")
 diff --git a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
-index 206ce55..b3f421d 100644
+index 206ce55..83587a3 100644
 --- a/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
 +++ b/LiveContainerSwiftUI/Views/Repos/LCReposView.swift
-@@ -1612,6 +1612,7 @@ final class ReposPackageDownloader: ObservableObject {
+@@ -1482,6 +1482,39 @@ final class LCReposViewModel: ObservableObject {
+         return nil
+     }
+ 
++    // BEGIN CONTINUUM DISCOVER ADMISSION
++    /// Adds the source exactly as its preview read it: the same decoded catalog, saved with the same bytes, in one
++    /// step and without a second fetch, so what is stored is what was shown. The usual checks come first; on any of
++    /// them nothing is stored. Later refreshes are the engine's usual ones.
++    func addSource(previewed data: Data, catalog: ReposCatalogRecord, from rawValue: String) -> String? {
++        let normalizedURL: URL
++        do {
++            normalizedURL = try ReposURLValidator.normalizeSourceURL(from: rawValue)
++        } catch {
++            return error.localizedDescription
++        }
++        guard sources.count < ReposPolicy.maxSources else {
++            return ReposValidationError.tooManySources.localizedDescription
++        }
++        let canonical = ReposURLValidator.canonicalSourceKey(normalizedURL)
++        if sources.contains(where: { $0.id == canonical }) {
++            return ReposValidationError.duplicateSource.localizedDescription
++        }
++        guard ReposURLValidator.canonicalSourceKey(catalog.sourceURL) == canonical,
++              (try? ReposCatalogDecoder.decode(from: data, baseURL: normalizedURL)) == catalog else {
++            return "The preview doesn't match this source. Nothing was added."
++        }
++        var item = SourceItem(rawStoredURL: normalizedURL.absoluteString, url: normalizedURL, source: catalog)
++        if let store = cacheStore {
++            do { try store.save(data, for: normalizedURL) }
++            catch { item.cacheWarning = "Could not update offline cache: \(error.localizedDescription)" }
++        }
++        sources.append(item)
++        persistSources()
++        return nil
++    }
++    // END CONTINUUM DISCOVER ADMISSION
++
+     func removeSource(_ item: SourceItem) {
+         refreshTracker.cancel(for: item.id)
+         sources.removeAll { $0.id == item.id }
+@@ -1612,6 +1645,7 @@ final class ReposPackageDownloader: ObservableObject {
      func downloadAndHandoff(
          version: ReposVersionRecord,
          sharedModel: SharedModel,
@@ -1174,14 +1204,14 @@ index 206ce55..b3f421d 100644
          onError: @escaping (String) -> Void
      ) {
          guard !state.isDownloading else { return }
-@@ -1657,7 +1658,11 @@ final class ReposPackageDownloader: ObservableObject {
+@@ -1657,7 +1691,11 @@ final class ReposPackageDownloader: ObservableObject {
                      }
                      sharedModel.repositoryImport = LCRepositoryPackage(
                          file: package.localURL,
 -                        sha256: package.sha256
 +                        sha256: package.sha256,
 +                        origin: origin.map {
-+                            LCRepositoryOrigin(source: $0.source, sourceIdentifier: $0.sourceIdentifier, listing: $0.listing,
++                            LCRepositoryOrigin(source: $0.source, sourceIdentifier: $0.sourceIdentifier, sourceName: $0.sourceName, listing: $0.listing,
 +                                               version: $0.version, build: $0.build, sha256: package.sha256)
 +                        }
                      )

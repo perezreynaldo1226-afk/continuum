@@ -28,7 +28,7 @@ need(discover.count("downloader.downloadAndHandoff(")==1 and discover.count("wor
 need(recheck.count("sha256: \"\")")==1 and "sha256:" not in discover,"Discover makes up a package digest")
 # At the tap: download, open and add each go through the recheck, once, and download only the reviewed version.
 need(discover.count("DiscoverRecheck.download(")==1 and discover.count("DiscoverRecheck.openTarget(")==1 and
-     discover.count("DiscoverRecheck.sameSource(")==1 and discover.count("DiscoverRecheck.relation(")==1,"an action without its recheck")
+     discover.count("DiscoverRecheck.relation(")==1,"an action without its recheck")
 need(discover.count("downloader.downloadAndHandoff(version: reviewed.version,")==1 and
      discover.index("guard !downloader.isDownloading, let origin = recheck(reviewed) else")<discover.index("downloader.downloadAndHandoff("),
      "the download isn't of the reviewed version, rechecked first")
@@ -37,8 +37,20 @@ need(discover.index("let target = DiscoverRecheck.openTarget(")<discover.index("
 need(recheck.count("DiscoverCatalogSelection.resolve(")==1 and "app.latestVersion == version" in recheck,"the recheck doesn't resolve the exact version")
 need(discover.count("guard reads == mine, address == entered else { return }")==2 and "shown.address == address" in discover,
      "a source preview isn't bound to its address")
-need(discover.count("if let item = repos.sources.first(where: { $0.id == shown.identity.key }) { repos.removeSource(item) }")==1 and
-     discover.index("DiscoverRecheck.sameSource(")<discover.index("$0.id == shown.identity.key }) { repos.removeSource(item) }"),"a mismatched source is kept")
+# Adding stores exactly the previewed catalog, in the engine, in one step: no second fetch, nothing to take back.
+need(discover.count("repos.addSource(previewed: shown.data, catalog: shown.catalog, from: shown.address)")==1 and
+     "repos.addSource(from:" not in discover and discover.count("repos.removeSource(")==1 and
+     "guard let shown = previewed, shown.address == address, shown.catalog == preview, !reading else { return }" in discover,
+     "a source is added other than as previewed")
+a_begin,a_end="    // BEGIN CONTINUUM DISCOVER ADMISSION","    // END CONTINUUM DISCOVER ADMISSION"
+need(repos.count(a_begin)==1 and repos.count(a_end)==1,"the engine's previewed admission is missing")
+admit=repos.split(a_begin,1)[1].split(a_end,1)[0]
+need("await" not in admit and "fetchCatalogData" not in admit and "refreshSource" not in admit,"the admission fetches again")
+need(admit.index("duplicateSource")<admit.index("ReposCatalogDecoder.decode(from: data, baseURL: normalizedURL)) == catalog")<
+     admit.index("sources.append(item)")<admit.index("persistSources()"),"the admission stores before its checks")
+need(repos.count("sourceIdentifier: $0.sourceIdentifier, sourceName: $0.sourceName,")==1,"the download's origin drops the source's name")
+need(recheck.count("item.source?.name == r.sourceName")==1 and "sourceName: item.source?.name" in recheck,"the source's name isn't rechecked")
+need("record.origin.sourceName == nil || record.origin.sourceName != sourceName" in world,"a renamed source isn't paused")
 need("Replacing keeps the app's data" not in discover and "keeps the app's data" not in discover,"Discover promises data survives")
 # DiscoverWorld: Foundation only, compares only recorded origins and installation dates.
 need("import SwiftUI" not in world and "import UIKit" not in world and "URLSession" not in world,"DiscoverWorld isn't Foundation only")

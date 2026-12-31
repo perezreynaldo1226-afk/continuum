@@ -34,7 +34,8 @@
     "LiveContainer_Continuum_Shell.patch",
     "LiveContainer_Continuum_Discover.patch",
     "LiveContainer_Continuum_Activity_Ecosystem.patch",
-    "LiveContainer_Continuum_Settings.patch"
+    "LiveContainer_Continuum_Settings.patch",
+    "LiveContainer_Local_SDK_27_3_Compat.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",

@@ -36,16 +36,21 @@ func item(_ c: ReposCatalogRecord?, loading: Bool = false, cached: Bool = false,
         check(atlas.latestVersion?.version == "1.2" && atlas.latestVersion?.buildVersion == "12", "latest version and build")
         let key = ReposURLValidator.canonicalSourceKey(base)
         check(item(fresh).id == key, "the engine's source item is keyed as Discover keys origins")
+        // The engine's previewed admission compares a second decode of the same bytes with the shown catalog.
+        check(decoded(catalog()) == fresh, "the same bytes decode to the same catalog")
+        check(decoded(catalog(name: "Renamed")) != fresh && decoded(catalog(sha: String(repeating: "c", count: 64))) != fresh,
+              "other bytes don't")
 
         let folder = ContinuumOrigins.key(path: "com.example.atlas.app", shared: false)
-        let origin = LCRepositoryOrigin(source: key, sourceIdentifier: "example.source", listing: "com.example.atlas",
+        let origin = LCRepositoryOrigin(source: key, sourceIdentifier: "example.source", sourceName: "Example", listing: "com.example.atlas",
                                         version: "1.2", build: "12", sha256: String(repeating: "b", count: 64))
         let record = ContinuumOrigins.Record(origin: origin, generation: "G1")
         let here = DiscoverInstalled(key: folder, generation: "G1")
         func rel(_ origins: [String: ContinuumOrigins.Record], _ installed: [DiscoverInstalled], latest: (String, String?)? = ("1.2", "12"),
-                 sourceKey: String? = nil, identifier: String? = "example.source", listing: String = "com.example.atlas") -> DiscoverRelation {
+                 sourceKey: String? = nil, identifier: String? = "example.source", name: String? = "Example",
+                 listing: String = "com.example.atlas") -> DiscoverRelation {
             DiscoverWorld.relation(listing: listing, latest: latest.map { (version: $0.0, build: $0.1) }, sourceKey: sourceKey ?? key,
-                                   sourceIdentifier: identifier, origins: origins, installed: installed)
+                                   sourceIdentifier: identifier, sourceName: name, origins: origins, installed: installed)
         }
         let mine = [folder: record]
 
@@ -90,16 +95,33 @@ func item(_ c: ReposCatalogRecord?, loading: Bool = false, cached: Bool = false,
         // The source describes itself differently: nothing is offered from it.
         check(rel(mine, [here], latest: ("1.3", "13"), identifier: "someone.else") == .paused(key: folder), "a changed source identifier pauses")
         check(rel(mine, [here], identifier: nil) == .paused(key: folder), "an identifier that went away pauses")
+        check(rel(mine, [here], latest: ("1.3", "13"), name: "Someone Else") == .paused(key: folder),
+              "the same identifier with another name pauses")
+        let unnamed = LCRepositoryOrigin(source: key, sourceIdentifier: nil, sourceName: "Example", listing: "com.example.atlas",
+                                         version: "1.2", build: "12", sha256: origin.sha256)
+        check(rel([folder: ContinuumOrigins.Record(origin: unnamed, generation: "G1")], [here], identifier: nil, name: "Example")
+              == .inLibrary(key: folder, version: "1.2"), "no identifier then or now, same name: as usual")
+        check(rel([folder: ContinuumOrigins.Record(origin: unnamed, generation: "G1")], [here], identifier: nil, name: "Renamed")
+              == .paused(key: folder), "no identifier then or now, another name: paused")
+        let legacy = LCRepositoryOrigin(source: key, sourceIdentifier: "example.source", sourceName: nil, listing: "com.example.atlas",
+                                        version: "1.2", build: "12", sha256: origin.sha256)
+        check(rel([folder: ContinuumOrigins.Record(origin: legacy, generation: "G1")], [here]) == .paused(key: folder),
+              "a record without the source's name is treated as changed")
+        let oldJSON = try! JSONSerialization.data(withJSONObject: [folder: ["generation": "G1", "origin": [
+            "source": key, "sourceIdentifier": "example.source", "listing": "com.example.atlas", "version": "1.2", "sha256": origin.sha256]]])
+        let oldRecords = (try? JSONDecoder().decode([String: ContinuumOrigins.Record].self, from: oldJSON)) ?? [:]
+        check(oldRecords[folder]?.origin.sourceName == nil && rel(oldRecords, [here]) == .paused(key: folder),
+              "a stored record from before names were kept reads without one, and pauses")
         check(!DiscoverRelation.paused(key: folder).offersDownload && !DiscoverRelation.several.offersDownload &&
               !DiscoverRelation.inLibrary(key: folder, version: "1").offersDownload, "paused, several and installed offer no download")
 
         // At the tap: the exact reviewed listing, version and relation, against what the engine has now.
         let v = atlas.latestVersion!
-        let reviewGet = DiscoverReviewed(sourceKey: key, sourceIdentifier: "example.source", appID: atlas.id, listing: atlas.bundleIdentifier,
+        let reviewGet = DiscoverReviewed(sourceKey: key, sourceIdentifier: "example.source", sourceName: "Example", appID: atlas.id, listing: atlas.bundleIdentifier,
                                          version: v, relation: .get)
         let got = DiscoverRecheck.download(reviewGet, sources: [item(fresh)], origins: [:], installed: [])
-        check(got == LCRepositoryOrigin(source: key, sourceIdentifier: "example.source", listing: "com.example.atlas",
-                                        version: "1.2", build: "12", sha256: ""), "unchanged: the origin of exactly what was reviewed")
+        check(got == LCRepositoryOrigin(source: key, sourceIdentifier: "example.source", sourceName: "Example", listing: "com.example.atlas",
+                                        version: "1.2", build: "12", sha256: ""), "unchanged: the origin of exactly what was reviewed, name included")
         check(DiscoverRecheck.download(reviewGet, sources: [], origins: [:], installed: []) == nil, "the source was removed: nothing")
         check(DiscoverRecheck.download(reviewGet, sources: [item(fresh), item(fresh)], origins: [:], installed: []) == nil, "the source twice: nothing")
         check(DiscoverRecheck.download(reviewGet, sources: [item(fresh, loading: true)], origins: [:], installed: []) == nil, "being read again: nothing")
@@ -113,15 +135,17 @@ func item(_ c: ReposCatalogRecord?, loading: Bool = false, cached: Bool = false,
               "a newer version appeared: the reviewed one isn't swapped for it")
         check(DiscoverRecheck.download(reviewGet, sources: [item(decoded(catalog(bundle: "com.example.other")))], origins: [:], installed: []) == nil,
               "the listing changed: nothing")
+        check(DiscoverRecheck.download(reviewGet, sources: [item(decoded(catalog(name: "Renamed")))], origins: [:], installed: []) == nil,
+              "the source renamed itself, same identifier: nothing")
         check(DiscoverRecheck.download(reviewGet, sources: [item(fresh)], origins: mine, installed: [here]) == nil,
               "reviewed as Get, now installed from it: nothing")
         let invalid = decoded(catalog(sha: "nothex"))
-        let reviewInvalid = DiscoverReviewed(sourceKey: key, sourceIdentifier: "example.source", appID: invalid.apps[0].id,
+        let reviewInvalid = DiscoverReviewed(sourceKey: key, sourceIdentifier: "example.source", sourceName: "Example", appID: invalid.apps[0].id,
                                              listing: "com.example.atlas", version: invalid.apps[0].latestVersion!, relation: .get)
         check(DiscoverRecheck.download(reviewInvalid, sources: [item(invalid)], origins: [:], installed: []) == nil, "an invalid checksum: nothing")
         // An update reviewed for one installed copy, which is replaced while the review is open.
         let newer = decoded(catalog(version: "1.3", build: "13"))
-        let reviewUpdate = DiscoverReviewed(sourceKey: key, sourceIdentifier: "example.source", appID: newer.apps[0].id, listing: "com.example.atlas",
+        let reviewUpdate = DiscoverReviewed(sourceKey: key, sourceIdentifier: "example.source", sourceName: "Example", appID: newer.apps[0].id, listing: "com.example.atlas",
                                             version: newer.apps[0].latestVersion!, relation: .update(key: folder, from: "1.2", to: "1.3"))
         check(DiscoverRecheck.download(reviewUpdate, sources: [item(newer)], origins: mine, installed: [here]) != nil, "the update, unchanged: allowed")
         check(DiscoverRecheck.download(reviewUpdate, sources: [item(newer)], origins: mine,
@@ -143,15 +167,6 @@ func item(_ c: ReposCatalogRecord?, loading: Bool = false, cached: Bool = false,
               "shown as Get: nothing to open")
         check(DiscoverRecheck.openTarget(shown, sourceKey: key, appID: atlas.id, sources: [item(newer)], origins: mine, installed: [here]) == folder,
               "a newer version listed meanwhile: still the same installed copy")
-
-        // Adding a source: what the engine stored must be what the preview showed.
-        let shownSource = DiscoverWorld.SourceIdentity(key: key, identifier: "example.source", name: "Example")
-        check(DiscoverRecheck.sameSource(shownSource, added: [item(fresh)]), "the same source: kept")
-        check(!DiscoverRecheck.sameSource(shownSource, added: [item(decoded(catalog(identifier: "someone.else")))]), "another identifier: not kept")
-        check(!DiscoverRecheck.sameSource(shownSource, added: [item(decoded(catalog(name: "Elsewhere")))]), "another name: not kept")
-        check(!DiscoverRecheck.sameSource(shownSource, added: [item(nil, error: "x")]), "couldn't be read again: not kept")
-        check(!DiscoverRecheck.sameSource(shownSource, added: [item(fresh, cached: true)]), "only a cached copy: not kept")
-        check(!DiscoverRecheck.sameSource(shownSource, added: []), "not there: not kept")
 
         // The store: by folder, with its generation; a damaged one is nothing.
         let suite = "continuum.discover.tests.\(getpid())"
