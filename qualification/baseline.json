@@ -69,7 +69,14 @@
         "LiveContainerSwiftUI/Continuum/ContinuumShell.swift",
         "LiveContainerSwiftUI/Continuum/ContinuumThread.swift",
         "LiveContainerSwiftUI/Continuum/EngineWorld.swift",
-        "LiveContainerSwiftUI/Continuum/Library.xcstrings"
+        "LiveContainerSwiftUI/Continuum/Library.xcstrings",
+        "LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift",
+        "LiveContainerSwiftUI/Continuum/ActivityEvidence.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift",
+        "LiveContainerSwiftUI/Continuum/ContinuumSettingsHome.swift",
+        "LiveContainerSwiftUI/Continuum/DiscoverCatalogSelection.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
