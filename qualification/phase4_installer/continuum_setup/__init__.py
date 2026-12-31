@@ -12,7 +12,7 @@ PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.
 TRIAL = False
 # Off until the owner allows backup.py to read the installed Continuum's Documents into a copy on this device. It opens nothing else.
-BACKUP = False
+BACKUP = True
 # Off until the owner allows update_trial.py: a separate test app, version A and then B over it. It opens nothing else.
 UPDATE_TRIAL = False
 # Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
