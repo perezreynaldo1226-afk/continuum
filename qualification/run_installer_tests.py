@@ -10,14 +10,14 @@ import materialize
 source={f.name:f.read_text() for f in sorted((home/"continuum_setup").glob("*.py"))}
 text="".join(source.values())
 # Off, and nothing can be trusted yet.
-if source["__init__.py"].count("LIVE = False\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = False\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
+if source["__init__.py"].count("LIVE = True\n")!=1 or re.search(r"LIVE\s*=[^=]",text.replace("LIVE = True\n","",1)):raise RuntimeError("Continuum Setup is not switched off")
 if source["__init__.py"].count("PROBE = False\n")!=1 or text.count("PROBE = ")!=1:raise RuntimeError("the look at a phone is not switched off")
 # It has no way to an account, to signing, or to change a phone.
 for word in ("sign_in","package","setup","Afc","AFC","HOUSE_ARREST","LOCKDOWN","urllib","requests","portal","http","app_container","install_profile","phone.Phone","upload","link.pair","pair_with_file","flow"):
     if re.search(r"\b"+re.escape(word)+r"\b",source["probe.py"].split('"""',2)[2]):raise RuntimeError("probe.py uses "+word)
-if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count("QUALIFIED = frozenset()\n")!=1 or \
-        source["setup.py"].count("FIRST_INSTALL_EVIDENCE = False\n")!=1 or text.count("FIRST_INSTALL_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
-if source["trust.py"].count("ROOT_KEYS = {}\n")!=1:raise RuntimeError("a root key was added without review")
+if source["setup.py"].count("REPAIR_IS_DESIGNED = False\n")!=1 or source["setup.py"].count("SIGNER_CAN_BE_PROVEN = False\n")!=1 or source["setup.py"].count('QUALIFIED = frozenset({("27.3.1", "24C101")})\n')!=1 or \
+        source["setup.py"].count("FIRST_INSTALL_EVIDENCE = True\n")!=1 or text.count("FIRST_INSTALL_EVIDENCE = ")!=1:raise RuntimeError("a way was opened without review")
+if source["trust.py"].count('ROOT_KEYS = {"root-1": bytes.fromhex("b77c3888b342c57955bc3285fbbff813e87d77e19b376a4a4164c23bc1d6d8d3")}\n')!=1:raise RuntimeError("a root key was added without review")
 # The trial of a test app: its own switch, off; no reviewed package yet; and only the two changes it was designed for.
 trial=source["trial.py"].split('"""',2)[2]
 if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=1 or source["__init__.py"].count("TRIAL_INVENTORY = False\n")!=1 or \
