@@ -7,7 +7,7 @@ struct ContinuumMacApp: App {
     var body: some Scene {
         WindowGroup("Continuum") {
             ReadinessView()
-                .frame(minWidth: 620, minHeight: 560)
+                .frame(minWidth: 620, minHeight: 720)
         }
     }
 }
@@ -44,6 +44,7 @@ struct ReadinessView: View {
             }
             DevicesBox()
             PackageBox()
+            AccountBox()
             Text("Looking for devices only reads what Xcode's device service knows. Pairing, signing and installation are not implemented.")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
@@ -192,6 +193,47 @@ struct PackageBox: View {
         case let .executableMissing(part): return "The program of \(part) is missing."
         case let .identifier(part): return "\(part) isn't named as a part of this app."
         case .changedWhileRead: return "The file changed while it was read. Choose it again."
+        }
+    }
+}
+
+// Made-up data until a real, read-only account backend is qualified. Labelled on screen.
+struct AccountBox: View {
+    private let snapshot = try? SimulatedAccount.example.snapshot()
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Signing account").font(.headline)
+                    Text("SIMULATED").font(.caption.bold()).padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.25), in: Capsule())
+                    Spacer()
+                }
+                if let s = snapshot {
+                    Text("App IDs left: \(s.appIDsLeft.map(String.init) ?? "unknown")  ·  iPhone registered: \(s.deviceRegistered.map { $0 ? "yes" : "no" } ?? "unknown")")
+                    ForEach(s.certificates, id: \.fingerprint) { c in
+                        Text("\(c.commonName ?? "Certificate")  ·  key \(AccountBox.words(c.key))  ·  until \(c.notAfter.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? "unknown")")
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(AccountBox.words(AccountPlanning.readiness(kind: .update, appIDs: 0, snapshot: s, now: Date())))
+                        .font(.callout)
+                }
+                Text("No Apple account is contacted. A real account will only ever be read here; nothing is revoked or created by itself.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }.padding(8)
+        }
+    }
+
+    static func words(_ k: KeyMatch) -> String {
+        switch k { case .matches: "on this Mac"; case .different: "doesn't match"; case .noKeyHere: "not on this Mac"; case .unknown: "unknown" }
+    }
+
+    static func words(_ r: Readiness) -> String {
+        switch r {
+        case .ready: "Ready to sign an update."
+        case let .needs(n): "Still needed: " + n.joined(separator: " ")
+        case let .unknown(why): why
         }
     }
 }
