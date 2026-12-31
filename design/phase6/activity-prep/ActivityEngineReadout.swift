@@ -3,7 +3,7 @@ import Foundation
 // Compile against the real ContinuumRenewalReport and ActivityEvidence.
 // Only reads values already produced by the engine.
 struct ActivityEngineReadout {
-    enum Maintenance {
+    enum Maintenance: Equatable {
         case unavailable, idle, reserved, unresolved
     }
 
