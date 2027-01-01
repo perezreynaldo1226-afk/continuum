@@ -6,6 +6,12 @@ on:
       - 'mac/**'
       - '.github/workflows/mac-companion.yml'
   workflow_dispatch:
+    inputs:
+      certificate_trial:
+        description: 'Run the separate disposable certificate trial (no trust changes; may fail qualification)'
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 concurrency:
@@ -47,6 +53,7 @@ jobs:
           trap 'rm -rf -- "$folder"' EXIT
           bash mac/Fixtures/DeviceTrial/build.sh "$folder"
       - name: Qualify disposable certificate-based local signing (hosted runner only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.certificate_trial }}
         timeout-minutes: 4
         shell: bash
         run: |

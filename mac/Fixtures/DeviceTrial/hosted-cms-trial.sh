@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-# This specific qualification temporarily trusts a synthetic CA for code
-# signing in the hosted, disposable CI VM's admin trust domain. Never run it
-# on the owner's Mac, a self-hosted runner or a persistent machine.
+# Optional hosted qualification only. There is no trust-setting mutation.
+# A synthetic identity may fail codesign trust; report that failure rather
+# than modifying system/user trust or accepting an unverifiable result.
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 test -n "${RUNNER_TEMP:-}"
@@ -13,10 +13,7 @@ folder="$(mktemp -d "$RUNNER_TEMP/continuum-cms.XXXXXX")"
 chmod 700 "$folder"
 keychain="$folder/fixture.keychain-db"
 root="$folder/root.pem"
-trusted=0
 created=0
-root_hash=""
-system_keychain="/Library/Keychains/System.keychain"
 # A headless trust or keychain prompt must not hang the workflow.
 bounded_security() {
     printf 'security operation: %s\n' "$1"
@@ -27,26 +24,9 @@ except subprocess.TimeoutExpired:
     print("security operation timed out", file=sys.stderr)
     sys.exit(124)' "$@"
 }
-# The user-domain add-trusted-cert asks for GUI consent on headless CI.
-# Only the disposable hosted VM may perform these exact noninteractive admin
-# operations; this does not grant trust on Rey's Mac. Never allow arbitrary
-# command input or change trust for any preexisting root.
-bounded_admin_security() {
-    printf 'hosted admin security operation: %s\n' "$1"
-    python3 -c 'import subprocess, sys
-try:
-    sys.exit(subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/security", *sys.argv[1:]], timeout=20).returncode)
-except subprocess.TimeoutExpired:
-    print("hosted admin security operation timed out", file=sys.stderr)
-    sys.exit(124)' "$@"
-}
 cleanup() {
     status=$?
     trap - EXIT
-    if [ "$trusted" -eq 1 ]; then
-        bounded_admin_security remove-trusted-cert -d "$root" >/dev/null || status=1
-        bounded_admin_security delete-certificate -Z "$root_hash" "$system_keychain" >/dev/null || status=1
-    fi
     if [ "$created" -eq 1 ]; then
         bounded_security delete-keychain "$keychain" >/dev/null || status=1
     fi
@@ -90,15 +70,7 @@ bounded_security unlock-keychain -p "$password" "$keychain"
 bounded_security set-keychain-settings -lut 300 "$keychain"
 bounded_security import "$folder/fixture.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign
 bounded_security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
-# Destroy the generated raw keys before temporarily trusting the new root.
 rm -f -- "$folder/root.key" "$folder/leaf.key" "$folder/fixture.p12"
-# SHA-1 is used solely to select this unique generated certificate for cleanup.
-root_hash="$(/usr/bin/openssl x509 -in "$root" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
-[[ "$root_hash" =~ ^[0-9A-Fa-f]{40}$ ]]
-# Only this disposable CA; code-signing policy only, no broad SSL trust.
-# Record before the command so even a partial setup is subject to cleanup.
-trusted=1
-bounded_admin_security add-trusted-cert -d -r trustRoot -p codeSign -k "$system_keychain" "$root"
 bash "$here/build.sh" "$folder"
 cd "$mac"
 CONTINUUM_CI_CMS_KEYCHAIN="$keychain" CONTINUUM_CI_CMS_CERT="$folder/leaf.der" \

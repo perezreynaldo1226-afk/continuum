@@ -9,6 +9,8 @@ struct ContinuumMacApp: App {
             TabView {
                 ReadinessView()
                     .tabItem { Label("Overview", systemImage: "square.grid.2x2") }
+                InstallReviewView()
+                    .tabItem { Label("Install & refresh", systemImage: "arrow.down.app") }
                 TrialReviewView()
                     .tabItem { Label("Device trial", systemImage: "checkmark.shield") }
             }
@@ -55,10 +57,10 @@ struct ReadinessView: View {
             AccountBox()
             GroupBox("Installation and refresh") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Local disposable signing fixture verified in Mac tests", systemImage: "checkmark.circle")
+                    Label("Ad-hoc signing and key-match fixtures passed", systemImage: "checkmark.circle")
                     Label("USB and wireless: transfer rehearsal only", systemImage: "lock")
                     Label("In-place refresh: rehearsal only", systemImage: "lock")
-                    Text("Real device access, Apple account signing and installation are disabled. The Device trial tab compares local files; it does not establish a live route.")
+                    Text("Open Install & refresh to review a package and route. Apple certificate signing, real installation and refresh remain locked.")
                         .font(.callout).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
             }
