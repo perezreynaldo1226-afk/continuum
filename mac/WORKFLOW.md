@@ -14,7 +14,7 @@ qualified and the owner approves it.
 | 6 | Sign | On a private staged snapshot whose digest matches step 1, extracted and validated by the reviewed signing adapter (proven ZIP and signing code, not this reader). Inside-out, with the planned identity, profile and entitlements; the signed bytes then read back and checked. | **not built**; the reference is Setup's `package.sign` / `verify.py` |
 | 7 | Review and yes | The owner sees the plan, including the signed digest, and agrees to that digest once | `OperationRecord.authorize` (built) |
 | 8 | Stage | Upload; the bytes on the iPhone read back equal the signed ones | `InstallAdapter.stageAndVerify` (protocol; **not built**) |
-| 9 | Send once | The claim and `dispatchRecorded` are written under the journal's lock, from the record on disk; a stale copy is refused. The record is synced to disk first. The request is never repeated, and a crash leaves it to be looked at, not resent. | `OperationCoordinator.run` (built) |
+| 9 | Send once | A separate nonblocking cross-process execution lease spans staging, dispatch, and reconciliation. The claim and `dispatchRecorded` are written under the journal's lock, from the record on disk; a stale copy is refused. The record is synced to disk first. The request is never repeated, and a crash leaves it to be looked at, not resent. | `OperationCoordinator.run` (built) |
 | 10 | Settle | Only a fresh read of the iPhone counts. Anything unclear stays `unresolved` and blocks new operations. | `OperationCoordinator.settle` (built) |
 | 11 | Open | The owner opens the app. That shows it opens at that moment, nothing more. | owner |
 
@@ -36,4 +36,4 @@ Each of these is a separate decision with its own words on screen. `AccountPlann
 - a lost reply → `awaitingEvidence`;
 - a read that doesn't match → `unresolved`.
 
-**Next to build, offline:** signature and profile reading for step 6's checks (`codesign -d`, CMS profile decode), compared against Setup's verifier on the real candidate.
+**Offline profile matching (candidate):** `ProfileClaims` reads a decoded development profile and checks exact app/team/device, certificate fingerprint, expiry, and entitlement coverage. `ProfileDecoder` defines the bounded system CMS command with an injected runner; no live caller. Decoding and matching are not CMS trust, and the matcher deliberately refuses wildcard expansion. Tests are synthetic, not evidence of Apple profile validity.\n\n**Next:** compile and run these tests on macOS, including real-package signature claims regressions, then build staged signature verification and a mock signing adapter. The signing and device paths remain disabled. A two-coordinator/two-process crash rehearsal still needs a Mac test; the current regression checks a second coordinator in-flight and a separate process contending for the actual lease file.

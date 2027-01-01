@@ -77,6 +77,9 @@ public enum OperationError: Error, Equatable, Sendable {
     case recordNotWritten
     case staleRecord
     case journalUnreadable
+    case operationInProgress
+    case recordAlreadyExists
+    case invalidNewRecord
 }
 
 public struct OperationRecord: Codable, Equatable, Sendable {
@@ -172,22 +175,44 @@ public struct OperationJournal: Sendable {
         return try body()
     }
 
+    // Separate nonblocking execution lease: held across staging, send, and settlement.
+    // The short journal lock is nested inside this lease, never the reverse. Closing the descriptor
+    // (including on process death) releases the lease; the durable record still prevents replay.
+    func withExecutionLease<T>(_ body: () throws -> T) throws -> T {
+        let fd = Darwin.open(folder.appendingPathComponent(".execution-lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw OperationError.journalUnreadable }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw OperationError.operationInProgress }
+            throw OperationError.journalUnreadable
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
     // A new record, only while nothing else is open.
     public func create(_ record: OperationRecord) throws {
         try locked {
+            guard record.isConsistent, record.state == .inspected, record.steps.count == 1,
+                  record.revision == 0, record.consentDigest == nil, !record.consentUsed else { throw OperationError.invalidNewRecord }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { throw OperationError.journalUnreadable }
+            guard !names.contains(url(record.id).lastPathComponent) else { throw OperationError.recordAlreadyExists }
             guard open.isEmpty else { throw OperationError.anotherOperationIsOpen }
             try write(record)
         }
     }
 
     // `change` applied to the record as it is on disk, if `copy` is exactly that record; written with the next revision.
-    public func update(_ copy: OperationRecord, _ change: (inout OperationRecord) throws -> Void) throws -> OperationRecord {
+    func update(_ copy: OperationRecord, _ change: (inout OperationRecord) throws -> Void) throws -> OperationRecord {
         try locked {
             guard let disk = try? read(copy.id).get() else { throw OperationError.damagedRecord(copy.id.uuidString) }
             guard disk == copy else { throw OperationError.staleRecord }
             var next = disk
             try change(&next)
+            guard next.id == disk.id, next.plan == disk.plan, next.planDigest == disk.planDigest,
+                  next.steps.starts(with: disk.steps), disk.revision < Int.max else { throw OperationError.staleRecord }
             next.revision = disk.revision + 1
+            guard next.isConsistent else { throw OperationError.damagedRecord(copy.id.uuidString) }
             try write(next)
             return next
         }
@@ -259,7 +284,7 @@ public struct OperationCoordinator: Sendable {
 
     public func begin(_ plan: InstallPlan) throws -> OperationRecord {
         let r = OperationRecord(plan: plan)
-        try journal.create(r)
+        try journal.withExecutionLease { try journal.create(r) }
         return r
     }
 
@@ -267,10 +292,16 @@ public struct OperationCoordinator: Sendable {
 
     public func authorize(_ r: inout OperationRecord, digest: String) throws { r = try journal.update(r) { try $0.authorize(digest: digest) } }
 
-    public func withdraw(_ r: inout OperationRecord) throws { r = try journal.update(r) { try $0.move(to: .withdrawn) } }
+    public func withdraw(_ r: inout OperationRecord) throws {
+        try journal.withExecutionLease { r = try journal.update(r) { try $0.move(to: .withdrawn) } }
+    }
 
     // Claim the yes, stage, record the dispatch, send once, then look. Returns the state it ends in.
     public func run(_ r: inout OperationRecord) throws -> OperationState {
+        try journal.withExecutionLease { try runWhileLeased(&r) }
+    }
+
+    private func runWhileLeased(_ r: inout OperationRecord) throws -> OperationState {
         // The claim: under the lock, from the record on disk, with no other operation open. A second claim finds the
         // yes used, or the copy stale, and stops.
         r = try journal.update(r) { disk in
@@ -292,12 +323,22 @@ public struct OperationCoordinator: Sendable {
             case let .unknown(why): try disk.move(to: .awaitingEvidence, note: why)
             }
         }
-        if r.state == .awaitingEvidence { return try settle(&r) }
+        if r.state == .awaitingEvidence { return try settleWhileLeased(&r) }
         return r.state
     }
 
     // Reads the iPhone again; never sends. Also the way on after an interruption that left `dispatchRecorded`.
     public func settle(_ r: inout OperationRecord) throws -> OperationState {
+        try journal.withExecutionLease { try settleWhileLeased(&r) }
+    }
+
+    private func settleWhileLeased(_ r: inout OperationRecord) throws -> OperationState {
+        // Validate on disk before invoking even the read-only adapter.
+        let copy = r
+        try journal.locked {
+            guard try journal.read(copy.id).get() == copy else { throw OperationError.staleRecord }
+            guard journal.open.allSatisfy({ (try? $0.get().id) == copy.id }) else { throw OperationError.anotherOperationIsOpen }
+        }
         guard [.dispatchRecorded, .awaitingEvidence, .unresolved].contains(r.state) else {
             throw OperationError.notAllowed(from: r.state, to: .corroborated)
         }

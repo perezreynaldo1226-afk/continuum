@@ -209,7 +209,7 @@ final class OperationTests: XCTestCase {
         group.wait()
         XCTAssertEqual(device.submits, 1)
         XCTAssertEqual(outcomes.filter { (try? $0.get()) == .corroborated }.count, 1)
-        XCTAssertEqual(outcomes.filter { if case let .failure(e) = $0 { return e as? OperationError == .staleRecord }; return false }.count, 1)
+        XCTAssertEqual(outcomes.filter { if case let .failure(e) = $0 { return (e as? OperationError == .staleRecord || e as? OperationError == .operationInProgress) }; return false }.count, 1)
     }
 
     func testAnUnreadableJournalBlocks() throws {
@@ -259,4 +259,87 @@ final class OperationTests: XCTestCase {
         guard case .failure(.damagedRecord) = coordinator.journal.all().first else { return XCTFail() }
         XCTAssertThrowsError(try coordinator.begin(OperationTests.plan))
     }
+
+    func testAClosedIDCannotBeCreatedAgain() throws {
+        let pristine = try coordinator.begin(OperationTests.plan)
+        var r = pristine
+        try coordinator.review(&r)
+        try coordinator.authorize(&r, digest: r.planDigest)
+        _ = try coordinator.run(&r)
+        XCTAssertThrowsError(try coordinator.journal.create(pristine)) {
+            XCTAssertEqual($0 as? OperationError, .recordAlreadyExists)
+        }
+        XCTAssertThrowsError(try coordinator.journal.create(r)) {
+            XCTAssertEqual($0 as? OperationError, .invalidNewRecord)
+        }
+        XCTAssertEqual(try stored(r), r)
+        XCTAssertEqual(device.submits, 1)
+    }
+
+    func testRecoveryCannotSettleAnInFlightSender() throws {
+        var r = try ready()
+        let id = r.id
+        let journal = coordinator.journal
+        let observer = SimulatedDevice()
+        let other = OperationCoordinator(journal: try OperationJournal(folder: folder), adapter: observer)
+        // The adapter has been entered, but has not returned its outcome. Another coordinator sees dispatchRecorded.
+        device.atSubmit = {
+            do {
+                var copy = try journal.read(id).get()
+                XCTAssertEqual(copy.state, .dispatchRecorded)
+                XCTAssertThrowsError(try other.settle(&copy)) {
+                    XCTAssertEqual($0 as? OperationError, .operationInProgress)
+                }
+                XCTAssertThrowsError(try other.begin(OperationTests.plan)) {
+                    XCTAssertEqual($0 as? OperationError, .operationInProgress)
+                }
+                XCTAssertEqual(observer.reads, 0)
+            } catch { XCTFail("Expected a readable in-flight record: \(error)") }
+        }
+        XCTAssertEqual(try coordinator.run(&r), .corroborated)
+        XCTAssertEqual(device.submits, 1)
+        XCTAssertEqual(observer.reads, 0)
+        XCTAssertTrue(journal.open.isEmpty)
+    }
+
+    func testStaleSettlementDoesNotEvenReadDevice() throws {
+        var r = try ready()
+        device.answers = [.unknown]
+        _ = try coordinator.run(&r)
+        var stale = r
+        device.answers = [.matchesPlan]
+        _ = try coordinator.settle(&r)
+        let reads = device.reads
+        XCTAssertThrowsError(try coordinator.settle(&stale)) {
+            XCTAssertEqual($0 as? OperationError, .staleRecord)
+        }
+        XCTAssertEqual(device.reads, reads)
+    }
+
+    func testExecutionLeaseExcludesASeparateProcess() throws {
+        // Use the system Python as a stand-in process, not a device tool. It opens the same flock file.
+        let python = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: python) else { throw XCTSkip("System Python unavailable") }
+        let lease = folder.appendingPathComponent(".execution-lock").path
+        func probe() throws -> Int32 {
+            let p = BoundedProcess(executable: URL(fileURLWithPath: python), arguments: ["-c", """
+                import fcntl, os, sys
+                fd = os.open(sys.argv[1], os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    sys.exit(23)
+                """, lease], timeout: 5)
+            guard case let .exited(status, _, _, truncated) = p.run(), !truncated else {
+                XCTFail("The external lock probe did not finish")
+                return -1
+            }
+            return status
+        }
+        try coordinator.journal.withExecutionLease {
+            XCTAssertEqual(try probe(), 23)
+        }
+        XCTAssertEqual(try probe(), 0)
+    }
+
 }
