@@ -1,5 +1,5 @@
 import ContinuumCore
-import ConnectEngine
+@testable import ConnectEngine
 import XCTest
 
 final class CoreDeviceInventoryTests: XCTestCase {
@@ -54,6 +54,64 @@ final class CoreDeviceInventoryTests: XCTestCase {
         XCTAssertEqual(try CoreDeviceInventoryReport.parse(report([], version: 2)), [])
     }
 
+    // Synthetic fixtures: the modern dictionary keys are documented/probed in v5.
+    // Actual v6 report layout still requires a local Mac read-only qualification.
+    func testVersionSixLegacyAndModernReports() throws {
+        let id = UUID().uuidString, udid = "00008030-001234567890001E"
+        var old = entry(id, transport: "wired")
+        old["hardwareProperties"] = ["platform": "iOS", "reality": "physical", "udid": udid]
+        let device = DeviceRecord.ID(id)
+        let modern: [String: Any] = [
+            "identifier": id,
+            "properties": [
+                "hardware": ["platform": "iOS", "reality": "physical", "udid": udid],
+                "connection": ["transportType": "wired", "pairingState": "paired", "state": "connected"],
+                "state": ["name": "Fixture"],
+                "software": ["osVersionNumber": ["stringValue": "27.3"]]
+            ]
+        ]
+        for fixture in [old, modern] {
+            let bytes = try report([fixture], version: 6)
+            let records = try CoreDeviceInventoryReport.parse(bytes)
+            XCTAssertEqual(records.count, 1)
+            XCTAssertEqual(records.first?.id, device)
+            XCTAssertEqual(records.first?.name, "Fixture")
+            XCTAssertEqual(records.first?.osVersion, "27.3")
+            XCTAssertEqual(records.first?.transports, [.usb])
+            XCTAssertEqual(try CoreDeviceInventoryReport.matchProfileTarget(bytes, device: device,
+                transport: .usb, profileDevices: [udid]).id, device)
+            XCTAssertThrowsError(try CoreDeviceInventoryReport.matchProfileTarget(bytes, device: device,
+                transport: .network, profileDevices: [udid]))
+            XCTAssertThrowsError(try CoreDeviceInventoryReport.matchProfileTarget(bytes, device: device,
+                transport: .usb, profileDevices: ["00000000-0000000000000000"]))
+            XCTAssertThrowsError(try CoreDeviceInventoryReport.parse(report([fixture, fixture], version: 6)))
+        }
+        let unknown: [String: Any] = ["identifier": id, "properties": ["unrecognized": [:]]]
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.parse(report([unknown], version: 6)))
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.parse(report([entry(id, transport: "wired")], version: 6)))
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.parse(report([modern], version: 7)))
+        var unpaired = modern
+        var properties = try XCTUnwrap(modern["properties"] as? [String: Any])
+        properties["connection"] = ["transportType": "localNetwork", "pairingState": "paired", "state": "connected"]
+        unpaired["properties"] = properties
+        XCTAssertEqual(try CoreDeviceInventoryReport.parse(report([unpaired], version: 6)).first?.transports, [.network])
+        XCTAssertEqual(try CoreDeviceInventoryReport.matchProfileTarget(report([unpaired], version: 6), device: device,
+            transport: .network, profileDevices: [udid]).id, device)
+        properties["connection"] = ["transportType": "wired", "state": "connected"]
+        unpaired["properties"] = properties
+        XCTAssertEqual(try CoreDeviceInventoryReport.parse(report([unpaired], version: 6)).first?.transports, [])
+        properties["hardware"] = ["platform": "iOS", "reality": "simulated"]
+        unpaired["properties"] = properties
+        XCTAssertEqual(try CoreDeviceInventoryReport.parse(report([unpaired], version: 6)), [])
+    }
+
+    #if os(macOS)
+    func testMissingDevicectlDiagnosticOnlyMatchesKnownToolFailure() {
+        XCTAssertTrue(MacCoreDeviceInventory.deviceToolMissing(Data("xcrun: error: unable to find utility \"devicectl\", not a developer tool or in PATH".utf8)))
+        XCTAssertFalse(MacCoreDeviceInventory.deviceToolMissing(Data("device query failed".utf8)))
+    }
+    #endif
+
     func testUnknownRouteNotPromoted() throws {
         let records = try CoreDeviceInventoryReport.parse(report([entry(UUID().uuidString, transport: "future")]))
         XCTAssertEqual(records.count, 1)
@@ -85,15 +143,19 @@ final class CoreDeviceInventoryTests: XCTestCase {
         let id = UUID().uuidString, bundle = "org.continuum.next.sentinel.TEAM"
         let device = DeviceRecord.ID(id)
         func appReport(_ apps: [[String: Any]], target: String? = nil, matching: String? = nil,
-                       outcome: String = "success") throws -> Data {
+                       outcome: String = "success", version: Int = 5) throws -> Data {
             try JSONSerialization.data(withJSONObject: [
-                "info": ["commandType": "devicectl.device.info.apps", "jsonVersion": 5, "outcome": outcome],
+                "info": ["commandType": "devicectl.device.info.apps", "jsonVersion": version, "outcome": outcome],
                 "result": ["deviceIdentifier": target ?? id, "matchingBundleIdentifier": matching ?? bundle,
                            "removableAppsIncluded": true, "apps": apps]
             ])
         }
         let app: [String: Any] = ["bundleIdentifier": bundle, "version": "1.0", "bundleVersion": "1", "builtByDeveloper": true]
         XCTAssertNil(try DeviceAppInventoryReport.parse(appReport([]), device: device, identifier: bundle))
+        XCTAssertNil(try DeviceAppInventoryReport.parse(appReport([], version: 6), device: device, identifier: bundle))
+        XCTAssertEqual(try DeviceAppInventoryReport.parse(appReport([app], version: 6), device: device, identifier: bundle)?.version, "1.0")
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([], matching: "other", version: 6), device: device, identifier: bundle))
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([], version: 7), device: device, identifier: bundle))
         let readback = try DeviceAppInventoryReport.parse(appReport([app]), device: device, identifier: bundle)
         XCTAssertEqual(readback?.identifier, bundle)
         XCTAssertEqual(readback?.version, "1.0")

@@ -44,7 +44,7 @@ public enum DeviceAppInventoryReport {
               let report = try? JSONDecoder().decode(Envelope.self, from: bytes),
               report.info.commandType == "devicectl.device.info.apps",
               report.info.outcome == "success",
-              report.info.jsonVersion.map({ (2...5).contains($0) }) ?? true,
+              report.info.jsonVersion.map({ (2...6).contains($0) }) ?? true,
               UUID(uuidString: report.result.deviceIdentifier) == expectedDevice,
               report.result.matchingBundleIdentifier == identifier,
               report.result.removableAppsIncluded,

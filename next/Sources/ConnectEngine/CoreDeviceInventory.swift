@@ -39,7 +39,45 @@ public enum CoreDeviceInventoryReport {
         let result: Result
     }
 
-    public static func parse(_ bytes: Data) throws -> [DeviceRecord] {
+    // Xcode 27 deprecated the three legacy dictionaries in JSON v5. A newer
+    // report may supply the unified properties dictionary instead. Only map
+    // explicit known values, never infer a pairing or connected route.
+    private struct ModernEnvelope: Decodable {
+        struct Result: Decodable {
+            struct Entry: Decodable {
+                struct Properties: Decodable {
+                    struct Connection: Decodable {
+                        let pairingState: String?
+                        let state: String?
+                        let transportType: String?
+                    }
+                    struct State: Decodable { let name: String? }
+                    struct Software: Decodable {
+                        struct Version: Decodable { let stringValue: String? }
+                        let osVersionNumber: Version?
+                    }
+                    let hardware: Envelope.Entry.Hardware
+                    let connection: Connection
+                    let state: State?
+                    let software: Software?
+                }
+                let identifier: String
+                let properties: Properties
+
+                var legacy: Envelope.Entry {
+                    Envelope.Entry(identifier: identifier, hardwareProperties: properties.hardware,
+                        deviceProperties: Envelope.Entry.Device(name: properties.state?.name,
+                            osVersionNumber: properties.software?.osVersionNumber?.stringValue),
+                        connectionProperties: Envelope.Entry.Connection(pairingState: properties.connection.pairingState,
+                            tunnelState: properties.connection.state, transportType: properties.connection.transportType))
+                }
+            }
+            let devices: [Entry]
+        }
+        let result: Result
+    }
+
+    private static func entries(_ bytes: Data) throws -> (version: Int, devices: [Envelope.Entry]) {
         guard bytes.count <= maximumBytes else {
             throw EngineError(.connect, .transport, "Device report exceeds the size limit.")
         }
@@ -50,19 +88,40 @@ public enum CoreDeviceInventoryReport {
             throw EngineError(.connect, .transport, "Device discovery did not return a usable JSON report.")
         }
         guard response.info.commandType == "devicectl.list.devices",
-              (2...5).contains(response.info.jsonVersion),
+              (2...6).contains(response.info.jsonVersion),
               response.info.outcome == "success" else {
             throw EngineError(.connect, .transport, "Device report command, version, or outcome is unsupported.")
         }
+        // The modern layout must decode across the whole report; never mix
+        // fragments from incompatible schemas or silently drop unknown entries.
+        if response.info.jsonVersion == 6 && response.result.devices.contains(where: {
+            $0.hardwareProperties == nil || $0.connectionProperties == nil || $0.deviceProperties == nil
+        }) {
+            guard let modern = try? JSONDecoder().decode(ModernEnvelope.self, from: bytes) else {
+                throw EngineError(.connect, .unsupported, "The version-6 device report layout is not yet supported.")
+            }
+            return (6, modern.result.devices.map(\.legacy))
+        }
+        return (response.info.jsonVersion, response.result.devices)
+    }
+
+    public static func parse(_ bytes: Data) throws -> [DeviceRecord] {
+        let response = try entries(bytes)
         var records: [DeviceRecord] = []
         var seen = Set<DeviceRecord.ID>()
-        for entry in response.result.devices {
+        for entry in response.devices {
             // Xcode 27 version 5 still emits the older dictionaries by default, but
             // removes them with an explicit option. Refuse an unrecognized layout;
             // do not silently translate a new schema into "no devices".
             guard let hardware = entry.hardwareProperties,
                   let connection = entry.connectionProperties else {
                 throw EngineError(.connect, .unsupported, "The device report layout is not yet supported.")
+            }
+            if response.version == 6 {
+                guard let platform = hardware.platform, !platform.isEmpty,
+                      hardware.reality == "physical" || hardware.reality == "simulated" else {
+                    throw EngineError(.connect, .unsupported, "The version-6 report lacks explicit device classification.")
+                }
             }
             if connection.transportType == "sameMachine" || hardware.reality == "simulated" { continue }
             guard hardware.platform?.lowercased() == "ios" || hardware.platform?.lowercased() == "ipados" else { continue }
@@ -117,13 +176,15 @@ public enum CoreDeviceInventoryReport {
               record.transports == [transport] else {
             throw EngineError(.connect, .transport, "The selected device or observed route is unavailable.")
         }
-        let response = try JSONDecoder().decode(Envelope.self, from: bytes)
-        guard let selected = response.result.devices.first(where: { UUID(uuidString: $0.identifier)?.uuidString == device.value }),
+        let response = try entries(bytes)
+        let selectedEntries = response.devices.filter { UUID(uuidString: $0.identifier)?.uuidString == device.value }
+        guard selectedEntries.count == 1, let selected = selectedEntries.first,
               selected.hardwareProperties?.reality == "physical",
+              ["ios", "ipados"].contains(selected.hardwareProperties?.platform?.lowercased() ?? ""),
               let udid = selected.hardwareProperties?.udid,
               !udid.isEmpty, udid.utf8.count <= 64,
               udid.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) || $0 == 45 }),
-              response.result.devices.filter({ $0.hardwareProperties?.udid?.caseInsensitiveCompare(udid) == .orderedSame }).count == 1 else {
+              response.devices.filter({ $0.hardwareProperties?.udid?.caseInsensitiveCompare(udid) == .orderedSame }).count == 1 else {
             throw EngineError(.connect, .profile, "The selected physical device could not be matched uniquely to the reviewed provisioning profile.")
         }
         let entries = profileDevices.filter { $0.caseInsensitiveCompare(udid) == .orderedSame }
@@ -166,6 +227,11 @@ public struct MacCoreDeviceInventory: DeviceInventory {
                                                                  device: device, transport: transport, profileDevices: profileDevices)
     }
 
+    // Diagnose the fixed xcrun failure without returning potentially private stderr.
+    static func deviceToolMissing(_ stderr: Data) -> Bool {
+        String(decoding: stderr, as: UTF8.self).contains("unable to find utility \"devicectl\"")
+    }
+
     // Shared bounded JSON runner for the fixed read-only query callers within ConnectEngine.
     static func readReport(arguments: [String]) throws -> Data {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -176,6 +242,10 @@ public struct MacCoreDeviceInventory: DeviceInventory {
         let result = BoundedProcess(executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
                                     arguments: ["devicectl"] + arguments + ["--timeout", "10", "--json-output", output.path],
                                     timeout: 20, limit: 64 << 10).run()
+        if case .exited(let status, _, let stderr, let truncated) = result,
+           status != 0, !truncated, Self.deviceToolMissing(stderr) {
+            throw EngineError(.connect, .transport, "Xcode's devicectl was not found. Select the full Xcode installation in Xcode Settings > Locations, or relaunch Continuum with DEVELOPER_DIR set to Xcode's Developer directory.")
+        }
         guard case .exited(let status, _, _, let truncated) = result, status == 0, !truncated else {
             throw EngineError(.connect, .transport, "The Xcode device query did not complete successfully.")
         }
