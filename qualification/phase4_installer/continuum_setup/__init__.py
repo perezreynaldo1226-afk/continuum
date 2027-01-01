@@ -24,7 +24,7 @@ PREREQUISITE_CERTIFICATE = False
 # Off until the owner allows prerequisites.py's revocation of one certificate they choose, agreed to alone. It opens nothing else.
 PREREQUISITE_REVOKE = False
 # Off until the owner allows the owner's own anisette server (private_anisette.py), used alone. It opens nothing else: no sign-in.
-PRIVATE_ANISETTE = False
+PRIVATE_ANISETTE = True
 
 
 class Stop(Exception):
