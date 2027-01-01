@@ -85,7 +85,8 @@
         "LiveContainerSwiftUI/Continuum/Library.xcstrings",
         "LiveContainerSwiftUI/Continuum/ContinuumAccount.swift",
         "SideStoreSupport/ContinuumAccountBridge.swift",
-        "LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift"
+        "LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift",
+        "LiveContainerSwiftUI/Utilities/ContinuumSigningStore.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
