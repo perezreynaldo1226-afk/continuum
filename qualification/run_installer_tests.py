@@ -133,4 +133,7 @@ with tempfile.TemporaryDirectory() as t:
 # The Mac side of the owner's own anisette server: offline, with the Mac's own openssl and Caddy where they are.
 print(f"Running test_private_anisette_mac ({platform.system()}, Python {platform.python_version()})",flush=True)
 subprocess.run([sys.executable,"-B","-m","unittest","test_private_anisette_mac"],cwd=here,check=True,timeout=300)
+# The disposable one-command launcher for the owner's iPhone, offline.
+print(f"Running test_continuum_go ({platform.system()}, Python {platform.python_version()})",flush=True)
+subprocess.run([sys.executable,"-B","-W","ignore::ResourceWarning","-m","unittest","test_continuum_go"],cwd=here,check=True,timeout=300)
 print("All Continuum Setup tests passed.")
