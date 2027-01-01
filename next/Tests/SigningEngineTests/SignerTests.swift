@@ -10,6 +10,10 @@ final class RecordingTool: Tool, @unchecked Sendable {
         calls.append([program] + arguments)
         return (0, Data())
     }
+    func packPayload(from root: URL, into package: URL) throws -> (status: Int32, output: Data) {
+        calls.append(["/usr/bin/zip", root.path, package.path])
+        return (0, Data())
+    }
 }
 
 final class SignerTests: XCTestCase {
@@ -102,13 +106,27 @@ final class SignerTests: XCTestCase {
         XCTAssertEqual(signs.map { URL(fileURLWithPath: $0.last!).lastPathComponent }, ["W.appex", "A.app"])
         XCTAssertTrue(signs.allSatisfy { $0.contains("--entitlements") && $0.contains(identity) })
         XCTAssertTrue(tool.calls.contains { $0.contains("--verify") && $0.contains("--strict") })
-        XCTAssertFalse(tool.calls.contains { $0.first == "/usr/bin/ditto" }, "nothing is packed before it checks out")
+        XCTAssertFalse(tool.calls.contains { $0.first == "/usr/bin/zip" }, "nothing is packed before it checks out")
         // Each part carries its own profile.
         XCTAssertEqual(try Data(contentsOf: bundle.app.appendingPathComponent("PlugIns/W.appex/embedded.mobileprovision")),
                        profiles["org.example.a.\(team).widget"]!.data)
         let entitlements = try PropertyListSerialization.propertyList(
             from: Data(contentsOf: URL(fileURLWithPath: signs[0][signs[0].firstIndex(of: "--entitlements")! + 1])), format: nil) as! [String: Any]
         XCTAssertEqual(entitlements["application-identifier"] as? String, "\(team).org.example.a.\(team).widget")
+    }
+
+    // Unsigned synthetic fixture, no certificate or real signing command.
+    func testZipPackingReadsBackWithStrictContainerReader() throws {
+        let (bundle, _) = try prepared()
+        let output = folder.appendingPathComponent("packed fixture.ipa")
+        let packed = try SigningEngine().pack(bundle, parts: bundle.parts, into: output)
+        let reread = try ContainerEngine().inspect(output)
+        XCTAssertEqual(reread.digest, packed.digest)
+        XCTAssertEqual(reread.parts.filter { $0.kind != .framework }.map(\.identifier),
+                       bundle.parts.map(\.installedIdentifier))
+        let before = try Data(contentsOf: output)
+        XCTAssertThrowsError(try SigningEngine().pack(bundle, parts: bundle.parts, into: output))
+        XCTAssertEqual(try Data(contentsOf: output), before)
     }
 
     func testSigningIsRefusedBeforeAnythingRuns() throws {

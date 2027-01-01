@@ -11,14 +11,31 @@ import Foundation
 public protocol Tool: Sendable {
     /// Runs a program and returns its exit status and standard output.
     func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data)
+    /// Pack a prepared Payload directory into a new archive without a shell.
+    func packPayload(from root: URL, into package: URL) throws -> (status: Int32, output: Data)
+}
+
+public extension Tool {
+    func packPayload(from root: URL, into package: URL) throws -> (status: Int32, output: Data) {
+        throw EngineError(.signing, .unsupported, "This signing tool cannot pack a Payload archive.")
+    }
 }
 
 #if os(macOS)
 public struct SystemTool: Tool {
     public init() {}
     public func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data) {
+        try execute(program, arguments, directory: nil)
+    }
+
+    public func packPayload(from root: URL, into package: URL) throws -> (status: Int32, output: Data) {
+        try execute("/usr/bin/zip", ["-q", "-r", "-X", package.path, "Payload"], directory: root)
+    }
+
+    private func execute(_ program: String, _ arguments: [String], directory: URL?) throws -> (status: Int32, output: Data) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: program)
+        process.currentDirectoryURL = directory
         process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -96,12 +113,26 @@ extension SigningEngine {
         }
         try verifySigned(app: prepared.app, parts: planned, profiles: profiles, tool: tool)
 
-        // Pack Payload/ as the package.
+        return try pack(prepared, parts: planned, into: package, tool: tool)
+    }
+
+    // The zip tool writes sizes into local headers when writing a seekable
+    // archive. The shared reader intentionally refuses ditto's data descriptors.
+    // Called only after signature readback; the Mac adapter independently unpacks
+    // and verifies the signed archive again before retaining it.
+    func pack(_ prepared: PreparedBundle, parts: [PlannedPart], into package: URL,
+              tool: Tool = SystemTool()) throws -> SignedPackage {
         let payload = prepared.app.deletingLastPathComponent()
-        let packed = try tool.run("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--keepParent", payload.path, package.path])
-        guard packed.status == 0 else { throw refuse("The signed app couldn't be packed.") }
+        guard payload.lastPathComponent == "Payload",
+              package.isFileURL, !FileManager.default.fileExists(atPath: package.path) else {
+            throw EngineError(.signing, .identity, "The signed app isn't in a Payload folder, or the package already exists.")
+        }
+        let packed = try tool.packPayload(from: payload.deletingLastPathComponent(), into: package)
+        guard packed.status == 0 else {
+            throw EngineError(.signing, .identity, "The signed app couldn't be packed.")
+        }
         let digest = try ContainerEngine.digestOf(package)
-        return SignedPackage(package: package, digest: digest, parts: planned)
+        return SignedPackage(package: package, digest: digest, parts: parts)
     }
 
     /// Reads the signed app back: codesign's own strict check, then each part's identifier, profile and entitlements

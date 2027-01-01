@@ -21,18 +21,21 @@ public struct BoundedProcess: Sendable {
     public let arguments: [String]
     public let timeout: TimeInterval
     public let limit: Int
+    public let currentDirectory: URL?
 
-    public init(executable: URL, arguments: [String], timeout: TimeInterval, limit: Int = 1 << 20) {
+    public init(executable: URL, arguments: [String], timeout: TimeInterval, limit: Int = 1 << 20, currentDirectory: URL? = nil) {
         self.executable = executable
         self.arguments = arguments
         self.timeout = timeout
         self.limit = limit
+        self.currentDirectory = currentDirectory
     }
 
     public func run() -> ProcessOutcome {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        process.currentDirectoryURL = currentDirectory
         process.standardInput = FileHandle.nullDevice
         let out = Pipe(), err = Pipe()
         process.standardOutput = out

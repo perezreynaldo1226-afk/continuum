@@ -389,11 +389,19 @@ public enum MacSigningWorkflow {
 public struct MacBoundedSigningTool: Tool {
     public init() {}
     public func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data) {
-        guard ["/usr/bin/codesign", "/usr/bin/ditto"].contains(program) else {
+        guard program == "/usr/bin/codesign" else {
             throw EngineError(.signing, .unsupported, "Unexpected signing tool.")
         }
+        return try execute(program, arguments, directory: nil)
+    }
+
+    public func packPayload(from root: URL, into package: URL) throws -> (status: Int32, output: Data) {
+        try execute("/usr/bin/zip", ["-q", "-r", "-X", package.path, "Payload"], directory: root)
+    }
+
+    private func execute(_ program: String, _ arguments: [String], directory: URL?) throws -> (status: Int32, output: Data) {
         let result = BoundedProcess(executable: URL(fileURLWithPath: program), arguments: arguments,
-                                    timeout: 120, limit: 256 << 10).run()
+                                    timeout: 120, limit: 256 << 10, currentDirectory: directory).run()
         guard case let .exited(status, output, _, truncated) = result, !truncated else {
             throw EngineError(.signing, .internalFailure, "The local signing tool did not complete.")
         }

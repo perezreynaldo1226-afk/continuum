@@ -12,6 +12,38 @@ final class MacSigningAdapterTests: XCTestCase {
     private let team = "ABCDE12345"
     private let bundle = "org.continuum.next.sentinel"
 
+    // Exercise the real bounded packer with inert data, not an app or certificate.
+    func testBoundedZipPackingUsesPayloadAndNoShell() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("continuum fixture " + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = root.appendingPathComponent("Payload/Fixture.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+        let bytes = Data("fixture data".utf8)
+        try bytes.write(to: payload.appendingPathComponent("content.txt"))
+        let output = root.appendingPathComponent("packed fixture.ipa")
+        let tool = MacBoundedSigningTool()
+        XCTAssertEqual(try tool.packPayload(from: root, into: output).status, 0)
+        let archive = try Data(contentsOf: output)
+        XCTAssertEqual(Array(archive.prefix(4)), [0x50, 0x4b, 0x03, 0x04])
+        XCTAssertGreaterThan(archive.count, 8)
+        // Local header bit 3 indicates a data descriptor; it must be unset.
+        XCTAssertEqual(archive.dropFirst(6).first.map { $0 & 0x08 }, 0)
+        let read = Process()
+        read.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        read.arguments = ["-p", output.path, "Payload/Fixture.app/content.txt"]
+        let pipe = Pipe()
+        read.standardOutput = pipe
+        read.standardError = FileHandle.nullDevice
+        try read.run()
+        let content = pipe.fileHandleForReading.readDataToEndOfFile()
+        read.waitUntilExit()
+        XCTAssertEqual(read.terminationStatus, 0)
+        XCTAssertEqual(content, bytes)
+        XCTAssertThrowsError(try tool.run("/bin/sh", ["-c", "exit 0"]))
+        XCTAssertThrowsError(try tool.run("/usr/bin/ditto", []))
+    }
+
     func testLocalIdentityReportAndEmptyAreDistinctFromMalformed() throws {
         let one = Data("  1) \(fixtureHash.uppercased()) \"\(fixtureName)\"\n     1 valid identities found\n".utf8)
         XCTAssertEqual(try LocalSigningInventory.parse(one), [LocalSigningIdentity(fingerprint: fixtureHash, label: fixtureName)])
