@@ -10,20 +10,26 @@ import UniformTypeIdentifiers
 @main
 struct ContinuumNextApp: App {
     @StateObject private var library = Library()
+    @State private var tab = "library"
+    @State private var path: [UUID] = []
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                LibraryView().tabItem { Label("Library", systemImage: "square.stack") }
-                EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }
+            TabView(selection: $tab) {
+                LibraryView(path: $path).tabItem { Label("Library", systemImage: "square.stack") }.tag("library")
+                EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
             }
             .environmentObject(library)
             #if targetEnvironment(simulator)
-            // Simulator only, for demonstrations: CONTINUUM_IMPORT=path1:path2 imports those files at launch.
+            // Simulator only, for demonstrations: CONTINUUM_IMPORT=path1:path2 imports those files at launch,
+            // CONTINUUM_OPEN=1 opens the first app's details, CONTINUUM_TAB=engines shows the Engines tab.
             .task {
-                for path in (ProcessInfo.processInfo.environment["CONTINUUM_IMPORT"] ?? "").split(separator: ":") {
+                let environment = ProcessInfo.processInfo.environment
+                for path in (environment["CONTINUUM_IMPORT"] ?? "").split(separator: ":") {
                     await library.importPackage(from: URL(fileURLWithPath: String(path)))
                 }
+                if environment["CONTINUUM_OPEN"] == "1", let first = library.entries.first { path = [first.id] }
+                if let wanted = environment["CONTINUUM_TAB"] { tab = wanted }
             }
             #endif
         }
@@ -95,10 +101,11 @@ final class Library: ObservableObject {
 
 struct LibraryView: View {
     @EnvironmentObject private var library: Library
+    @Binding var path: [UUID]
     @State private var picking = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 if library.entries.isEmpty {
                     ContentUnavailableView("No apps yet", systemImage: "square.stack",
@@ -147,7 +154,7 @@ struct AppDetail: View {
                 LabeledContent("Identifier", value: entry.report.app.identifier)
                 LabeledContent("Version", value: entry.record.version)
                 LabeledContent("Requires", value: "iOS \(entry.report.app.minimumOS ?? "?")")
-                LabeledContent("Fingerprint", value: String(entry.report.digest.sha256.prefix(16)) + "…").font(.body.monospaced())
+                LabeledContent("Fingerprint") { Text(String(entry.report.digest.sha256.prefix(16)) + "…").monospaced() }
             }
             Section("How it can run") {
                 ModeRow(title: "Installed as its own app", result: modes[.native])

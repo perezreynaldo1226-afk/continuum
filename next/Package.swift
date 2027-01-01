@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "ContinuumPackage", targets: ["ContinuumPackage"]),
         .library(name: "ContainerEngine", targets: ["ContainerEngine"]),
         .library(name: "SigningEngine", targets: ["SigningEngine"]),
+        .library(name: "DataEngine", targets: ["DataEngine"]),
         .library(name: "LibraryEngine", targets: ["LibraryEngine"]),
         .library(name: "LibraryUI", targets: ["LibraryUI"]),
     ],
@@ -20,8 +21,13 @@ let package = Package(
         .target(name: "ContinuumPackage"),
         .target(name: "ContainerEngine", dependencies: ["ContinuumCore", "ContinuumPackage"]),
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
+        // App data: backup, restore and encrypted export, from our phase 4 work.
+        .target(name: "DataEngine"),
         .target(name: "LibraryEngine", dependencies: ["ContinuumCore"]),
         .target(name: "LibraryUI", dependencies: ["LibraryEngine", "ContinuumCore"]),
+        // Its original contract tests, as a program: the crash tests run it again as a child and kill it.
+        .executableTarget(name: "DataContractTests", dependencies: ["DataEngine"]),
+        .testTarget(name: "DataEngineTests", dependencies: ["DataContractTests"]),
         .testTarget(name: "ContinuumPackageTests", dependencies: ["ContinuumPackage"]),
         .testTarget(name: "ContinuumCoreTests", dependencies: ["ContinuumCore"]),
         .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine", "ContinuumPackage"]),
