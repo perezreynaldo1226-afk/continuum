@@ -382,4 +382,103 @@ final class UpdateSubsystemTests: XCTestCase {
         XCTAssertThrowsError(try GitHubReleaseTransport.validateURL(URL(string: "https://user:pass@github.com/a/b")!))
         XCTAssertThrowsError(try GitHubReleaseTransport.releaseAssetURL(owner: "a", repository: "b", tag: "../escape", assetName: "x.ipa"))
     }
+
+    func testGitHubReleasesIndexParsesAssetsAndRejectsUnsafeURLs() throws {
+        let apiURL = try GitHubReleasesIndex.latestReleaseAPIURL(owner: "perezreynaldo1226-afk", repository: "continuum")
+        XCTAssertEqual(apiURL.absoluteString, "https://api.github.com/repos/perezreynaldo1226-afk/continuum/releases/latest")
+        XCTAssertThrowsError(try GitHubReleasesIndex.latestReleaseAPIURL(owner: "../evil", repository: "continuum"))
+
+        let goodJSON = """
+        {
+          "tag_name": "sentinel-1.1",
+          "assets": [
+            {"name": "keys.json", "browser_download_url": "https://github.com/perezreynaldo1226-afk/continuum/releases/download/sentinel-1.1/keys.json"},
+            {"name": "manifest.json", "browser_download_url": "https://github.com/perezreynaldo1226-afk/continuum/releases/download/sentinel-1.1/manifest.json"},
+            {"name": "sentinel-1.1.ipa", "browser_download_url": "https://objects.githubusercontent.com/sentinel-1.1.ipa"}
+          ]
+        }
+        """.data(using: .utf8)!
+        let resolved = try GitHubReleasesIndex.parseRelease(
+            data: goodJSON,
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture"
+        )
+        XCTAssertEqual(resolved.tagName, "sentinel-1.1")
+        XCTAssertNotNil(resolved.feedPointer)
+
+        let badJSON = """
+        {
+          "tag_name": "sentinel-1.1",
+          "assets": [
+            {"name": "keys.json", "browser_download_url": "https://evil.example.com/keys.json"}
+          ]
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try GitHubReleasesIndex.parseRelease(
+            data: badJSON,
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture"
+        ))
+    }
+
+    @MainActor
+    func testUpdateViewModelCheckDownloadAndReadyFlow() async throws {
+        let dir = try makeTempDir()
+        let stagingDir = dir.appendingPathComponent("staging", isDirectory: true)
+        let stateURL = dir.appendingPathComponent("state.json")
+        let rootPriv = Curve25519.Signing.PrivateKey()
+        let pubPriv = Curve25519.Signing.PrivateKey()
+        let root = UpdateRoot(keys: ["r1": rootPriv.publicKey.rawRepresentation])
+
+        let artifactData = Data(repeating: 0x5A, count: 96 * 1024)
+        let artifactURL = dir.appendingPathComponent("sentinel-1.1.ipa")
+        try artifactData.write(to: artifactURL)
+
+        let keysURL = dir.appendingPathComponent("keys.json")
+        try writeSignedKeys(
+            rootKey: rootPriv, keyID: "r1", publisherKey: pubPriv, publisherID: "p1",
+            channel: "sentinel-fixture", epoch: 1, releaseFloor: 0, to: keysURL
+        )
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        try writeSignedManifest(
+            publisherKey: pubPriv, publisherID: "p1", channel: "sentinel-fixture",
+            sequence: 2, version: "1.1", artifactData: artifactData,
+            notes: ["Authenticated Sentinel 1.1 note"], to: manifestURL
+        )
+        let pointerURL = dir.appendingPathComponent("channel.json")
+        try JSONEncoder().encode(ChannelFeedPointer(
+            appIdentifier: Self.sentinelID, channel: "sentinel-fixture",
+            keyListRef: .localFile(keysURL), manifestRef: .localFile(manifestURL), artifactRef: .localFile(artifactURL)
+        )).write(to: pointerURL)
+
+        let coordinator = UpdateCoordinator(
+            root: root,
+            transport: LocalFixtureTransport(),
+            stateStore: UpdateStateStore(fileURL: stateURL)
+        )
+        var readyCandidate: VerifiedUpdateCandidate?
+        let vm = UpdateViewModel(coordinator: coordinator) { candidate in
+            readyCandidate = candidate
+        }
+
+        await vm.checkForUpdates(
+            pointerRef: .localFile(pointerURL),
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture",
+            installedSequence: 1,
+            os: Self.ios17,
+            now: Self.now
+        )
+        guard case .available(let release) = vm.state else {
+            return XCTFail("Expected .available state, got \(vm.state)")
+        }
+        XCTAssertEqual(release.manifest.notes, ["Authenticated Sentinel 1.1 note"])
+
+        await vm.downloadAndVerify(stagingDirectory: stagingDir, os: Self.ios17, now: Self.now)
+        guard case .readyToInstall(let candidate) = vm.state else {
+            return XCTFail("Expected .readyToInstall state, got \(vm.state)")
+        }
+        XCTAssertEqual(candidate.release.manifest.version, "1.1")
+        XCTAssertEqual(readyCandidate?.artifact, candidate.artifact)
+    }
 }
