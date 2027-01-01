@@ -2,6 +2,7 @@ import ContinuumCore
 import XCTest
 @testable import SigningEngine
 @testable import ContainerEngine
+@testable import ContinuumPackage
 
 final class SigningEngineTests: XCTestCase {
     func report(_ parts: [(PackageReport.Part.Kind, String, String)]) -> PackageReport {

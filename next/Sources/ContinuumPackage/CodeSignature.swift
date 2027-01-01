@@ -1,8 +1,7 @@
-// Continuum's own reading of Apple code signatures: the embedded signature's blobs, the CodeDirectory, and every hash it
-// records, recomputed from the program and its bundle. The signer writes exactly this structure; the reader is what
-// proves it. Foundation and CryptoKit only, so it runs on iOS as well as the Mac.
+// Continuum's own check of Apple code signatures: every hash a CodeDirectory records, recomputed from the program and
+// its bundle. The structure is read by CodeSignatureReader's stricter rules first. Hashes matching is not trust: the
+// CMS signer, the certificate and the profile are separate checks. The signer writes exactly this structure. Foundation and CryptoKit only, so it runs on iOS as well as the Mac.
 
-import ContinuumCore
 import CryptoKit
 import Foundation
 
@@ -36,20 +35,23 @@ public struct CodeSignature: Sendable {
     public static let superBlobMagic: UInt32 = 0xFADE_0CC0
     public static let directoryMagic: UInt32 = 0xFADE_0C02
 
-    static func fail(_ why: String) -> EngineError { EngineError(.signing, .invalidPackage, "The code signature can't be read: \(why).") }
+    public struct Problem: Error, Equatable, Sendable { public let reason: String }
+    static func fail(_ why: String) -> Problem { Problem(reason: "The code signature can't be read: \(why).") }
 
     /// Reads the signature of one Mach-O slice (thin program data).
     public init(slice: Data) throws {
+        // The structure is checked first by the claims reader: load commands, blob slots, overlaps.
+        do { _ = try CodeSignatureReader.claims(slice: Data(slice)) } catch { throw Self.fail("\(error)") }
         guard let range = try Self.signatureRange(slice) else { throw Self.fail("the program isn't signed") }
         let blob = slice.subdata(in: range)
-        guard blob.count >= 12, blob.b32(0) == Self.superBlobMagic, Int(blob.b32(4)) <= blob.count else { throw Self.fail("no SuperBlob") }
-        let count = Int(blob.b32(8))
+        guard blob.count >= 12, blob.be32(0) == Self.superBlobMagic, Int(blob.be32(4)) <= blob.count else { throw Self.fail("no SuperBlob") }
+        let count = Int(blob.be32(8))
         guard count <= 64, 12 + count * 8 <= blob.count else { throw Self.fail("index") }
         var blobs: [UInt32: Data] = [:]
         for i in 0..<count {
-            let type = blob.b32(12 + i * 8), offset = Int(blob.b32(16 + i * 8))
+            let type = blob.be32(12 + i * 8), offset = Int(blob.be32(16 + i * 8))
             guard offset + 8 <= blob.count else { throw Self.fail("blob offset") }
-            let length = Int(blob.b32(offset + 4))
+            let length = Int(blob.be32(offset + 4))
             guard length >= 8, offset + length <= blob.count, blobs.updateValue(blob.subdata(in: offset..<(offset + length)), forKey: type) == nil else {
                 throw Self.fail("blob bounds")
             }
@@ -60,10 +62,10 @@ public struct CodeSignature: Sendable {
     }
 
     static func directory(_ d: Data) throws -> Directory {
-        guard d.count >= 44, d.b32(0) == directoryMagic else { throw fail("CodeDirectory magic") }
-        let version = d.b32(8), flags = d.b32(12)
-        let hashOffset = Int(d.b32(16)), identOffset = Int(d.b32(20))
-        let special = Int(d.b32(24)), slots = Int(d.b32(28)), limit = Int(d.b32(32))
+        guard d.count >= 44, d.be32(0) == directoryMagic else { throw fail("CodeDirectory magic") }
+        let version = d.be32(8), flags = d.be32(12)
+        let hashOffset = Int(d.be32(16)), identOffset = Int(d.be32(20))
+        let special = Int(d.be32(24)), slots = Int(d.be32(28)), limit = Int(d.be32(32))
         let hashSize = Int(d[d.startIndex + 36]), type = d[d.startIndex + 37], pageShift = Int(d[d.startIndex + 39])
         guard let hashType = HashType(rawValue: type), hashSize == (hashType == .sha1 ? 20 : 32) else { throw fail("hash type \(type)") }
         guard hashOffset - special * hashSize >= 0, hashOffset + slots * hashSize <= d.count else { throw fail("hash bounds") }
@@ -73,10 +75,10 @@ public struct CodeSignature: Sendable {
             return text
         }
         var team: String?
-        if version >= 0x20200, d.count >= 52, d.b32(48) != 0 { team = try cString(Int(d.b32(48))) }
+        if version >= 0x20200, d.count >= 52, d.be32(48) != 0 { team = try cString(Int(d.be32(48))) }
         var execBase: UInt64?, execLimit: UInt64?, execFlags: UInt64?
         if version >= 0x20400, d.count >= 88 {
-            func u64(_ at: Int) -> UInt64 { UInt64(d.b32(at)) << 32 | UInt64(d.b32(at + 4)) }
+            func u64(_ at: Int) -> UInt64 { UInt64(d.be32(at)) << 32 | UInt64(d.be32(at + 4)) }
             execBase = u64(64); execLimit = u64(72); execFlags = u64(80)
         }
         var specialHashes: [Int: Data] = [:]
@@ -167,40 +169,11 @@ public struct CodeSignature: Sendable {
 }
 
 extension CodeSignature {
-    /// The thin 64-bit slices of a program file (itself, or each slice of a universal file), with their architectures.
+    /// The thin 64-bit slices of a program file, from CodeSignatureReader's checked slice table, with their architectures.
     public static func slices(_ data: Data) throws -> [(architecture: String, data: Data)] {
-        guard data.count >= 8 else { throw fail("too short") }
-        func name(_ cpu: UInt32, _ sub: UInt32) -> String {
-            switch (cpu, sub & 0x00FF_FFFF) {
-            case (0x0100_000C, 2): return "arm64e"
-            case (0x0100_000C, _): return "arm64"
-            case (0x0100_0007, _): return "x86_64"
-            default: return String(format: "cpu-%x", cpu)
-            }
-        }
-        switch data.b32(0) {
-        case 0xCAFE_BABE:
-            let count = Int(data.b32(4))
-            guard count > 0, count <= 16, 8 + count * 20 <= data.count else { throw fail("slice table") }
-            return try (0..<count).map { i in
-                let r = 8 + i * 20, offset = Int(data.b32(r + 8)), size = Int(data.b32(r + 12))
-                guard offset + size <= data.count else { throw fail("slice bounds") }
-                return (name(data.b32(r), data.b32(r + 4)), data.subdata(in: offset..<(offset + size)))
-            }
-        default:
-            guard data.u32(0) == 0xFEED_FACF else { throw fail("not a 64-bit program") }
-            return [(name(data.u32(4), data.u32(8)), data)]
-        }
-    }
-}
-
-extension Data {
-    func u32(_ at: Int) -> UInt32 {
-        let i = startIndex + at
-        return UInt32(self[i]) | UInt32(self[i + 1]) << 8 | UInt32(self[i + 2]) << 16 | UInt32(self[i + 3]) << 24
-    }
-    func b32(_ at: Int) -> UInt32 {
-        let i = startIndex + at
-        return UInt32(self[i]) << 24 | UInt32(self[i + 1]) << 16 | UInt32(self[i + 2]) << 8 | UInt32(self[i + 3])
+        let bytes = Data(data)
+        let ranges: [Range<Int>]
+        do { ranges = try CodeSignatureReader.sliceRanges(bytes) } catch { throw fail("not a program") }
+        return ranges.map { let slice = bytes.subdata(in: $0); return (ProgramFacts.architecture(slice), slice) }
     }
 }

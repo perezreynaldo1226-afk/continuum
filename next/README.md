@@ -6,6 +6,7 @@ package shared by the iOS and macOS hosts.
 | Target | Lead | What it owns |
 |---|---|---|
 | `ContinuumCore` | shared | Versioned contracts (`AppRecord`, `DeviceRecord`, `SigningIdentityRef`, `ProfileMetadata`, `InstallPlan`, `InstallReceipt`, `RenewalJob`, `ReleaseManifest`, `EngineError`, `EngineCapability`) and the four engine interfaces |
+| `ContinuumPackage` | shared | Portable readers: `ZipArchive`, `PackageInspection`, `CodeSignatureReader` (claims), `ProfileClaims`, `EntitlementPlist`, from the Mac app at 418dacb; plus Next's `CodeSignature` (hash check) and `ProgramFacts` |
 | `ContainerEngine` | Claude | Importing and inspecting packages; hosted execution later |
 | `SigningEngine` | Claude | Identifier plans, then full bundle signing |
 | ConnectEngine | ChatGPT/Codex | Not in this package yet: implements `ConnectEngineAPI` |
@@ -16,10 +17,9 @@ Contracts hold references to secrets, never secrets. Each engine reports `Engine
 
 ## What works now
 
-- **Inspect:** reads a package in place through one file handle. It parses the ZIP directory, checks each entry's
-  CRC-32 and size, then reads Info.plists and Mach-O headers: architectures, App Store encryption, the signature, and
-  the entitlement keys. It refuses packages that aren't exactly one app, that have entries outside the app, or that are
-  damaged, encrypted, ZIP64 or multi-part.
+- **Inspect:** the Mac app's `PackageInspection` and `ZipArchive`, now reading a file in bounded pieces
+  (`FileSource`). The SHA-256 is taken before and after, and must agree. The Container engine adds frameworks,
+  architectures, App Store encryption and the native/hosted assessment.
 - **Assess:** says whether an app can run natively or hosted, and why not. For now, extensions and encryption are the
   rules.
 - **Signing plan:** the identifier each part gets for a team, `<app>.<TEAM><suffix>`, the scheme the installed
@@ -46,3 +46,8 @@ Contracts hold references to secrets, never secrets. Each engine reports `Engine
 
 Only Apple system frameworks: Foundation, CryptoKit and Compression. There is no third-party code yet. Candidates will
 each be recorded here, with their source, license, commit and reason, before they are added.
+
+Reused from our own earlier work: the `ContinuumPackage` readers and their tests come from ChatGPT's
+`mac/Sources/ContinuumMacCore` at 418dacb9c9dec6667afd6308ca5df4262f7fd30e. Each file says so, and whether it was
+adapted. The Mac app keeps its copies as the working reference. Its tests that ad hoc sign with `codesign` run only
+with `CONTINUUM_ALLOW_ADHOC_FIXTURES=1`.

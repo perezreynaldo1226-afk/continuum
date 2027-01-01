@@ -105,8 +105,12 @@ final class ContainerEngineTests: XCTestCase {
         XCTAssertThrowsError(try ContainerEngine().inspect(two))
         let none = try zip(["Other/A.app/Info.plist": info("a.b")])
         XCTAssertThrowsError(try ContainerEngine().inspect(none))
+        // Something outside the app is noted by inspection (the shared reader's rule) and refused by unpacking.
         let outside = try zip(["Payload/A.app/Info.plist": info("a.b"), "Payload/A.app/App": machO(), "extra.txt": Data("x".utf8)])
-        XCTAssertThrowsError(try ContainerEngine().inspect(outside))
+        let outsideReport = try ContainerEngine().inspect(outside)
+        XCTAssertTrue(outsideReport.notes.contains { $0.contains("outside the app") })
+        XCTAssertThrowsError(try ContainerEngine().unpack(outside, report: outsideReport, into: folder.appendingPathComponent("outside")))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("outside").path))
         let noProgram = try zip(["Payload/A.app/Info.plist": info("a.b")])
         XCTAssertThrowsError(try ContainerEngine().inspect(noProgram))
         let notAProgram = try zip(["Payload/A.app/Info.plist": info("a.b"), "Payload/A.app/App": Data("not a program".utf8)])
@@ -137,7 +141,8 @@ final class ContainerEngineTests: XCTestCase {
         let misnamed = try zip(["Payload/A.app/Info.plist": info("a.b"), "Payload/A.app/App": machO(),
                                 "Payload/A.app/PlugIns/X.appex/Info.plist": info("other.x", executable: "X"),
                                 "Payload/A.app/PlugIns/X.appex/X": machO()])
-        XCTAssertTrue(try ContainerEngine().inspect(misnamed).notes.contains { $0.contains("outside the app") })
+        // An extension not named under its app is refused (the shared reader's rule).
+        XCTAssertThrowsError(try ContainerEngine().inspect(misnamed))
     }
 
     /// A real package, when given (never in the repository): CONTINUUM_TEST_IPA=path [CONTINUUM_TEST_SHA256=hex]

@@ -8,15 +8,19 @@ let package = Package(
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [
         .library(name: "ContinuumCore", targets: ["ContinuumCore"]),
+        .library(name: "ContinuumPackage", targets: ["ContinuumPackage"]),
         .library(name: "ContainerEngine", targets: ["ContainerEngine"]),
         .library(name: "SigningEngine", targets: ["SigningEngine"]),
     ],
     targets: [
         .target(name: "ContinuumCore"),
-        .target(name: "ContainerEngine", dependencies: ["ContinuumCore"]),
-        .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContainerEngine"]),
+        // Portable package, signature and profile readers, shared by every engine and both hosts.
+        .target(name: "ContinuumPackage"),
+        .target(name: "ContainerEngine", dependencies: ["ContinuumCore", "ContinuumPackage"]),
+        .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
+        .testTarget(name: "ContinuumPackageTests", dependencies: ["ContinuumPackage"]),
         .testTarget(name: "ContinuumCoreTests", dependencies: ["ContinuumCore"]),
-        .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine"]),
-        .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine"]),
+        .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine", "ContinuumPackage"]),
+        .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContinuumPackage"]),
     ]
 )

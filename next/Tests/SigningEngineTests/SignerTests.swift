@@ -133,7 +133,14 @@ extension SignerTests {
         func be(_ v: UInt32) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
         func le(_ v: UInt32) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
         let blob = be(0xFADE_7171) + be(UInt32(8 + xml.count)) + xml
-        let superBlob = be(0xFADE_0CC0) + be(UInt32(20 + blob.count)) + be(1) + be(5) + be(20) + blob
+        // A minimal SHA-256 CodeDirectory (version 0x20400, no hashes), so the structure reader accepts the signature.
+        let identifier = Data("org.example.test\0".utf8)
+        var directory = be(0xFADE_0C02) + be(UInt32(88 + identifier.count)) + be(0x20400) + be(0)
+        directory += be(UInt32(88 + identifier.count)) + be(88) + be(0) + be(0) + be(0)   // hashOffset, identOffset, special, code, codeLimit
+        directory += Data([32, 2, 0, 12]) + be(0) + be(0) + be(0) + be(0) + be(0) + Data(repeating: 0, count: 28)
+        directory += identifier
+        let superBlob = be(0xFADE_0CC0) + be(UInt32(28 + directory.count + blob.count)) + be(2)
+            + be(0) + be(28) + be(5) + be(UInt32(28 + directory.count)) + directory + blob
         let offset = UInt32(32 + 16)
         var out = Data()
         for v: UInt32 in [0xFEED_FACF, 0x0100_000C, 0, 2, 1, 16, 0, 0] { out += le(v) }
