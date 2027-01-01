@@ -343,9 +343,7 @@ public enum MacSigningWorkflow {
         try fm.createDirectory(at: journal, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let key = SHA256.hash(data: Data((device.value + "|" + identifier).utf8)).map { String(format: "%02x", $0) }.joined()
         let marker = journal.appendingPathComponent(key, isDirectory: true)
-        do {
-            try fm.createDirectory(at: marker, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        } catch {
+        guard mkdir(marker.path, mode_t(0o700)) == 0 else {
             throw EngineError(.connect, .needsOwner, "A trial is already reserved or the journal could not be safely written. Reconcile it before any further install.")
         }
         let intent = marker.appendingPathComponent("dispatch-intent.txt")
