@@ -50,6 +50,7 @@ struct ReadinessView: View {
                 }.padding(8)
             }
             DevicesBox()
+            USBMuxPresenceBox()
             PackageBox()
             AccountBox()
             GroupBox("Installation and refresh") {
