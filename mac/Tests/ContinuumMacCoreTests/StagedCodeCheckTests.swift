@@ -188,23 +188,58 @@ final class StagedCodeCheckTests: XCTestCase {
         XCTAssertTrue(report.systemToolUsed)
         XCTAssertFalse(report.identityMatched)
         XCTAssertFalse(report.installEligible)
-        // Re-sign the same code with a deliberately different test entitlement.
-        let entitlements = folder.appendingPathComponent("test-entitlements.plist")
-        try PackageInspectionTests.plist(["get-task-allow": true]).write(to: entitlements)
-        try run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", "--identifier", "com.example.app",
-                                       "--entitlements", entitlements.path, app.path])
-        let resign = try Data(contentsOf: executable)
-        XCTAssertNotEqual(signed, resign)
-        var secondArchive = ZipFixture()
-        for name in ["Info.plist", "App", "resource.txt", "embedded.mobileprovision", "_CodeSignature/CodeResources"] {
-            secondArchive.add(root + name, try Data(contentsOf: app.appendingPathComponent(name)), method: 0)
-        }
-        var finalPlan = plan(secondArchive.bytes)
-        finalPlan.packageSHA256 = sha(bytes)
-        let equivalence = try SigningRehearsal.qualifyEquivalence(original: bytes, candidate: secondArchive.bytes, plan: finalPlan)
-        XCTAssertFalse(equivalence.installEligible)
-        XCTAssertEqual(equivalence.originalSHA256, sha(signed))
-        XCTAssertEqual(equivalence.candidateSHA256, sha(resign))
+        // Re-sign through the actual local staging + packaging implementation
+        // using a new synthetic profile and deliberately different entitlement.
+        let renewed = Data("renewed synthetic fixture profile".utf8)
+        let entitlements = PackageInspectionTests.plist(["get-task-allow": true,
+            "application-identifier": "FIXTURE.com.example.app", "com.apple.developer.team-identifier": "FIXTURE"])
+        var draft = plan(bytes)
+        draft.packageSHA256 = sha(bytes)
+        draft.signedSHA256 = nil
+        draft.signerSHA256 = LocalSigningTrial.fixtureSigner
+        draft.profiles = ["host": sha(renewed)]
+        draft.signingPolicy = SigningPolicy(team: "FIXTURE", applicationIdentifier: "FIXTURE.com.example.app",
+                                            entitlementsSHA256: sha(entitlements))
+        let result = try LocalSigningTrial.sign(original: bytes, replacementProfile: renewed, entitlements: entitlements, draft: draft)
+        XCTAssertTrue(result.systemSignerUsed)
+        XCTAssertFalse(result.installEligible)
+        XCTAssertTrue(result.staticVerification.systemToolUsed)
+        XCTAssertFalse(result.staticVerification.identityMatched)
+        XCTAssertFalse(result.equivalence.installEligible)
+        XCTAssertEqual(result.equivalence.originalSHA256, sha(signed))
+        XCTAssertEqual(result.candidateSHA256, sha(result.candidate))
+        let signedZip = try ZipArchive(data: result.candidate)
+        let replacement = try signedZip.read(try XCTUnwrap(signedZip.entries.first { $0.name == root + "App" }))
+        let newProfile = try signedZip.read(try XCTUnwrap(signedZip.entries.first { $0.name == root + "embedded.mobileprovision" }))
+        XCTAssertNotEqual(signed, replacement)
+        XCTAssertEqual(newProfile, renewed)
+        XCTAssertEqual(result.equivalence.candidateSHA256, sha(replacement))
+        // Original source path and source archive are never mutated.
+        XCTAssertEqual(try Data(contentsOf: executable), signed)
+        XCTAssertEqual(try Data(contentsOf: app.appendingPathComponent("embedded.mobileprovision")), profile)
+        var finalPlan = draft; finalPlan.signedSHA256 = result.candidateSHA256
         XCTAssertThrowsError(try SigningRehearsal.qualifyEquivalence(original: bytes, candidate: bytes, plan: finalPlan))
+
+        var realKey = draft
+        realKey.signerSHA256 = String(repeating: "a", count: 64)
+        XCTAssertThrowsError(try LocalSigningTrial.sign(original: bytes, replacementProfile: renewed, entitlements: entitlements, draft: realKey) { _ in
+            XCTFail("real key selector must not run"); return self.ok
+        })
+        XCTAssertThrowsError(try LocalSigningTrial.sign(original: bytes, replacementProfile: profile, entitlements: entitlements, draft: draft) { _ in
+            XCTFail("unbound profile must not run"); return self.ok
+        })
+        XCTAssertThrowsError(try LocalSigningTrial.sign(original: bytes, replacementProfile: renewed, entitlements: Data("wrong".utf8), draft: draft) { _ in
+            XCTFail("unbound entitlements must not run"); return self.ok
+        })
+        XCTAssertThrowsError(try LocalSigningTrial.sign(original: bytes, replacementProfile: renewed, entitlements: entitlements, draft: draft) { command in
+            XCTAssertEqual(command.executable.path, "/usr/bin/codesign")
+            XCTAssertEqual(command.arguments.prefix(5), ["--force", "--sign", "-", "--timestamp=none", "--identifier"])
+            return self.ok // lies that signing occurred
+        })
+        XCTAssertThrowsError(try LocalSigningTrial.sign(original: bytes, replacementProfile: renewed, entitlements: entitlements, draft: draft) { command in
+            let app = self.app(command)
+            try? Data("changed".utf8).write(to: app.appendingPathComponent("resource.txt"))
+            return command.run()
+        }) { XCTAssertEqual($0 as? LocalSigningTrialProblem, .unsafeTree) }
     }
 }

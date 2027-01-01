@@ -149,11 +149,11 @@ public enum StagedCodeCheck {
                                      identityMatched: requestedEntitlements != nil)
     }
 
-    private static func makeDirectory(_ url: URL) throws {
+    static func makeDirectory(_ url: URL) throws {
         guard Darwin.mkdir(url.path, 0o700) == 0 else { throw StagedCodeCheckProblem.stagingFailed }
     }
 
-    private static func writeNew(_ bytes: Data, to url: URL, mode: mode_t) throws {
+    static func writeNew(_ bytes: Data, to url: URL, mode: mode_t) throws {
         let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
         guard fd >= 0 else { throw StagedCodeCheckProblem.stagingFailed }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -202,12 +202,12 @@ public enum StagedCodeCheck {
         }
     }
 
-    private static func safeComponent(_ name: String) -> Bool {
+    static func safeComponent(_ name: String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") && name.utf8.count <= 128 &&
         name.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0) }
     }
 
-    private static func isMachO(_ bytes: Data) -> Bool {
+    static func isMachO(_ bytes: Data) -> Bool {
         let magic = Array(bytes.prefix(4))
         let magics: [[UInt8]] = [[0xCF, 0xFA, 0xED, 0xFE], [0xCE, 0xFA, 0xED, 0xFE],
                 [0xFE, 0xED, 0xFA, 0xCF], [0xFE, 0xED, 0xFA, 0xCE],
