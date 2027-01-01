@@ -148,7 +148,25 @@ final class AccountLedger {
         try save { $0.plans.removeAll { $0.flow == flow && $0.attempt != attempt } }
     }
 
+    // What a new plan of this flow has to leave room for: every open request,
+    // and what the other flows still plan to ask for. Only to show it to the
+    // user before anything begins. `register` decides for itself.
+    func reservations(besides flow: Flow) -> [Request] {
+        openRequests + record.plans.filter { $0.flow != flow }.flatMap { plan in
+            plan.identifiers.filter { name in !isOpen(name, plan.team) && !record.found.contains { $0.isFor(name, plan.team) } }
+                .map { Request(team: plan.team, identifier: $0, askedAt: .distantPast, state: .notSent) }
+        }
+    }
+
     // MARK: Requests
+
+    // A list from before a request, or from the last look at it, says nothing
+    // about what came of it. It counts for every request of the team, because
+    // each of them changes how many places are left. That a request was never
+    // sent has to show in a new list as well.
+    private func isNewer(_ portal: PortalSnapshot) -> Bool {
+        record.requests.allSatisfy { $0.team != portal.team || portal.takenAt > max($0.askedAt, $0.checkedAt ?? $0.askedAt) }
+    }
 
     // Returns true if the App ID is there already, and false once it was asked
     // for. `ask` throws when the answer is missing or is an error. Either way
@@ -160,17 +178,18 @@ final class AccountLedger {
         guard let place = record.plans.firstIndex(where: { $0.flow == flow && $0.attempt == attempt && $0.team == team }),
               record.plans[place].identifiers.contains(identifier), !isOpen(identifier, team) else { throw UpdateJournalError.wrongStep }
         try checkIsNotOlder(record.plans[place].release)
-        guard portal.isCurrent(team, at: now), record.requests.allSatisfy({ !$0.isFor(identifier, team) || portal.takenAt > $0.askedAt }) else { throw UpdateJournalError.portalUnusable }
+        guard portal.isCurrent(team, at: now), isNewer(portal) else { throw UpdateJournalError.portalUnusable }
         if portal.contains(identifier) {
             try save { Self.settle([identifier], portal, &$0) }
             return true
         }
-        guard record.found.allSatisfy({ !$0.isFor(identifier, team) || portal.takenAt >= $0.seenAt }) else { throw UpdateJournalError.portalUnusable }
+        // Another App ID that was seen and is not in this list has expired only
+        // if the list is newer. Otherwise the number of places is not true either.
+        guard record.found.allSatisfy({ $0.team != team || portal.contains($0.identifier) || portal.takenAt > $0.seenAt }) else { throw UpdateJournalError.portalUnusable }
         // Another open request may still take a place, and so may a flow that
-        // planned earlier. One that was seen after this list has taken its place.
-        let later = record.found.filter { $0.team == team && $0.seenAt > portal.takenAt }.map(\.identifier)
+        // planned earlier.
         let earlier = record.plans[..<place].filter { $0.team == team }.flatMap(\.identifiers)
-        let all = [identifier] + wanted + earlier + later + openRequests.filter { $0.team == team }.map(\.identifier)
+        let all = [identifier] + wanted + earlier + openRequests.filter { $0.team == team }.map(\.identifier)
         guard let remaining = portal.remaining, Set(all.filter { !portal.contains($0) }.map { $0.lowercased() }).count <= remaining else {
             throw UpdateJournalError.notEnoughAppIDs
         }

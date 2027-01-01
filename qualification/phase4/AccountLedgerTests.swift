@@ -61,13 +61,18 @@ extension UpdateContractTests {
             for remaining in [0, 1] {
                 try rejects(UpdateJournalError.notEnoughAppIDs, "last place is planned") { try update.register(at: now, portal([], remaining: remaining)) { _ in try never("planned") } }
             }
+            func names(_ flow: AccountLedger.Flow) -> [String] { ledger.reservations(besides: flow).map { "\($0.identifier) \($0.state)" } }
+            try require(names(.update) == [share + " notSent"] && names(.bootstrap) == [widget + " notSent"], "places kept for the other flow")
             try require(!ask(ledger, share, nil, portal([], remaining: 1)), "the first one gets it")
-            try rejects(UpdateJournalError.notEnoughAppIDs, "last place may be taken") { try update.register(at: now, portal([], remaining: 1)) { _ in try never("open") } }
+            try require(names(.update) == [share + " unknown"] && names(.bootstrap) == [share + " unknown", widget + " notSent"], "and for an open request")
+            try rejects(UpdateJournalError.notEnoughAppIDs, "last place may be taken") { try update.register(at: now.addingTimeInterval(4), portal([], remaining: 1, age: -4)) { _ in try never("open") } }
             try require(ledger.checkRequests(portal([share], age: -5), at: now.addingTimeInterval(5)) == [share], "settled")
+            try require(names(.update).isEmpty, "nothing to keep once it is there")
             // This list was read before the other App ID was there.
-            try rejects(UpdateJournalError.notEnoughAppIDs, "old number of places") { try update.register(at: now.addingTimeInterval(5), portal([], remaining: 1, age: -4)) { _ in try never("old") } }
+            for age in [-4, -5] as [TimeInterval] { try rejects(UpdateJournalError.portalUnusable, "old number of places") { try update.register(at: now.addingTimeInterval(5), portal([], remaining: 9, age: age)) { _ in try never("old") } } }
             var sent: [String] = []
-            try update.register(at: now.addingTimeInterval(6), portal([share], remaining: 1, age: -6)) { sent.append($0) }
+            // The list that settled it is new enough.
+            try update.register(at: now.addingTimeInterval(6), portal([share], remaining: 1, age: -5)) { sent.append($0) }
             try require(sent == [widget], "then the second one")
         }
         do {
@@ -93,9 +98,9 @@ extension UpdateContractTests {
             try begin(update, adding([.widget]))
             _ = try ask(ledger, share, nil, portal([], remaining: 2))
             try ledger.keepPlan(of: .bootstrap, only: nil)
-            try rejects(UpdateJournalError.notEnoughAppIDs, "still open") { try update.register(at: now, portal([], remaining: 1)) { _ in try never("open") } }
+            try rejects(UpdateJournalError.notEnoughAppIDs, "still open") { try update.register(at: now.addingTimeInterval(4), portal([], remaining: 1, age: -4)) { _ in try never("open") } }
             _ = try ledger.checkRequests(portal([share], age: -5), at: now.addingTimeInterval(5))
-            try rejects(UpdateJournalError.notEnoughAppIDs, "seen after this list") { try update.register(at: now.addingTimeInterval(5), portal([], remaining: 1, age: -4)) { _ in try never("seen") } }
+            try rejects(UpdateJournalError.portalUnusable, "seen after this list") { try update.register(at: now.addingTimeInterval(5), portal([], remaining: 9, age: -4)) { _ in try never("seen") } }
         }
         // An update that is cancelled or over keeps no places either.
         for finished in [false, true] {
@@ -114,6 +119,29 @@ extension UpdateContractTests {
                 try update.abandon()
             }
             try require(!ask(ledger, share, nil, portal([], remaining: 1, age: -9), at: time), "the place is free, finished: \(finished)")
+        }
+        // It was there once, has expired, and was asked for again without an
+        // answer. An old list still has it, so it must not free a place.
+        for isSent in [true, false] {
+            let (place, ledger) = try world(), update = try journal(place, ledger)
+            try install(ledger, [share])
+            try begin(update, adding([.widget]))
+            do { _ = try ask(ledger, share, nil, portal([], remaining: 1, age: -2), at: now.addingTimeInterval(2)) { _ in if isSent { throw Lost() } else { throw AccountLedger.NotSent() } } }
+            catch is Lost {} catch is AccountLedger.NotSent {}
+            for age in [1, -1, -2] as [TimeInterval] {
+                try rejects(UpdateJournalError.portalUnusable, "list from before another request") {
+                    try update.register(at: now.addingTimeInterval(3), portal([share], remaining: 1, age: age)) { _ in try never("old list with it") }
+                }
+            }
+            try rejects(UpdateJournalError.notEnoughAppIDs, "new list without it") { try update.register(at: now.addingTimeInterval(3), portal([], remaining: 1, age: -3)) { _ in try never("place is taken") } }
+            if isSent {
+                try require(ledger.checkRequests(portal([], age: -4), at: now.addingTimeInterval(4)).isEmpty, "still missing")
+                for age in [-3, -4] as [TimeInterval] {
+                    try rejects(UpdateJournalError.portalUnusable, "list from before the last look") { try update.register(at: now.addingTimeInterval(5), portal([share], remaining: 1, age: age)) { _ in try never("looked since") } }
+                }
+            }
+            try update.register(at: now.addingTimeInterval(5), portal([share], remaining: 1, age: -5)) { _ in }
+            try require(update.next == .checkRegistration(widget), "now it is really there")
         }
         // The rest of the own plan counts as well.
         do {
