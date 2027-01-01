@@ -59,4 +59,48 @@ final class CoreDeviceInventoryTests: XCTestCase {
         XCTAssertEqual(records.count, 1)
         XCTAssertEqual(records[0].transports, [])
     }
+
+    func testProfileTargetRequiresPhysicalUDIDAndExactRoute() throws {
+        let id = UUID().uuidString, udid = "00008030-001234567890001E"
+        var target = entry(id, transport: "wired")
+        target["hardwareProperties"] = ["platform": "iOS", "reality": "physical", "udid": udid]
+        let bytes = try report([target])
+        let selected = DeviceRecord.ID(id)
+        XCTAssertEqual(try CoreDeviceInventoryReport.matchProfileTarget(bytes, device: selected, transport: .usb,
+                                                                         profileDevices: [udid.lowercased()]).id, selected)
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.matchProfileTarget(bytes, device: selected, transport: .network,
+                                                                              profileDevices: [udid]))
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.matchProfileTarget(bytes, device: selected, transport: .usb,
+                                                                              profileDevices: ["00000000-0000000000000000"]))
+        var duplicate = target
+        duplicate["identifier"] = UUID().uuidString
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.matchProfileTarget(report([target, duplicate]), device: selected,
+                                                                              transport: .usb, profileDevices: [udid]))
+        target["hardwareProperties"] = ["platform": "iOS", "reality": "simulated", "udid": udid]
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.matchProfileTarget(report([target]), device: selected,
+                                                                              transport: .usb, profileDevices: [udid]))
+    }
+
+    func testFilteredAppInventoryMatchesExactDeviceAndApp() throws {
+        let id = UUID().uuidString, bundle = "org.continuum.next.sentinel.TEAM"
+        let device = DeviceRecord.ID(id)
+        func appReport(_ apps: [[String: Any]], target: String? = nil, matching: String? = nil,
+                       outcome: String = "success") throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "info": ["commandType": "devicectl.device.info.apps", "jsonVersion": 5, "outcome": outcome],
+                "result": ["deviceIdentifier": target ?? id, "matchingBundleIdentifier": matching ?? bundle,
+                           "removableAppsIncluded": true, "apps": apps]
+            ])
+        }
+        let app: [String: Any] = ["bundleIdentifier": bundle, "version": "1.0", "bundleVersion": "1", "builtByDeveloper": true]
+        XCTAssertNil(try DeviceAppInventoryReport.parse(appReport([]), device: device, identifier: bundle))
+        let readback = try DeviceAppInventoryReport.parse(appReport([app]), device: device, identifier: bundle)
+        XCTAssertEqual(readback?.identifier, bundle)
+        XCTAssertEqual(readback?.version, "1.0")
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([app, app]), device: device, identifier: bundle))
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([], target: UUID().uuidString), device: device, identifier: bundle))
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([], matching: "other"), device: device, identifier: bundle))
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([], outcome: "failure"), device: device, identifier: bundle))
+        XCTAssertThrowsError(try DeviceAppInventoryReport.parse(appReport([["bundleIdentifier": "other"]]), device: device, identifier: bundle))
+    }
 }
