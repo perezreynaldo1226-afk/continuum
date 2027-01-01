@@ -13,6 +13,7 @@ struct SigningView: View {
     @State private var profile: Profile?
     @State private var review: MacSigningReview?
     @State private var prepared: UnsignedPreparationResult?
+    @State private var signed: MacSignedFixture?
     @State private var busy = false
     @State private var identityStatus = "Not checked"
     @State private var error: String?
@@ -78,6 +79,8 @@ struct SigningView: View {
                             Text(review.part.installedIdentifier).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                             Button("Prepare unsigned Sentinel") { prepare() }
                                 .disabled(busy || workspace.packageURL == nil || workspace.package?.digest != review.source)
+                            Button("Sign Sentinel…") { sign() }
+                                .disabled(busy || workspace.packageURL == nil || workspace.package?.digest != review.source)
                         }
                         if let prepared {
                             Label("Unsigned preparation read back successfully", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
@@ -85,12 +88,20 @@ struct SigningView: View {
                             Text("Removed signature files: \(prepared.removedSignatureFiles). Temporary preparation was discarded.")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
+                        if let signed {
+                            Label("Signed archive passed local readback", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                            Text(signed.package.path).textSelection(.enabled)
+                            Text(signed.digest.sha256).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            Button("Show in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([signed.package])
+                            }
+                        }
                         if let error {
                             Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                         }
                         Divider()
-                        Label("Real signing locked until the fixture and identity are qualified", systemImage: "lock")
-                            .foregroundStyle(.secondary)
+                        Text("Signing uses your existing local key and selected profile. Nothing is installed, and device acceptance is not yet proven.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
             }.padding(24).frame(maxWidth: 940, alignment: .leading)
@@ -102,6 +113,7 @@ struct SigningView: View {
     private func clearReview() {
         review = nil
         prepared = nil
+        signed = nil
         error = nil
     }
 
@@ -160,6 +172,43 @@ struct SigningView: View {
                 prepared = result
             } catch {
                 self.error = (error as? EngineError)?.message ?? "Unsigned preparation failed."
+            }
+        }
+    }
+
+    private func sign() {
+        guard let review, let url = workspace.packageURL, workspace.package?.digest == review.source else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose output folder"
+        guard panel.runModal() == .OK, let output = panel.url else { return }
+
+        let confirmation = NSAlert()
+        confirmation.messageText = "Sign this Sentinel fixture?"
+        confirmation.informativeText = """
+        Identifier: \(review.part.installedIdentifier)
+        Certificate: \(review.identity.label)
+        Output: \(output.path)
+        This uses the existing local private key and selected profile. It does not create credentials, install an app or contact your Apple account.
+        """
+        confirmation.addButton(withTitle: "Sign Sentinel")
+        confirmation.addButton(withTitle: "Cancel")
+        guard confirmation.runModal() == .alertFirstButtonReturn else { return }
+
+        signed = nil
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try MacSigningWorkflow.sign(source: url, review: review, outputDirectory: output)
+                }.value
+                signed = result
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Local signing or signed-archive verification failed."
             }
         }
     }

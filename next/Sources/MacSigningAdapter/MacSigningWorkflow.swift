@@ -72,6 +72,12 @@ public struct UnsignedPreparationResult: Equatable, Sendable {
     public let removedSignatureFiles: Int
 }
 
+public struct MacSignedFixture: Sendable {
+    public let package: URL
+    public let digest: PackageDigest
+    public let parts: [PlannedPart]
+}
+
 public enum MacSigningWorkflow {
     public static func loadProfile(_ url: URL) throws -> Profile {
         let maxBytes = 4 * 1024 * 1024
@@ -110,9 +116,58 @@ public enum MacSigningWorkflow {
         return MacSigningReview(source: report.digest, identity: identity, profileDigest: digest, profile: profile, part: part)
     }
 
-    /// Runs the real existing unpack/prepare/readback code on a private temporary snapshot.
-    /// No signing tool is invoked and no unsigned or signed output is retained.
+    /// Runs the same preparation used by real signing, discarding all temporary files.
     public static func prepare(source: URL, review: MacSigningReview) throws -> UnsignedPreparationResult {
+        try withPrepared(source: source, review: review) { _, report, prepared in
+            UnsignedPreparationResult(source: report.digest, installedIdentifier: review.part.installedIdentifier,
+                                      removedSignatureFiles: prepared.removed.count)
+        }
+    }
+
+    /// Explicitly requested local Sentinel signing. Uses only an existing key and profile.
+    /// The result is retained in a newly created private directory; no installation or account action.
+    public static func sign(source: URL, review: MacSigningReview, outputDirectory: URL) throws -> MacSignedFixture {
+        guard try LocalSigningInventory.list().contains(review.identity) else {
+            throw EngineError(.signing, .identity, "The reviewed development identity is no longer available.")
+        }
+        return try withPrepared(source: source, review: review) { root, report, prepared in
+            let engine = SigningEngine()
+            let profiles = [review.part.installedIdentifier: review.profile]
+            let tool = MacBoundedSigningTool()
+            let archive = root.appendingPathComponent("signed.ipa")
+            let signed = try engine.sign(prepared, report: report, identity: review.identity.id,
+                                         profiles: profiles, into: archive, tool: tool)
+            let checked = try ContainerEngine().inspect(archive)
+            guard checked.digest == signed.digest,
+                  checked.parts.count == 1,
+                  checked.app.identifier == review.part.installedIdentifier,
+                  checked.parts.first?.signed == true else {
+                throw EngineError(.signing, .invalidPackage, "The packed signed fixture did not match the reviewed result.")
+            }
+            let app = try ContainerEngine().unpack(archive, report: checked, into: root.appendingPathComponent("readback"))
+            try engine.verifySigned(app: app, parts: signed.parts, profiles: profiles, tool: tool)
+
+            // Commit only after the archive itself has passed readback. Never overwrite an existing output.
+            let fm = FileManager.default
+            let directory = outputDirectory.appendingPathComponent("Sentinel-" + UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            do {
+                let destination = directory.appendingPathComponent("Sentinel.ipa")
+                try fm.copyItem(at: archive, to: destination)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+                guard try ContainerEngine().inspect(destination).digest == signed.digest else {
+                    throw EngineError(.signing, .invalidPackage, "The saved artifact did not match the verified archive.")
+                }
+                return MacSignedFixture(package: destination, digest: signed.digest, parts: signed.parts)
+            } catch {
+                try? fm.removeItem(at: directory)
+                throw error
+            }
+        }
+    }
+
+    private static func withPrepared<T>(source: URL, review: MacSigningReview,
+                                        operation: (URL, PackageReport, PreparedBundle) throws -> T) throws -> T {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("continuum-signing-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -152,14 +207,12 @@ public enum MacSigningWorkflow {
         let app = try ContainerEngine().unpack(copy, report: report, into: root.appendingPathComponent("unpacked"))
         let prepared = try SigningEngine().prepare(app: app, report: report, plan: [review.part])
         try SigningEngine().verifyPrepared(app: prepared.app, plan: prepared.parts)
-        return UnsignedPreparationResult(source: report.digest, installedIdentifier: review.part.installedIdentifier,
-                                         removedSignatureFiles: prepared.removed.count)
+        return try operation(root, report, prepared)
     }
 }
 
 /// The original bounded host runner, adapted to SigningEngine's Tool protocol.
-/// No invocation is wired to the UI until the real fixture's signing evidence
-/// and explicit local test approval are available.
+/// Invoked only by the explicitly confirmed local Sentinel signing workflow.
 public struct MacBoundedSigningTool: Tool {
     public init() {}
     public func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data) {
