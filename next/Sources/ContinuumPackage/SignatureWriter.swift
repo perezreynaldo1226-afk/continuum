@@ -143,8 +143,9 @@ extension SignatureWriter {
     }
 
     /// A thin 64-bit program ready for a signature of `reserve` bytes: everything before its signature (the bytes the
-    /// code hashes cover, `codeLimit` long), with LC_CODE_SIGNATURE and __LINKEDIT sized for it. The program must
-    /// already have LC_CODE_SIGNATURE (linkers add one to every arm64 program) with its signature at the file's end.
+    /// code hashes cover, `codeLimit` long), with LC_CODE_SIGNATURE and __LINKEDIT sized for it. A program that has
+    /// no LC_CODE_SIGNATURE yet (iOS libraries, unsigned builds) gets one, if its header has the 16 bytes of room
+    /// every linker leaves; its signature then starts at the file's end, rounded up to 16 bytes.
     public static func prepare(_ slice: Data, reserve: Int) throws -> Data {
         func fail(_ why: String) -> Problem { Problem(reason: "the program can't take a signature: \(why)") }
         guard slice.count >= 32, slice.u32(0) == 0xFEED_FACF, reserve > 0, reserve % 16 == 0 else { throw fail("not a 64-bit program") }
@@ -160,13 +161,29 @@ extension SignatureWriter {
             if command == 0x19, length >= 72, slice.subdata(in: (at + 8)..<(at + 24)) == Data("__LINKEDIT".utf8) + Data(count: 6) { linkedit = at }
             at += length
         }
-        guard let signature, let linkedit else { throw fail("no LC_CODE_SIGNATURE or __LINKEDIT") }
-        let offset = Int(slice.u32(signature + 8)), existing = Int(slice.u32(signature + 12))
-        guard offset % 16 == 0, offset + existing == slice.count else { throw fail("its signature isn't at the end") }
+        guard let linkedit else { throw fail("no __LINKEDIT") }
         let fileOffset = Int(u64(slice, linkedit + 40)), vmSize = u64(slice, linkedit + 32)
-        guard fileOffset <= offset, fileOffset + Int(u64(slice, linkedit + 48)) == slice.count else { throw fail("__LINKEDIT doesn't end with the signature") }
-        var out = slice.prefix(offset)
-        out.replaceSubrange((out.startIndex + signature + 12)..<(out.startIndex + signature + 16), with: le(UInt32(reserve)))
+        guard fileOffset + Int(u64(slice, linkedit + 48)) == slice.count else { throw fail("__LINKEDIT doesn't end the file") }
+        var out: Data
+        let signatureAt: Int
+        if let signature {
+            let offset = Int(slice.u32(signature + 8)), existing = Int(slice.u32(signature + 12))
+            guard offset % 16 == 0, offset + existing == slice.count, fileOffset <= offset else { throw fail("its signature isn't at the end") }
+            out = Data(slice.prefix(offset))
+            signatureAt = signature
+        } else {
+            // Room for one more load command: between the commands' end and the first section's contents.
+            guard 32 + size + 16 <= firstSectionOffset(slice, commands: commands), slice.subdata(in: (32 + size)..<(32 + size + 16)) == Data(count: 16) else {
+                throw fail("no room in its header for a signature command")
+            }
+            let offset = (slice.count + 15) & ~15
+            out = Data(slice) + Data(count: offset - slice.count)
+            out.replaceSubrange((32 + size)..<(32 + size + 16), with: le(0x1D) + le(16) + le(UInt32(offset)) + le(0))
+            out.replaceSubrange(16..<24, with: le(UInt32(commands + 1)) + le(UInt32(size + 16)))
+            signatureAt = 32 + size
+        }
+        let offset = out.count
+        out.replaceSubrange((out.startIndex + signatureAt + 12)..<(out.startIndex + signatureAt + 16), with: le(UInt32(reserve)))
         let fileSize = UInt64(offset + reserve - fileOffset)
         // __LINKEDIT's memory size covers its file size, in whole 16 KiB pages, never shrinking below what it was.
         let pages = (fileSize + 0x3FFF) & ~UInt64(0x3FFF)
@@ -179,6 +196,24 @@ extension SignatureWriter {
     public static func finish(_ prepared: Data, superBlob: Data, reserve: Int) throws -> Data {
         guard superBlob.count <= reserve else { throw Problem(reason: "the signature is \(superBlob.count) bytes, more than the \(reserve) reserved") }
         return prepared + superBlob + Data(count: reserve - superBlob.count)
+    }
+
+    /// The smallest nonzero file offset of any section: load commands must end before it.
+    static func firstSectionOffset(_ slice: Data, commands: Int) -> Int {
+        var lowest = slice.count, at = 32
+        for _ in 0..<commands {
+            let command = slice.u32(at), length = Int(slice.u32(at + 4))
+            guard length >= 8, at + length <= slice.count else { break }
+            if command == 0x19, length >= 72 {
+                let sections = Int(slice.u32(at + 64))
+                for i in 0..<sections where at + 72 + (i + 1) * 80 <= at + length {
+                    let offset = Int(slice.u32(at + 72 + i * 80 + 48))
+                    if offset > 0 { lowest = min(lowest, offset) }
+                }
+            }
+            at += length
+        }
+        return lowest
     }
 
     static func u64(_ data: Data, _ at: Int) -> UInt64 { UInt64(data.u32(at)) | UInt64(data.u32(at + 4)) << 32 }

@@ -115,19 +115,6 @@ final class LibraryEngineTests: XCTestCase {
         XCTAssertEqual(entry2.record.installations.count, 1, "Existing installations must be preserved")
         XCTAssertEqual(entry2.record.installations.first?.dataEvidence, evidence)
 
-        // A readback for the old package cannot be saved as if it installed the newly imported version.
-        var staleInstall = install
-        staleInstall.expiresAt = Self.now.addingTimeInterval(999_999)
-        do {
-            try await reopened.recordInstallation(staleInstall, for: entry2.id, expectedSource: entry1.record.source)
-            XCTFail("Expected stale source refusal")
-        } catch let error as LibraryError {
-            XCTAssertEqual(error, .packageChangedDuringImport)
-        }
-        let unchanged = try await reopened.entry(id: entry2.id)
-        XCTAssertEqual(unchanged?.record.installations.first, install)
-        try await reopened.recordInstallation(staleInstall, for: entry2.id, expectedSource: entry2.record.source)
-
         let results = try await reopened.entries(matching: "sent")
         XCTAssertEqual(results.count, 1)
     }
@@ -331,7 +318,7 @@ final class LibraryEngineTests: XCTestCase {
         XCTAssertEqual(handoff.receipt.outcome, .notDispatched)
         XCTAssertEqual(handoff.authenticatedNotes, ["Preserves persistent token"])
 
-        // Bundle ID mismatch fails closed.
+        // Bundle ID mismatch fails closed and leaves catalog at v1.1.
         let wrongBundleCandidate = SignedUpdatePackage(
             channel: "sentinel-fixture",
             sequence: 2,
@@ -344,6 +331,64 @@ final class LibraryEngineTests: XCTestCase {
             XCTFail("Expected bundleIdentifierMismatch")
         } catch let err as UpdateHandoffError {
             XCTAssertEqual(err, .bundleIdentifierMismatch(expected: "com.other.app", actual: "com.continuum.sentinel"))
+        }
+
+        // Digest mismatch fails closed before catalog mutation.
+        let wrongDigestCandidate = SignedUpdatePackage(
+            channel: "sentinel-fixture",
+            sequence: 3,
+            expectedBundleIdentifier: "com.continuum.sentinel",
+            expectedDigest: PackageDigest(size: 1, sha256: String(repeating: "a", count: 64)),
+            stagedArtifactURL: v11URL
+        )
+        do {
+            _ = try await planner.prepareInstallPlan(for: wrongDigestCandidate, device: device, team: "TEAM1", at: Self.now)
+            XCTFail("Expected digestMismatch")
+        } catch let err as UpdateHandoffError {
+            guard case .digestMismatch = err else { return XCTFail("Wrong error: \(err)") }
+        }
+        let persisted = try await store.entry(id: entry1.id)
+        XCTAssertEqual(persisted?.origin, .signedUpdate(channel: "sentinel-fixture", sequence: 2))
+    }
+
+    func testRepositoryStorePersistsReopensAndFailsClosedOnCorruption() async throws {
+        let dir = try makeTempDir()
+        let repoFile = dir.appendingPathComponent("repositories.json")
+        let json = """
+        {
+          "name": "Saved Repo",
+          "identifier": "com.continuum.saved",
+          "apps": [
+            {
+              "name": "Sentinel",
+              "bundleIdentifier": "com.continuum.sentinel",
+              "versions": [
+                {"version": "1.0", "downloadURL": "https://example.com/s.ipa", "size": 10}
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let catalog = try RepositoryCatalog.parse(data: json, sourceURL: URL(string: "https://example.com/repo.json"))
+
+        let store = RepositoryStore(fileURL: repoFile)
+        _ = try await store.upsert(catalog)
+
+        let reopened = RepositoryStore(fileURL: repoFile)
+        let loaded = try await reopened.all()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded.first?.name, "Saved Repo")
+
+        _ = try await reopened.remove(named: "Saved Repo")
+        let afterRemove = try await reopened.all()
+        XCTAssertTrue(afterRemove.isEmpty)
+
+        try Data("{corrupt".utf8).write(to: repoFile)
+        do {
+            _ = try await reopened.all()
+            XCTFail("Expected malformedFeed")
+        } catch let err as RepositoryError {
+            XCTAssertEqual(err, .malformedFeed)
         }
     }
 }

@@ -30,13 +30,12 @@ final class ResourceSealTests: XCTestCase {
                              "en.lproj/locversion.plist": "v", ".DS_Store": "d", "Frameworks/F.framework/F": "f", "_CodeSignature/CodeResources": "old"] {
             try Data(text.utf8).write(to: app.appendingPathComponent(name))
         }
-        let seal = try ResourceSeal.build(bundle: app, executable: "App",
-                                          nested: ["Frameworks/F.framework": .init(cdhash: Data(count: 20), requirement: "cdhash H\"00\"")])
+        let seal = try ResourceSeal.build(bundle: app, executable: "App")
         let root = try PropertyListSerialization.propertyList(from: seal, format: nil) as! [String: [String: Any]]
-        XCTAssertEqual(Set(root["files"]!.keys), ["Info.plist", "asset.png", "en.lproj/Localizable.strings", ".DS_Store"])
-        XCTAssertEqual(Set(root["files2"]!.keys), ["asset.png", "en.lproj/Localizable.strings", "Frameworks/F.framework"])
+        // A nested bundle's files are sealed one by one, as iOS codesign does.
+        XCTAssertEqual(Set(root["files"]!.keys), ["Info.plist", "asset.png", "en.lproj/Localizable.strings", ".DS_Store", "Frameworks/F.framework/F"])
+        XCTAssertEqual(Set(root["files2"]!.keys), ["asset.png", "en.lproj/Localizable.strings", "Frameworks/F.framework/F"])
         XCTAssertEqual((root["files2"]!["en.lproj/Localizable.strings"] as? [String: Any])?["optional"] as? Bool, true)
-        XCTAssertNotNil((root["files2"]!["Frameworks/F.framework"] as? [String: Any])?["cdhash"])
         try manager.createSymbolicLink(at: app.appendingPathComponent("link"), withDestinationURL: app.appendingPathComponent("asset.png"))
         XCTAssertThrowsError(try ResourceSeal.build(bundle: app, executable: "App"))
     }

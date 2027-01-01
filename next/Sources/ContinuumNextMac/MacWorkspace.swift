@@ -14,7 +14,7 @@ import UniformTypeIdentifiers
 /// Shared local review state. No signing or installation is dispatched.
 @MainActor
 final class MacWorkspace: ObservableObject {
-    enum Tab: Hashable { case overview, library, install, signing, activity }
+    enum Tab: Hashable { case overview, library, install, signing, updates, activity }
     @Published var selectedTab: Tab = .overview
     @Published private(set) var library: LibraryViewModel?
     @Published private(set) var libraryError: String?
@@ -61,7 +61,9 @@ final class MacWorkspace: ObservableObject {
         let downloads = LibraryDownloadManager(transport: HTTPSLibraryDownloadTransport(),
                                                stagingDirectory: root.appendingPathComponent("downloads", isDirectory: true),
                                                importer: importer)
-        let model = LibraryViewModel(store: catalog, importer: importer, downloadManager: downloads)
+        let repositories = RepositoryStore(fileURL: root.appendingPathComponent("repositories.json"))
+        let model = LibraryViewModel(store: catalog, importer: importer, downloadManager: downloads,
+                                     repositoryStore: repositories)
         library = model
         model.onRequestInstall = { [weak self] entry in
             self?.selectLibraryPackage(entry, importer: importer)

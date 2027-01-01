@@ -65,7 +65,8 @@ final class LibraryUITests: XCTestCase {
             catalog: store,
             packagesDirectory: dir.appendingPathComponent("packages", isDirectory: true)
         )
-        let vm = LibraryViewModel(store: store, importer: importerV1)
+        let repoStore = RepositoryStore(fileURL: dir.appendingPathComponent("repositories.json"))
+        let vm = LibraryViewModel(store: store, importer: importerV1, repositoryStore: repoStore)
 
         // Import v1.0 through view-model
         let imported = await vm.importPackage(from: v1URL)
@@ -102,11 +103,11 @@ final class LibraryUITests: XCTestCase {
           ]
         }
         """.data(using: .utf8)!
-        let repo = vm.addRepository(from: feedJSON, allowLocalFixtureURLs: true)
+        let repo = await vm.addRepository(from: feedJSON, allowLocalFixtureURLs: true)
         XCTAssertNotNil(repo)
         XCTAssertEqual(vm.availableUpdate(for: imported!)?.version.version, "1.1")
 
-        // Download & import 1.1 via LibraryViewModel + LibraryDownloadManager
+        // Download & import 1.1 via LibraryViewModel + LibraryDownloadManager + persisted RepositoryStore
         let importerV11 = LibraryImporter(
             container: MockUIContainerEngine(version: "1.1", bundleID: "com.continuum.sentinel", name: "Sentinel"),
             catalog: store,
@@ -117,16 +118,24 @@ final class LibraryUITests: XCTestCase {
             stagingDirectory: dir.appendingPathComponent("staging", isDirectory: true),
             importer: importerV11
         )
-        let vmWithDL = LibraryViewModel(store: store, importer: importerV11, downloadManager: dlManager)
+        let vmWithDL = LibraryViewModel(
+            store: store,
+            importer: importerV11,
+            downloadManager: dlManager,
+            repositoryStore: repoStore
+        )
         await vmWithDL.reload()
+        XCTAssertEqual(vmWithDL.repositories.count, 1)
         let updated = await vmWithDL.downloadAndImport(version: repo!.apps[0].latestVersion!, from: repo!)
         XCTAssertEqual(updated?.record.version, "1.1")
         XCTAssertEqual(updated?.id, imported?.id)
         XCTAssertNil(vmWithDL.activeDownloadFraction)
 
-        // Remove entry and verify staged file + catalog are cleared
+        // Remove entry & repository and verify both are cleared
         await vmWithDL.remove(id: updated!.id)
+        await vmWithDL.removeRepository(named: "Continuum Fixture Repo")
         XCTAssertTrue(vmWithDL.entries.isEmpty)
+        XCTAssertTrue(vmWithDL.repositories.isEmpty)
         XCTAssertNil(vmWithDL.problemMessage)
     }
 
@@ -140,7 +149,8 @@ final class LibraryUITests: XCTestCase {
         )
         let vm = LibraryViewModel(store: store, importer: importer)
         let badFeed = Data("{not-json".utf8)
-        XCTAssertNil(vm.addRepository(from: badFeed))
+        let added = await vm.addRepository(from: badFeed)
+        XCTAssertNil(added)
         XCTAssertNotNil(vm.problemMessage)
     }
 }

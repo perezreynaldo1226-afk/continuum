@@ -30,6 +30,9 @@ struct ContinuumNextMacApp: App {
                 SigningView(workspace: workspace)
                     .tabItem { Label("Signing", systemImage: "signature") }
                     .tag(MacWorkspace.Tab.signing)
+                UpdateLabView()
+                    .tabItem { Label("Update lab", systemImage: "arrow.down.circle") }
+                    .tag(MacWorkspace.Tab.updates)
                 ActivityView(workspace: workspace)
                     .tabItem { Label("Activity", systemImage: "clock.arrow.circlepath") }
                     .tag(MacWorkspace.Tab.activity)

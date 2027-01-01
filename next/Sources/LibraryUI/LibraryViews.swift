@@ -298,7 +298,7 @@ public struct RepositoryBrowserView: View {
                     .padding(.vertical, 20)
                 } else {
                     ForEach(viewModel.repositories, id: \.name) { repo in
-                        Section(repo.name) {
+                        Section {
                             ForEach(repo.apps) { app in
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
@@ -325,6 +325,15 @@ public struct RepositoryBrowserView: View {
                                     }
                                 }
                                 .padding(.vertical, 2)
+                            }
+                        } header: {
+                            HStack {
+                                Text(repo.name)
+                                Spacer()
+                                Button("Remove", role: .destructive) {
+                                    Task { await viewModel.removeRepository(named: repo.name) }
+                                }
+                                .font(.caption)
                             }
                         }
                     }
@@ -353,7 +362,7 @@ public struct RepositoryBrowserView: View {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     if let data = try? Data(contentsOf: url) {
-                        _ = viewModel.addRepository(from: data, sourceURL: url)
+                        Task { _ = await viewModel.addRepository(from: data, sourceURL: url) }
                     } else {
                         viewModel.problemMessage = "Could not read repository JSON file."
                     }
