@@ -40,7 +40,7 @@ public enum CoreDeviceInventoryReport {
 
     public static func parse(_ bytes: Data) throws -> [DeviceRecord] {
         guard bytes.count <= maximumBytes else {
-            throw EngineError(.connect, .invalidPackage, "Device report exceeds the size limit.")
+            throw EngineError(.connect, .transport, "Device report exceeds the size limit.")
         }
         let response: Envelope
         do {

@@ -13,7 +13,11 @@ struct PackageArchive {
         let packedSize: Int
         let size: Int
         let headerOffset: Int
+        /// Unix mode from the directory entry, when the archive was made on a Unix system.
+        let mode: UInt32
         var isFolder: Bool { name.hasSuffix("/") }
+        var isLink: Bool { mode & 0o170000 == 0o120000 }
+        var isExecutable: Bool { mode & 0o111 != 0 }
     }
 
     static let maxEntries = 100_000
@@ -54,7 +58,8 @@ struct PackageArchive {
                 throw Self.fail("an entry name")
             }
             let entry = Entry(name: name, method: method, crc: directory.u32(at + 16), packedSize: Int(directory.u32(at + 20)),
-                              size: Int(directory.u32(at + 24)), headerOffset: Int(directory.u32(at + 42)))
+                              size: Int(directory.u32(at + 24)), headerOffset: Int(directory.u32(at + 42)),
+                              mode: directory.u16(at + 4) >> 8 == 3 ? directory.u32(at + 38) >> 16 : 0)
             guard entries.updateValue(entry, forKey: name) == nil else { throw Self.fail("a repeated entry") }
             at += 46 + nameLength + extraLength + commentLength
         }

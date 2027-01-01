@@ -57,11 +57,34 @@ public struct Installation: Codable, Equatable, Sendable {
     public var installedAt: Date
     public var expiresAt: Date?
     public var data: DataLocation
+    /// What was seen of the app's data after the last install or renewal (for Sentinel: its token and open count).
+    /// Identifiers alone don't prove the data was kept.
+    public var dataEvidence: DataEvidence?
 
     public init(device: DeviceRecord.ID, installedIdentifier: String, team: String?, installedAt: Date,
-                expiresAt: Date?, data: DataLocation) {
+                expiresAt: Date?, data: DataLocation, dataEvidence: DataEvidence? = nil) {
         self.device = device; self.installedIdentifier = installedIdentifier; self.team = team
-        self.installedAt = installedAt; self.expiresAt = expiresAt; self.data = data
+        self.installedAt = installedAt; self.expiresAt = expiresAt; self.data = data; self.dataEvidence = dataEvidence
+    }
+}
+
+/// A marker read from an app's data before and after an operation.
+public struct DataEvidence: Codable, Equatable, Sendable {
+    public let tokenBefore: String?
+    public let countBefore: Int?
+    public let tokenAfter: String
+    public let countAfter: Int
+    public let readAt: Date
+
+    public init(tokenBefore: String?, countBefore: Int?, tokenAfter: String, countAfter: Int, readAt: Date) {
+        self.tokenBefore = tokenBefore; self.countBefore = countBefore; self.tokenAfter = tokenAfter
+        self.countAfter = countAfter; self.readAt = readAt
+    }
+
+    /// The same data carried on: the same token, and the count went up from where it was.
+    public var kept: Bool {
+        guard let tokenBefore, let countBefore else { return false }
+        return tokenBefore == tokenAfter && countAfter > countBefore
     }
 }
 
@@ -147,11 +170,17 @@ public struct InstallPlan: Codable, Equatable, Identifiable, Sendable {
     public let parts: [PlannedPart]
     /// Replaces an installation with the same identifier, keeping its data.
     public let replacesExisting: Bool
+    /// The route the owner chose. Never substituted silently.
+    public var transport: DeviceRecord.Transport?
+    /// The signed package that will be sent, separate from `source`. Set once it is signed.
+    public var signedPackage: PackageDigest?
 
     public init(id: UUID = UUID(), app: AppRecord.ID, source: PackageDigest, device: DeviceRecord.ID, mode: ExecutionMode,
-                identity: SigningIdentityRef?, parts: [PlannedPart], replacesExisting: Bool) {
+                identity: SigningIdentityRef?, parts: [PlannedPart], replacesExisting: Bool,
+                transport: DeviceRecord.Transport? = nil, signedPackage: PackageDigest? = nil) {
         self.id = id; self.app = app; self.source = source; self.device = device; self.mode = mode
         self.identity = identity; self.parts = parts; self.replacesExisting = replacesExisting
+        self.transport = transport; self.signedPackage = signedPackage
     }
 }
 
@@ -164,9 +193,17 @@ public struct InstallReceipt: Codable, Equatable, Sendable {
     public let sent: PackageDigest
     /// Identifiers the device reports as installed afterwards.
     public let readBack: [String]
+    /// Whether it happened. `unknown` means the connection broke after sending: check before retrying.
+    public var outcome: Outcome?
+    /// The earliest profile or certificate expiry the device reports for the installed parts.
+    public var profileExpiry: Date?
 
-    public init(plan: InstallPlan.ID, completedAt: Date, sent: PackageDigest, readBack: [String]) {
+    public enum Outcome: String, Codable, Sendable { case notDispatched, unknown, confirmed }
+
+    public init(plan: InstallPlan.ID, completedAt: Date, sent: PackageDigest, readBack: [String],
+                outcome: Outcome? = nil, profileExpiry: Date? = nil) {
         self.plan = plan; self.completedAt = completedAt; self.sent = sent; self.readBack = readBack
+        self.outcome = outcome; self.profileExpiry = profileExpiry
     }
 }
 

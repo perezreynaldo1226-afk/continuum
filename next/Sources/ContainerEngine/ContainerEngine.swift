@@ -126,3 +126,13 @@ public struct ContainerEngine: ContainerEngineAPI {
         return PackageDigest(size: size, sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
     }
 }
+
+extension ContainerEngine {
+    /// The size and SHA-256 of a file.
+    public static func digestOf(_ url: URL) throws -> PackageDigest { try digest(url) }
+
+    /// The entitlements a program's code signature claims, or nil when it has none.
+    public static func signedEntitlements(of program: URL) throws -> [String: Any]? {
+        try MachOSummary.read(Data(contentsOf: program)).entitlements
+    }
+}

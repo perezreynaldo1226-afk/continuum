@@ -1,0 +1,118 @@
+// Full bundle signing on the Mac: each part signed inside-out with its own profile and entitlements, using a
+// certificate whose key stays in the Mac's keychain. Then the result is read back and checked against the plan.
+// Signing goes through Apple's codesign, behind `Tool` so the plan can be tested without any certificate.
+
+import ContainerEngine
+import CryptoKit
+import ContinuumCore
+import Foundation
+
+public protocol Tool: Sendable {
+    /// Runs a program and returns its exit status and standard output.
+    func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data)
+}
+
+public struct SystemTool: Tool {
+    public init() {}
+    public func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: program)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, output)
+    }
+}
+
+public struct SignedPackage: Sendable {
+    public let package: URL
+    public let digest: PackageDigest
+    public let parts: [PlannedPart]
+}
+
+extension SigningEngine {
+    /// `identity`: the SHA-1 of the signing certificate in the keychain (as `security find-identity` lists it).
+    /// `profiles`: installed identifier → profile. Every planned part needs one.
+    public func sign(_ prepared: PreparedBundle, report: PackageReport, identity: String, profiles: [String: Profile],
+                     into package: URL, tool: Tool = SystemTool()) throws -> SignedPackage {
+        func refuse(_ why: String) -> EngineError { EngineError(.signing, .identity, why) }
+        guard identity.count == 40, identity.allSatisfy(\.isHexDigit) else { throw refuse("The signing identity isn't a certificate hash.") }
+        try verifyPrepared(app: prepared.app, plan: prepared.parts)
+
+        var planned: [PlannedPart] = []
+        for part in prepared.parts {
+            guard let profile = profiles[part.installedIdentifier] else { throw refuse("No profile for \(part.installedIdentifier).") }
+            _ = try profile.entitlements(for: part.installedIdentifier)
+            planned.append(PlannedPart(path: part.path, originalIdentifier: part.originalIdentifier,
+                                       installedIdentifier: part.installedIdentifier, profile: profile.metadata))
+        }
+        // The certificate must be one every profile allows.
+        for profile in Set(planned.compactMap(\.profile?.uuid)).compactMap({ uuid in profiles.values.first { $0.metadata.uuid == uuid } }) {
+            guard profile.certificates.contains(where: { Insecure.SHA1.hash(data: $0).map { String(format: "%02X", $0) }.joined() == identity.uppercased() }) else {
+                throw refuse("The profile for \(profile.identifier) doesn't allow this certificate.")
+            }
+        }
+        let teams = Set(planned.compactMap { $0.profile?.team })
+        guard teams.count == 1 else { throw refuse("The profiles are for \(teams.count) teams; they must all be one team's.") }
+
+        // Every check passed: only now is anything written.
+        let work = prepared.app.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("signing", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+
+        // Inside-out: frameworks first (no entitlements of their own), then extensions, then the app.
+        let frameworks = report.parts.filter { $0.kind == .framework }.map(\.path)
+        let order = frameworks.map { ($0, nil as PlannedPart?) }
+            + planned.filter { !$0.path.isEmpty }.map { ($0.path, $0 as PlannedPart?) }
+            + planned.filter { $0.path.isEmpty }.map { ($0.path, $0 as PlannedPart?) }
+        for (index, (path, part)) in order.enumerated() {
+            let folder = path.isEmpty ? prepared.app : prepared.app.appendingPathComponent(path)
+            var arguments = ["--force", "--sign", identity, "--timestamp=none", "--generate-entitlement-der"]
+            if let part, let profile = profiles[part.installedIdentifier] {
+                try profile.data.write(to: folder.appendingPathComponent("embedded.mobileprovision"))
+                let file = work.appendingPathComponent("entitlements-\(index).plist")
+                let entitlements = try profile.entitlements(for: part.installedIdentifier).mapValues(\.object)
+                try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0).write(to: file)
+                arguments += ["--entitlements", file.path]
+            }
+            let result = try tool.run("/usr/bin/codesign", arguments + [folder.path])
+            guard result.status == 0 else { throw refuse("Signing \(path.isEmpty ? "the app" : path) failed (codesign \(result.status)).") }
+        }
+        try verifySigned(app: prepared.app, parts: planned, profiles: profiles, tool: tool)
+
+        // Pack Payload/ as the package.
+        let payload = prepared.app.deletingLastPathComponent()
+        let packed = try tool.run("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--keepParent", payload.path, package.path])
+        guard packed.status == 0 else { throw refuse("The signed app couldn't be packed.") }
+        let digest = try ContainerEngine.digestOf(package)
+        return SignedPackage(package: package, digest: digest, parts: planned)
+    }
+
+    /// Reads the signed app back: codesign's own strict check, then each part's identifier, profile and entitlements
+    /// against the plan.
+    public func verifySigned(app: URL, parts: [PlannedPart], profiles: [String: Profile], tool: Tool = SystemTool()) throws {
+        func fail(_ why: String) -> EngineError { EngineError(.signing, .identity, "The signed app doesn't check out: \(why).") }
+        let strict = try tool.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+        guard strict.status == 0 else { throw fail("codesign --verify reported \(strict.status)") }
+        for part in parts {
+            let folder = part.path.isEmpty ? app : app.appendingPathComponent(part.path)
+            let name = part.path.isEmpty ? "the app" : part.path
+            guard let profile = profiles[part.installedIdentifier],
+                  (try? Data(contentsOf: folder.appendingPathComponent("embedded.mobileprovision"))) == profile.data else {
+                throw fail("\(name) doesn't carry its profile")
+            }
+            let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: folder.appendingPathComponent("Info.plist")),
+                                                                  format: nil) as? [String: Any]
+            guard info?["CFBundleIdentifier"] as? String == part.installedIdentifier,
+                  let executable = info?["CFBundleExecutable"] as? String else { throw fail("\(name) has the wrong identifier") }
+            guard let signed = try ContainerEngine.signedEntitlements(of: folder.appendingPathComponent(executable)) else {
+                throw fail("\(name) has no entitlements in its signature")
+            }
+            let expected = try profile.entitlements(for: part.installedIdentifier)
+            guard (try? signed.mapValues { try PlistValue($0) }) == expected else { throw fail("\(name)'s entitlements aren't the profile's") }
+        }
+    }
+}
