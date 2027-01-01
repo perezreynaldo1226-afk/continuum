@@ -1,12 +1,19 @@
 // Release discovery & download transport abstractions for Continuum Next's RenewalEngine.
-// Supports offline local fixture channels and a scoped, credential-free GitHub Releases
-// HTTPS transport (strict host allowlist, redirect validation, bounded streaming reads).
+// Supports stable channel discovery pointers, offline streaming local fixtures, and a
+// scoped, credential-free GitHub Releases HTTPS transport.
+//
+// NOTE: Continuum/Sentinel publisher channels (verified via `UpdateRoot` + `UpdateTrust`)
+// are distinct from generic third-party app repositories (owned by `LibraryEngine`).
 //
 // SECURITY: Never embeds GitHub tokens, cookies, or credentials, never mutates or publishes
-// repositories, and treats all feed entries/URLs as untrusted pointers until verified by
-// `UpdateRoot`, `UpdateTrust`, and `UpdateArtifactVerifier`.
+// repositories, and treats all feed entries/URLs as untrusted pointers until verified.
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public enum ReleaseTransportError: Error, Equatable, Sendable {
     case invalidResource
@@ -25,8 +32,51 @@ public enum ReleaseResourceRef: Equatable, Codable, Sendable {
     case remoteHTTPS(URL)
 }
 
-/// Untrusted discovery pointers for one app's update channel.
-/// Every referenced file MUST still pass `UpdateRoot`, `UpdateTrust`, and `UpdateArtifactVerifier`.
+/// Stable channel discovery pointer (JSON) resolving the latest signed release for one app/channel.
+/// Untrusted until referenced key list, manifest, and artifact pass cryptographic verification.
+public struct ChannelFeedPointer: Equatable, Codable, Sendable {
+    public static let maxBytes = 16 * 1024
+
+    public let schema: Int
+    public let appIdentifier: String
+    public let channel: String
+    public let keyListRef: ReleaseResourceRef
+    public let manifestRef: ReleaseResourceRef
+    public let artifactRef: ReleaseResourceRef
+
+    public init(
+        schema: Int = 1,
+        appIdentifier: String,
+        channel: String,
+        keyListRef: ReleaseResourceRef,
+        manifestRef: ReleaseResourceRef,
+        artifactRef: ReleaseResourceRef
+    ) {
+        self.schema = schema
+        self.appIdentifier = appIdentifier
+        self.channel = channel
+        self.keyListRef = keyListRef
+        self.manifestRef = manifestRef
+        self.artifactRef = artifactRef
+    }
+
+    public func toFeedConfig(expectedAppIdentifier: String, expectedChannel: String) throws -> ReleaseFeedConfig {
+        guard schema == 1,
+              appIdentifier.lowercased() == expectedAppIdentifier.lowercased(),
+              channel == expectedChannel else {
+            throw ReleaseTransportError.invalidResource
+        }
+        return ReleaseFeedConfig(
+            appIdentifier: appIdentifier,
+            channel: channel,
+            keyListRef: keyListRef,
+            manifestRef: manifestRef,
+            artifactRef: artifactRef
+        )
+    }
+}
+
+/// Untrusted discovery pointers for one app's publisher update channel.
 public struct ReleaseFeedConfig: Equatable, Codable, Sendable {
     public let appIdentifier: String
     public let channel: String
@@ -51,13 +101,55 @@ public struct ReleaseFeedConfig: Equatable, Codable, Sendable {
 
 public protocol ReleaseTransport: Sendable {
     func fetchMetadata(_ source: ReleaseResourceRef, maxBytes: Int) async throws -> Data
-    func downloadArtifact(_ source: ReleaseResourceRef, to destination: URL, expectedSize: Int) async throws
+    func downloadArtifact(
+        _ source: ReleaseResourceRef,
+        to destination: URL,
+        expectedSize: Int,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws
 }
 
-// MARK: - Offline Local Fixture Transport
+public extension ReleaseTransport {
+    func downloadArtifact(_ source: ReleaseResourceRef, to destination: URL, expectedSize: Int) async throws {
+        try await downloadArtifact(source, to: destination, expectedSize: expectedSize, onProgress: nil)
+    }
+}
 
-/// Purely offline transport reading bounded regular local files (`O_NOFOLLOW`) and copying
-/// fixture artifacts atomically without overwriting existing files.
+/// Helper for exclusively creating a new private file (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`).
+enum ExclusiveFileWriter {
+    static func createPrivateFile(at url: URL) throws -> Int32 {
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if fd < 0 {
+            if errno == EEXIST { throw ReleaseTransportError.fileAlreadyExists }
+            throw ReleaseTransportError.ioFailure
+        }
+        return fd
+    }
+
+    static func writeAll(fd: Int32, bytes: UnsafeRawBufferPointer) throws {
+        var offset = 0
+        guard let base = bytes.baseAddress else { return }
+        while offset < bytes.count {
+            let written = write(fd, base.advanced(by: offset), bytes.count - offset)
+            if written < 0, errno == EINTR { continue }
+            guard written > 0 else { throw ReleaseTransportError.ioFailure }
+            offset += written
+        }
+    }
+
+    static func sync(fd: Int32) throws {
+        #if os(Linux)
+        guard fsync(fd) == 0 else { throw ReleaseTransportError.ioFailure }
+        #else
+        guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw ReleaseTransportError.ioFailure }
+        #endif
+    }
+}
+
+// MARK: - Offline Streaming Local Fixture Transport
+
+/// Fixture-only offline transport reading bounded regular local files (`O_NOFOLLOW`) and
+/// streaming artifact copies in 64 KiB chunks into an exclusively created private file.
 public struct LocalFixtureTransport: ReleaseTransport {
     public init() {}
 
@@ -68,25 +160,59 @@ public struct LocalFixtureTransport: ReleaseTransport {
         return try UpdateArtifactVerifier.readBoundedRegularFile(at: url, maxBytes: maxBytes)
     }
 
-    public func downloadArtifact(_ source: ReleaseResourceRef, to destination: URL, expectedSize: Int) async throws {
+    public func downloadArtifact(
+        _ source: ReleaseResourceRef,
+        to destination: URL,
+        expectedSize: Int,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws {
         guard case .localFile(let url) = source else {
             throw ReleaseTransportError.invalidResource
         }
         guard expectedSize > 0, expectedSize <= UpdateTrust.maxArtifactBytes else {
             throw ReleaseTransportError.sizeMismatch
         }
-        guard !FileManager.default.fileExists(atPath: destination.path) else {
-            throw ReleaseTransportError.fileAlreadyExists
+
+        let inFD = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard inFD >= 0 else { throw ReleaseTransportError.ioFailure }
+        defer { close(inFD) }
+
+        var info = stat()
+        guard fstat(inFD, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1 else {
+            throw ReleaseTransportError.invalidResource
         }
-        let bytes = try UpdateArtifactVerifier.readBoundedRegularFile(at: url, maxBytes: expectedSize)
-        guard bytes.count == expectedSize else {
+        guard info.st_size == off_t(expectedSize) else {
             throw ReleaseTransportError.sizeMismatch
         }
-        do {
-            try bytes.write(to: destination, options: [.atomic])
-        } catch {
-            throw ReleaseTransportError.ioFailure
+
+        let outFD = try ExclusiveFileWriter.createPrivateFile(at: destination)
+        var succeeded = false
+        defer {
+            close(outFD)
+            if !succeeded { unlink(destination.path) }
         }
+
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var total: Int64 = 0
+        while total < Int64(expectedSize) {
+            try Task.checkCancellation()
+            let toRead = min(buffer.count, expectedSize - Int(total))
+            let readCount = buffer.withUnsafeMutableBytes { ptr in
+                pread(inFD, ptr.baseAddress, toRead, off_t(total))
+            }
+            if readCount < 0, errno == EINTR { continue }
+            guard readCount > 0 else { throw ReleaseTransportError.sizeMismatch }
+            try buffer.withUnsafeBytes { raw in
+                let slice = UnsafeRawBufferPointer(start: raw.baseAddress, count: readCount)
+                try ExclusiveFileWriter.writeAll(fd: outFD, bytes: slice)
+            }
+            total += Int64(readCount)
+            onProgress?(total, Int64(expectedSize))
+        }
+        try ExclusiveFileWriter.sync(fd: outFD)
+        succeeded = true
     }
 }
 
@@ -115,7 +241,6 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = max(timeout * 4, 120)
-        // Super init before creating URLSession referencing self as delegate.
         self.session = URLSession(configuration: config)
         super.init()
     }
@@ -144,8 +269,21 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
         }
     }
 
+    /// Pure redirect policy helper (directly unit-testable offline).
+    /// Returns a sanitized request with `Authorization`/`Cookie` stripped, or `nil` if disallowed.
+    public static func sanitizeRedirect(
+        _ request: URLRequest,
+        allowedHosts: Set<String> = defaultAllowedHosts
+    ) -> URLRequest? {
+        guard let url = request.url else { return nil }
+        guard (try? validateURL(url, allowedHosts: allowedHosts)) != nil else { return nil }
+        var sanitized = request
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        return sanitized
+    }
+
     /// Builds a read-only GitHub Releases asset URL for a public `owner/repo` release tag and filename.
-    /// Never embeds credentials or tokens.
     public static func releaseAssetURL(owner: String, repository: String, tag: String, assetName: String) throws -> URL {
         func isSafeSegment(_ text: String) -> Bool {
             !text.isEmpty && text != "." && text != ".."
@@ -173,20 +311,7 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let url = request.url else {
-            completionHandler(nil)
-            return
-        }
-        do {
-            try Self.validateURL(url, allowedHosts: allowedHosts)
-            // Strip any accidental sensitive headers across redirects.
-            var sanitized = request
-            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
-            completionHandler(sanitized)
-        } catch {
-            completionHandler(nil)
-        }
+        completionHandler(Self.sanitizeRedirect(request, allowedHosts: allowedHosts))
     }
 
     public func fetchMetadata(_ source: ReleaseResourceRef, maxBytes: Int) async throws -> Data {
@@ -218,6 +343,7 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
 
         var data = Data()
         for try await byte in bytes {
+            try Task.checkCancellation()
             if data.count >= maxBytes {
                 throw ReleaseTransportError.responseTooLarge
             }
@@ -226,15 +352,17 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
         return data
     }
 
-    public func downloadArtifact(_ source: ReleaseResourceRef, to destination: URL, expectedSize: Int) async throws {
+    public func downloadArtifact(
+        _ source: ReleaseResourceRef,
+        to destination: URL,
+        expectedSize: Int,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws {
         guard case .remoteHTTPS(let url) = source else {
             throw ReleaseTransportError.invalidResource
         }
         guard expectedSize > 0, expectedSize <= UpdateTrust.maxArtifactBytes else {
             throw ReleaseTransportError.sizeMismatch
-        }
-        guard !FileManager.default.fileExists(atPath: destination.path) else {
-            throw ReleaseTransportError.fileAlreadyExists
         }
         try Self.validateURL(url, allowedHosts: allowedHosts)
 
@@ -258,52 +386,42 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
             throw ReleaseTransportError.sizeMismatch
         }
 
-        let tempURL = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(UUID().uuidString).download")
-        FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        // Create exclusively with O_CREAT | O_EXCL | O_NOFOLLOW (0o600); never overwrite existing files.
+        let outFD = try ExclusiveFileWriter.createPrivateFile(at: destination)
+        var succeeded = false
         defer {
-            try? FileManager.default.removeItem(at: tempURL)
+            close(outFD)
+            if !succeeded { unlink(destination.path) }
         }
 
-        guard let handle = try? FileHandle(forWritingTo: tempURL) else {
-            throw ReleaseTransportError.ioFailure
-        }
-        var total = 0
+        var total: Int64 = 0
         var chunk = Data()
         chunk.reserveCapacity(64 * 1024)
-        do {
-            for try await byte in bytes {
-                total += 1
-                if total > expectedSize {
-                    try? handle.close()
-                    throw ReleaseTransportError.sizeMismatch
-                }
-                chunk.append(byte)
-                if chunk.count >= 64 * 1024 {
-                    try handle.write(contentsOf: chunk)
-                    chunk.removeAll(keepingCapacity: true)
-                }
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            total += 1
+            if total > Int64(expectedSize) {
+                throw ReleaseTransportError.sizeMismatch
             }
-            if !chunk.isEmpty {
-                try handle.write(contentsOf: chunk)
+            chunk.append(byte)
+            if chunk.count >= 64 * 1024 {
+                try chunk.withUnsafeBytes { raw in
+                    try ExclusiveFileWriter.writeAll(fd: outFD, bytes: raw)
+                }
+                chunk.removeAll(keepingCapacity: true)
+                onProgress?(total, Int64(expectedSize))
             }
-            try handle.synchronize()
-            try handle.close()
-        } catch let err as ReleaseTransportError {
-            try? handle.close()
-            throw err
-        } catch {
-            try? handle.close()
-            throw ReleaseTransportError.ioFailure
         }
-
-        guard total == expectedSize else {
+        if !chunk.isEmpty {
+            try chunk.withUnsafeBytes { raw in
+                try ExclusiveFileWriter.writeAll(fd: outFD, bytes: raw)
+            }
+            onProgress?(total, Int64(expectedSize))
+        }
+        guard total == Int64(expectedSize) else {
             throw ReleaseTransportError.sizeMismatch
         }
-        do {
-            try FileManager.default.moveItem(at: tempURL, to: destination)
-        } catch {
-            throw ReleaseTransportError.ioFailure
-        }
+        try ExclusiveFileWriter.sync(fd: outFD)
+        succeeded = true
     }
 }

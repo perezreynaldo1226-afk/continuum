@@ -1,13 +1,14 @@
 // Reused and generalized from Continuum's own `qualification/phase4/UpdateKeys.swift`
 // and `qualification/phase4/UpdateRelease.swift` at commit e4ab74ea83f70a7400736eb29a69bb9c71d4f0ee.
-// Wire-compatible with PR #61's publisher envelope (`SignedFile` + context separation +
-// Ed25519 via CryptoKit + Foundation `deferredToDate` timestamps).
 //
-// Generalized for Continuum Next:
-//   - Replaces legacy five-role Continuum host/LiveProcess assumptions with generic `ReleaseBundlePart`.
-//   - Adds `appIdentifier` (prevents cross-app confusion) and authenticated `notes: [String]`.
-//   - Reuses `ContinuumCore.PackageDigest` and bridges cleanly to `ContinuumCore.ReleaseManifest`.
-//   - Keeps archive/ZIP inspection in `ContainerEngine` (no duplicate ZIP reader here).
+// Compatibility note:
+//   - Envelope-compatible with PR #61 (`release_tool.py`): `SignedFile` JSON
+//     (`{"keyID", "payload", "signature"}`), Ed25519 via CryptoKit, `context + payload`
+//     signing, and Foundation `deferredToDate` timestamps.
+//   - Extended manifest payload schema for Continuum Next: replaces legacy five-role
+//     Continuum host/`LiveProcess` assumptions with generic `ReleaseBundlePart`, adds
+//     `appIdentifier` and authenticated `notes: [String]`, and reuses `ContinuumCore.PackageDigest`.
+//   - Archive/ZIP inspection stays in `ContainerEngine` (no duplicate ZIP reader here).
 
 import ContinuumCore
 import CryptoKit
@@ -21,6 +22,7 @@ import Glibc
 // MARK: - Errors
 
 public enum UpdateReleaseError: Error, Equatable, Sendable {
+    case busy
     case tooLarge
     case malformed
     case unknownKey
@@ -39,6 +41,7 @@ public enum UpdateReleaseError: Error, Equatable, Sendable {
     case artifactNotRegularFile
     case artifactWrongSize
     case artifactWrongHash
+    case packageMismatch(String)
 }
 
 // MARK: - Signed Envelope (UpdateKeys.swift @ e4ab74e)
@@ -450,7 +453,11 @@ public struct UpdateTrust: Sendable {
 /// regular-file status, hardlink count, exact size, and exact SHA-256 without loading all bytes into RAM.
 /// Structural ZIP/package inspection stays in `ContainerEngine`.
 public enum UpdateArtifactVerifier {
-    public static func verifyFile(at url: URL, expected: PackageDigest) throws {
+    public static func verifyFile(
+        at url: URL,
+        expected: PackageDigest,
+        checkCancelled: (() throws -> Void)? = nil
+    ) throws {
         guard (1...UpdateTrust.maxArtifactBytes).contains(expected.size) else {
             throw UpdateReleaseError.artifactWrongSize
         }
@@ -472,6 +479,7 @@ public enum UpdateArtifactVerifier {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         var offset: Int64 = 0
         while offset < Int64(expected.size) {
+            try checkCancelled?()
             let toRead = min(buffer.count, expected.size - Int(offset))
             let count = buffer.withUnsafeMutableBytes { ptr in
                 pread(fd, ptr.baseAddress, toRead, off_t(offset))
