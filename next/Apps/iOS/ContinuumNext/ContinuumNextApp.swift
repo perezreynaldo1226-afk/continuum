@@ -13,16 +13,32 @@ import SwiftUI
 /// Before any of Continuum's own interface: if a hosted app was asked for, it runs instead, in this process.
 @main
 enum HostEntry {
-    static let hosted = HostedStore(root: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+    static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    static let hosted = HostedStore(root: root)
+    static let problems = root.appendingPathComponent("Problems", isDirectory: true)
 
     static func main() {
-        if let app = hosted.takeLaunch() {
+        let app = hosted.takeLaunch()
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let running = app.map { "\($0.name) (\($0.bundleIdentifier)), hosted in Continuum \(version)" } ?? "Continuum \(version)"
+        CrashLog.start(in: problems, running: running)
+        #if targetEnvironment(simulator)
+        // Simulator only, to check problem reports: CONTINUUM_CRASH_TEST=1 ends this run with a failed check.
+        if ProcessInfo.processInfo.environment["CONTINUUM_CRASH_TEST"] == "1" {
+            let empty: [Int] = []
+            print("Crash test: reading an empty list")
+            _ = empty[0]
+        }
+        #endif
+        if let app {
             do {
                 let loaded = try HostedRuntime.load(app, store: hosted)
                 HostedRuntime.run(app, store: hosted, loaded: loaded)
             } catch {
                 // Continuum starts as usual and says why.
-                UserDefaults.standard.set((error as? HostedRuntime.Failure)?.reason ?? "\(app.name) couldn't start.", forKey: "hostedFailure")
+                let reason = (error as? HostedRuntime.Failure)?.reason ?? "\(app.name) couldn't start."
+                CrashLog.note("Couldn't start \(app.name)", reason, running: running)
+                UserDefaults.standard.set(reason, forKey: "hostedFailure")
             }
         }
         ContinuumNextApp.main()
@@ -32,6 +48,7 @@ enum HostEntry {
 struct ContinuumNextApp: App {
     @StateObject private var library = LibraryHost.make()
     @State private var tab = "library"
+    @State private var crash: CrashLog.Report?
 
     var body: some Scene {
         WindowGroup {
@@ -40,6 +57,13 @@ struct ContinuumNextApp: App {
                 HostedView(library: library).tabItem { Label("Hosted", systemImage: "shippingbox") }.tag("hosted")
                 EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
             }
+            .alert(crash.map { "Closed unexpectedly: \($0.code)" } ?? "", isPresented: Binding(get: { crash != nil }, set: { if !$0 { crash = nil } })) {
+                Button("Copy Report") { UIPasteboard.general.string = crash?.text; crash = nil }
+                Button("OK", role: .cancel) { crash = nil }
+            } message: {
+                Text("While running \(crash?.running ?? ""). The report is kept in Engines › Problem reports; copy it to pass it on.")
+            }
+            .onAppear { crash = CrashLog.unseen(in: HostEntry.problems).first }
             #if targetEnvironment(simulator)
             // Simulator only, for demonstrations: CONTINUUM_IMPORT=path1:path2 imports those files at launch,
             // CONTINUUM_TAB=engines shows the Engines tab, CONTINUUM_HOST=1 prepares every Library app that can be
@@ -148,6 +172,7 @@ enum LibraryHost {
 
 struct EnginesView: View {
     let capabilities = ContainerEngine.capabilities + SigningEngine.capabilities
+    @State private var reports: [CrashLog.Report] = []
 
     var body: some View {
         NavigationStack {
@@ -166,8 +191,30 @@ struct EnginesView: View {
                 } footer: {
                     Text("Only what has actually been shown to work is marked as working. Connect and Renewal join when their engines are merged.")
                 }
+                Section {
+                    if reports.isEmpty { Text("No problems recorded.").foregroundStyle(.secondary) }
+                    ForEach(reports) { report in
+                        NavigationLink {
+                            ScrollView { Text(report.text).font(.caption.monospaced()).textSelection(.enabled).padding() }
+                                .navigationTitle(report.code)
+                                .toolbar { Button("Copy") { UIPasteboard.general.string = report.text } }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(report.code).font(.subheadline.weight(.semibold))
+                                Text("\(report.running) · \(report.date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for report in offsets.map({ reports[$0] }) { CrashLog.remove(report, in: HostEntry.problems) }
+                        reports = CrashLog.reports(in: HostEntry.problems)
+                    }
+                } header: { Text("Problem reports") } footer: {
+                    Text("When Continuum or a hosted app ends unexpectedly or can't start, what happened is kept here. Nothing is sent anywhere; copy a report to pass it on.")
+                }
             }
             .navigationTitle("Engines")
+            .onAppear { reports = CrashLog.reports(in: HostEntry.problems) }
         }
     }
 
