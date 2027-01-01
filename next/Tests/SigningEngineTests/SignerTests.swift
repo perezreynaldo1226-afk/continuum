@@ -38,8 +38,9 @@ final class SignerTests: XCTestCase {
     }
 
     func testEntitlementsAreTheProfilesWithAnExactIdentifier() throws {
-        let wildcard = try profile("*")
-        let signed = try wildcard.entitlements(for: "org.example.a.\(team)")
+        XCTAssertThrowsError(try profile("*").entitlements(for: "org.example.a.\(team)"), "wildcard profiles aren't used")
+        XCTAssertThrowsError(try profile("org.example.*").entitlements(for: "org.example.a"))
+        let signed = try profile("org.example.a.\(team)").entitlements(for: "org.example.a.\(team)")
         XCTAssertEqual(signed["application-identifier"], .string("\(team).org.example.a.\(team)"))
         XCTAssertEqual(signed["get-task-allow"], .bool(true))
         XCTAssertEqual(signed["keychain-access-groups"], .array([.string("\(team).*")]))

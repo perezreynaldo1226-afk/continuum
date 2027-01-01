@@ -40,12 +40,29 @@ public struct Profile: Sendable {
                                    entitlementKeys: entitlements.keys.sorted())
     }
 
-    /// The identifier the profile is for, without the team ("*" for a wildcard profile).
+    /// The identifier the profile is for, without the team.
     public var identifier: String { String(metadata.applicationIdentifier.dropFirst(metadata.team.count + 1)) }
 
-    public func covers(_ identifier: String) -> Bool {
-        let own = self.identifier
-        return own == identifier || (own.hasSuffix("*") && identifier.hasPrefix(own.dropLast()))
+    /// Only an explicit profile for exactly this identifier; wildcard profiles aren't used (the Connect preflight
+    /// requires the same).
+    public func covers(_ identifier: String) -> Bool { !self.identifier.contains("*") && self.identifier == identifier }
+
+    /// The reference Connect and Renewal compare against profiles: same serial format as `metadata.certificateSerials`.
+    public static func identity(certificate der: Data, team: String, keyReference: String) throws -> SigningIdentityRef {
+        #if os(macOS)
+        guard let certificate = SecCertificateCreateWithData(nil, der as CFData), let serial = serial(der) else {
+            throw EngineError(.signing, .identity, "The signing certificate can't be read.")
+        }
+        var expires = Date.distantPast
+        if let values = SecCertificateCopyValues(certificate, [kSecOIDX509V1ValidityNotAfter] as CFArray, nil) as? [CFString: Any],
+           let entry = values[kSecOIDX509V1ValidityNotAfter] as? [CFString: Any], let seconds = entry[kSecPropertyKeyValue] as? Double {
+            expires = Date(timeIntervalSinceReferenceDate: seconds)
+        }
+        guard expires > Date() else { throw EngineError(.signing, .identity, "The signing certificate has expired or has no date.") }
+        return SigningIdentityRef(team: team, certificateSerial: serial, expiresAt: expires, keyReference: keyReference)
+        #else
+        throw EngineError(.signing, .identity, "Reading certificates is Mac-only for now.")
+        #endif
     }
 
     /// The entitlements to sign `identifier` with: the profile's, with the application identifier made exact.
