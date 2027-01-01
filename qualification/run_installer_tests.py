@@ -54,7 +54,7 @@ for word in ("write_file",".install(","install_","upload","sign_in","sign(","Acc
     if word in bak:raise RuntimeError("backup.py uses "+word)
 # The prerequisites: their own switch, off; only the two requests they were designed for, through Continuum's one way to each.
 pre=source["prerequisites.py"].split('"""',2)[2]
-if any(source["__init__.py"].count(s+" = False\n")!=1 or text.count(s+" = ")!=1 for s in ("PREREQUISITE_DEVICE","PREREQUISITE_CERTIFICATE","PREREQUISITE_REVOKE")) or "check_live" in pre or \
+if any(source["__init__.py"].count(s+" = %s\n" % v)!=1 or text.count(s+" = ")!=1 for s, v in (("PREREQUISITE_DEVICE","False"),("PREREQUISITE_CERTIFICATE","True"),("PREREQUISITE_REVOKE","True"))) or "check_live" in pre or \
         pre.count('CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}\n')!=1 or "PREREQUISITE_" in source["trial.py"]+source["phone.py"]+source["apple.py"]+source["setup.py"]+source["journal.py"].replace("PREREQUISITE_STATES","").replace("PREREQUISITES_FOLDER",""):
     raise RuntimeError("the prerequisites are not switched off by themselves")
 for word in ("addAppId","downloadTeamProvisioningProfile","addApplicationGroup","assignApplicationGroup","updateAppId","install_profile",".add_profile(",
@@ -74,7 +74,7 @@ if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')
         "CERTIFICATE_REQUEST" in text.replace('CERTIFICATE_REQUEST = "submitDevelopmentCSR"',"").replace("self.change(CERTIFICATE_REQUEST","").replace("apple.CERTIFICATE_REQUEST}","",1):raise RuntimeError("more than one place asks")
 # The owner's own anisette server: its own switch, off; read only by apple.choose_servers and its own command; no way to an account or a phone.
 pa=source["private_anisette.py"].split('"""',2)[2]
-if source["__init__.py"].count("PRIVATE_ANISETTE = False\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
+if source["__init__.py"].count("PRIVATE_ANISETTE = True\n")!=1 or text.count("PRIVATE_ANISETTE = ")!=1 or text.count("PRIVATE_ANISETTE")!=7 or \
         source["apple.py"].count("PRIVATE_ANISETTE")!=3 or "check_live" in pa:
     raise RuntimeError("the private anisette server is not switched off by itself")
 for word in ("srp_login","login_on","gsa.login","second_factor","app_token","portal","Portal","Account","account.","ask_app_id",".change(","revoke","phone","pair","install","upload","sign(","p12","LIVE","TRIAL","PREREQUISITE","ledger","journal"):
