@@ -124,4 +124,35 @@ public struct AccountProvisioningFlow: Sendable {
             registeredIDs: estimate.missingIDsToRegister
         )
     }
+
+    /// Silent-by-default wireless/in-place renewal: reuses existing valid certificate and
+    /// existing App IDs to fetch fresh `ProfileMetadata` without creating/revoking certs
+    /// or registering new App IDs.
+    public func prepareRenewal(
+        session: AccountSessionRef,
+        team: String,
+        report: PackageReport,
+        existingInstallation: Installation,
+        plannedParts: [PlannedPart],
+        activeHostAppsOnDevice: Int = 1,
+        maxActiveAppSlots: Int = AccountLimits.freeAccountActiveAppLimit,
+        appIDConsent: AccountMutationConsent? = nil,
+        profileConsent: AccountMutationConsent,
+        at now: Date = Date()
+    ) async throws -> AccountProvisioningOutcome {
+        try await prepareProvisioning(
+            session: session,
+            team: team,
+            report: report,
+            plannedParts: plannedParts,
+            devices: [existingInstallation.device],
+            isReplacement: true,
+            activeHostAppsOnDevice: activeHostAppsOnDevice,
+            maxActiveAppSlots: maxActiveAppSlots,
+            appIDConsent: appIDConsent,
+            profileConsent: profileConsent,
+            flow: .renewal,
+            at: now
+        )
+    }
 }

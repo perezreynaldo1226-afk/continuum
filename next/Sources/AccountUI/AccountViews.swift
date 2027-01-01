@@ -31,6 +31,21 @@ public struct AccountRootView: View {
     public var body: some View {
         NavigationStack {
             List {
+                if let decision = viewModel.pendingDecision {
+                    Section("Action Needed") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(AccountViewModel.decisionSummary(for: decision))
+                                .font(.subheadline)
+                                .foregroundStyle(Color.accountWarning)
+                            Button("Dismiss") {
+                                viewModel.setPendingDecision(nil)
+                            }
+                            .font(.caption)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 if let diag = viewModel.diagnostic {
                     Section("Account Guidance") {
                         VStack(alignment: .leading, spacing: 6) {

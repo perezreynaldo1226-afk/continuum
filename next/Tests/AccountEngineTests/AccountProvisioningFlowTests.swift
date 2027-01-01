@@ -206,4 +206,58 @@ final class AccountProvisioningFlowTests: XCTestCase {
         }
         XCTAssertEqual(registeredIDs, ["MOCKTEAM01.com.continuum.sentinel"])
     }
+
+    func testRenewalReusesExistingAppIDAndCertAndRefreshesProfileExpiry() async throws {
+        let dir = try makeTempDir()
+        let ledger = AccountLedgerStore(fileURL: dir.appendingPathComponent("account.json"))
+        let existingCert = SigningIdentityRef(
+            team: "MOCKTEAM01",
+            certificateSerial: "RENEWCERT01",
+            expiresAt: Self.now.addingTimeInterval(30 * 86_400),
+            keyReference: "keychain:renew"
+        )
+        let client = MockAccountPortalClient(
+            registeredAppIDsByTeam: ["MOCKTEAM01": ["MOCKTEAM01.com.continuum.sentinel"]],
+            remainingAppIDsByTeam: ["MOCKTEAM01": 0],
+            certificatesByTeam: ["MOCKTEAM01": [existingCert]]
+        )
+        let engine = AccountEngine(portalClient: client, ledger: ledger)
+        let flow = AccountProvisioningFlow(engine: engine)
+        guard case .authenticated(let session) = try await engine.signIn(
+            account: AccountRef(id: "acct", displayLabel: "dev@example.com"),
+            consent: makeConsent(.signIn),
+            at: Self.now
+        ) else {
+            return XCTFail("Expected session")
+        }
+
+        let (report, planned) = makeSamplePackage()
+        let existingInstall = Installation(
+            device: DeviceRecord.ID("iphone-wireless-1"),
+            installedIdentifier: "MOCKTEAM01.com.continuum.sentinel",
+            team: "MOCKTEAM01",
+            installedAt: Self.now.addingTimeInterval(-6 * 86_400),
+            expiresAt: Self.now.addingTimeInterval(86_400),
+            data: .nativeContainer
+        )
+
+        // Even with 0 remaining App IDs and 3 active apps, renewal succeeds silently.
+        let outcome = try await flow.prepareRenewal(
+            session: session,
+            team: "MOCKTEAM01",
+            report: report,
+            existingInstallation: existingInstall,
+            plannedParts: planned,
+            activeHostAppsOnDevice: 3,
+            maxActiveAppSlots: 3,
+            profileConsent: makeConsent(.provisionProfile),
+            at: Self.now
+        )
+        guard case .ready(let identity, let profiles, let registeredIDs) = outcome else {
+            return XCTFail("Expected .ready for renewal, got \(outcome)")
+        }
+        XCTAssertEqual(identity.certificateSerial, "RENEWCERT01")
+        XCTAssertTrue(registeredIDs.isEmpty)
+        XCTAssertEqual(profiles[""]?.deviceCount, 1)
+    }
 }

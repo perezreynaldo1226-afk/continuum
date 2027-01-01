@@ -16,6 +16,7 @@ public final class AccountViewModel: ObservableObject {
     @Published public private(set) var certificates: [SigningIdentityRef] = []
     @Published public private(set) var openRequests: [AppIDRequest] = []
     @Published public private(set) var isBusy = false
+    @Published public var pendingDecision: AccountDecisionNeeded?
     @Published public var diagnostic: AccountDiagnostic?
     @Published public var noticeMessage: String?
 
@@ -23,6 +24,32 @@ public final class AccountViewModel: ObservableObject {
 
     public init(engine: AccountEngine) {
         self.engine = engine
+    }
+
+    public func setPendingDecision(_ decision: AccountDecisionNeeded?) {
+        pendingDecision = decision
+    }
+
+    public static func decisionSummary(for decision: AccountDecisionNeeded) -> String {
+        switch decision {
+        case .noUsableCertificate(let count):
+            return count == 0
+                ? "No signing certificate was found on this team. Transfer one from your Mac or request a new certificate."
+                : "Your existing signing certificate has expired. Transfer a valid certificate from your Mac or request a new one."
+        case .confirmAppIDRegistration(let missingIDs, let remainingAfter):
+            return "Register \(missingIDs.count) new App ID(s) (\(remainingAfter) remaining in your 7-day window)?"
+        case .appIDQuotaBlocked(let needed, let remaining, _, let savings):
+            if savings > 0 {
+                return "Needs \(needed) App ID(s) but only \(remaining) remain. Omitting optional extensions can save \(savings)."
+            }
+            return "Needs \(needed) App ID(s) but only \(remaining) remain in the 7-day window."
+        case .activeSlotLimitBlocked(let neededSlots, let maxSlots):
+            return "Free accounts allow \(maxSlots) active sideloaded apps (\(neededSlots) needed)."
+        case .ambiguousPendingRequests(let identifiers):
+            return "Waiting on unconfirmed App ID request(s): \(identifiers.joined(separator: ", ")). Refresh before retrying."
+        case .portalUnavailable:
+            return "Apple Developer Portal capacity could not be verified. Refresh and try again."
+        }
     }
 
     public var selectedTeam: TeamRecord? {
