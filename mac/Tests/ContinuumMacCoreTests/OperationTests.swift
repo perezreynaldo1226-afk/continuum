@@ -242,6 +242,8 @@ final class OperationTests: XCTestCase {
         XCTAssertThrowsError(try after.run(&loaded))     // Nothing can send it again.
         XCTAssertEqual(try after.settle(&loaded), .corroborated)
         XCTAssertEqual(loaded.steps.suffix(2).map(\.state), [.awaitingEvidence, .corroborated])
+        XCTAssertEqual(loaded.revision, snapshot.revision + 2)
+        XCTAssertEqual(try after.journal.read(loaded.id).get(), loaded)
         XCTAssertEqual(device.submits, 0)
     }
 

@@ -79,6 +79,33 @@ public enum SigningRehearsal {
                                       candidateSHA256: candidateDigest, candidateSize: readback.count)
     }
 
+    // Qualification of the exact original and signed archive under a final
+    // plan. This is not a signer or a device adapter; the report cannot grant
+    // permission to install. The mock structural checks are reused without
+    // calling any external adapter.
+    public static func qualifyEquivalence(original: Data, candidate: Data, plan: InstallPlan) throws -> SigningEquivalenceReport {
+        guard original.count <= largest, candidate.count <= largest else {
+            throw SigningRehearsalProblem.packageTooLarge
+        }
+        let source = original.withUnsafeBytes { Data($0) }
+        let signed = candidate.withUnsafeBytes { Data($0) }
+        guard let expected = plan.signedSHA256, digest(signed) == expected else {
+            throw SigningRehearsalProblem.sourceMismatch
+        }
+        var structuralPlan = plan
+        structuralPlan.signedSHA256 = nil
+        _ = try run(original: source, plan: structuralPlan, adapter: FixedCandidate(bytes: signed))
+        guard let a = try inspect(source).program, let b = try inspect(signed).program else {
+            throw SigningRehearsalProblem.unsupportedPackage
+        }
+        return try SigningEquivalence.compare(original: a, candidate: b)
+    }
+
+    private struct FixedCandidate: MockSigningAdapter {
+        let bytes: Data
+        func candidate(for source: Data) throws -> Data { bytes }
+    }
+
     private struct Snapshot {
         let evidence: PackageEvidence
         var resources: [String: String] = [:]

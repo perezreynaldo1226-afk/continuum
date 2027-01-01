@@ -104,7 +104,7 @@ public struct OperationRecord: Codable, Equatable, Sendable {
     public let id: UUID
     public let plan: InstallPlan
     public let planDigest: String
-    public internal(set) var revision = 0       // Raised by one with every write.
+    public internal(set) var revision = 0       // Advances on every write and at least once per transition.
     public private(set) var state: OperationState
     public private(set) var consentDigest: String?
     public private(set) var consentUsed = false
@@ -215,8 +215,12 @@ public struct OperationJournal: Sendable {
             var next = disk
             try change(&next)
             guard next.id == disk.id, next.plan == disk.plan, next.planDigest == disk.planDigest,
-                  next.steps.starts(with: disk.steps), disk.revision < Int.max else { throw OperationError.staleRecord }
-            next.revision = disk.revision + 1
+                  next.steps.starts(with: disk.steps) else { throw OperationError.staleRecord }
+            // A recovery can atomically record awaitingEvidence and corroborated.
+            // Preserve the history lower bound even for multi-transition writes.
+            let advance = max(1, next.steps.count - disk.steps.count)
+            guard disk.revision <= Int.max - advance else { throw OperationError.staleRecord }
+            next.revision = disk.revision + advance
             guard next.isConsistent else { throw OperationError.damagedRecord(copy.id.uuidString) }
             try write(next)
             return next

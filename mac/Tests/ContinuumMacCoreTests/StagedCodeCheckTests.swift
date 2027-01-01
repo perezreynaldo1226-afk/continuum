@@ -147,4 +147,64 @@ final class StagedCodeCheckTests: XCTestCase {
             XCTAssertEqual($0 as? StagedCodeCheckProblem, .localCheckFailed)
         }
     }
+
+    // Compile and locally ad-hoc sign our own minimal iOS program. No Apple
+    // account, real signing identity, credentials, device or network explicitly
+    // invoked. A real static code check must accept the sealed fixture; its
+    // synthetic embedded profile does not authorize installation.
+    func testRealAdHocSignedIOSFixture() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("continuum-adhoc-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let app = folder.appendingPathComponent("Example.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+        let source = folder.appendingPathComponent("main.c")
+        let executable = app.appendingPathComponent("App")
+        try Data("int main(void) { return 0; }".utf8).write(to: source)
+        try PackageInspectionTests.app(extras: ["CFBundlePackageType": "APPL", "CFBundleSupportedPlatforms": ["iPhoneOS"]])
+            .write(to: app.appendingPathComponent("Info.plist"))
+        try Data("resource".utf8).write(to: app.appendingPathComponent("resource.txt"))
+        try profile.write(to: app.appendingPathComponent("embedded.mobileprovision"))
+        func run(_ tool: String, _ arguments: [String], file: StaticString = #filePath, line: UInt = #line) throws {
+            let command = BoundedProcess(executable: URL(fileURLWithPath: tool), arguments: arguments, timeout: 60, limit: 256 * 1024)
+            guard case let .exited(status, _, _, truncated) = command.run(), status == 0, !truncated else {
+                XCTFail("local fixture tool failed: " + URL(fileURLWithPath: tool).lastPathComponent, file: file, line: line)
+                throw StagedCodeCheckProblem.localCheckFailed
+            }
+        }
+        try run("/usr/bin/xcrun", ["--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios15.0", "-o", executable.path, source.path])
+        try run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", "--identifier", "com.example.app", app.path])
+        let signed = try Data(contentsOf: executable)
+        let claims = try CodeSignatureReader.claims(signed)
+        XCTAssertEqual(claims.identifier, "com.example.app")
+        XCTAssertEqual(claims.kind, .adhoc)
+        var archive = ZipFixture()
+        for name in ["Info.plist", "App", "resource.txt", "embedded.mobileprovision", "_CodeSignature/CodeResources"] {
+            archive.add(root + name, try Data(contentsOf: app.appendingPathComponent(name)), method: 0)
+        }
+        let bytes = archive.bytes
+        let report = try StagedCodeCheck.probe(candidate: bytes, plan: plan(bytes))
+        XCTAssertTrue(report.systemToolUsed)
+        XCTAssertFalse(report.identityMatched)
+        XCTAssertFalse(report.installEligible)
+        // Re-sign the same code with a deliberately different test entitlement.
+        let entitlements = folder.appendingPathComponent("test-entitlements.plist")
+        try PackageInspectionTests.plist(["get-task-allow": true]).write(to: entitlements)
+        try run("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", "--identifier", "com.example.app",
+                                       "--entitlements", entitlements.path, app.path])
+        let resign = try Data(contentsOf: executable)
+        XCTAssertNotEqual(signed, resign)
+        var secondArchive = ZipFixture()
+        for name in ["Info.plist", "App", "resource.txt", "embedded.mobileprovision", "_CodeSignature/CodeResources"] {
+            secondArchive.add(root + name, try Data(contentsOf: app.appendingPathComponent(name)), method: 0)
+        }
+        var finalPlan = plan(secondArchive.bytes)
+        finalPlan.packageSHA256 = sha(bytes)
+        let equivalence = try SigningRehearsal.qualifyEquivalence(original: bytes, candidate: secondArchive.bytes, plan: finalPlan)
+        XCTAssertFalse(equivalence.installEligible)
+        XCTAssertEqual(equivalence.originalSHA256, sha(signed))
+        XCTAssertEqual(equivalence.candidateSHA256, sha(resign))
+        XCTAssertThrowsError(try SigningRehearsal.qualifyEquivalence(original: bytes, candidate: bytes, plan: finalPlan))
+    }
 }
