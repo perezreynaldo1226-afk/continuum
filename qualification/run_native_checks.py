@@ -50,7 +50,8 @@ for script,opts in [
     ("run_continuum_shell_tests.py",["--livecontainer",host]),
     ("run_continuum_discover_tests.py",["--livecontainer",host]),
     ("run_continuum_settings_tests.py",["--livecontainer",host]),
-    ("run_continuum_integrated_tests.py",["--livecontainer",host])
+    ("run_continuum_integrated_tests.py",["--livecontainer",host]),
+    ("run_continuum_account_tests.py",["--livecontainer",host,"--sidestore",store])
 ]:
     # A failure still fails the whole check, but only after the builds, so that
     # one run shows both.

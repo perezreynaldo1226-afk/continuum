@@ -52,7 +52,9 @@
         "LiveContainerSwiftUI/App/AppDelegate.swift": "6cced7781120624b6330ca6acb51368f39c9bbdc",
         "Resources/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png": "b204acdcd6812c01224c6d71de61a8f375e4987a",
         "Resources/Assets.xcassets/AppIcon.appiconset/AppIconDark1024 1.png": "43910df47aa2e64c8b71736167c7cf91301a6346",
-        "Resources/Assets.xcassets/AppIcon.appiconset/AppIconDark1024.png": "3d7baa28ee78044a4fb02786047b856d48124398"
+        "Resources/Assets.xcassets/AppIcon.appiconset/AppIconDark1024.png": "3d7baa28ee78044a4fb02786047b856d48124398",
+        "LiveContainerSwiftUI/Utilities/LCUtils.h": "6f79328abbfc8f4adfac44f94ca7e798845db63d",
+        "SideStoreSupport/XPCClient.m": "20d99527e750c76a6735bd7179e3955892da9427"
       },
       "absent_files": [
         "LiveContainerSwiftUI/Models/LCRenewalSummary.swift",
@@ -80,7 +82,10 @@
         "LiveContainerSwiftUI/Continuum/DiscoverRecheck.swift",
         "LiveContainerSwiftUI/Continuum/DiscoverWorld.swift",
         "LiveContainerSwiftUI/Continuum/EngineWorld.swift",
-        "LiveContainerSwiftUI/Continuum/Library.xcstrings"
+        "LiveContainerSwiftUI/Continuum/Library.xcstrings",
+        "LiveContainerSwiftUI/Continuum/ContinuumAccount.swift",
+        "SideStoreSupport/ContinuumAccountBridge.swift",
+        "LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift"
       ],
       "gitlinks": {
         "litehook": "a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9"
@@ -117,7 +122,11 @@
         "SideStore/Core/Operations/PipelineOperations/RemoveAppOperation.swift": "502b28925cd332ab2487a9ba0b68abd38455d0d9",
         "SideStore/Core/Auth/DeveloperPortalProxy.swift": "97ac67f578dddb5a8fb1eb720511e553bda279fa",
         "SideStore/Views/Settings/Advanced/DeveloperServices/AppIDs/AppIDsListView.swift": "cfa9c26ffc9a123240a85b01760163f9d5e85921",
-        "SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift": "5d784edf061b70e191f0dcf3a6925db07c947848"
+        "SideStore/Views/Settings/Advanced/DeveloperServices/DeveloperServicesViewModel.swift": "5d784edf061b70e191f0dcf3a6925db07c947848",
+        "AltStore/Core/Extensions/UserDefaults+AltStore.swift": "9c7201ede6031da3591d66025cf780bb482ade41",
+        "SideStore/Core/Anisette/AnisetteProvider.swift": "bd628606d3808209159b29d5f3650118b9739401",
+        "SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift": "9412a17cb46454c3399940ce2e29352fbda38ac0",
+        "SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift": "36bce0bcead03c08f911aee62cb4b67c2ed150a8"
       },
       "gitlinks": {
         "Dependencies/SideSign": "752d1ef602aa792a432ffa1e71646dc1ecf7363c",
@@ -125,7 +134,8 @@
       },
       "absent_files": [
         "SideStore/Core/Operations/StandaloneOperations/ContinuumScheduledRenewal.swift",
-        "SideStore/Core/Auth/ContinuumAccountLedger.swift"
+        "SideStore/Core/Auth/ContinuumAccountLedger.swift",
+        "SideStore/Continuum/ContinuumAccount.swift"
       ]
     }
   ],

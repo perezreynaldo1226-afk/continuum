@@ -35,7 +35,8 @@
     "LiveContainer_Continuum_Discover.patch",
     "LiveContainer_Continuum_Activity_Ecosystem.patch",
     "LiveContainer_Continuum_Settings.patch",
-    "LiveContainer_Local_SDK_27_3_Compat.patch"
+    "LiveContainer_Local_SDK_27_3_Compat.patch",
+    "LiveContainer_Continuum_Native_Account.patch"
   ],
   "sidestore": [
     "SideStore_Refresh_Reliability.patch",
@@ -57,6 +58,7 @@
     "SideStore_Renewal_Summary_History.patch",
     "SideStore_Dashboard_Safe_Read.patch",
     "SideStore_Scheduled_Renewal.patch",
-    "SideStore_Account_Ledger.patch"
+    "SideStore_Account_Ledger.patch",
+    "SideStore_Continuum_Native_Account.patch"
   ]
 }
