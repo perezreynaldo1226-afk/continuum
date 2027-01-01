@@ -480,3 +480,96 @@ public actor LibraryDownloadManager {
         return try await importer.importPackage(at: stagedURL, origin: origin, at: now)
     }
 }
+
+/// Durable file-backed store for user-subscribed third-party repositories.
+/// Fails closed on corrupt/unreadable files so existing subscriptions are never silently wiped.
+public actor RepositoryStore {
+    private struct StoreFile: Codable {
+        var schema = ContractVersion.current
+        var repositories: [RepositoryCatalog] = []
+    }
+
+    public static let maxBytes = 4 * 1024 * 1024
+    private let fileURL: URL
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    private func load() throws -> StoreFile {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return StoreFile() }
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw RepositoryError.ioFailure }
+        defer { close(fd) }
+
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1 else {
+            throw RepositoryError.ioFailure
+        }
+        guard info.st_size >= 0, info.st_size <= off_t(Self.maxBytes) else {
+            throw RepositoryError.feedTooLarge
+        }
+
+        let expected = Int(info.st_size)
+        var data = Data()
+        data.reserveCapacity(expected)
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while data.count < expected {
+            let toRead = min(buffer.count, expected - data.count)
+            let count = buffer.withUnsafeMutableBytes { pread(fd, $0.baseAddress, toRead, off_t(data.count)) }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { throw RepositoryError.ioFailure }
+            data.append(contentsOf: buffer[..<count])
+        }
+
+        guard let decoded = try? JSONDecoder().decode(StoreFile.self, from: data),
+              decoded.schema == ContractVersion.current else {
+            throw RepositoryError.malformedFeed
+        }
+        return decoded
+    }
+
+    private func save(_ file: StoreFile) throws {
+        let data = try JSONEncoder().encode(file)
+        guard data.count <= Self.maxBytes else { throw RepositoryError.feedTooLarge }
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(iOS)
+        try data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to: fileURL, options: .atomic)
+        #endif
+    }
+
+    public func all() throws -> [RepositoryCatalog] {
+        try load().repositories
+    }
+
+    @discardableResult
+    public func upsert(_ catalog: RepositoryCatalog) throws -> [RepositoryCatalog] {
+        if let sourceURL = catalog.sourceURL, !sourceURL.isFileURL {
+            _ = try RepositoryCatalog.validatedURL(sourceURL.absoluteString, allowLocal: false)
+        }
+        var file = try load()
+        if let idx = file.repositories.firstIndex(where: {
+            ($0.sourceURL != nil && $0.sourceURL == catalog.sourceURL)
+                || ($0.identifier != nil && $0.identifier == catalog.identifier)
+                || $0.name.caseInsensitiveCompare(catalog.name) == .orderedSame
+        }) {
+            file.repositories[idx] = catalog
+        } else {
+            file.repositories.append(catalog)
+        }
+        try save(file)
+        return file.repositories
+    }
+
+    @discardableResult
+    public func remove(named name: String) throws -> [RepositoryCatalog] {
+        var file = try load()
+        file.repositories.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        try save(file)
+        return file.repositories
+    }
+}

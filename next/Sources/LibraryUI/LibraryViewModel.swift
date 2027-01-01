@@ -19,6 +19,7 @@ public final class LibraryViewModel: ObservableObject {
     public let store: AppCatalogStore
     public let importer: LibraryImporter
     public let downloadManager: LibraryDownloadManager?
+    public let repositoryStore: RepositoryStore?
 
     /// Optional host callback when the user requests signing/installing an entry.
     public var onRequestInstall: ((CatalogEntry) -> Void)?
@@ -27,11 +28,13 @@ public final class LibraryViewModel: ObservableObject {
         store: AppCatalogStore,
         importer: LibraryImporter,
         downloadManager: LibraryDownloadManager? = nil,
+        repositoryStore: RepositoryStore? = nil,
         onRequestInstall: ((CatalogEntry) -> Void)? = nil
     ) {
         self.store = store
         self.importer = importer
         self.downloadManager = downloadManager
+        self.repositoryStore = repositoryStore
         self.onRequestInstall = onRequestInstall
     }
 
@@ -56,6 +59,9 @@ public final class LibraryViewModel: ObservableObject {
     public func reload() async {
         do {
             entries = try await store.entries()
+            if let repositoryStore {
+                repositories = try await repositoryStore.all()
+            }
         } catch {
             problemMessage = describe(error)
         }
@@ -97,14 +103,16 @@ public final class LibraryViewModel: ObservableObject {
         from data: Data,
         sourceURL: URL? = nil,
         allowLocalFixtureURLs: Bool = false
-    ) -> RepositoryCatalog? {
+    ) async -> RepositoryCatalog? {
         do {
             let catalog = try RepositoryCatalog.parse(
                 data: data,
                 sourceURL: sourceURL,
                 allowLocalFixtureURLs: allowLocalFixtureURLs
             )
-            if let idx = repositories.firstIndex(where: {
+            if let repositoryStore {
+                repositories = try await repositoryStore.upsert(catalog)
+            } else if let idx = repositories.firstIndex(where: {
                 ($0.sourceURL != nil && $0.sourceURL == sourceURL)
                     || ($0.identifier != nil && $0.identifier == catalog.identifier)
                     || $0.name.caseInsensitiveCompare(catalog.name) == .orderedSame
@@ -120,8 +128,29 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
-    public func removeRepositories(at offsets: IndexSet) {
+    public func removeRepositories(at offsets: IndexSet) async {
+        let names = offsets.map { repositories[$0].name }
         repositories.remove(atOffsets: offsets)
+        if let repositoryStore {
+            do {
+                for name in names {
+                    repositories = try await repositoryStore.remove(named: name)
+                }
+            } catch {
+                problemMessage = describe(error)
+            }
+        }
+    }
+
+    public func removeRepository(named name: String) async {
+        repositories.removeAll { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        if let repositoryStore {
+            do {
+                repositories = try await repositoryStore.remove(named: name)
+            } catch {
+                problemMessage = describe(error)
+            }
+        }
     }
 
     public func availableUpdate(for entry: CatalogEntry) -> (catalog: RepositoryCatalog, version: RepositoryAppVersion)? {
