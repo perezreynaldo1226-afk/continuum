@@ -166,7 +166,7 @@ public struct RepositoryCatalog: Codable, Equatable, Sendable {
               let latest = app.latestVersion else {
             return nil
         }
-        return compareVersions(latest.version, entry.record.version) == .orderedDescending ? latest : nil
+        return Self.compareVersions(latest.version, entry.record.version) == .orderedDescending ? latest : nil
     }
 
     public static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
