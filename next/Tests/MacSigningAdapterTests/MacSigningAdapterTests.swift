@@ -52,5 +52,20 @@ final class MacSigningAdapterTests: XCTestCase {
         let expired = try profile(identifier: exact, expiry: now)
         XCTAssertThrowsError(try MacSigningWorkflow.review(report: report(), identity: identity, profile: expired, now: now))
     }
+    func testPreparationRefusesChangedSourceWithoutChangingInput() throws {
+        let identity = LocalSigningIdentity(fingerprint: hash, label: name)
+        let p = try profile(identifier: team + "." + bundle + "." + team,
+                            expiry: Date().addingTimeInterval(3600))
+        let review = try MacSigningWorkflow.review(report: report(), identity: identity, profile: p)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("Sentinel.ipa")
+        let bytes = Data("changed".utf8)
+        try bytes.write(to: source)
+        XCTAssertThrowsError(try MacSigningWorkflow.prepare(source: source, review: review))
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["Sentinel.ipa"])
+    }
 }
 #endif
