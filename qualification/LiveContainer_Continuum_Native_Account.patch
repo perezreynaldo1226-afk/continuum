@@ -1,5 +1,5 @@
 diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
-index 3a72b6a..c545f6b 100644
+index 3a72b6a..0b3aba5 100644
 --- a/LiveContainer/LCBootstrap.m
 +++ b/LiveContainer/LCBootstrap.m
 @@ -296,7 +296,7 @@ void overwriteExecPath(const char *newExecPath) {
@@ -20,11 +20,28 @@ index 3a72b6a..c545f6b 100644
          }
  #endif
          // First of all, let's check if we have JIT
+@@ -608,7 +608,15 @@ static void continuumReleaseAppChangeLock(void) {
+     
+     NSString* containerInfoPath = [newHomePath stringByAppendingPathComponent:@"LCContainerInfo.plist"];
+     guestContainerInfo = [NSDictionary dictionaryWithContentsOfFile:containerInfoPath];
+-    
++    // BEGIN CONTINUUM KEYCHAIN GROUP
++    // Keychain group 0 is Continuum's own. An app whose data was kept there,
++    // or that has no group of its own, doesn't open: nothing is moved, copied
++    // or deleted, so whatever it saved stays where it is.
++    if(!isSideStore && ![LCSharedUtils continuumGuestKeychainGroupIsOwn:guestContainerInfo]) {
++        return @"This app's saved sign-ins are in Continuum's own keychain group, or it has none of its own. It can't open until they are moved, which needs your approval. Nothing was changed.";
++    }
++    // END CONTINUUM KEYCHAIN GROUP
++
+     // Other LiveContainer copies must see this app as open before they may
+     // change its files again. A warm app is already covered by its session.
+     if(continuumAppChangeLock < 0) {
 diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
-index 1cb96e2..7662fc1 100644
+index 1cb96e2..ab36ee3 100644
 --- a/LiveContainer/LCSharedUtils.h
 +++ b/LiveContainer/LCSharedUtils.h
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,12 @@
  + (NSString *)appGroupID;
  + (NSURL*) appGroupPath;
  + (NSString *)certificatePassword;
@@ -33,11 +50,12 @@ index 1cb96e2..7662fc1 100644
 ++ (void)continuumTryCertificate:(NSData *)data password:(NSString *)password serial:(NSString *)serial;
 ++ (NSString *)continuumCertificateSource;
 ++ (NSString *)continuumCertificateSerial;
+++ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo;
  + (NSString *)continuumMaintenanceDenial;
  + (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager;
  + (NSString *)continuumRecoveryLaunchDenial;
 diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
-index 2ef8c55..e69e16f 100644
+index 2ef8c55..0cbf215 100644
 --- a/LiveContainer/LCSharedUtils.m
 +++ b/LiveContainer/LCSharedUtils.m
 @@ -1,4 +1,5 @@
@@ -46,7 +64,7 @@ index 2ef8c55..e69e16f 100644
  #import "FoundationPrivate.h"
  #import "UIKitPrivate.h"
  #import "utils.h"
-@@ -147,10 +148,100 @@ + (NSURL*) appGroupPath {
+@@ -147,10 +148,111 @@ + (NSURL*) appGroupPath {
      return appGroupPath;
  }
  
@@ -134,6 +152,17 @@ index 2ef8c55..e69e16f 100644
 +    return continuumCertificateSerial;
 +}
 +
++// BEGIN CONTINUUM KEYCHAIN GROUP
++// A guest's own keychain group: 1 to 127, recorded as a number. Group 0, a
++// missing one (which LiveContainer used to treat as 0) or anything else isn't.
+++ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo {
++    id recorded = [containerInfo isKindOfClass:NSDictionary.class] ? containerInfo[@"keychainGroupId"] : nil;
++    if (![recorded isKindOfClass:NSNumber.class]) return NO;
++    double value = [recorded doubleValue];
++    return value >= 1 && value <= 127 && value == floor(value);
++}
++// END CONTINUUM KEYCHAIN GROUP
++
 ++ (NSData *)certificateData {
 +    continuumLoadCertificate();
 +    return continuumCertificate;
@@ -149,12 +178,135 @@ index 2ef8c55..e69e16f 100644
  
  + (NSString *)continuumFenceDenialRequireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery {
      NSURL *root = [self appGroupPath];
+diff --git a/LiveContainer/Tweaks/SecItem.m b/LiveContainer/Tweaks/SecItem.m
+index 2f10e03..7c9b346 100644
+--- a/LiveContainer/Tweaks/SecItem.m
++++ b/LiveContainer/Tweaks/SecItem.m
+@@ -22,6 +22,9 @@
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ OSStatus (*orig_SecKeyGeneratePair)(CFDictionaryRef query, SecKeyRef *publicKey, SecKeyRef *privateKey) = SecKeyGeneratePair;
+ #pragma clang diagnostic pop
++// CONTINUUM KEYCHAIN GROUP: every call a guest makes stays in its own group.
++// No call is repeated without it when the system refuses it: that would reach
++// Continuum's own group (group 0), where its signing certificate is.
+ NSString* accessGroup = nil;
+ NSString* containerId = nil;
+ 
+@@ -32,9 +35,6 @@ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+     attributesCopy[@"alis"] = containerId;
+     
+     OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+-    if(status == errSecParam) {
+-        return orig_SecItemAdd(attributes, result);
+-    }
+     
+     return status;
+ }
+@@ -43,10 +43,6 @@ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+     OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
+-    if(status == errSecParam) {
+-        // if this search don't support kSecAttrAccessGroup, we just use the original search
+-        return orig_SecItemCopyMatching(query, result);
+-    }
+     
+     return status;
+ }
+@@ -60,9 +56,6 @@ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUp
+ 
+     OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
+ 
+-    if(status == errSecParam) {
+-        return orig_SecItemUpdate(query, attributesToUpdate);
+-    }
+     
+     return status;
+ }
+@@ -71,9 +64,6 @@ OSStatus new_SecItemDelete(CFDictionaryRef query){
+     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+     OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
+-    if(status == errSecParam) {
+-        return orig_SecItemDelete(query);
+-    }
+     
+     return status;
+ }
+@@ -82,11 +72,6 @@ SecKeyRef new_SecKeyCreateRandomKey(CFDictionaryRef parameters, CFErrorRef *erro
+     NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+     paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+     SecKeyRef key = orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
+-    if(!key && error && *error) {
+-        CFRelease(*error);
+-        *error = NULL;
+-        key = orig_SecKeyCreateRandomKey(parameters, error);
+-    }
+     
+     return key;
+ }
+@@ -95,11 +80,6 @@ SecKeyRef new_SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef parameters
+     NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+     paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+     SecKeyRef key = orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
+-    if(!key && error && *error) {
+-        CFRelease(*error);
+-        *error = NULL;
+-        key = orig_SecKeyCreateWithData(keyData, parameters, error);
+-    }
+     
+     return key;
+ }
+@@ -108,9 +88,6 @@ OSStatus new_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *publicKey
+     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+     OSStatus status = orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
+-    if(status == errSecParam) {
+-        return orig_SecKeyGeneratePair(parameters, publicKey, privateKey);
+-    }
+     
+     return status;
+ }
+@@ -119,13 +96,18 @@ void SecItemGuestHooksInit(void)  {
+ 
+     containerId = [NSString stringWithUTF8String:getenv("HOME")].lastPathComponent;
+     NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
+-    int keychainGroupId = [infoDict[@"keychainGroupId"] intValue];
+     NSString* groupId = [LCSharedUtils teamIdentifier];
+-    if(keychainGroupId == 0) {
+-        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared", groupId];
++    // BEGIN CONTINUUM KEYCHAIN GROUP
++    // Group 0 is Continuum's own. A guest gets its group, 1 to 127, and
++    // nothing else: with no group, group 0 or one out of range, every keychain
++    // call it makes goes to a group it isn't signed for, and fails.
++    if([LCSharedUtils continuumGuestKeychainGroupIsOwn:infoDict] && groupId.length) {
++        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d", groupId, [infoDict[@"keychainGroupId"] intValue]];
+     } else {
+-        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d", groupId, keychainGroupId];
++        NSLog(@"[LC] this app has no keychain group of its own; its keychain is closed");
++        accessGroup = @"continuum.no-keychain-group";
+     }
++    // END CONTINUUM KEYCHAIN GROUP
+     
+     // check if the keychain access group is available
+     NSDictionary *query = @{
+@@ -138,8 +120,9 @@ void SecItemGuestHooksInit(void)  {
+     
+     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL);
+     if(status == errSecMissingEntitlement) {
++        // CONTINUUM KEYCHAIN GROUP: still redirected, so the calls fail here
++        // instead of reaching Continuum's own group.
+         NSLog(@"[LC] failed to access keychain access group %@", accessGroup);
+-        return;
+     }
+     
+     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, SecItemAdd, new_SecItemAdd, nil);
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift b/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift
 new file mode 100644
-index 0000000..475c3b4
+index 0000000..9e7e585
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,715 @@
 +// Continuum's own Apple account screen (native account, part 1). Each fact is shown on its own: the private server
 +// set up and reached; this attempt's sign-in; which certificate is in use and where it came from; and a test signature
 +// with it. Only a certificate from a sign-in whose test signature checked out makes Continuum ready. SideStore's
@@ -647,6 +799,7 @@ index 0000000..475c3b4
 +    @StateObject private var model = ContinuumAccountModel()
 +    @State private var importing = false
 +    @State private var confirmingReplace = false
++    @State private var blockedApps: [String] = []
 +
 +    var body: some View {
 +        List {
@@ -669,6 +822,13 @@ index 0000000..475c3b4
 +            } header: { Text("Apple account") } footer: {
 +                Text("Nothing is added to or removed from your account without asking you here first, for that sign-in only.")
 +            }
++            if !blockedApps.isEmpty {
++                Section {
++                    ForEach(blockedApps, id: \.self) { Text($0) }
++                } header: { Text("Kept from opening") } footer: {
++                    Text("These apps' saved sign-ins are in Continuum's own keychain group. They don't open until their data is moved, which needs your approval. Nothing was moved or deleted.")
++                }
++            }
 +            Section {
 +                LabeledContent("Certificate", value: certificateText)
 +                LabeledContent("Test signature", value: signatureText)
@@ -680,6 +840,7 @@ index 0000000..475c3b4
 +        }
 +        .navigationTitle("Apple Account")
 +        .navigationBarTitleDisplayMode(.inline)
++        .onAppear { blockedApps = SharedModel.continuumAppsInContinuumKeychainGroup() }
 +        .confirmationDialog("Replace the private server?", isPresented: $confirmingReplace, titleVisibility: .visible) {
 +            Button("Choose a New File…") { importing = true }
 +        } message: {
@@ -833,6 +994,9 @@ index 0000000..475c3b4
 +                            .font(.caption).foregroundStyle(Color.continuumRenewal)
 +                    } else if item.revocable {
 +                        Button("Revoke This One…", role: .destructive) { chosen = item; typed = "" }
++                    } else {
++                        Text("Continuum can't tell what made this one or what it signs, so it can't be revoked here.")
++                            .font(.caption).foregroundStyle(.secondary)
 +                    }
 +                }
 +                .padding(.vertical, 4)
@@ -845,7 +1009,7 @@ index 0000000..475c3b4
 +        }
 +        if let chosen {
 +            Section {
-+                Text("Continuum can't tell what else uses \(chosen.name). Revoking it stops every app signed with it from opening, on any device. Revoke it only if you know what it is and no longer need it.")
++                Text("Continuum requested \(chosen.name) on this iPhone earlier, and no longer has its key. Revoking it stops every app still signed with it from opening.")
 +                Text("To revoke it for this sign-in only, type the last six characters of its serial: \(ContinuumCertificateAnswer.confirmation(chosen.serial))")
 +                TextField("Last six characters", text: $typed).textInputAutocapitalization(.characters).autocorrectionDisabled()
 +                Button("Revoke and Request a New One", role: .destructive) {
@@ -901,12 +1065,41 @@ index 0db9582..5930103 100644
              }
          case .renewal:
              Section {
+diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
+index 30936cb..808143c 100644
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -234,7 +234,7 @@ public class LCAppModel: NSObject, ObservableObject {
+                 uiSelectedContainer = newContainer;
+             }
+             appInfo.containers = uiContainers;
+-            newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: Int.random(in: 0..<SharedModel.keychainAccessGroupCount))
++            newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: Int.random(in: SharedModel.guestKeychainGroups)) // CONTINUUM KEYCHAIN GROUP: never group 0
+             appInfo.dataUUID = newName
+             uiDefaultDataFolder = newName
+         }
+diff --git a/LiveContainerSwiftUI/Models/LCContainer.swift b/LiveContainerSwiftUI/Models/LCContainer.swift
+index f656e70..9868976 100644
+--- a/LiveContainerSwiftUI/Models/LCContainer.swift
++++ b/LiveContainerSwiftUI/Models/LCContainer.swift
+@@ -198,7 +198,10 @@ extension LCAppInfo {
+             return dictArr.map{ dict in
+                 let ans = LCContainer(infoDict: dict, isShared: isShared)
+                 if upgrade {
+-                    ans.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier()!, keychainGroupId: 0)
++                    // CONTINUUM KEYCHAIN GROUP: this old container used group 0, now
++                    // Continuum's own. Recorded as it is, so it is blocked at launch
++                    // rather than moved to a new group without its saved sign-ins.
++                    ans.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier()!, keychainGroupId: SharedModel.continuumLegacyKeychainGroup)
+                 }
+                 return ans
+             }
 diff --git a/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
 new file mode 100644
-index 0000000..f3ea141
+index 0000000..da28638
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,212 @@
 +// The owner's private anisette server, saved on this iPhone for SideStore's sign-in (native account, part 1). Engine
 +// side: Continuum's screen chooses the file, ContinuumServerFile checks it whole, and this saves it.
 +//
@@ -1050,8 +1243,11 @@ index 0000000..f3ea141
 +        return setup
 +    }
 +
-+    /// Switches to a staged generation, then removes every other one. The switch is one item's update.
++    /// Switches to a staged generation, then removes every other one. The switch is one item's update. If it didn't
++    /// take, or can't be confirmed, the previous pointer is put back and nothing is deleted, unless it is certain the
++    /// new generation isn't in use: then only that one goes.
 +    static func commit(_ setup: Setup) throws {
++        let previous = data("active")
 +        let value = Data(setup.generation.utf8)
 +        var status = SecItemUpdate(base("active") as CFDictionary, [kSecValueData as String: value] as CFDictionary)
 +        if status == errSecItemNotFound {
@@ -1060,11 +1256,25 @@ index 0000000..f3ea141
 +            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 +            status = SecItemAdd(add as CFDictionary, nil)
 +        }
-+        guard status == errSecSuccess, active() == setup else {
-+            discard(setup)
++        if status == errSecSuccess, active() == setup {
++            removeAll(except: setup)
++            return
++        }
++        if restore(previous) && status != errSecSuccess {
++            discard(setup)  // Refused, and the pointer is confirmed as before: the new generation was never in use.
 +            throw Failure.keychain("switch to the new setup", status)
 +        }
-+        removeAll(except: setup)
++        throw Failure.readBack("the switch couldn't be confirmed, so both setups were kept; set up from the file again")
++    }
++
++    /// Puts the pointer back as it was (or absent), and says whether it reads back that way.
++    private static func restore(_ previous: Data?) -> Bool {
++        if let previous {
++            let status = SecItemUpdate(base("active") as CFDictionary, [kSecValueData as String: previous] as CFDictionary)
++            return (status == errSecSuccess || status == errSecItemNotFound) && data("active") == previous
++        }
++        let status = SecItemDelete(base("active") as CFDictionary)
++        return (status == errSecSuccess || status == errSecItemNotFound) && data("active") == nil
 +    }
 +
 +    /// Removes a staged generation that is not in use, and its key and certificate unless another setup uses them.
@@ -1226,6 +1436,98 @@ index 93d03a0..aad809f 100644
  
  
  + (void)setCertificatePassword:(NSString *)certPassword {
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index 904975c..960d3f7 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -109,6 +109,22 @@ class SharedModel: ObservableObject {
+     var mainWindowOpened = false
+     
+     public static let keychainAccessGroupCount = 128
++    // BEGIN CONTINUUM KEYCHAIN GROUP
++    // Group 0 (TEAM.com.kdt.livecontainer.shared) is Continuum's own: its
++    // signing certificate, SideStore's account and the private server's key
++    // are kept there. Guest apps get only groups 1 to 127.
++    public static let guestKeychainGroups = 1..<keychainAccessGroupCount
++    // What an old container that used group 0 is recorded as: blocked at launch.
++    public static let continuumLegacyKeychainGroup = 0
++
++    /// Apps with a data folder outside groups 1 to 127: they don't open until their data is moved, with approval.
++    @MainActor static func continuumAppsInContinuumKeychainGroup() -> [String] {
++        let model = DataManager.shared.model
++        return (model.apps + model.hiddenApps).filter { app in
++            app.uiContainers.contains { !guestKeychainGroups.contains($0.keychainGroupId) }
++        }.map { $0.appInfo.displayName() ?? "?" }
++    }
++    // END CONTINUUM KEYCHAIN GROUP
+ 
+     var canEditAppGrid: Bool { multiLCStatus == 0 }
+ 
+diff --git a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+index 8920fb0..f93affb 100644
+--- a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+@@ -118,7 +118,7 @@ struct LCAppSettingsView: View {
+                         }
+                     }
+                 }
+-                if(model.uiContainers.count < SharedModel.keychainAccessGroupCount) {
++                if(model.uiContainers.count < SharedModel.guestKeychainGroups.count) { // CONTINUUM KEYCHAIN GROUP
+                     Button {
+                         Task{ await createFolder() }
+                     } label: {
+@@ -505,7 +505,7 @@ struct LCAppSettingsView: View {
+         let newContainer = LCContainer(folderName: newName, name: displayName, isShared: model.uiIsShared)
+         // assign keychain group
+         var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
+-        for i in 0..<SharedModel.keychainAccessGroupCount {
++        for i in SharedModel.guestKeychainGroups { // CONTINUUM KEYCHAIN GROUP: never group 0
+             keychainGroupSet.insert(i)
+         }
+         for container in model.uiContainers {
+@@ -570,7 +570,7 @@ struct LCAppSettingsView: View {
+                 container = LCContainer(infoDict: ["folderName": url.lastPathComponent, "name": url.lastPathComponent, "bookmarkData": bookmark], isShared: false)
+                 // assign keychain group
+                 var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
+-                for i in 0..<SharedModel.keychainAccessGroupCount {
++                for i in SharedModel.guestKeychainGroups { // CONTINUUM KEYCHAIN GROUP: never group 0
+                     keychainGroupSet.insert(i)
+                 }
+                 for container in model.uiContainers {
+@@ -849,7 +849,7 @@ extension LCAppSettingsView : LCContainerViewDelegate {
+ 
+ extension LCAppSettingsView : LCSelectContainerViewDelegate {
+     func addContainers(containers: Set<String>) {
+-        if containers.count + model.uiContainers.count > SharedModel.keychainAccessGroupCount {
++        if containers.count + model.uiContainers.count > SharedModel.guestKeychainGroups.count { // CONTINUUM KEYCHAIN GROUP
+             errorInfo = "lc.container.tooMuchContainers".loc
+             errorShow = true
+             return
+@@ -859,20 +859,10 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
+             let newContainer = LCContainer(folderName: folderName, name: folderName, isShared: false)
+             newContainer.loadName()
+             if newContainer.keychainGroupId == -1 {
+-                // assign keychain group for old containers
+-                var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+-                for i in 0..<SharedModel.keychainAccessGroupCount {
+-                    keychainGroupSet.insert(i)
+-                }
+-                for container in model.uiContainers {
+-                    keychainGroupSet.remove(container.keychainGroupId)
+-                }
+-                guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+-                    errorInfo = "lc.container.notEnoughKeychainGroup".loc
+-                    errorShow = true
+-                    return
+-                }
+-                newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
++                // CONTINUUM KEYCHAIN GROUP: an old container with no group used
++                // group 0, now Continuum's own. Recorded as it is, so it is blocked
++                // at launch rather than moved to a new group without its sign-ins.
++                newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: SharedModel.continuumLegacyKeychainGroup)
+             }
+ 
+             
 diff --git a/SideStoreSupport/ContinuumAccountBridge.swift b/SideStoreSupport/ContinuumAccountBridge.swift
 new file mode 100644
 index 0000000..f0a14ed

@@ -36,10 +36,10 @@ index 9c7201e..6524b5b 100644
          
 diff --git a/SideStore/Continuum/ContinuumAccount.swift b/SideStore/Continuum/ContinuumAccount.swift
 new file mode 100644
-index 0000000..1b64bbb
+index 0000000..c37c6f7
 --- /dev/null
 +++ b/SideStore/Continuum/ContinuumAccount.swift
-@@ -0,0 +1,792 @@
+@@ -0,0 +1,839 @@
 +//
 +//  ContinuumAccount.swift
 +//  SideStore
@@ -48,6 +48,7 @@ index 0000000..1b64bbb
 +import AppIntents
 +import CryptoKit
 +import Foundation
++import UIKit
 +import Security
 +import AnisetteKit
 +import SideSign
@@ -223,21 +224,53 @@ index 0000000..1b64bbb
 +}
 +
 +enum ContinuumCertificateRules {
-+    // Which of these may be offered for revocation. None when the certificate
-+    // Continuum is signed with is unknown or is not among them. Never one in
-+    // use (protected), and never a serial listed twice. Being offered is not
-+    // being safe: the owner still has to say what it is, each time.
-+    static func revocable(_ serials: [String], signer: String?, protected: Set<String>) -> [String] {
++    // Which of these may be offered for revocation: only ones identified as
++    // certificates Continuum itself requested on this iPhone (identified), none
++    // in use (protected), none listed twice, and none at all unless the
++    // certificate Continuum is signed with is known and listed exactly once. A
++    // certificate nobody can place is never offered: consent isn't proof of
++    // what it is.
++    static func revocable(_ serials: [String], signer: String?, protected: Set<String>, identified: Set<String>) -> [String] {
 +        guard let signer = signer.map(ContinuumSerial.normal) else { return [] }
 +        let normal = serials.map(ContinuumSerial.normal)
-+        guard normal.contains(signer) else { return [] }
++        guard normal.filter({ $0 == signer }).count == 1 else { return [] }
 +        let protected = Set(protected.map(ContinuumSerial.normal)).union([signer])
-+        return normal.filter { serial in !protected.contains(serial) && normal.filter { $0 == serial }.count == 1 }
++        let identified = Set(identified.map(ContinuumSerial.normal))
++        return normal.filter { serial in
++            identified.contains(serial) && !protected.contains(serial) && normal.filter { $0 == serial }.count == 1
++        }
 +    }
 +
 +    // Checked again on a list read just before revoking.
-+    static func mayRevoke(_ serial: String, current: [String], signer: String?, protected: Set<String>) -> Bool {
-+        revocable(current, signer: signer, protected: protected).contains(ContinuumSerial.normal(serial))
++    static func mayRevoke(_ serial: String, current: [String], signer: String?, protected: Set<String>,
++                          identified: Set<String>) -> Bool {
++        revocable(current, signer: signer, protected: protected, identified: identified).contains(ContinuumSerial.normal(serial))
++    }
++
++    // Serials this Continuum requested itself, per team, kept on this iPhone.
++    // Added after Apple issues one; never removed, so a lost record only
++    // means fewer are offered.
++    static let requestedKey = "ContinuumRequestedCertificates"
++
++    static func recordRequested(_ serial: String, team: String, in defaults: UserDefaults = .standard) {
++        var all = defaults.dictionary(forKey: requestedKey) as? [String: [String]] ?? [:]
++        all[team, default: []].append(ContinuumSerial.normal(serial))
++        defaults.set(all, forKey: requestedKey)
++    }
++
++    static func requested(team: String, in defaults: UserDefaults = .standard) -> Set<String> {
++        Set((defaults.dictionary(forKey: requestedKey) as? [String: [String]])?[team] ?? [])
++    }
++
++    // Identified: recorded by this Continuum when it requested it, and still
++    // carrying the name it gave it (CertificateProvisioningFlow.requestCertificate).
++    static func identified(serial: String, machineName: String?, deviceName: String, requested: Set<String>) -> Bool {
++        requested.contains(ContinuumSerial.normal(serial)) && madeHere(machineName: machineName, deviceName: deviceName)
++    }
++
++    static func madeHere(machineName: String?, deviceName: String) -> Bool {
++        guard let machineName, !deviceName.isEmpty else { return false }
++        return machineName.hasPrefix("SideStore - ") && machineName.hasSuffix("'s " + deviceName)
 +    }
 +
 +    // The owner's answer to one certificate question. A revocation names this
@@ -345,6 +378,8 @@ index 0000000..1b64bbb
 +    var signerSerial: String? { get }
 +    // Certificates in use by Continuum's apps and SideStore's: never revocable.
 +    var protectedSerials: Set<String> { get }
++    // Of these, the ones identified as Continuum's own requests on this iPhone.
++    func identifiedSerials(_ certificates: [ALTX509Certificate]) async -> Set<String>
 +}
 +
 +final class ContinuumSignInHandler: SignInHandler, AnisetteServerHandler, ContinuumCertificatePolicy, @unchecked Sendable {
@@ -442,15 +477,25 @@ index 0000000..1b64bbb
 +        }
 +    }
 +
++    func identifiedSerials(_ certificates: [ALTX509Certificate]) async -> Set<String> {
++        let deviceName = await UIDevice.current.name
++        let requested = ContinuumCertificateRules.requested(team: hostTeam)
++        return Set(certificates.filter {
++            ContinuumCertificateRules.identified(serial: $0.serialNumber, machineName: $0.machineName, deviceName: deviceName, requested: requested)
++        }.map { ContinuumSerial.normal($0.serialNumber) })
++    }
++
 +    func chooseCertificate(_ certificates: [ALTX509Certificate]) async throws -> ContinuumCertificateChoice {
++        let identified = await identifiedSerials(certificates)
 +        let offered = ContinuumCertificateRules.revocable(certificates.map(\.serialNumber), signer: signerSerial,
-+                                                          protected: protectedSerials)
++                                                          protected: protectedSerials, identified: identified)
 +        let listed: [[String: Any]] = certificates.map { certificate in
 +            let serial = ContinuumSerial.normal(certificate.serialNumber)
 +            var item: [String: Any] = ["serial": serial, "name": certificate.name,
 +                                       "expires": certificate.expiryDate.timeIntervalSince1970,
 +                                       "signsContinuum": serial == signerSerial,
 +                                       "inUse": protectedSerials.contains(serial),
++                                       "identified": identified.contains(serial),
 +                                       "revocable": offered.contains(serial)]
 +            if let machine = certificate.machineName { item["machine"] = machine }
 +            return item
@@ -805,15 +850,17 @@ index 0000000..1b64bbb
 +}
 +
 +enum ContinuumAnisette {
-+    // The anisette identity was provisioned through one server. Another server
-+    // (another authority) starts a new one instead of reusing it.
-+    static let provisionedWith = "ContinuumAnisetteAuthority"
++    // The anisette identity was provisioned through one server: this exact
++    // origin under this authority. Any other starts a new one instead of
++    // reusing it.
++    static let provisionedWith = "ContinuumAnisetteServer"
 +
 +    static func fetch() async throws -> ALTAnisetteData {
 +        let server = try ContinuumPrivateServer.load()
 +        let session = try server.session()
 +        defer { session.finishTasksAndInvalidate() }
-+        if UserDefaults.standard.string(forKey: provisionedWith) != server.authoritySHA256 {
++        let through = server.origin.absoluteString + " " + server.authoritySHA256
++        if UserDefaults.standard.string(forKey: provisionedWith) != through {
 +            AnisetteConfigManager.shared.anisetteAdiBlob = nil
 +            AnisetteConfigManager.shared.anisetteIdentifier = nil
 +        }
@@ -827,7 +874,7 @@ index 0000000..1b64bbb
 +        let (raw, fresh) = try await client.getAnisetteData(identifier: identifier, storage: .memory(existingBlob: existing),
 +                                                             headers: headers)
 +        if let fresh { AnisetteConfigManager.shared.anisetteAdiBlob = fresh.base64EncodedString() }
-+        UserDefaults.standard.set(server.authoritySHA256, forKey: provisionedWith)
++        UserDefaults.standard.set(through, forKey: provisionedWith)
 +        return try SideSign.AnisetteDataManager.validateAndCreateAnisetteData(from: raw)
 +    }
 +}
@@ -925,7 +972,7 @@ index fff9a54..44392ee 100644
      }
      
 diff --git a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
-index 9412a17..d594274 100644
+index 9412a17..fd52617 100644
 --- a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
 +++ b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
 @@ -48,6 +48,8 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
@@ -950,7 +997,7 @@ index 9412a17..d594274 100644
          if portalCertificates.isEmpty {
              return try await self.requestCertificate(for: team)
          } else {
-@@ -111,6 +119,35 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+@@ -111,6 +119,36 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
          }
      }
      
@@ -966,8 +1013,9 @@ index 9412a17..d594274 100644
 +            return try await self.requestCertificate(for: team)
 +        case .revoke(let serial):
 +            let current = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
-+            guard ContinuumCertificateRules.mayRevoke(serial, current: current.map(\.serialNumber),
-+                                                      signer: policy.signerSerial, protected: policy.protectedSerials),
++            let identified = await policy.identifiedSerials(current)
++            guard ContinuumCertificateRules.mayRevoke(serial, current: current.map(\.serialNumber), signer: policy.signerSerial,
++                                                      protected: policy.protectedSerials, identified: identified),
 +                  let certificate = current.first(where: { ContinuumSerial.normal($0.serialNumber) == serial }) else {
 +                throw ContinuumAccountError.message("The certificates changed after you chose. Nothing was revoked. Sign in again to see them.")
 +            }
@@ -986,6 +1034,14 @@ index 9412a17..d594274 100644
      private func requestCertificate(for team: ALTTeam) async throws -> ALTCertificate {
          let deviceName = await UIDevice.current.name
          let accountName = team.account?.firstName ?? team.name
+@@ -120,6 +158,7 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+         do {
+             let newPortalCertificate = try await DeveloperPortalProxy.shared.createCertificate(machineName: machineName, team: team)
+             debugLog("[CertificateProvisioningFlow] Successfully requested new portal certificate (Serial: \(newPortalCertificate.serialNumber)).")
++            ContinuumCertificateRules.recordRequested(newPortalCertificate.serialNumber, team: team.identifier)  // CONTINUUM NATIVE ACCOUNT
+             
+             let portalCertificates = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
+             self.portalCertificates = portalCertificates
 diff --git a/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift
 index 36bce0b..00135c2 100644
 --- a/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift

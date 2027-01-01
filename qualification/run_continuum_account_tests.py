@@ -53,8 +53,8 @@ need(len(re.findall(r"URLRequest\(url:",private_provider))==1 and "URLRequest(ur
      "the provider reaches something other than the fixed /v3/ endpoints")
 need("try? ContinuumPinnedSession.endpoint(path, origin: origin, socket: socket)" in private_provider,"the provider builds its own URLs")
 anisette=account.split("enum ContinuumAnisette {",1)[1]
-in_order(anisette,"!= server.authoritySHA256 {","anisetteAdiBlob = nil","anisetteIdentifier = nil","client.getAnisetteData(",
-         "UserDefaults.standard.set(server.authoritySHA256, forKey: provisionedWith)",
+in_order(anisette,'let through = server.origin.absoluteString + " " + server.authoritySHA256',"!= through {","anisetteAdiBlob = nil",
+         "anisetteIdentifier = nil","client.getAnisetteData(","UserDefaults.standard.set(through, forKey: provisionedWith)",
          what="the anisette identity isn't tied to the server it was provisioned through")
 delegate=(ss/"AltStore/AppDelegate.swift").read_text()
 need("performDailySyncIfNeeded" not in delegate,"SideStore still fetches the public server list at launch")
@@ -77,8 +77,8 @@ flow=(ss/"SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift").read_tex
 mine=between(flow,"    // BEGIN CONTINUUM NATIVE ACCOUNT\n    // Nothing is made","    // END CONTINUUM NATIVE ACCOUNT\n\n    private func requestCertificate")
 need(mine.count("revokeCertificate(")==1 and mine.count("requestCertificate(")==2 and not re.search(r"\bfor \w+ in\b|\bwhile\b|\brepeat\b",mine),
      "the Continuum path revokes or requests more than once")
-in_order(mine,"case .revoke","fetchCertificates(team: team)","ContinuumCertificateRules.mayRevoke(",
-         "protected: policy.protectedSerials","ContinuumRevocationConsent.shared.grant(team: team.identifier, serial: serial)",
+in_order(mine,"case .revoke","fetchCertificates(team: team)","policy.identifiedSerials(current)","ContinuumCertificateRules.mayRevoke(",
+         "protected: policy.protectedSerials, identified: identified","ContinuumRevocationConsent.shared.grant(team: team.identifier, serial: serial)",
          "defer { ContinuumRevocationConsent.shared.clear() }","revokeCertificate(","was revoked, but requesting a new one failed",
          what="a revocation isn't checked again on a fresh list, granted once, and its follow-up reported on its own")
 need("            do {\n                return try await self.requestCertificate(for: team)\n            } catch {\n                throw ContinuumAccountError.message(\"The certificate ending" in mine,
@@ -86,12 +86,19 @@ need("            do {\n                return try await self.requestCertificate
 need(flow.index("if let policy = self.handler as? ContinuumCertificatePolicy {\n            return try await self.continuumCertificate")<flow.index("if portalCertificates.isEmpty {"),
      "the upstream request or revoke path comes before Continuum's")
 need("if let policy = self.handler as? ContinuumCertificatePolicy { try policy.checkTeam(team) }" in flow,"another team's certificate can be used")
+request=flow.split("private func requestCertificate(for team: ALTTeam)",1)[1].split("\n    }\n",1)[0]
+in_order(request,"createCertificate(machineName: machineName, team: team)",
+         "ContinuumCertificateRules.recordRequested(newPortalCertificate.serialNumber, team: team.identifier)",
+         what="a certificate Continuum requests isn't recorded as its own")
+identify=body(account,"func identifiedSerials(_ certificates: [ALTX509Certificate]) async -> Set<String> {")
+need("ContinuumCertificateRules.requested(team: hostTeam)" in identify and "ContinuumCertificateRules.identified(serial: $0.serialNumber, machineName: $0.machineName" in identify,
+     "a certificate is identified by something other than Continuum's own record and name")
 handler=account.split("final class ContinuumSignInHandler",1)[1].split("// MARK: - Private anisette server",1)[0]
 for name in ("resolveProvisioningError","resolveDeviceRegistrationErrors"):
     need(body(handler,f"func {name}(").rstrip().endswith("return .cancel"),f"{name} can retry by itself")
 need("throw ContinuumAccountError.message(\"Continuum does not revoke certificates this way.\")" in handler,"SideStore's own revoke prompt can be answered")
 choose=body(handler,"func chooseCertificate(_ certificates: [ALTX509Certificate]) async throws -> ContinuumCertificateChoice {")
-need("protected: protectedSerials)" in choose and "return try ContinuumCertificateRules.choice(answer, question: question, team: hostTeam, offered: offered)" in choose
+need("let identified = await identifiedSerials(certificates)" in choose and "protected: protectedSerials, identified: identified)" in choose and "return try ContinuumCertificateRules.choice(answer, question: question, team: hostTeam, offered: offered)" in choose
      and '"question": question, "team": hostTeam' in choose,"a certificate answer isn't bound to this question, team and offer")
 run=account.split("enum ContinuumSignIn {",1)[1].split("enum ContinuumAccountError",1)[0]
 in_order(run,'case "signIn":','begin["protected"]',"InstalledApp.fetchRequest()","\\.certificateSerialNumber","loadActiveCertificate()",
@@ -172,19 +179,52 @@ need(stage.count("SecItemAdd(")==3 and stage.count("guard status == errSecSucces
 in_order(stage,"throw fail(Failure.keychain(\"record\"","guard let setup = setup(generation: generation)","throw fail(Failure.readBack(\"record\"))",
          "SecIdentityCopyCertificate(identity, &certificate)","throw fail(Failure.readBack(\"identity\"))",what="a new setup isn't read back whole")
 commit=saved.split("static func commit(",1)[1].split("\n    }\n",1)[0]
-in_order(commit,'SecItemUpdate(base("active")',"SecItemAdd(add","guard status == errSecSuccess, active() == setup else {","discard(setup)","removeAll(except: setup)",
-         what="switching the private server isn't one item's update, with old setups removed only after")
+in_order(commit,'let previous = data("active")','SecItemUpdate(base("active")',"SecItemAdd(add","if status == errSecSuccess, active() == setup {",
+         "removeAll(except: setup)","return","if restore(previous) && status != errSecSuccess {","discard(setup)","throw Failure.keychain(",
+         "throw Failure.readBack(",what="a switch that can't be confirmed isn't put back, or removes a setup")
+need(commit.count("discard(")==1 and commit.count("removeAll(")==1,"a failed switch removes a setup")
+restore=saved.split("private static func restore(_ previous: Data?) -> Bool {",1)[1].split("\n    }\n",1)[0]
+need('data("active") == previous' in restore and 'data("active") == nil' in restore,"the old pointer isn't read back after it is put back")
 # Every save: on this iPhone only, after first unlock, never synchronized.
 values=re.findall(r"kSecAttrAccessible as String\] = (\w+)|kSecAttrAccessible as String: (\w+)",saved)
-need(saved.count("SecItemUpdate(")==1 and "Synchronizable" not in saved and saved.count("SecItemAdd(")==len(values)==4
+need(saved.count("SecItemUpdate(")==2 and restore.count("SecItemUpdate(")==1 and commit.count("SecItemUpdate(")==1 and "Synchronizable" not in saved and saved.count("SecItemAdd(")==len(values)==4
      and all(v in ("accessible","kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly") for pair in values for v in pair if v)
      and "let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in saved,
      "the private server is saved another way")
+# Keychain group 0 (TEAM.com.kdt.livecontainer.shared) is Continuum's own: no guest app is given it, and a guest with
+# no group, group 0 or one out of range gets no keychain at all. No call is repeated outside the guest's group.
+shared_model=(lc/"LiveContainerSwiftUI/Utilities/Shared.swift").read_text()
+need("public static let guestKeychainGroups = 1..<keychainAccessGroupCount" in shared_model,"guest apps can be given keychain group 0")
+assigning={f:f.read_text() for f in (lc/"LiveContainerSwiftUI").rglob("*.swift")}
+for f,t in assigning.items():
+    for m in re.finditer(r"makeLCContainerInfoPlist\(appIdentifier: [^)]*\)!?, keychainGroupId: ([^\n]+)\)",t):
+        need(m.group(1) in ("Int.random(in: SharedModel.guestKeychainGroups)","freeKeyChainGroup","container.keychainGroupId","SharedModel.continuumLegacyKeychainGroup"),f"{f.name} gives a guest keychain group {m.group(1)}")
+    need("0..<SharedModel.keychainAccessGroupCount" not in t,f"{f.name} chooses guest keychain groups from 0")
+settings_view=assigning[lc/"LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift"]
+need(settings_view.count("for i in SharedModel.guestKeychainGroups {")==2,"a guest's free keychain group can be group 0")
+# An old container that used group 0 keeps it, recorded, and is blocked; it is never moved to a new group without its data.
+need("public static let continuumLegacyKeychainGroup = 0" in shared_model and "Int.random" not in
+     (lc/"LiveContainerSwiftUI/Models/LCContainer.swift").read_text(),"an old group-0 container is silently moved to a new group")
+boot=(lc/"LiveContainer/LCBootstrap.m").read_text()
+in_order(boot,"guestContainerInfo = [NSDictionary dictionaryWithContentsOfFile:containerInfoPath];",
+         "if(!isSideStore && ![LCSharedUtils continuumGuestKeychainGroupIsOwn:guestContainerInfo]) {","Nothing was changed.\";",
+         "[LCSharedUtils setContainerUsingByLC:","SecItemGuestHooksInit();","dlopen(",what="a guest in group 0, or with no group, starts")
+utils=(lc/"LiveContainer/LCSharedUtils.m").read_text()
+own=utils.split("+ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo {",1)[1].split("\n}\n",1)[0]
+need("isKindOfClass:NSNumber.class" in own and "value >= 1 && value <= 127 && value == floor(value)" in own,"the launch check accepts group 0 or a missing group")
+hooks=(lc/"LiveContainer/Tweaks/SecItem.m").read_text()
+init=hooks.split("void SecItemGuestHooksInit(void)  {",1)[1]
+need("if([LCSharedUtils continuumGuestKeychainGroupIsOwn:infoDict] && groupId.length) {" in init and 'accessGroup = @"continuum.no-keychain-group";' in init
+     and '@"%@.com.kdt.livecontainer.shared", groupId' not in hooks,"a guest can be put in Continuum's keychain group")
+need("errSecMissingEntitlement" in init and "return;" not in init.split("errSecMissingEntitlement",1)[1].split("litehook_rebind_symbol",1)[0],
+     "a guest whose group isn't there goes unredirected")
+calls=re.findall(r"orig_(SecItem\w+|SecKey\w+)\(([^;]*)\);",hooks.split("NSString* accessGroup = nil;",1)[1].split("void SecItemGuestHooksInit",1)[0])
+need(len(calls)==7 and all("Copy" in args for _,args in calls),"a guest's keychain call is repeated outside its own group")
 settings=(lc/"LiveContainerSwiftUI/Continuum/ContinuumSettings.swift").read_text()
 need(settings.count("ContinuumAccountView()")==1,"Settings doesn't open the Apple Account screen")
 print("Native account wiring present: private server only, switched to whole; one certificate, switched to after its test signature; one consent per revocation.",flush=True)
 
-for tool in ("swiftc","openssl"):
+for tool in ("swiftc","openssl","clang"):
     if not shutil.which(tool):p.error(f"{tool} unavailable")
 here=pathlib.Path(__file__).resolve().parent
 host_rules=between(screen,"// BEGIN CONTINUUM ACCOUNT RULES (Foundation and Security only)","// END CONTINUUM ACCOUNT RULES")
@@ -281,6 +321,30 @@ with tempfile.TemporaryDirectory() as t:
     (t/"HostRules.swift").write_text("import Foundation\nimport Security\nimport CryptoKit\n"+host_rules)
     subprocess.run(["swiftc","-parse-as-library",str(t/"HostRules.swift"),str(here/"phase6"/"ContinuumAccountRulesTests.swift"),"-o",str(t/"host-rules")],check=True)
     subprocess.run([str(t/"host-rules"),str(f)],check=True)
+
+    # Which keychain group lets a guest open: the launch rule itself, as patched, on every kind of recorded value.
+    (t/"GroupRule.m").write_text("""#import <Foundation/Foundation.h>
+#include <math.h>
+@interface LCSharedUtils : NSObject @end
+@implementation LCSharedUtils
++ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo {"""+own+"""
+}
+@end
+int main(void) {
+    @autoreleasepool {
+        for (int g = 1; g <= 127; g++) if (![LCSharedUtils continuumGuestKeychainGroupIsOwn:@{@"keychainGroupId": @(g)}]) return 1;
+        NSArray *refused = @[@{@"keychainGroupId": @0}, @{}, @{@"keychainGroupId": @128}, @{@"keychainGroupId": @-1},
+                             @{@"keychainGroupId": @1.5}, @{@"keychainGroupId": @"5"}, @{@"keychainGroupId": NSNull.null},
+                             @{@"keychainGroupId": @(NAN)}, @{@"keychainGroupId": @(1e300)}];
+        for (NSDictionary *info in refused) if ([LCSharedUtils continuumGuestKeychainGroupIsOwn:info]) { NSLog(@"accepted %@", info); return 1; }
+        if ([LCSharedUtils continuumGuestKeychainGroupIsOwn:nil] || [LCSharedUtils continuumGuestKeychainGroupIsOwn:(id)@"x"]) return 1;
+    }
+    puts("Keychain group rule: 1 to 127 open; 0, missing, out of range, fractional, or not a number don't.");
+    return 0;
+}
+""")
+    subprocess.run(["clang","-fobjc-arc","-framework","Foundation",str(t/"GroupRule.m"),"-o",str(t/"group-rule")],check=True)
+    subprocess.run([str(t/"group-rule")],check=True)
 
     # The pinned session, against local servers. Where the redirects point only counts connections.
     reached_http,reached_tls,direct_requests=Counter(),Counter(),Counter()
