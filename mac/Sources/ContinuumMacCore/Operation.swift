@@ -32,15 +32,17 @@ public struct InstallPlan: Codable, Equatable, Sendable {
     public var signerSHA256: String              // The certificate's fingerprint.
     public var profiles: [String: String]        // Role: the profile's SHA-256.
     public var budget: ResourceBudget
+    public var transportBinding: TransportBinding? // Nil for existing simulated plans; real routes require explicit choice.
     public var signingPolicy: SigningPolicy?       // Nil for legacy/simulated records; required for identity qualification.
     public var before: String?                   // For an update: what the iPhone listed for this app beforehand.
 
     public init(kind: Kind, device: String, appIdentifier: String, version: String, build: String, packageSHA256: String,
-                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?, signingPolicy: SigningPolicy? = nil) {
+                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?, signingPolicy: SigningPolicy? = nil, transportBinding: TransportBinding? = nil) {
         (self.kind, self.device, self.appIdentifier, self.version, self.build) = (kind, device, appIdentifier, version, build)
         (self.packageSHA256, self.signedSHA256, self.signerSHA256, self.profiles) = (packageSHA256, signedSHA256, signerSHA256, profiles)
         (self.budget, self.before) = (budget, before)
         self.signingPolicy = signingPolicy
+        self.transportBinding = transportBinding
     }
 
     // Of the plan's canonical JSON (sorted keys): what a yes is bound to.
@@ -82,6 +84,7 @@ public enum OperationError: Error, Equatable, Sendable {
     case operationInProgress
     case recordAlreadyExists
     case invalidNewRecord
+    case transportNotReady(TransportBlocker)
 }
 
 public struct OperationRecord: Codable, Equatable, Sendable {
@@ -304,6 +307,17 @@ public struct OperationCoordinator: Sendable {
     }
 
     private func runWhileLeased(_ r: inout OperationRecord) throws -> OperationState {
+        // Validate the current persisted copy before asking a route adapter for
+        // fresh read-only evidence. Legacy simulation remains unchanged.
+        if r.plan.transportBinding != nil {
+            let copy = r
+            try journal.locked {
+                guard try journal.read(copy.id).get() == copy else { throw OperationError.staleRecord }
+                guard copy.state == .authorized, !copy.consentUsed else { throw OperationError.consentAlreadyUsed }
+                guard journal.open.allSatisfy({ (try? $0.get().id) == copy.id }) else { throw OperationError.anotherOperationIsOpen }
+            }
+            try requireRoute(r.plan)
+        }
         // The claim: under the lock, from the record on disk, with no other operation open. A second claim finds the
         // yes used, or the copy stale, and stops.
         r = try journal.update(r) { disk in
@@ -313,6 +327,12 @@ public struct OperationCoordinator: Sendable {
         }
         guard (try? adapter.stageAndVerify(r.plan)) == true else {
             r = try journal.update(r) { try $0.move(to: .withdrawn, note: "staging failed; nothing was sent") }
+            return r.state
+        }
+        // A changed/stale route after upload must not send an install request.
+        // The adapter must enforce this same session at actual dispatch too.
+        do { try requireRoute(r.plan) } catch {
+            r = try journal.update(r) { try $0.move(to: .withdrawn, note: "selected route no longer ready; nothing was sent") }
             return r.state
         }
         // On disk, synced, before the request exists. If this throws, nothing is sent.
@@ -327,6 +347,16 @@ public struct OperationCoordinator: Sendable {
         }
         if r.state == .awaitingEvidence { return try settleWhileLeased(&r) }
         return r.state
+    }
+
+    private func requireRoute(_ plan: InstallPlan) throws {
+        guard plan.transportBinding != nil else { return }
+        guard let provider = adapter as? RouteObservationProviding, let observation = provider.observeRoute(for: plan) else {
+            throw OperationError.transportNotReady(.missingObservation)
+        }
+        if case let .blocked(reason) = TransportGate.evaluate(plan: plan, observation: observation, now: Date()) {
+            throw OperationError.transportNotReady(reason)
+        }
     }
 
     // Reads the iPhone again; never sends. Also the way on after an interruption that left `dispatchRecorded`.
@@ -344,6 +374,7 @@ public struct OperationCoordinator: Sendable {
         guard [.dispatchRecorded, .awaitingEvidence, .unresolved].contains(r.state) else {
             throw OperationError.notAllowed(from: r.state, to: .corroborated)
         }
+        try requireRoute(r.plan)
         let found = adapter.reconcile(r.plan)
         r = try journal.update(r) { disk in
             if disk.state == .dispatchRecorded { try disk.move(to: .awaitingEvidence, note: "after an interruption; nothing was sent again") }
