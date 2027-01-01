@@ -28,6 +28,12 @@ Contracts hold references to secrets, never secrets. Each engine reports `Engine
 - **Unpack and prepare:** unpacks the app into a new folder, refusing unsafe paths, links, names that collide
   when case is ignored, and a package that changed since inspection. It then gives each part its planned identifier,
   removes old signatures, and reads the result back. It doesn't sign anything.
+- **Sign (written, waiting on a certificate):** reads each provisioning profile (checking its CMS signature on the
+  Mac). It signs inside-out with Apple's `codesign`: frameworks, then extensions, then the app, each part with its own
+  profile and the profile's entitlements, with the application identifier made exact. Before anything is written, it
+  checks that every profile allows the certificate and that they all belong to one team. Afterwards it reads the
+  result back and requires exactly the planned identifiers, profiles and entitlements before packing. Tested with a
+  recording stand-in for `codesign`; nothing has been signed for real yet.
 - **Sentinel** (`Fixtures/Sentinel`): an original test app that counts its opens in its own data, to show whether an
   install, renewal or update kept that data. `build.sh` builds it unsigned.
 
