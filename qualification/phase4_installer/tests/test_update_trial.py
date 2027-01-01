@@ -98,13 +98,11 @@ class Case(unittest.TestCase):
 
 class Gate(unittest.TestCase):
     def test_off_in_a_fresh_process(self):
-        code = ("import continuum_setup\nfrom continuum_setup import Stop, update_trial as u\n"
-                "assert continuum_setup.UPDATE_TRIAL is False and u.PACKAGES is None\n"
-                "for f, a in ((u.UpdateTrial, ('/x',)), (u.UpdatePhone, (None, None)), (u.sign_in, ('a', 'b', None, None)), (u.main, (['look'],))):\n"
-                "    try:\n        f(*a)\n    except Stop as e:\n        assert 'test build' in str(e)\n        continue\n    raise SystemExit('open')\n"
-                "print('closed')\n")
+        # Disposable branch: the update trial is switched on, with the two reviewed packages. Nothing here reaches an iPhone.
+        code = ("import continuum_setup\nfrom continuum_setup import update_trial as u\n"
+                "assert continuum_setup.UPDATE_TRIAL is True and sorted(u.PACKAGES) == ['a', 'b']\nu.check()\nprint('open')\n")
         r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
-        self.assertEqual((r.stdout, r.returncode), ("closed\n", 0), r.stderr[-600:])
+        self.assertEqual((r.stdout, r.returncode), ("open\n", 0), r.stderr[-600:])
 
     def test_the_first_trial_doesnt_open_it(self):
         p = Place()
@@ -249,6 +247,44 @@ class UpdateTrial(Case):
         with open(os.path.join(p.home, u.RECORD), "w") as f:
             f.write("{")
         self.assertTrue(u.unfinished(p.home))
+
+    def test_the_check_file_is_read_through_the_container(self):
+        asked, real = [], u.services.app_container
+        u.services.app_container = lambda s, name, documents: asked.append((name, documents)) or real(s, name, documents)
+        try:
+            p = self.place()
+            p.send_a()
+            p.open_app()
+            p.open().confirm_a(p.iphone, "3F2A9C", "3F2A9C")
+        finally:
+            u.services.app_container = real
+        self.assertTrue(asked)
+        self.assertEqual({d for _, d in asked}, {False})
+        self.assertEqual(p.u.record.trial["state"], "a_confirmed")
+
+    def earlier(self, p, text):
+        with open(os.path.join(p.home, u.EARLIER), "w") as f:
+            f.write(text)
+
+    def test_an_open_first_attempt_holds_everything_back(self):
+        for text in ('{"schema": 1, "trial": {"state": "a_sent"}}', "{", '{"schema": 1}'):
+            p = self.place()
+            self.earlier(p, text)
+            self.assertTrue(u.unfinished(p.home))
+            u_ = p.open()
+            seen = u_.look(p.signed_in(), p.team, p.iphone)
+            asked = [c for c, _ in u_.plan_a(seen)]
+            self.stops("first update trial", u_.begin, seen, asked)
+            self.assertEqual(p.changes(), [])
+
+    def test_an_ended_first_attempt_lets_this_one_start(self):
+        for state in ("ended", "done"):
+            p = self.place()
+            self.earlier(p, '{"schema": 1, "trial": {"state": "%s"}}' % state)
+            self.assertFalse(u.unfinished(p.home))
+            p.send_a()
+            self.assertEqual(p.changes(), ["addAppId", "downloadTeamProvisioningProfile"])
+            self.assertTrue(os.path.exists(os.path.join(p.home, u.RECORD)))
 
     def test_it_waits_for_setups_unresolved_update(self):
         p = self.place()

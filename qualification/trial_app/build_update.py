@@ -17,13 +17,16 @@ except ImportError:           # As run_installer_tests.py copies it beside the t
 
 NAME = "UpdateTest"
 # Changed at signing to this name and the team (update_trial.py). Shared with no app that exists, also not the first trial's.
-IDENTIFIER = "continuum.qualification.update1"
+IDENTIFIER = "continuum.qualification.update2"
 VERSIONS = {"a": ("1.0", "1", []), "b": ("1.1", "2", ["-D", "CONTINUUM_UPDATE_B"])}
 
 
 def info(version, number):
     return dict(build.INFO, CFBundleDisplayName="Continuum Update Test", CFBundleExecutable=NAME, CFBundleIdentifier=IDENTIFIER,
-                CFBundleName=NAME, CFBundleShortVersionString=version, CFBundleVersion=number)
+                CFBundleName=NAME, CFBundleShortVersionString=version, CFBundleVersion=number, UIApplicationSceneManifest={
+                    "UIApplicationSupportsMultipleScenes": False,
+                    "UISceneConfigurations": {"UIWindowSceneSessionRoleApplication": [
+                        {"UISceneConfigurationName": "Default", "UISceneDelegateClassName": NAME + ".SceneDelegate"}]}})
 
 
 def compile(out, flags):
