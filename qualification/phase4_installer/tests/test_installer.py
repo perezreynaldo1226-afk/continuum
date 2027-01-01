@@ -1174,6 +1174,36 @@ class UpdateEvidence(HidingExtensions):
         self.assertEqual(self.d.apps[HOST][phone.MARKER]["sequence"], 6)
         self.assertEqual((self.changes(), self.staged()), (0, []))
 
+    def continue_with(self, path, previous):
+        self.w.start()
+        try:
+            return self.w.setup.run(self.w.account, self.w.team, self.w.phone, path, previous)
+        except Stop as e:
+            return "stop: " + str(e)
+
+    def test_a_continuation_before_dispatch_needs_the_checked_package(self):
+        self.w.begin(setup.UPDATE)
+        installs = self.d.installs
+        gone = os.path.join(self.w.home, "nowhere", "Continuum.ipa")
+        for path, previous in ((gone, self.previous), (gone, None)):
+            self.assertIn("can't be read", self.continue_with(path, previous))
+        self.assertIn("--previous", self.continue_with(self.w.package, None))
+        self.assertEqual((self.d.installs, self.staged(), self.changes(), self.w.service.count("downloadTeamProvisioningProfile")),
+                         (installs, [], 0, 0))
+        self.assertFalse(self.w.setup.journal.attempt["dispatched"])
+        self.assertIn("after a restart", self.continue_with(self.w.package, self.previous))     # The same package goes on.
+        self.assertEqual(self.d.installs, installs + 1)
+
+    def test_a_continuation_after_dispatch_only_looks_without_the_package(self):
+        self.lost()                                         # Sent; iOS installed nothing.
+        installs, downloads = self.d.installs, self.w.service.count("downloadTeamProvisioningProfile")
+        gone = os.path.join(self.w.home, "nowhere", "Continuum.ipa")
+        said = self.continue_with(gone, None)
+        self.assertNotIn("can't be read", str(said))
+        self.assertTrue(self.w.setup.journal.attempt["dispatched"])
+        self.assertEqual((self.d.installs, self.w.service.count("downloadTeamProvisioningProfile"), self.changes()),
+                         (installs, downloads, 0))
+
     def test_the_plan_names_every_part_and_asks_for_no_app_id(self):
         attempt, asked = self.w.plan(setup.UPDATE)
         said = dict(asked)["parts"]
