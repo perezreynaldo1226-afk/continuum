@@ -8,7 +8,8 @@ import Foundation
 public struct SigningEngine: SigningEngineAPI {
     public static let capabilities = [
         EngineCapability(.signing, "plan identifiers", .macOnly, "Decided offline from a package report."),
-        EngineCapability(.signing, "sign full bundle", .unavailable, "Not built yet."),
+        EngineCapability(.signing, "prepare bundle", .macOnly, "Unpacked, renamed and checked on the Mac; not signed."),
+        EngineCapability(.signing, "sign full bundle", .unavailable, "Needs an owner-authorized signing identity."),
     ]
 
     public init() {}

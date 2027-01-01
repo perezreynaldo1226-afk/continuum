@@ -25,6 +25,9 @@ Contracts hold references to secrets, never secrets. Each engine reports `Engine
 - **Signing plan:** the identifier each part gets for a team, `<app>.<TEAM><suffix>`, the scheme the installed
   Continuum already uses. An earlier installation's identifiers are reused so its data stays. It refuses collisions,
   misnamed extensions and invalid identifiers, and it creates nothing on any account.
+- **Unpack and prepare:** unpacks the app into a new folder, refusing unsafe paths, links, names that collide
+  when case is ignored, and a package that changed since inspection. It then gives each part its planned identifier,
+  removes old signatures, and reads the result back. It doesn't sign anything.
 - **Sentinel** (`Fixtures/Sentinel`): an original test app that counts its opens in its own data, to show whether an
   install, renewal or update kept that data. `build.sh` builds it unsigned.
 
