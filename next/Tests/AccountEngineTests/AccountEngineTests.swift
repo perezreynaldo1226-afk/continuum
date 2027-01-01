@@ -243,4 +243,137 @@ final class AccountEngineTests: XCTestCase {
         XCTAssertEqual(uncertainCancel.category, .ambiguousTransaction)
         XCTAssertEqual(uncertainCancel.retrySafety, .neverAutoRetry)
     }
+
+    func testExpiredSessionAndStalePortalSnapshotFailClosed() async throws {
+        let dir = try makeTempDir()
+        let ledger = AccountLedgerStore(fileURL: dir.appendingPathComponent("account.json"))
+        let client = MockAccountPortalClient()
+        let engine = AccountEngine(portalClient: client, ledger: ledger)
+        let expired = AccountSessionRef(
+            account: AccountRef(id: "acct-1", displayLabel: "fixture@example.com"),
+            sessionID: "expired-1",
+            issuedAt: Self.now.addingTimeInterval(-7200),
+            expiresAt: Self.now.addingTimeInterval(-10)
+        )
+
+        do {
+            _ = try await engine.portalSnapshot(session: expired, team: "MOCKTEAM01", at: Self.now)
+            XCTFail("Expected sessionExpired")
+        } catch let err as AccountError {
+            XCTAssertEqual(err, .sessionExpired)
+        }
+
+        let valid = AccountSessionRef(
+            account: AccountRef(id: "acct-1", displayLabel: "fixture@example.com"),
+            sessionID: "valid-1",
+            issuedAt: Self.now.addingTimeInterval(-60),
+            expiresAt: Self.now.addingTimeInterval(3600)
+        )
+        await client.advanceSnapshotClock(by: -400)
+        let part = PlannedPart(
+            path: "",
+            originalIdentifier: "com.continuum.sentinel",
+            installedIdentifier: "MOCKTEAM01.com.continuum.sentinel",
+            profile: nil
+        )
+        do {
+            _ = try await engine.ensureAppIDsRegistered(
+                session: valid,
+                team: "MOCKTEAM01",
+                plannedParts: [part],
+                consent: makeConsent(.registerAppID),
+                at: Self.now
+            )
+            XCTFail("Expected portalUnusable for stale snapshot")
+        } catch let err as AccountError {
+            XCTAssertEqual(err, .portalUnusable)
+        }
+    }
+
+    func testNotSentAppIDFailureMarksNotSentAndAllowsLaterRegistration() async throws {
+        let dir = try makeTempDir()
+        let ledger = AccountLedgerStore(fileURL: dir.appendingPathComponent("account.json"))
+        let client = MockAccountPortalClient()
+        let engine = AccountEngine(portalClient: client, ledger: ledger)
+        let account = AccountRef(id: "acct-1", displayLabel: "fixture@example.com")
+        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn)) else {
+            return XCTFail("Expected authenticated session")
+        }
+
+        let part = PlannedPart(
+            path: "",
+            originalIdentifier: "com.continuum.sentinel",
+            installedIdentifier: "MOCKTEAM01.com.continuum.sentinel",
+            profile: nil
+        )
+        await client.setNextRegistrationFailure(.notSent)
+
+        do {
+            _ = try await engine.ensureAppIDsRegistered(
+                session: session,
+                team: "MOCKTEAM01",
+                plannedParts: [part],
+                consent: makeConsent(.registerAppID),
+                at: Self.now
+            )
+            XCTFail("Expected AppIDRequestNotSent")
+        } catch is AppIDRequestNotSent {
+            // Expected when guaranteed never dispatched.
+        }
+
+        let open = try await ledger.openRequests()
+        XCTAssertTrue(open.isEmpty, ".notSent must not block as .unknown")
+        let all = try await ledger.allRequests()
+        XCTAssertEqual(all.first?.state, .notSent)
+
+        // Retrying after a guaranteed notSent succeeds once portal responds.
+        let registered = try await engine.ensureAppIDsRegistered(
+            session: session,
+            team: "MOCKTEAM01",
+            plannedParts: [part],
+            consent: makeConsent(.registerAppID),
+            at: Self.now.addingTimeInterval(15)
+        )
+        XCTAssertEqual(registered, ["MOCKTEAM01.com.continuum.sentinel"])
+    }
+
+    func testBudgetEstimatorSlotLimitAndDeduplication() {
+        let host = PackageReport.Part(
+            kind: .app,
+            path: "",
+            identifier: "com.continuum.app",
+            executable: "Continuum",
+            version: "1.0",
+            minimumOS: "16.0",
+            architectures: ["arm64"],
+            encrypted: false,
+            signed: false,
+            entitlementKeys: []
+        )
+        let report = PackageReport(
+            digest: PackageDigest(size: 100, sha256: String(repeating: "b", count: 64)),
+            appFolder: "Continuum.app",
+            name: "Continuum",
+            parts: [host],
+            notes: []
+        )
+        let duplicateParts = [
+            PlannedPart(path: "", originalIdentifier: host.identifier, installedIdentifier: "T1.com.continuum.app", profile: nil),
+            PlannedPart(path: "PlugIns/Helper.appex", originalIdentifier: "com.continuum.helper", installedIdentifier: "t1.com.continuum.app", profile: nil),
+        ]
+        let portal = PortalSnapshot(team: "T1", takenAt: Self.now, isComplete: true, identifiers: [], remaining: 5)
+
+        let slotBlocked = AppIDBudgetEstimator.estimate(AppIDBudgetRequest(
+            team: "T1",
+            report: report,
+            plannedParts: duplicateParts,
+            isReplacement: false,
+            activeHostAppsOnDevice: 3,
+            maxActiveAppSlots: 3,
+            portal: portal,
+            now: Self.now
+        ))
+        XCTAssertEqual(slotBlocked.status, .blockedActiveAppSlotLimit(neededSlots: 4, maxSlots: 3))
+        XCTAssertEqual(slotBlocked.totalDistinctIDs, 1)
+    }
 }
