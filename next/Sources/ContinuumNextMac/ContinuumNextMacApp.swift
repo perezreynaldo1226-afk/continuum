@@ -15,6 +15,8 @@ struct ContinuumNextMacApp: App {
                     .tabItem { Label("Overview", systemImage: "square.grid.2x2") }
                 InstallReviewView(workspace: workspace)
                     .tabItem { Label("Install & refresh", systemImage: "arrow.down.app") }
+                SigningView(workspace: workspace)
+                    .tabItem { Label("Signing", systemImage: "signature") }
                 ActivityView(workspace: workspace)
                     .tabItem { Label("Activity", systemImage: "clock.arrow.circlepath") }
             }
@@ -46,7 +48,7 @@ private struct OverviewView: View {
                 GroupBox("Signing account") {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Developer identity not configured in this build", systemImage: "person.crop.circle.badge.exclamationmark")
-                        Text("A test signing identity and provisioning profile are needed before the first signed installation.")
+                        Text("Open Signing to check existing local identities, select a profile and prepare the unsigned Sentinel fixture.")
                             .font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
