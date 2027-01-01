@@ -3,12 +3,13 @@ import Foundation
 // Internal transport contract, shared by USB and wireless. No system/device
 // implementation is registered. A backend MUST bind every operation to the
 // supplied authenticated session, never opportunistically reconnect by name,
-// and atomically revalidate the staged digest before submitting exactly once.
+// and atomically revalidate the staged digest and any required previous installed
+// fingerprint before submitting exactly once.
 // These requirements need independent qualification on disposable devices.
 protocol BoundDeviceChannel: RouteObservationProviding {
     func upload(_ bytes: Data, on binding: TransportBinding) throws -> StageReceipt
     func readBack(_ receipt: StageReceipt, on binding: TransportBinding, maximum: Int) throws -> Data
-    func dispatch(_ receipt: StageReceipt, on binding: TransportBinding, expectedSHA256: String) -> SubmitResult
+    func dispatch(_ receipt: StageReceipt, on binding: TransportBinding, expectedSHA256: String, expectedPreviousFingerprint: String?) -> SubmitResult
     func installed(appIdentifier: String, on binding: TransportBinding) -> InstalledCodeEvidence?
 }
 
@@ -84,6 +85,8 @@ final class BoundTransfer: InstallAdapter, RouteObservationProviding, @unchecked
         self.now = now
     }
 
+    func matchesExecutable(_ digest: String) -> Bool { executableSHA256 == digest }
+
     func observeRoute(for plan: InstallPlan) -> RouteObservation? {
         guard plan == self.plan else { return nil }
         return channel.observeRoute(for: plan)
@@ -119,6 +122,10 @@ final class BoundTransfer: InstallAdapter, RouteObservationProviding, @unchecked
     }
 
     func submitOnce(_ requested: InstallPlan) -> SubmitResult {
+        submitOnce(requested, preflight: {})
+    }
+
+    func submitOnce(_ requested: InstallPlan, preflight: () throws -> Void) -> SubmitResult {
         lock.lock(); defer { lock.unlock() }
         guard requested == plan, !attemptedDispatch else {
             return .unknown("dispatch not repeated")
@@ -131,7 +138,10 @@ final class BoundTransfer: InstallAdapter, RouteObservationProviding, @unchecked
             // dispatch. Backend must reject any substitution in the final gap.
             try verify(receipt, on: binding)
             _ = try ready(requested)
-            return channel.dispatch(receipt, on: binding, expectedSHA256: signedSHA256)
+            try preflight()
+            _ = try ready(requested)
+            return channel.dispatch(receipt, on: binding, expectedSHA256: signedSHA256,
+                                    expectedPreviousFingerprint: plan.refreshBinding?.previousFingerprint)
         } catch {
             return .refused("selected route or staged bytes changed; nothing sent")
         }

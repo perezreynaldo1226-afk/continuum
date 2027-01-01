@@ -34,15 +34,17 @@ public struct InstallPlan: Codable, Equatable, Sendable {
     public var budget: ResourceBudget
     public var transportBinding: TransportBinding? // Nil for existing simulated plans; real routes require explicit choice.
     public var signingPolicy: SigningPolicy?       // Nil for legacy/simulated records; required for identity qualification.
+    public var refreshBinding: RefreshBinding?      // Exact in-place refresh evidence; nil for ordinary updates.
     public var before: String?                   // For an update: what the iPhone listed for this app beforehand.
 
     public init(kind: Kind, device: String, appIdentifier: String, version: String, build: String, packageSHA256: String,
-                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?, signingPolicy: SigningPolicy? = nil, transportBinding: TransportBinding? = nil) {
+                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?, signingPolicy: SigningPolicy? = nil, transportBinding: TransportBinding? = nil, refreshBinding: RefreshBinding? = nil) {
         (self.kind, self.device, self.appIdentifier, self.version, self.build) = (kind, device, appIdentifier, version, build)
         (self.packageSHA256, self.signedSHA256, self.signerSHA256, self.profiles) = (packageSHA256, signedSHA256, signerSHA256, profiles)
         (self.budget, self.before) = (budget, before)
         self.signingPolicy = signingPolicy
         self.transportBinding = transportBinding
+        self.refreshBinding = refreshBinding
     }
 
     // Of the plan's canonical JSON (sorted keys): what a yes is bound to.
@@ -85,6 +87,7 @@ public enum OperationError: Error, Equatable, Sendable {
     case recordAlreadyExists
     case invalidNewRecord
     case transportNotReady(TransportBlocker)
+    case refreshNotReady
 }
 
 public struct OperationRecord: Codable, Equatable, Sendable {
@@ -313,7 +316,7 @@ public struct OperationCoordinator: Sendable {
     private func runWhileLeased(_ r: inout OperationRecord) throws -> OperationState {
         // Validate the current persisted copy before asking a route adapter for
         // fresh read-only evidence. Legacy simulation remains unchanged.
-        if r.plan.transportBinding != nil {
+        if r.plan.transportBinding != nil || r.plan.refreshBinding != nil {
             let copy = r
             try journal.locked {
                 guard try journal.read(copy.id).get() == copy else { throw OperationError.staleRecord }
@@ -321,6 +324,7 @@ public struct OperationCoordinator: Sendable {
                 guard journal.open.allSatisfy({ (try? $0.get().id) == copy.id }) else { throw OperationError.anotherOperationIsOpen }
             }
             try requireRoute(r.plan)
+            try requireRefresh(r.plan)
         }
         // The claim: under the lock, from the record on disk, with no other operation open. A second claim finds the
         // yes used, or the copy stale, and stops.
@@ -335,8 +339,8 @@ public struct OperationCoordinator: Sendable {
         }
         // A changed/stale route after upload must not send an install request.
         // The adapter must enforce this same session at actual dispatch too.
-        do { try requireRoute(r.plan) } catch {
-            r = try journal.update(r) { try $0.move(to: .withdrawn, note: "selected route no longer ready; nothing was sent") }
+        do { try requireRoute(r.plan); try requireRefresh(r.plan) } catch {
+            r = try journal.update(r) { try $0.move(to: .withdrawn, note: "selected route or refresh evidence no longer ready; nothing was sent") }
             return r.state
         }
         // On disk, synced, before the request exists. If this throws, nothing is sent.
@@ -351,6 +355,13 @@ public struct OperationCoordinator: Sendable {
         }
         if r.state == .awaitingEvidence { return try settleWhileLeased(&r) }
         return r.state
+    }
+
+    private func requireRefresh(_ plan: InstallPlan) throws {
+        guard plan.refreshBinding != nil else { return }
+        guard plan.kind == .update, plan.transportBinding != nil,
+              let provider = adapter as? RefreshPreflightProviding else { throw OperationError.refreshNotReady }
+        do { try provider.refreshPreflight(plan) } catch { throw OperationError.refreshNotReady }
     }
 
     private func requireRoute(_ plan: InstallPlan) throws {
@@ -379,6 +390,9 @@ public struct OperationCoordinator: Sendable {
             throw OperationError.notAllowed(from: r.state, to: .corroborated)
         }
         try requireRoute(r.plan)
+        // Do not re-check the old inventory after dispatch: it should have
+        // changed. Require a refresh-aware adapter for post-install evidence.
+        if r.plan.refreshBinding != nil, !(adapter is RefreshPreflightProviding) { throw OperationError.refreshNotReady }
         let found = adapter.reconcile(r.plan)
         r = try journal.update(r) { disk in
             if disk.state == .dispatchRecorded { try disk.move(to: .awaitingEvidence, note: "after an interruption; nothing was sent again") }

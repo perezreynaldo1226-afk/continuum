@@ -3,7 +3,7 @@ import Foundation
 // Refresh is NOT an ordinary version upgrade: the same installed app/version,
 // signing certificate and storage/permission identity must be preserved. These
 // observations will be populated by qualified adapters, not by a UI checkbox.
-public struct RefreshIdentity: Equatable, Sendable {
+public struct RefreshIdentity: Codable, Equatable, Sendable {
     public let device: String
     public let appIdentifier: String
     public let version: String
