@@ -169,7 +169,7 @@ need("guard !busy, status.start() else { return }" in start,"two sign-ins or che
 need("guard !engineBusy, status.beginCheck() else { return }" in screen,"a check can run during a sign-in or another check")
 imp=screen.split("func importServer(_ result: Result<URL, Error>) {",1)[1].split("\n    }\n\n",1)[0]
 in_order(imp,"ContinuumPrivateServerStore.stage(try ContinuumServerFile.read(","run(.checkServer(staged.generation))","if let error {",
-         "ContinuumPrivateServerStore.discard(staged)","return","try ContinuumPrivateServerStore.commit(staged)",
+         "return","try ContinuumPrivateServerStore.commit(staged)",
          what="a private server setup is switched to before both sides have read it")
 need('.confirmationDialog("Replace the private server?"' in screen and "if model.server == nil { importing = true } else { confirmingReplace = true }" in screen,
      "the private server can be replaced without asking")
@@ -180,14 +180,17 @@ need(not re.search(r"\bSecItem\w+\(",saved.split("// BEGIN CONTINUUM PRIVATE SER
 system=store_section.split("static let system = ContinuumKeychain(",1)[1].split("\n\n",1)[0]
 need(len(re.findall(r"SecItem\w+\(",store_section))==len(re.findall(r"SecItem\w+\(",system))==4,
      "the store reaches the keychain other than through its one replaceable seam")
+# In this release nothing saved is removed: the one delete is of the pointer this switch is confirmed to have written.
+need(store_section.count("keychain.delete(")==1 and "if now == .found(setup.generation) { _ = keychain.delete(base(\"active\")) }" in store_section
+     and not re.search(r"func (discard|removeAll|removeItems)\b",store_section) and "discard(" not in screen.split("func importServer",1)[1].split("\n    }\n\n",1)[0],
+     "a private server setup can be removed")
 stage=saved.split("static func stage(",1)[1].split("\n    }\n",1)[0]
 need("commit" not in stage and '"active"' not in stage and "keychain.update" not in stage and "keychain.delete" not in stage,
      "staging touches the setup in use")
-need(stage.count("keychain.add(")==3 and stage.count("guard status == errSecSuccess else {")==3
-     and stage.count("removeItems(label: label); throw Failure.keychain(")==2 and "throw fail(Failure.keychain(\"record\", status))" in stage,
-     "a failed write can leave part of a new setup behind")
-in_order(stage,"throw fail(Failure.keychain(\"record\"","guard setup(generation: generation) == .found(staged) else { throw fail(Failure.readBack(\"record\")) }",
-         "SecIdentityCopyCertificate(identity, &certificate)","throw fail(Failure.readBack(\"identity\"))",what="a new setup isn't read back whole")
+need(stage.count("keychain.add(")==3 and stage.count("guard status == errSecSuccess else { throw Failure.keychain(")==3
+     and "delete" not in stage,"a failed write is not reported, or staging removes something")
+in_order(stage,"throw Failure.keychain(\"record\"","guard setup(generation: generation) == .found(staged) else { throw Failure.readBack(\"record\") }",
+         "SecIdentityCopyCertificate(identity, &certificate)","throw Failure.readBack(\"identity\")",what="a new setup isn't read back whole")
 # Every save: on this iPhone only, after first unlock, never synchronized.
 values=re.findall(r"kSecAttrAccessible as String\] = (\w+)|kSecAttrAccessible as String: (\w+)",saved)
 need("Synchronizable" not in saved and saved.count("keychain.add(")==len(values)==4

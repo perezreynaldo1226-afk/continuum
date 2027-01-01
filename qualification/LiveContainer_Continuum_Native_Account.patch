@@ -364,10 +364,10 @@ index 2f10e03..f526cde 100644
      litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, SecItemAdd, new_SecItemAdd, nil);
 diff --git a/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift b/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift
 new file mode 100644
-index 0000000..9e7e585
+index 0000000..c9e4599
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift
-@@ -0,0 +1,715 @@
+@@ -0,0 +1,714 @@
 +// Continuum's own Apple account screen (native account, part 1). Each fact is shown on its own: the private server
 +// set up and reached; this attempt's sign-in; which certificate is in use and where it came from; and a test signature
 +// with it. Only a certificate from a sign-in whose test signature checked out makes Continuum ready. SideStore's
@@ -710,7 +710,6 @@ index 0000000..9e7e585
 +        run(.checkServer(staged.generation)) { [weak self] error in
 +            guard let self else { return }
 +            if let error {
-+                ContinuumPrivateServerStore.discard(staged)
 +                self.message = "SideStore couldn't read the new setup: \(error.localizedDescription) The private server in use was not changed."
 +                return
 +            }
@@ -1157,18 +1156,18 @@ index f656e70..9868976 100644
              }
 diff --git a/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
 new file mode 100644
-index 0000000..2ef2ce0
+index 0000000..0490f9f
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,234 @@
 +// The owner's private anisette server, saved on this iPhone for SideStore's sign-in (native account, part 1). Engine
 +// side: Continuum's screen chooses the file, ContinuumServerFile checks it whole, and this saves it.
 +//
 +// A setup is never replaced in place. A new one is written beside the one in use, under its own generation: the
 +// device's key and certificate (unless the same ones are already saved) and a record naming them. Continuum switches
 +// the "active" pointer to it only after it reads back whole here and SideStore has read it too. Every read is found,
-+// absent (the keychain said errSecItemNotFound) or unknown: nothing is ever deleted on an unknown read. Something is
-+// removed only when a fresh read of the pointer shows it isn't in use.
++// absent (the keychain said errSecItemNotFound) or unknown. In this release nothing saved is ever removed: old and
++// unused setups stay, small, beside the one in use. Only the pointer changes.
 +
 +import Foundation
 +import Security
@@ -1218,7 +1217,7 @@ index 0000000..2ef2ce0
 +            case .readBack(let what):
 +                return "The new setup didn't read back whole (\(what)). The private server in use was not changed."
 +            case .unknown(let what):
-+                return "Continuum can't tell which private server setup is in use: \(what). Nothing was deleted. Set up from the file again."
++                return "Continuum can't tell which private server setup is in use: \(what). Nothing saved was removed. Set up from the file again."
 +            }
 +        }
 +    }
@@ -1325,10 +1324,10 @@ index 0000000..2ef2ce0
 +            var status = keychain.add([kSecClass as String: kSecClassKey, kSecValueRef as String: key,
 +                                       kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8),
 +                                       kSecAttrAccessible as String: accessible])
-+            guard status == errSecSuccess else { removeItems(label: label); throw Failure.keychain("device key", status) }
++            guard status == errSecSuccess else { throw Failure.keychain("device key", status) }
 +            status = keychain.add([kSecClass as String: kSecClassCertificate, kSecValueRef as String: certificate,
 +                                   kSecAttrLabel as String: label, kSecAttrAccessible as String: accessible])
-+            guard status == errSecSuccess else { removeItems(label: label); throw Failure.keychain("device certificate", status) }
++            guard status == errSecSuccess else { throw Failure.keychain("device certificate", status) }
 +        }
 +        let record = try JSONSerialization.data(withJSONObject: ["schema": 2, "origin": file.origin.absoluteString,
 +                                                                 "ca": file.authorityPEM, "ca_sha256": file.authoritySHA256,
@@ -1338,97 +1337,60 @@ index 0000000..2ef2ce0
 +        add[kSecAttrAccessible as String] = accessible
 +        let status = keychain.add(add)
 +        let staged = Setup(generation: generation, origin: file.origin, authoritySHA256: file.authoritySHA256, identityLabel: label)
-+        let fail = { (error: Error) -> Error in discard(staged); return error }
-+        guard status == errSecSuccess else { throw fail(Failure.keychain("record", status)) }
++        guard status == errSecSuccess else { throw Failure.keychain("record", status) }
 +        // Read back: the record, and an identity whose certificate is the file's.
-+        guard setup(generation: generation) == .found(staged) else { throw fail(Failure.readBack("record")) }
++        guard setup(generation: generation) == .found(staged) else { throw Failure.readBack("record") }
 +        var certificate: SecCertificate?
 +        guard let identity = identity(label: label), SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess,
 +              let certificate, SecCertificateCopyData(certificate) as Data == file.deviceCertificate else {
-+            throw fail(Failure.readBack("identity"))
++            throw Failure.readBack("identity")
 +        }
 +        return staged
 +    }
 +
-+    /// Switches to a staged generation, then removes the others. The setup in use must read back whole first, or be
-+    /// confirmed absent: otherwise nothing is switched. If the switch can't be confirmed, the previous pointer is put
-+    /// back; if that can't be confirmed either, both are kept and the state is reported as unknown.
++    /// Points to a staged generation. Both the setup in use and the new one must read back whole first (or there must
++    /// be confirmed to be none in use). If the switch can't be confirmed, the previous pointer is put back; if that can't
++    /// be confirmed either, the state is reported as unknown. Nothing saved is removed.
 +    static func commit(_ setup: Setup) throws {
 +        let previous = pointer()
 +        switch previous {
 +        case .unknown(let why):
 +            throw Failure.unknown("the setup in use couldn't be read (\(why)), so nothing was switched")
 +        case .found(let generation):
-+            if case .unknown(let why) = self.setup(generation: generation) {
-+                throw Failure.unknown("the setup in use couldn't be read (\(why)), so nothing was switched")
++            guard case .found = self.setup(generation: generation) else {
++                throw Failure.unknown("the setup in use couldn't be read, so nothing was switched")
 +            }
 +        case .absent: break
 +        }
++        guard self.setup(generation: setup.generation) == .found(setup) else { throw Failure.readBack("record") }
 +        let value = Data(setup.generation.utf8)
-+        var status = keychain.update(base("active"), [kSecValueData as String: value])
-+        if status == errSecItemNotFound, previous == .absent {
++        var status: OSStatus
++        if previous == .absent {
 +            var add = base("active")
 +            add[kSecValueData as String] = value
 +            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 +            status = keychain.add(add)
++        } else {
++            status = keychain.update(base("active"), [kSecValueData as String: value])
 +        }
-+        if status == errSecSuccess, active() == .found(setup) {
-+            removeAll(except: setup)
-+            return
++        if status == errSecSuccess, active() == .found(setup) { return }
++        // Not confirmed. Put the previous pointer back, then read it again.
++        let now = pointer()
++        if now != previous {
++            switch previous {
++            case .found(let generation):
++                _ = keychain.update(base("active"), [kSecValueData as String: Data(generation.utf8)])
++            case .absent:
++                // There was none: remove only the pointer this switch is confirmed to have written, never one unread.
++                if now == .found(setup.generation) { _ = keychain.delete(base("active")) }
++            case .unknown: break
++            }
 +        }
-+        // Not confirmed. If the pointer isn't already back as it was, put it back, then read it again.
-+        if pointer() != previous { restore(previous) }
 +        guard pointer() == previous else {
-+            throw Failure.unknown("the switch couldn't be confirmed and the previous setup couldn't be put back; both were kept")
++            throw Failure.unknown("the switch couldn't be confirmed and the previous setup couldn't be put back")
 +        }
-+        discard(setup)
 +        throw status == errSecSuccess ? Failure.readBack("the switch didn't read back; the previous setup is in use")
 +                                      : Failure.keychain("switch to the new setup", status)
-+    }
-+
-+    /// Writes the previous pointer back: the same generation, or none if there was none.
-+    private static func restore(_ previous: ContinuumRead<String>) {
-+        switch previous {
-+        case .found(let generation): _ = keychain.update(base("active"), [kSecValueData as String: Data(generation.utf8)])
-+        case .absent: _ = keychain.delete(base("active"))
-+        case .unknown: break
-+        }
-+    }
-+
-+    /// Removes a staged generation, only when a fresh read shows it isn't in use, and its key and certificate only if
-+    /// this generation created them (a reused identity belongs to the setup it came from).
-+    static func discard(_ setup: Setup) {
-+        switch pointer() {
-+        case .unknown: return
-+        case .found(let generation) where generation == setup.generation: return
-+        case .found, .absent: break
-+        }
-+        _ = keychain.delete(base("device." + setup.generation))
-+        if setup.identityLabel == labelPrefix + setup.generation { removeItems(label: setup.identityLabel) }
-+    }
-+
-+    private static func removeItems(label: String) {
-+        _ = keychain.delete([kSecClass as String: kSecClassCertificate, kSecAttrLabel as String: label])
-+        let generation = String(label.dropFirst(labelPrefix.count))
-+        _ = keychain.delete([kSecClass as String: kSecClassKey, kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8)])
-+    }
-+
-+    /// After a confirmed switch: every other generation's record, and device certificates and keys no kept record uses.
-+    private static func removeAll(except setup: Setup) {
-+        let (status, items) = keychain.copy([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-+                                             kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll])
-+        guard status == errSecSuccess, let list = items as? [[String: Any]] else { return }
-+        for account in list.compactMap({ $0[kSecAttrAccount as String] as? String })
-+        where account.hasPrefix("device.") && account != "device." + setup.generation {
-+            _ = keychain.delete(base(account))
-+        }
-+        let (certificateStatus, certificates) = keychain.copy([kSecClass as String: kSecClassCertificate, kSecReturnAttributes as String: true,
-+                                                               kSecMatchLimit as String: kSecMatchLimitAll])
-+        guard certificateStatus == errSecSuccess, let labels = certificates as? [[String: Any]] else { return }
-+        for label in labels.compactMap({ $0[kSecAttrLabel as String] as? String })
-+        where label.hasPrefix(labelPrefix) && label != setup.identityLabel {
-+            removeItems(label: label)
-+        }
 +    }
 +}
 +// END CONTINUUM PRIVATE SERVER STORE
