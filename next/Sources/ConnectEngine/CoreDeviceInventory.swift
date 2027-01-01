@@ -106,19 +106,17 @@ public struct MacCoreDeviceInventory: DeviceInventory {
                                                     attributes: [.posixPermissions: 0o700])
             defer { try? FileManager.default.removeItem(at: directory) }
             let output = directory.appendingPathComponent("devices.json")
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-            process.arguments = ["devicectl", "list", "devices", "--timeout", "10", "--json-output", output.path]
-            // Do not echo Xcode output (it may include device names or identifiers).
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            do {
-                try process.run()
-            } catch {
+            // Reuse the original Mac host's bounded runner; never print its output.
+            let result = BoundedProcess(executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
+                                        arguments: ["devicectl", "list", "devices", "--timeout", "10", "--json-output", output.path],
+                                        timeout: 20, limit: 64 << 10).run()
+            switch result {
+            case .exited(let status, _, _, _) where status == 0: break
+            case .timedOut:
+                throw EngineError(.connect, .transport, "Xcode device discovery timed out.")
+            case .couldNotStart:
                 throw EngineError(.connect, .transport, "Xcode device discovery could not start.")
-            }
-            process.waitUntilExit()
-            guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            default:
                 throw EngineError(.connect, .transport, "Xcode device discovery did not complete successfully.")
             }
             let handle = try FileHandle(forReadingFrom: output)
