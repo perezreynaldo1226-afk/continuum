@@ -19,3 +19,7 @@
 | In-place refresh | Same identity/version/artifact/entitlements, current expiry and renewed role profiles, independent backup/data sentinel readback, exact approved previous installed state at dispatch; demonstrate expiry extension and preserved test datum on actual device, interruptions and no resend. |
 
 A host route-presence probe, compile, synthetic fixture or successful installation_proxy exit alone does not satisfy these gates. The Mac UI must not enable live installation or refresh before physical qualification. No change to installed Continuum or Claude's branch.
+
+## Service message codec candidate
+
+The Mac core now includes a bounded AFC stage/readback and installation_proxy one-shot message codec over an abstract session stream, with in-memory fixtures exercising both route labels. No native socket or pairing backend is registered for these operations. The simulated dispatch permit is not evidence of a real atomic device primitive; all physical gates above still apply.

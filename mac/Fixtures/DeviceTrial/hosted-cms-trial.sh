@@ -15,14 +15,24 @@ keychain="$folder/fixture.keychain-db"
 root="$folder/root.pem"
 trusted=0
 created=0
+# A headless trust or keychain prompt must not hang the workflow.
+bounded_security() {
+    printf 'security operation: %s\n' "$1"
+    python3 -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run(["/usr/bin/security", *sys.argv[1:]], timeout=20).returncode)
+except subprocess.TimeoutExpired:
+    print("security operation timed out", file=sys.stderr)
+    sys.exit(124)' "$@"
+}
 cleanup() {
     status=$?
     trap - EXIT
     if [ "$trusted" -eq 1 ]; then
-        /usr/bin/security remove-trusted-cert "$root" >/dev/null || status=1
+        bounded_security remove-trusted-cert "$root" >/dev/null || status=1
     fi
     if [ "$created" -eq 1 ]; then
-        /usr/bin/security delete-keychain "$keychain" >/dev/null || status=1
+        bounded_security delete-keychain "$keychain" >/dev/null || status=1
     fi
     rm -rf -- "$folder"
     exit "$status"
@@ -58,16 +68,16 @@ EOF
 /usr/bin/openssl x509 -in "$folder/leaf.pem" -outform der -out "$folder/leaf.der"
 /usr/bin/openssl pkcs12 -export -inkey "$folder/leaf.key" -in "$folder/leaf.pem" -certfile "$root" \
     -out "$folder/fixture.p12" -passout "pass:$password"
-/usr/bin/security create-keychain -p "$password" "$keychain"
+bounded_security create-keychain -p "$password" "$keychain"
 created=1
-/usr/bin/security unlock-keychain -p "$password" "$keychain"
-/usr/bin/security set-keychain-settings -lut 300 "$keychain"
-/usr/bin/security import "$folder/fixture.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign
-/usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+bounded_security unlock-keychain -p "$password" "$keychain"
+bounded_security set-keychain-settings -lut 300 "$keychain"
+bounded_security import "$folder/fixture.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign
+bounded_security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 # Scoped to code-signing trust on the throwaway CI user's domain, never system
 # trust. Record attempt before command, so cleanup also covers a partial error.
 trusted=1
-/usr/bin/security add-trusted-cert -r trustRoot -p codeSign -k "$keychain" "$root"
+bounded_security add-trusted-cert -r trustRoot -p codeSign -k "$keychain" "$root"
 rm -f -- "$folder/root.key" "$folder/leaf.key" "$folder/fixture.p12"
 bash "$here/build.sh" "$folder"
 cd "$mac"

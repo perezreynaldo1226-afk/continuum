@@ -46,6 +46,7 @@ jobs:
           trap 'rm -rf -- "$folder"' EXIT
           bash mac/Fixtures/DeviceTrial/build.sh "$folder"
       - name: Qualify disposable certificate-based local signing (hosted runner only)
+        timeout-minutes: 4
         shell: bash
         run: |
           set -euo pipefail
