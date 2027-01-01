@@ -14,6 +14,8 @@ struct SigningView: View {
     @State private var review: MacSigningReview?
     @State private var prepared: UnsignedPreparationResult?
     @State private var signed: MacSignedFixture?
+    @State private var trial: MacDeviceTrialReview?
+    @State private var trialResult: MacDeviceTrialResult?
     @State private var busy = false
     @State private var identityStatus = "Not checked"
     @State private var error: String?
@@ -96,6 +98,36 @@ struct SigningView: View {
                                 NSWorkspace.shared.activateFileViewerSelecting([signed.package])
                             }
                         }
+                        if let signed, review != nil {
+                            Divider()
+                            Text("Supervised device trial").font(.headline)
+                            Text(workspace.chosen?.name ?? "Select a device and candidate route in Install & refresh first.")
+                                .foregroundStyle(.secondary)
+                            Button("Check selected device and existing app") { checkTrial() }
+                                .disabled(busy || workspace.chosen == nil)
+                            if let trial {
+                                Label("Selected device appears in the current profile", systemImage: "checkmark.circle")
+                                Text(trial.existing == nil ? "Sentinel is not listed in the filtered inventory." : "Sentinel is already listed; fresh trial refused.")
+                                Text("Candidate: \(signed.digest.sha256)").font(.caption).textSelection(.enabled)
+                                Button("Run supervised fresh install…") { runTrial() }
+                                    .disabled(busy || trial.existing != nil || trialResult != nil ||
+                                              workspace.chosen?.id != trial.device.id || workspace.transport != trial.transport)
+                                Text("Xcode controls the actual transport; this does not prove USB-only or wireless-only installation. No intentional replacement or automatic retry.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            if let trialResult {
+                                Label(trialResult.toolReportedSuccess ? "Installer reported success" : "Installer outcome uncertain",
+                                      systemImage: trialResult.toolReportedSuccess ? "checkmark.circle" : "exclamationmark.triangle")
+                                if let app = trialResult.installedObservation {
+                                    Text("Device inventory: \(app.identifier) · \(app.version ?? "unknown version")")
+                                } else {
+                                    Text("No matching installed-app observation available.")
+                                }
+                                Text(trialResult.observedRouteAfter ? "Selected route observed again after the command." : "Route after command unverified.")
+                                Text("Independent installed signature, expiry and data continuity remain unverified. Do not retry without reconciliation.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
                         if let error {
                             Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                         }
@@ -108,12 +140,16 @@ struct SigningView: View {
         }
         .onChange(of: selectedID) { _ in clearReview() }
         .onChange(of: workspace.package?.digest) { _ in clearReview() }
+        .onChange(of: workspace.selectedDevice) { _ in trial = nil; trialResult = nil }
+        .onChange(of: workspace.transport) { _ in trial = nil; trialResult = nil }
     }
 
     private func clearReview() {
         review = nil
         prepared = nil
         signed = nil
+        trial = nil
+        trialResult = nil
         error = nil
     }
 
@@ -209,6 +245,53 @@ struct SigningView: View {
                 signed = result
             } catch {
                 self.error = (error as? EngineError)?.message ?? "Local signing or signed-archive verification failed."
+            }
+        }
+    }
+
+    private func checkTrial() {
+        guard let signed, let review, let chosen = workspace.chosen else { return }
+        let transport = workspace.transport
+        trial = nil
+        trialResult = nil
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await MacSigningWorkflow.reviewDeviceTrial(signed: signed, review: review,
+                                                                             device: chosen.id, transport: transport)
+                guard workspace.chosen?.id == chosen.id, workspace.transport == transport,
+                      self.signed?.digest == signed.digest else { return }
+                trial = result
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "The device trial review failed."
+            }
+        }
+    }
+
+    private func runTrial() {
+        guard let signed, let review, let trial, trial.existing == nil,
+              workspace.chosen?.id == trial.device.id, workspace.transport == trial.transport else { return }
+        let alert = NSAlert()
+        alert.messageText = "Install the disposable Sentinel fixture?"
+        alert.informativeText = """
+        Device: \(trial.device.name)
+        App: \(trial.identifier)
+        Observed candidate route: \(trial.transport == .usb ? "USB" : "Wireless")
+        Xcode chooses the actual transport. Do not run any other installers during the trial. This is a one-shot install on the selected physical device, not an update or renewal. The operation may remain uncertain; no automatic retry.
+        """
+        alert.addButton(withTitle: "Install Sentinel")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                trialResult = try await MacSigningWorkflow.runDeviceTrial(signed: signed, review: review, trial: trial)
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "The trial stopped. Check the device before trying anything else."
             }
         }
     }

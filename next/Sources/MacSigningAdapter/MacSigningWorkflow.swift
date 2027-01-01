@@ -4,6 +4,7 @@ import ContainerEngine
 import ContinuumCore
 import CryptoKit
 import Foundation
+import Darwin
 import SigningEngine
 
 public struct LocalSigningIdentity: Equatable, Identifiable, Sendable {
@@ -73,9 +74,27 @@ public struct UnsignedPreparationResult: Equatable, Sendable {
 }
 
 public struct MacSignedFixture: Sendable {
+    public let source: PackageDigest
     public let package: URL
     public let digest: PackageDigest
     public let parts: [PlannedPart]
+}
+
+public struct MacDeviceTrialReview: Sendable {
+    public let device: DeviceRecord
+    public let transport: DeviceRecord.Transport
+    public let source: PackageDigest
+    public let digest: PackageDigest
+    public let identifier: String
+    public let version: String?
+    public let existing: DeviceAppObservation?
+    public let reviewedAt: Date
+}
+
+public struct MacDeviceTrialResult: Sendable {
+    public let toolReportedSuccess: Bool
+    public let installedObservation: DeviceAppObservation?
+    public let observedRouteAfter: Bool
 }
 
 public enum MacSigningWorkflow {
@@ -158,7 +177,7 @@ public enum MacSigningWorkflow {
                 guard try ContainerEngine().inspect(destination).digest == signed.digest else {
                     throw EngineError(.signing, .invalidPackage, "The saved artifact did not match the verified archive.")
                 }
-                return MacSignedFixture(package: destination, digest: signed.digest, parts: signed.parts)
+                return MacSignedFixture(source: report.digest, package: destination, digest: signed.digest, parts: signed.parts)
             } catch {
                 try? fm.removeItem(at: directory)
                 throw error
@@ -173,29 +192,7 @@ public enum MacSigningWorkflow {
         try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: root) }
         let copy = root.appendingPathComponent("source.ipa")
-        guard (try source.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
-            throw EngineError(.signing, .invalidPackage, "The selected package is not a regular file.")
-        }
-        guard review.source.size > 0, fm.createFile(atPath: copy.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw EngineError(.signing, .invalidPackage, "Could not create the local source snapshot.")
-        }
-        do {
-            let input = try FileHandle(forReadingFrom: source)
-            defer { try? input.close() }
-            let output = try FileHandle(forWritingTo: copy)
-            defer { try? output.close() }
-            var size = 0
-            while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
-                guard chunk.count <= review.source.size - size else {
-                    throw EngineError(.signing, .invalidPackage, "The package grew after review.")
-                }
-                try output.write(contentsOf: chunk)
-                size += chunk.count
-            }
-            guard size == review.source.size else {
-                throw EngineError(.signing, .invalidPackage, "The package length changed after review.")
-            }
-        }
+        try snapshot(source: source, destination: copy, expected: review.source)
         let report = try ContainerEngine().inspect(copy)
         guard report.digest == review.source else {
             throw EngineError(.signing, .invalidPackage, "The source changed after review.")
@@ -208,6 +205,156 @@ public enum MacSigningWorkflow {
         let prepared = try SigningEngine().prepare(app: app, report: report, plan: [review.part])
         try SigningEngine().verifyPrepared(app: prepared.app, plan: prepared.parts)
         return try operation(root, report, prepared)
+    }
+
+    private static func snapshot(source: URL, destination copy: URL, expected: PackageDigest) throws {
+        let fm = FileManager.default
+        guard (try source.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
+            throw EngineError(.signing, .invalidPackage, "The selected package is not a regular file.")
+        }
+        guard expected.size > 0, fm.createFile(atPath: copy.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw EngineError(.signing, .invalidPackage, "Could not create the local source snapshot.")
+        }
+        do {
+            let input = try FileHandle(forReadingFrom: source)
+            defer { try? input.close() }
+            let output = try FileHandle(forWritingTo: copy)
+            defer { try? output.close() }
+            var size = 0
+            while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                guard chunk.count <= expected.size - size else {
+                    throw EngineError(.signing, .invalidPackage, "The package grew after review.")
+                }
+                try output.write(contentsOf: chunk)
+                size += chunk.count
+            }
+            guard size == expected.size else {
+                throw EngineError(.signing, .invalidPackage, "The package length changed after review.")
+            }
+        }
+    }
+
+    /// Review a signed fixture and the selected device using the same prepared-package
+    /// reader and local signature checks as signing. All queries are read-only.
+    public static func reviewDeviceTrial(signed: MacSignedFixture, review: MacSigningReview,
+                                         device: DeviceRecord.ID, transport: DeviceRecord.Transport) async throws -> MacDeviceTrialReview {
+        let report = try await Task.detached(priority: .utility) {
+            try withTrialApp(signed: signed, review: review) { _, report in report }
+        }.value
+        let inventory = MacCoreDeviceInventory()
+        let target = try await inventory.matchProfileTarget(device: device, transport: transport,
+                                                            profileDevices: review.profile.devices)
+        let installed = try await inventory.inspectApp(device: device, identifier: report.app.identifier)
+        _ = try await inventory.matchProfileTarget(device: device, transport: transport,
+                                                   profileDevices: review.profile.devices)
+        return MacDeviceTrialReview(device: target, transport: transport, source: signed.source,
+                                    digest: signed.digest, identifier: report.app.identifier,
+                                    version: report.app.version, existing: installed, reviewedAt: Date())
+    }
+
+    /// A supervised *fresh* Sentinel trial, not a route-bound production install.
+    /// The caller must explicitly disclose that Apple's tool manages the physical route.
+    /// A persistent one-shot marker is written before the install command can run.
+    /// Even a successful tool exit plus inventory match is not independent signature or data proof.
+    public static func runDeviceTrial(signed: MacSignedFixture, review: MacSigningReview,
+                                      trial: MacDeviceTrialReview) async throws -> MacDeviceTrialResult {
+        guard trial.existing == nil, trial.source == signed.source, trial.digest == signed.digest,
+              Date().timeIntervalSince(trial.reviewedAt) >= 0,
+              Date().timeIntervalSince(trial.reviewedAt) <= 120 else {
+            throw EngineError(.connect, .needsOwner, "Review the fresh Sentinel trial again before dispatch.")
+        }
+        let inventory = MacCoreDeviceInventory()
+        let fresh = try await reviewDeviceTrial(signed: signed, review: review, device: trial.device.id, transport: trial.transport)
+        guard fresh.existing == nil, fresh.identifier == trial.identifier,
+              fresh.version == trial.version else {
+            throw EngineError(.connect, .device, "Sentinel is already installed or the reviewed candidate changed. No installation was attempted.")
+        }
+        // Recreate the private verified snapshot immediately before the command. No installer
+        // receives an arbitrary user path or a package that has not passed local signature checks.
+        let status = try await Task.detached(priority: .userInitiated) {
+            try withTrialApp(signed: signed, review: review) { app, report in
+                guard report.app.identifier == trial.identifier, report.app.version == trial.version,
+                      let uuid = UUID(uuidString: trial.device.id.value) else {
+                    throw EngineError(.connect, .invalidPackage, "The fixture no longer matches the reviewed trial.")
+                }
+                try MacCoreDeviceInventory().requireFreshTrialTarget(device: trial.device.id, transport: trial.transport,
+                                                                      profileDevices: review.profile.devices, identifier: trial.identifier)
+                try reserveTrial(device: trial.device.id, identifier: trial.identifier, digest: trial.digest)
+                let result = BoundedProcess(executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
+                                            arguments: ["devicectl", "device", "install", "app",
+                                                        "--device", uuid.uuidString, app.path, "--timeout", "90"],
+                                            timeout: 105, limit: 128 << 10).run()
+                if case .exited(let code, _, _, let truncated) = result, code == 0, !truncated { return true }
+                return false
+            }
+        }.value
+        // Always attempt readback, even when the installer returned an error or timed out.
+        // No automatic retry, deletion, or replacement is allowed.
+        let observed: DeviceAppObservation?
+        let routeStillObserved: Bool
+        do {
+            observed = try await inventory.inspectApp(device: trial.device.id, identifier: trial.identifier)
+            _ = try await inventory.matchProfileTarget(device: trial.device.id, transport: trial.transport,
+                                                       profileDevices: review.profile.devices)
+            routeStillObserved = true
+        } catch {
+            return MacDeviceTrialResult(toolReportedSuccess: status, installedObservation: nil, observedRouteAfter: false)
+        }
+        return MacDeviceTrialResult(toolReportedSuccess: status, installedObservation: observed, observedRouteAfter: routeStillObserved)
+    }
+
+    private static func withTrialApp<T>(signed: MacSignedFixture, review: MacSigningReview,
+                                        operation: (URL, PackageReport) throws -> T) throws -> T {
+        guard signed.source == review.source, signed.parts.count == 1,
+              let part = signed.parts.first, part.path.isEmpty,
+              part.originalIdentifier == review.part.originalIdentifier,
+              part.installedIdentifier == review.part.installedIdentifier,
+              part.profile == review.profile.metadata,
+              review.profile.metadata.expiresAt > Date(),
+              review.part.originalIdentifier == "org.continuum.next.sentinel" else {
+            throw EngineError(.signing, .profile, "The signed fixture and current reviewed profile do not match.")
+        }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("continuum-device-trial-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: root) }
+        let copy = root.appendingPathComponent("signed.ipa")
+        try snapshot(source: signed.package, destination: copy, expected: signed.digest)
+        let report = try ContainerEngine().inspect(copy)
+        guard report.digest == signed.digest, report.parts.count == 1,
+              report.app.identifier == part.installedIdentifier, report.app.signed else {
+            throw EngineError(.signing, .invalidPackage, "The signed archive has changed.")
+        }
+        let app = try ContainerEngine().unpack(copy, report: report, into: root.appendingPathComponent("unpacked"))
+        try SigningEngine().verifySigned(app: app, parts: signed.parts,
+                                         profiles: [part.installedIdentifier: review.profile], tool: MacBoundedSigningTool())
+        return try operation(app, report)
+    }
+
+    // Atomic directory reservation prevents a second request, including from another
+    // process. A crashed, uncertain or failed attempt remains reserved for reconciliation.
+    private static func reserveTrial(device: DeviceRecord.ID, identifier: String, digest: PackageDigest) throws {
+        let fm = FileManager.default
+        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw EngineError(.connect, .internalFailure, "The local trial journal is unavailable.")
+        }
+        let journal = support.appendingPathComponent("ContinuumNext", isDirectory: true)
+            .appendingPathComponent("device-trials", isDirectory: true)
+        try fm.createDirectory(at: journal, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let key = SHA256.hash(data: Data((device.value + "|" + identifier).utf8)).map { String(format: "%02x", $0) }.joined()
+        let marker = journal.appendingPathComponent(key, isDirectory: true)
+        guard mkdir(marker.path, mode_t(0o700)) == 0 else {
+            throw EngineError(.connect, .needsOwner, "A trial is already reserved or the journal could not be safely written. Reconcile it before any further install.")
+        }
+        let intent = marker.appendingPathComponent("dispatch-intent.txt")
+        try Data(("Sentinel trial\nSHA-256: " + digest.sha256 + "\n").utf8).write(to: intent, options: .withoutOverwriting)
+        for url in [intent, marker, journal, journal.deletingLastPathComponent()] {
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw EngineError(.connect, .internalFailure, "Could not sync the trial journal.") }
+            let result = fsync(fd)
+            close(fd)
+            guard result == 0 else { throw EngineError(.connect, .internalFailure, "Could not sync the trial journal.") }
+        }
     }
 }
 
