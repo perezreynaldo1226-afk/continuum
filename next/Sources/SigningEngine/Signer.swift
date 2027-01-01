@@ -12,6 +12,7 @@ public protocol Tool: Sendable {
     func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data)
 }
 
+#if os(macOS)
 public struct SystemTool: Tool {
     public init() {}
     public func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data) {
@@ -28,12 +29,16 @@ public struct SystemTool: Tool {
     }
 }
 
+#endif
+
 public struct SignedPackage: Sendable {
     public let package: URL
     public let digest: PackageDigest
     public let parts: [PlannedPart]
 }
 
+#if os(macOS)
+// Mac signing with codesign; signing on the iPhone needs its own signer.
 extension SigningEngine {
     /// `identity`: the SHA-1 of the signing certificate in the keychain (as `security find-identity` lists it).
     /// `profiles`: installed identifier → profile. Every planned part needs one.
@@ -116,3 +121,4 @@ extension SigningEngine {
         }
     }
 }
+#endif
