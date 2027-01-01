@@ -1,0 +1,605 @@
+diff --git a/LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift b/LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift
+new file mode 100644
+index 0000000..568e129
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ActivityEngineReadout.swift
+@@ -0,0 +1,62 @@
++import Foundation
++
++// Compile against the real ContinuumRenewalReport and ActivityEvidence.
++// Only reads values already produced by the engine.
++struct ActivityEngineReadout {
++    enum Maintenance: Equatable {
++        case unavailable, idle, reserved, unresolved
++    }
++
++    let evidence: ActivityEvidence
++    let managerRecordCount: Int
++    let noticeCount: Int
++    let maintenance: Maintenance
++
++    static func make(report: ContinuumRenewalReport?, maintenance: Maintenance,
++                     working: Bool, problemReported: Bool, now: Date) -> Self {
++        let report = report.flatMap { value -> ContinuumRenewalReport? in
++            guard value.schema == 1, value.finishedAt <= now,
++                  value.apps.count <= ContinuumRenewalReport.maxApps,
++                  Set(value.apps.map(\.id)).count == value.apps.count else { return nil }
++            return value
++        }
++        let managers = report?.apps.filter(\.isManager) ?? []
++        // Only the unique manager record can describe the host. Native signed
++        // app records must not stand in for the profile of the running host.
++        let manager = managers.count == 1 ? managers.first : nil
++        let notices = (report?.items.map(\.notice) ?? []) + (report?.apps.compactMap(\.held) ?? [])
++        let issues = notices.map(issue)
++        let strongest: ActivityEvidence.Issue?
++        if issues.contains(.unresolvedRenewal) {
++            strongest = .unresolvedRenewal
++        } else if issues.contains(.userAttention) {
++            strongest = .userAttention
++        } else if !issues.isEmpty || problemReported || maintenance == .unavailable || managers.count != 1 {
++            strongest = .otherNotice
++        } else {
++            strongest = nil
++        }
++
++        let observation = report.map {
++            ActivityEvidence.Observation(reportedAt: $0.finishedAt, expiry: manager?.expiry,
++                                         profileReadAt: manager?.readAt, issue: strongest)
++        }
++        return Self(evidence: ActivityEvidence.project(
++            observation: observation, working: working || maintenance == .reserved,
++            unresolved: maintenance == .unresolved, now: now, staleAfter: 86_400),
++            managerRecordCount: managers.count, noticeCount: notices.count, maintenance: maintenance)
++    }
++
++    // Exhaustive: adding a new engine notice forces a decision at compile time.
++    static func issue(_ notice: ContinuumRenewalReport.Notice) -> ActivityEvidence.Issue {
++        switch notice {
++        case .checkLastRenewal, .unverified:
++            return .unresolvedRenewal
++        case .pairAgain, .signInAgain, .closeApps, .checkClock, .newCertificate,
++             .needsAppIDs, .unknownExpiry, .unreadableChoice, .networkSignIn, .deviceConnection:
++            return .userAttention
++        case .offline, .cellular, .busy, .failed:
++            return .otherNotice
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ActivityEvidence.swift b/LiveContainerSwiftUI/Continuum/ActivityEvidence.swift
+new file mode 100644
+index 0000000..d589f8d
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ActivityEvidence.swift
+@@ -0,0 +1,65 @@
++import Foundation
++
++// Phase 6 Batch 2 preparation. Pure presentation logic; not a renewal authority.
++// No I/O, signing, credentials, scheduling, retry or mutation APIs.
++struct ActivityEvidence: Equatable {
++    enum Issue: Equatable {
++        case unresolvedRenewal, userAttention, otherNotice
++    }
++    enum State: Equatable {
++        case outcomeUnknown, inProgress, needsAttention, notChecked, recorded
++    }
++    enum Expiry: Equatable {
++        case notReported
++        case storeRecord(Date)
++        case deviceObservation(expiry: Date, observedAt: Date)
++    }
++    struct Observation: Equatable {
++        let reportedAt: Date
++        let expiry: Date?
++        let profileReadAt: Date?
++        let issue: Issue?
++    }
++    let state: State
++    let expiry: Expiry
++    let reportedAt: Date?
++    let lastReportIsStale: Bool
++
++    // 'working' is the existing engine's transient state, not a persisted
++    // pending-request indicator. The bridge must also supply unresolved.
++    static func project(
++        observation: Observation?, working: Bool, unresolved: Bool,
++        now: Date, staleAfter: TimeInterval
++    ) -> Self {
++        let valid = observation.flatMap { value -> Observation? in
++            guard value.reportedAt <= now else { return nil }
++            return value
++        }
++        let stale = valid.map { now.timeIntervalSince($0.reportedAt) > staleAfter } ?? false
++        let expiry: Expiry
++        if let value = valid, let date = value.expiry {
++            if let read = value.profileReadAt, read <= value.reportedAt {
++                expiry = .deviceObservation(expiry: date, observedAt: read)
++            } else {
++                expiry = .storeRecord(date)
++            }
++        } else {
++            expiry = .notReported
++        }
++
++        let state: State
++        if unresolved || valid?.issue == .unresolvedRenewal {
++            state = .outcomeUnknown
++        } else if working {
++            state = .inProgress
++        } else if valid?.issue == .userAttention {
++            state = .needsAttention
++        } else if valid == nil || stale || valid?.issue == .otherNotice {
++            state = .notChecked
++        } else {
++            state = .recorded
++        }
++        return Self(state: state, expiry: expiry, reportedAt: valid?.reportedAt,
++                    lastReportIsStale: stale)
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift b/LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift
+new file mode 100644
+index 0000000..1d7ee4c
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumActivityOverview.swift
+@@ -0,0 +1,69 @@
++import SwiftUI
++
++// Integrate as the existing renewal screen's overview. Keep its original
++// action sections, confirmations, maintenance checks and history below it.
++@available(iOS 17.0, *)
++struct ContinuumActivityOverview: View {
++    let readout: ActivityEngineReadout
++
++    var body: some View {
++        VStack(alignment: .leading, spacing: 12) {
++            Text("Activity")
++                .font(.system(.largeTitle, design: .rounded).weight(.bold))
++                .accessibilityAddTraits(.isHeader)
++            VStack(alignment: .leading, spacing: 8) {
++                Text(title)
++                    .font(.title2.weight(.semibold))
++                    .accessibilityAddTraits(.isHeader)
++                Text(detail).font(.body)
++                if let date = readout.evidence.reportedAt {
++                    LabeledContent("Last report") { Text(date, format: .dateTime.month().day().hour().minute()) }
++                        .font(.caption)
++                }
++                expiry
++            }
++            .padding(18)
++            .frame(maxWidth: .infinity, alignment: .leading)
++            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
++        }
++        .frame(maxWidth: .infinity, alignment: .leading)
++    }
++
++    private var title: String {
++        switch readout.evidence.state {
++        case .outcomeUnknown: return "Renewal outcome unknown"
++        case .inProgress: return "Operation in progress"
++        case .needsAttention: return "Last report needs attention"
++        case .notChecked: return "Current status unavailable"
++        case .recorded: return "Last renewal report"
++        }
++    }
++
++    private var detail: String {
++        switch readout.evidence.state {
++        case .outcomeUnknown: return "An earlier operation may not have finished. Review its recorded status below."
++        case .inProgress: return "Wait for the operation to finish. A result has not been established."
++        case .needsAttention: return "Review the engine's recorded notices and available actions below."
++        case .notChecked: return "The current signature status is not established here. The signing manager may have more information."
++        case .recorded: return "A report was recorded. It does not establish the current signature status."
++        }
++    }
++
++    @ViewBuilder private var expiry: some View {
++        switch readout.evidence.expiry {
++        case .notReported:
++            Text("No host expiry reported").font(.caption).foregroundStyle(.secondary)
++        case .storeRecord(let expiry):
++            LabeledContent("Store-reported host expiry") { Text(expiry, style: .date) }
++                .font(.subheadline)
++        case .deviceObservation(let expiry, let observedAt):
++            LabeledContent("Observed host expiry") { Text(expiry, style: .date) }
++                .font(.subheadline)
++            LabeledContent("Observed at") { Text(observedAt, format: .dateTime.month().day().hour().minute()) }
++                .font(.caption)
++        }
++        if readout.evidence.lastReportIsStale {
++            Text("Report is more than a day old.").font(.caption).foregroundStyle(.secondary)
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift b/LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift
+new file mode 100644
+index 0000000..c74e662
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumEcosystem.swift
+@@ -0,0 +1,168 @@
++import SwiftUI
++import UIKit
++
++// Actual local sharing and manual receiving only. No account, app package,
++// pairing, network probe, or transfer is performed by this view.
++@available(iOS 17.0, *)
++struct ContinuumEcosystem: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    let openDiscover: () -> Void
++    let openActivity: () -> Void
++    private var discoveryAvailable: Bool { sharedModel.tabLayout.isVisible("repos") }
++
++    var body: some View {
++        NavigationStack {
++            List {
++                Section {
++                    NavigationLink {
++                        ContinuumShareSource()
++                    } label: {
++                        item("Share a repository", "Send a link, not an app or its data.", "square.and.arrow.up")
++                    }
++                    NavigationLink {
++                        ContinuumReceiveSource(discoveryAvailable: discoveryAvailable, openDiscover: openDiscover)
++                    } label: {
++                        item("Review a received link", "Check the address before adding it in Discover.", "link")
++                    }
++                } header: { Text("Sharing") }
++
++                Section {
++                    item("Transfer apps", "Device compatibility and data transfer are not available yet.", "iphone.and.arrow.forward")
++                        .foregroundStyle(.secondary)
++                    item("Your devices", "Device connections are not available yet.", "ipad.and.iphone")
++                        .foregroundStyle(.secondary)
++                    item("Mac companion", "Mac-assisted renewal and recovery are not available yet.", "macbook")
++                        .foregroundStyle(.secondary)
++                    Button(action: openActivity) {
++                        item("View renewal options", "See the options currently available in Activity.", "waveform.path.ecg")
++                    }
++                } header: { Text("Connections") }
++            }
++            .navigationTitle("Ecosystem")
++        }
++    }
++
++    private func item(_ title: String, _ detail: String, _ symbol: String) -> some View {
++        Label {
++            VStack(alignment: .leading, spacing: 4) {
++                Text(title).font(.body.weight(.medium))
++                Text(detail).font(.footnote).foregroundStyle(.secondary)
++            }
++            .frame(minHeight: 44, alignment: .leading)
++        } icon: { Image(systemName: symbol) }
++    }
++}
++
++@available(iOS 17.0, *)
++private struct ContinuumShareSource: View {
++    @Environment(\.scenePhase) private var scenePhase
++    @State private var links: [URL] = []
++    @State private var selected: URL?
++    private func refresh() {
++        links = ContinuumRepositoryLink.savedLinks(
++            UserDefaults.standard.array(forKey: ReposPolicy.defaultsKey) as? [String] ?? []
++        )
++        if let selected, !links.contains(selected) { self.selected = nil }
++    }
++
++    var body: some View {
++        List {
++            Section {
++                if links.isEmpty {
++                    Text("No shareable repository links. Add a public HTTPS repository in Discover first.")
++                        .foregroundStyle(.secondary)
++                }
++                ForEach(links, id: \.absoluteString) { link in
++                    Button {
++                        refresh()
++                        if links.contains(link) { selected = link }
++                    } label: {
++                        HStack {
++                            Text(link.absoluteString).foregroundStyle(.primary)
++                                .fixedSize(horizontal: false, vertical: true)
++                            Spacer(minLength: 8)
++                            if selected == link { Image(systemName: "checkmark").accessibilityHidden(true) }
++                        }
++                        .frame(minHeight: 44)
++                    }
++                    .accessibilityAddTraits(selected == link ? .isSelected : [])
++                }
++            } header: { Text("Saved repositories") } footer: {
++                Text("Links containing credentials, query parameters or fragments are not offered. Only share a repository address you know is public; paths can still contain private information.")
++            }
++            if let selected, links.contains(selected) {
++                Section {
++                    Text(selected.absoluteString).textSelection(.enabled)
++                    ShareLink(item: selected.absoluteString) {
++                        Label("Share link", systemImage: "square.and.arrow.up").frame(minHeight: 44)
++                    }
++                } header: { Text("What will be shared") } footer: {
++                    Text("Only the address is sent to the share sheet. The recipient can add it manually in Continuum’s Discover tab. No app, app data or account information is included by Continuum.")
++                }
++            }
++        }
++        .navigationTitle("Share a repository")
++        .onAppear(perform: refresh)
++        .onChange(of: scenePhase) { _, phase in if phase == .active { refresh() } }
++    }
++}
++
++@available(iOS 17.0, *)
++private struct ContinuumReceiveSource: View {
++    let discoveryAvailable: Bool
++    let openDiscover: () -> Void
++    @State private var entered = ""
++    @State private var reviewed: URL?
++    @State private var didReview = false
++
++    var body: some View {
++        List {
++            Section {
++                Text("Continuum cannot confirm who sent a link or whether its publisher is trustworthy.")
++                    .foregroundStyle(.secondary)
++                TextField("Repository HTTPS address", text: $entered, axis: .vertical)
++                    .textInputAutocapitalization(.never).autocorrectionDisabled()
++                    .keyboardType(.URL).lineLimit(2...5)
++                    .onChange(of: entered) { _, _ in reviewed = nil; didReview = false }
++                Button("Check address") {
++                    reviewed = ContinuumRepositoryLink.publicLink(entered)
++                    didReview = true
++                }
++                .frame(minHeight: 44)
++                .disabled(entered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++                if didReview && reviewed == nil {
++                    Text("Use a complete public HTTPS repository address without credentials, query parameters or a fragment.")
++                        .foregroundStyle(.secondary)
++                }
++            } header: { Text("Received link") }
++            if let reviewed {
++                Section {
++                    Text(reviewed.absoluteString).textSelection(.enabled)
++                    Text("Address format checked only. Nothing has been downloaded or added.")
++                        .font(.footnote).foregroundStyle(.secondary)
++                    Button {
++                        guard discoveryAvailable,
++                              ContinuumRepositoryLink.publicLink(entered) == reviewed else { return }
++                        UIPasteboard.general.setItems([[UTTypeIdentifier.plainText: reviewed.absoluteString]],
++                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
++                        openDiscover()
++                    } label: {
++                        Label("Copy link and open Discover", systemImage: "doc.on.doc").frame(minHeight: 44)
++                    }
++                    .disabled(!discoveryAvailable)
++                    if !discoveryAvailable {
++                        Text("Repositories are unavailable here. Enable them in the main Continuum first.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
++                } header: { Text("Review address") } footer: {
++                    Text("In Discover, open repository management and paste the copied address. The existing repository checks and confirmation still apply.")
++                }
++            }
++        }
++        .navigationTitle("Received link")
++    }
++}
++
++// The pasteboard is written only after the explicit Copy action; the link is
++// never automatically read, and the copy expires after five minutes.
++private enum UTTypeIdentifier { static let plainText = "public.utf8-plain-text" }
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift b/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift
+index 475af85..2f79639 100644
+--- a/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift
++++ b/LiveContainerSwiftUI/Continuum/ContinuumLibrary.swift
+@@ -196,7 +196,9 @@ struct LibraryTile: View {
+         Button { world.open(app) } label: {
+             VStack(spacing: 6) {
+                 LibraryIcon(app: app).modifier(LibraryStateLook(app: app, side: 60))
+-                Text(app.name).font(.caption).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.primary)
++                if world.showGridNames {
++                    Text(app.name).font(.caption).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.primary)
++                }
+             }
+             .frame(maxWidth: .infinity)
+         }
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift b/LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift
+new file mode 100644
+index 0000000..8ff0c30
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumRepositoryLink.swift
+@@ -0,0 +1,23 @@
++import Foundation
++
++// A link is not a package or proof of publisher identity. This adapter never
++// fetches anything; Discover remains the only repository admission path.
++enum ContinuumRepositoryLink {
++    static func publicLink(_ raw: String) -> URL? {
++        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !value.isEmpty, value.utf8.count <= 4096,
++              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
++              let parts = URLComponents(string: value),
++              parts.scheme?.lowercased() == "https",
++              parts.user == nil, parts.password == nil,
++              parts.percentEncodedQuery == nil, parts.percentEncodedFragment == nil,
++              case .compatible(let url) = ReposURLValidator.classifyStoredSourceURL(value)
++        else { return nil }
++        return url
++    }
++
++    static func savedLinks(_ values: [String]) -> [URL] {
++        var seen = Set<String>()
++        return values.compactMap(publicLink).filter { seen.insert($0.absoluteString).inserted }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+index d193cc4..5f4ae3f 100644
+--- a/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
++++ b/LiveContainerSwiftUI/Continuum/ContinuumShell.swift
+@@ -1,6 +1,7 @@
+ // Continuum's five tabs on the engine (Phase 6, Batch 1). The Library is Continuum's own, on the engine's apps.
+-// Discover, Activity and Settings show the engine's own screens (Repos, Renewal, Settings) until their batches replace
+-// them; Ecosystem says honestly that nothing is there yet. The tags are the engine's own where a screen is the
++// Discover and Settings are Continuum's own on the engine's Repos and preferences, and Activity is the engine's
++// Renewal screen with Continuum's overview (Batch 2). Ecosystem shares and receives source links only, without network
++// or install work. The tags are the engine's own where a screen is the
+ // engine's, so its links (a repository, a certificate) still land on the right tab.
+ 
+ import SwiftUI
+@@ -41,7 +42,7 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+                 .tabItem { Label("Discover", systemImage: "safari") }.tag("repos")
+             activity
+                 .tabItem { Label("Activity", systemImage: "waveform.path.ecg") }.tag("renewal")
+-            ContinuumEcosystemPending()
++            ContinuumEcosystem(openDiscover: { selection = "repos" }, openActivity: { selection = "renewal" })
+                 .tabItem { Label("Ecosystem", systemImage: "laptopcomputer.and.iphone") }.tag("ecosystem")
+             settings
+                 .tabItem { Label("Settings", systemImage: "gearshape") }.tag("settings")
+@@ -64,18 +65,6 @@ struct ContinuumShell<Discover: View, Activity: View, Settings: View, Tweaks: Vi
+     }
+ }
+ 
+-/// No engine work exists yet for Share, Receive or the Mac: nothing is offered that can't be done.
+-@available(iOS 17.0, *)
+-struct ContinuumEcosystemPending: View {
+-    var body: some View {
+-        NavigationStack {
+-            ContentUnavailableView("Not available yet", systemImage: "laptopcomputer.and.iphone",
+-                                   description: Text("Sharing apps, receiving them and working with a Mac come in a later version. Nothing here is connected."))
+-                .navigationTitle("Ecosystem")
+-        }
+-    }
+-}
+-
+ enum ContinuumInterface {
+     /// The Continuum tabs need iOS 17. Earlier versions keep the engine's own tabs.
+     static var isAvailable: Bool {
+diff --git a/LiveContainerSwiftUI/Continuum/EngineWorld.swift b/LiveContainerSwiftUI/Continuum/EngineWorld.swift
+index 444cd49..90cc792 100644
+--- a/LiveContainerSwiftUI/Continuum/EngineWorld.swift
++++ b/LiveContainerSwiftUI/Continuum/EngineWorld.swift
+@@ -66,6 +66,9 @@ final class EngineWorld: ObservableObject {
+     @Published var asList: Bool {
+         didSet { defaults.set(asList, forKey: Self.listKey) }
+     }
++    @Published var showGridNames: Bool {
++        didSet { defaults.set(showGridNames, forKey: Self.gridNamesKey) }
++    }
+     @Published var query = ""
+     @Published var said = ""
+     @Published var showStatus = false
+@@ -78,6 +81,7 @@ final class EngineWorld: ObservableObject {
+ 
+     static let pinsKey = "ContinuumLibraryPinned"
+     static let listKey = "ContinuumLibraryAsList"
++    static let gridNamesKey = "ContinuumLibraryShowGridNames"
+     private let defaults: UserDefaults
+     private var watching: AnyCancellable?
+ 
+@@ -86,6 +90,7 @@ final class EngineWorld: ObservableObject {
+         self.defaults = defaults
+         pinned = defaults.stringArray(forKey: Self.pinsKey) ?? []
+         asList = defaults.bool(forKey: Self.listKey)
++        showGridNames = defaults.object(forKey: Self.gridNamesKey) as? Bool ?? true
+         self.signature = signature()
+         source = model
+         // The engine's list, in its own order; it changes when an app is added, removed or hidden there. Hidden apps
+diff --git a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+index f65f271..15b2ad7 100644
+--- a/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
++++ b/LiveContainerSwiftUI/Views/Renewal/LCRenewalView.swift
+@@ -11,6 +11,7 @@ struct LCRenewalView: View {
+     @EnvironmentObject private var sharedModel: SharedModel
+     @ObservedObject private var renewals = ContinuumRenewalCenter.shared
+     @State private var readout: ContinuumDashboardReadout?
++    @State private var activityReport: ContinuumRenewalReport?
+     @State private var updating = false
+     @State private var closing = false
+     @State private var confirmClear = false
+@@ -20,10 +21,31 @@ struct LCRenewalView: View {
+ 
+     private var sessions: [WarmSessionCoordinator.Session] { readout?.status?.sessions ?? [] }
+ 
++    // Phase 6 Activity: same engine, same existing controls, read-only presentation.
++    private var continuumActivity: ActivityEngineReadout {
++        let maintenance: ActivityEngineReadout.Maintenance
++        switch readout?.status?.maintenance {
++        case nil: maintenance = .unavailable
++        case .idle?, .recoveredBeforeDispatch?: maintenance = .idle
++        case .reserved?: maintenance = .reserved
++        case .unresolved?: maintenance = .unresolved
++        }
++        return ActivityEngineReadout.make(report: activityReport, maintenance: maintenance,
++                                          working: renewals.isWorking,
++                                          problemReported: renewals.problem != nil, now: Date())
++    }
++
+     var body: some View {
+         NavigationView {
+             List {
+-                Section(header: Text("Renewal")) {
++                if #available(iOS 17.0, *), ContinuumInterface.isAvailable {
++                    Section {
++                        ContinuumActivityOverview(readout: continuumActivity)
++                            .listRowBackground(Color.clear)
++                            .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
++                    }
++                }
++                Section(header: Text(ContinuumInterface.isAvailable ? "Device operations" : "Renewal")) {
+                     VStack(alignment: .leading, spacing: 6) {
+                         Text(summary.title).font(.title2.bold())
+                         Text(summary.detail).font(.subheadline).foregroundColor(.secondary)
+@@ -59,10 +81,15 @@ struct LCRenewalView: View {
+                         .font(.caption).foregroundColor(.secondary)
+                 }
+             }
+-            .navigationTitle("Renewal")
++            .navigationTitle(ContinuumInterface.isAvailable ? "" : "Renewal")
+         }
+         .navigationViewStyle(StackNavigationViewStyle())
+         .task { await reload() }
++        .onChange(of: renewals.lastReport) { _ in
++            // Read the latest persisted evidence, not a possibly superseded
++            // publisher value delayed while this view was updating.
++            if ContinuumInterface.isAvailable { activityReport = renewals.report() }
++        }
+         .onChange(of: scenePhase) { phase in
+             if phase == .active { Task { await reload() } }
+         }
+@@ -87,12 +114,12 @@ struct LCRenewalView: View {
+ 
+     @ViewBuilder
+     private var automaticSection: some View {
+-        let report = renewals.lastReport
++        let report = ContinuumInterface.isAvailable ? activityReport : renewals.lastReport
+         Section(header: Text("Automatic renewal")) {
+             Toggle("Renew automatically", isOn: Binding(get: { renewals.isAllowed }, set: { isOn in
+                 if isOn { confirmAutomatic = true } else { setAutomatic(false) }
+             }))
+-            if let manager = report?.apps.first(where: \.isManager), let expiry = manager.expiry {
++            if !ContinuumInterface.isAvailable, let manager = report?.apps.first(where: \.isManager), let expiry = manager.expiry {
+                 VStack(alignment: .leading, spacing: 2) {
+                     valueRow("Continuum works until", expiry.formatted(date: .abbreviated, time: .shortened))
+                     Text(manager.readAt == nil ? "Not checked on this device" : "Checked on this device")
+@@ -127,7 +154,11 @@ struct LCRenewalView: View {
+                         await renewals.look(.user, apps: due)
+                         await reload()
+                     }
+-                }.disabled(renewals.isWorking || due.isEmpty)
++                }.disabled(renewals.isWorking || due.isEmpty ||
++                           (ContinuumInterface.isAvailable &&
++                            (continuumActivity.maintenance != .idle ||
++                             continuumActivity.evidence.state == .outcomeUnknown ||
++                             renewals.problem != nil)))
+             }
+         }
+     }
+@@ -343,6 +374,10 @@ struct LCRenewalView: View {
+             return ContinuumDashboardReadout(snapshot: inventory, status: try? MultitaskManager.status())
+         }.value
+         readout = next
++        // Re-read after the asynchronous status check so a concurrently published
++        // scheduler result cannot be overwritten by an earlier detached read.
++        // The engine's bounded, read-only report reader validates the file.
++        if ContinuumInterface.isAvailable { activityReport = renewals.report() }
+         return next.status
+     }
+ }
