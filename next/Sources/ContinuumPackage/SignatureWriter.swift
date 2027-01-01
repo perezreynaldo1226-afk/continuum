@@ -126,3 +126,62 @@ public enum SignatureWriter {
     static func be(_ v: UInt32) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
     static func be64(_ v: UInt64) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
 }
+
+// MARK: SuperBlob and the program around it
+
+extension SignatureWriter {
+    /// A SuperBlob holding `blobs` in the order given: (slot type, blob).
+    public static func superBlob(_ blobs: [(type: UInt32, blob: Data)]) -> Data {
+        let header = 12 + blobs.count * 8
+        var index = Data(), body = Data(), offset = header
+        for (type, blob) in blobs {
+            index += be(type) + be(UInt32(offset))
+            body += blob
+            offset += blob.count
+        }
+        return be(CodeSignature.superBlobMagic) + be(UInt32(offset)) + be(UInt32(blobs.count)) + index + body
+    }
+
+    /// A thin 64-bit program ready for a signature of `reserve` bytes: everything before its signature (the bytes the
+    /// code hashes cover, `codeLimit` long), with LC_CODE_SIGNATURE and __LINKEDIT sized for it. The program must
+    /// already have LC_CODE_SIGNATURE (linkers add one to every arm64 program) with its signature at the file's end.
+    public static func prepare(_ slice: Data, reserve: Int) throws -> Data {
+        func fail(_ why: String) -> Problem { Problem(reason: "the program can't take a signature: \(why)") }
+        guard slice.count >= 32, slice.u32(0) == 0xFEED_FACF, reserve > 0, reserve % 16 == 0 else { throw fail("not a 64-bit program") }
+        let commands = Int(slice.u32(16)), size = Int(slice.u32(20))
+        guard 32 + size <= slice.count else { throw fail("load commands") }
+        var signature: Int?, linkedit: Int?
+        var at = 32
+        for _ in 0..<commands {
+            guard at + 8 <= 32 + size else { throw fail("load commands") }
+            let command = slice.u32(at), length = Int(slice.u32(at + 4))
+            guard length >= 8, at + length <= 32 + size else { throw fail("load command size") }
+            if command == 0x1D { signature = at }
+            if command == 0x19, length >= 72, slice.subdata(in: (at + 8)..<(at + 24)) == Data("__LINKEDIT".utf8) + Data(count: 6) { linkedit = at }
+            at += length
+        }
+        guard let signature, let linkedit else { throw fail("no LC_CODE_SIGNATURE or __LINKEDIT") }
+        let offset = Int(slice.u32(signature + 8)), existing = Int(slice.u32(signature + 12))
+        guard offset % 16 == 0, offset + existing == slice.count else { throw fail("its signature isn't at the end") }
+        let fileOffset = Int(u64(slice, linkedit + 40)), vmSize = u64(slice, linkedit + 32)
+        guard fileOffset <= offset, fileOffset + Int(u64(slice, linkedit + 48)) == slice.count else { throw fail("__LINKEDIT doesn't end with the signature") }
+        var out = slice.prefix(offset)
+        out.replaceSubrange((out.startIndex + signature + 12)..<(out.startIndex + signature + 16), with: le(UInt32(reserve)))
+        let fileSize = UInt64(offset + reserve - fileOffset)
+        // __LINKEDIT's memory size covers its file size, in whole 16 KiB pages, never shrinking below what it was.
+        let pages = (fileSize + 0x3FFF) & ~UInt64(0x3FFF)
+        out.replaceSubrange((out.startIndex + linkedit + 48)..<(out.startIndex + linkedit + 56), with: le64(fileSize))
+        out.replaceSubrange((out.startIndex + linkedit + 32)..<(out.startIndex + linkedit + 40), with: le64(max(vmSize, pages)))
+        return Data(out)
+    }
+
+    /// The signed program: `prepared` (from `prepare`), then the SuperBlob, then zeros up to `reserve`.
+    public static func finish(_ prepared: Data, superBlob: Data, reserve: Int) throws -> Data {
+        guard superBlob.count <= reserve else { throw Problem(reason: "the signature is \(superBlob.count) bytes, more than the \(reserve) reserved") }
+        return prepared + superBlob + Data(count: reserve - superBlob.count)
+    }
+
+    static func u64(_ data: Data, _ at: Int) -> UInt64 { UInt64(data.u32(at)) | UInt64(data.u32(at + 4)) << 32 }
+    static func le(_ v: UInt32) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+    static func le64(_ v: UInt64) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
+}

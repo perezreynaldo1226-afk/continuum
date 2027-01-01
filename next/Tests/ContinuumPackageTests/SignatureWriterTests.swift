@@ -96,3 +96,55 @@ final class SignatureWriterTests: XCTestCase {
         return try SignatureWriter.codeDirectory(input, program: slice)
     }
 }
+
+extension SignatureWriterTests {
+    /// Each signed program in a real package: cut at its signature, prepared with the same reserve and given a SuperBlob
+    /// rebuilt from its own blobs, is the original byte for byte. With a different reserve and a rebuilt CodeDirectory,
+    /// the program still reads and every code hash checks.
+    func testRealProgramsRebuildAroundTheirSignatures() throws {
+        guard let path = ProcessInfo.processInfo.environment["CONTINUUM_TEST_IPA"] else { throw XCTSkip("no real package given") }
+        let zip = try ZipArchive(source: try FileSource(URL(fileURLWithPath: path)))
+        var rebuilt = 0, resigned = 0
+        for entry in zip.entries where !entry.isDirectory && entry.isExecutable {
+            guard let slices = try? CodeSignature.slices(try zip.read(entry)) else { continue }
+            for (_, slice) in slices {
+                guard let range = try CodeSignature.signatureRange(slice), let signature = try? CodeSignature(slice: slice) else { continue }
+                let original = slice.subdata(in: range)
+                let count = Int(original.be32(8))
+                let order = (0..<count).map { original.be32(12 + $0 * 8) }
+                let blob = SignatureWriter.superBlob(order.map { ($0, signature.blobs[$0]!) })
+                let prepared = try SignatureWriter.prepare(slice, reserve: range.count)
+                XCTAssertEqual(prepared, slice.prefix(range.lowerBound), "\(entry.name): prepared header")
+                XCTAssertEqual(try SignatureWriter.finish(prepared, superBlob: blob, reserve: range.count), slice, entry.name)
+                rebuilt += 1
+
+                // A larger reserve: the header changes, so the code hashes change; rebuild the directory and check.
+                let reserve = (range.count + 0x4000 + 15) & ~15
+                let bigger = try SignatureWriter.prepare(slice, reserve: reserve)
+                guard let directory = signature.directories.first(where: { $0.version == 0x20400 }) else { continue }
+                var input = SignatureWriter.DirectoryInput(identifier: directory.identifier, teamIdentifier: directory.teamIdentifier,
+                                                           codeLimit: bigger.count)
+                input.flags = directory.flags
+                input.specialHashes = directory.specialHashes
+                input.execSegmentBase = directory.execSegmentBase ?? 0
+                input.execSegmentLimit = directory.execSegmentLimit ?? 0
+                input.execSegmentFlags = directory.execSegmentFlags ?? 0
+                let blobs = order.filter { $0 != 0 && !(0x1000..<0x1005).contains($0) }.map { ($0, signature.blobs[$0]!) }
+                let resignedProgram = try SignatureWriter.finish(bigger, superBlob: SignatureWriter.superBlob(
+                    [(0, try SignatureWriter.codeDirectory(input, program: bigger))] + blobs), reserve: reserve)
+                let check = try CodeSignature(slice: resignedProgram).check(slice: resignedProgram, infoPlist: nil, codeResources: nil)
+                XCTAssertEqual(check.code, [], entry.name)
+                // Its __LINKEDIT and LC_CODE_SIGNATURE agree with the new layout (prepare refuses any other).
+                XCTAssertEqual(try SignatureWriter.prepare(resignedProgram, reserve: reserve), bigger, entry.name)
+                resigned += 1
+            }
+        }
+        print("REBUILT \(rebuilt) programs byte for byte; RELAID \(resigned) with a larger signature")
+        XCTAssertGreaterThan(rebuilt, 0)
+    }
+
+    func testPreparingRefusesProgramsItCantSign() {
+        XCTAssertThrowsError(try SignatureWriter.prepare(Data("not a program".utf8), reserve: 16))
+        XCTAssertThrowsError(try SignatureWriter.finish(Data(), superBlob: Data(count: 32), reserve: 16))
+    }
+}
