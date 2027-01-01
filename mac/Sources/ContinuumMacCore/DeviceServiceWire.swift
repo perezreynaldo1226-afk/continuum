@@ -206,6 +206,9 @@ enum InstallProxyWire {
 protocol DeviceWireSessionProvider: RouteObservationProviding {
     func reserve(_ receipt: StageReceipt) throws
     func openAFC(on binding: TransportBinding) throws -> any DeviceServiceStream
+    // nil previousFingerprint requires verified absence, never a blind overwrite.
+    // Ordinary updates without a reviewed previous fingerprint cannot use
+    // this path to replace an installed app.
     func withDispatchPermit(_ receipt: StageReceipt, expectedSHA256: String, previousFingerprint: String?,
                             _ send: (any DeviceServiceStream) -> SubmitResult) -> SubmitResult
     func readInstalled(appIdentifier: String, on binding: TransportBinding) -> InstalledCodeEvidence?

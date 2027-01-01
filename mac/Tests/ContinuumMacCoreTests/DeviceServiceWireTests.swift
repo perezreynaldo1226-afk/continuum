@@ -15,6 +15,8 @@ private final class WireFixture: DeviceWireSessionProvider, @unchecked Sendable 
     var corruptSequence = false
     var tamperAtPermit = false
     var previousFingerprint: String?
+    var changePriorAtPermit = false
+    var onInstall: (() -> Void)?
     init(_ binding: TransportBinding) { self.binding = binding }
     func observeRoute(for plan: InstallPlan) -> RouteObservation? {
         RouteObservation(binding: binding, observedAt: Date(), reachability: .available,
@@ -36,8 +38,9 @@ private final class WireFixture: DeviceWireSessionProvider, @unchecked Sendable 
             return .refused("invalid fixture receipt")
         }
         if tamperAtPermit { files[path] = Data("changed in final gap".utf8) }
+        if changePriorAtPermit { self.previousFingerprint = "changed at final permit" }
         guard let bytes = files[path], SigningIdentityMatcher.digest(bytes) == expectedSHA256,
-              previousFingerprint == nil || previousFingerprint == self.previousFingerprint else {
+              previousFingerprint == self.previousFingerprint else {
             return .refused("fixture atomic dispatch condition changed")
         }
         return send(ProxyFixtureStream(self, path: path))
@@ -124,6 +127,7 @@ private final class ProxyFixtureStream: DeviceServiceStream {
               request["ClientOptions"] as? [String: String] == ["PackageType": "Developer"]
         else { throw MobileWireProblem.malformed }
         fixture.requests += 1
+        fixture.onInstall?()
         reply = try InstallProxyWire.frame(fixture.response)
     }
     func receive(exactly length: Int, until: Date) throws -> Data {
@@ -181,6 +185,11 @@ final class DeviceServiceWireTests: XCTestCase {
         guard case .refused = channel.dispatch(receipt, on: fixture.binding, expectedSHA256: plan.signedSHA256!, expectedPreviousFingerprint: "old") else {
             return XCTFail("must reject wrong previous identity")
         }
+        fixture.previousFingerprint = "unexpected installed state"
+        guard case .refused = channel.dispatch(receipt, on: fixture.binding, expectedSHA256: plan.signedSHA256!, expectedPreviousFingerprint: nil) else {
+            return XCTFail("fresh dispatch must not overwrite a known prior app")
+        }
+        fixture.previousFingerprint = nil
         fixture.tamperAtPermit = true
         guard case .refused = channel.dispatch(receipt, on: fixture.binding, expectedSHA256: plan.signedSHA256!, expectedPreviousFingerprint: nil) else {
             return XCTFail("must reject changes at permit")
@@ -209,5 +218,146 @@ final class DeviceServiceWireTests: XCTestCase {
             XCTAssertEqual(fixture.requests, 1)
             XCTAssertEqual(transfer.reconcile(plan), .unknown)
         }
+    }
+}
+
+private final class WireRefreshEvidence: RefreshEvidenceProviding, @unchecked Sendable {
+    var before: RefreshReviewEvidence?
+    var after: RefreshFacts?
+    init(_ before: RefreshReviewEvidence) { self.before = before }
+    func beforeRefresh(_ plan: InstallPlan) -> RefreshReviewEvidence? { before }
+    func afterRefresh(_ plan: InstallPlan) -> RefreshFacts? { after }
+}
+
+final class WireRefreshTests: XCTestCase {
+    private struct Rehearsal {
+        let bytes: Data
+        let plan: InstallPlan
+        let fixture: WireFixture
+        let evidence: WireRefreshEvidence
+        let newFacts: RefreshFacts
+        let code: InstalledCodeEvidence
+    }
+
+    private func setup(_ route: DeviceTransport) throws -> Rehearsal {
+        let clock = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let binding = TransportBinding(deviceReference: "fixture", transport: route,
+                                       adapter: "fixture-wire", routeSession: "one-session")
+        let fixture = WireFixture(binding)
+        let program = Data("same original app, renewed code signature fixture".utf8)
+        let profile = Data("renewed disposable profile".utf8)
+        let hash = SigningIdentityMatcher.digest(program)
+        let profileHash = SigningIdentityMatcher.digest(profile)
+        let identity = RefreshIdentity(device: binding.deviceReference, appIdentifier: "com.example.app",
+            version: "1.0", build: "7", signerSHA256: String(repeating: "a", count: 64),
+            entitlementPolicySHA256: String(repeating: "b", count: 64),
+            unsignedArtifactSHA256: String(repeating: "c", count: 64))
+        let sentinel = String(repeating: "d", count: 64)
+        func facts(hours: Double, profile: String, executable: String, sentinel: String?) -> RefreshFacts {
+            RefreshFacts(state: RefreshState(identity: identity, roles: ["host"],
+                profilesExpire: ["host": clock.addingTimeInterval(hours * 3600)],
+                certificateExpires: clock.addingTimeInterval(200 * 3600), observedAt: clock,
+                inventoryComplete: true, unresolvedOperation: false),
+                profileSHA256: ["host": profile], executableSHA256: executable, sentinelSHA256: sentinel)
+        }
+        let old = facts(hours: 20, profile: String(repeating: "e", count: 64),
+                        executable: String(repeating: "f", count: 64), sentinel: sentinel)
+        let proposed = facts(hours: 100, profile: profileHash, executable: hash, sentinel: nil)
+        let renewed = facts(hours: 100, profile: profileHash, executable: hash, sentinel: sentinel)
+        let backup = RefreshBackupEvidence(previousFingerprint: try XCTUnwrap(old.fingerprint),
+                            backupSHA256: String(repeating: "1", count: 64),
+                            sentinelSHA256: sentinel, verifiedReadback: true)
+        let review = RefreshReviewEvidence(installed: old, candidate: proposed, backup: backup)
+        var zip = ZipFixture()
+        zip.add("Payload/Example.app/Info.plist", PackageInspectionTests.app(), method: 0)
+        zip.add("Payload/Example.app/App", program, method: 0)
+        zip.add("Payload/Example.app/embedded.mobileprovision", profile, method: 0)
+        let bytes = zip.bytes
+        let draft = InstallPlan(kind: .update, device: identity.device, appIdentifier: identity.appIdentifier,
+            version: identity.version, build: identity.build, packageSHA256: identity.unsignedArtifactSHA256,
+            signedSHA256: SigningIdentityMatcher.digest(bytes), signerSHA256: identity.signerSHA256,
+            profiles: ["host": profileHash], budget: ResourceBudget(), before: nil,
+            signingPolicy: SigningPolicy(team: "FIXTURE", applicationIdentifier: "FIXTURE.com.example.app",
+                entitlementsSHA256: identity.entitlementPolicySHA256), transportBinding: binding)
+        let plan = try RefreshExecutionGate.prepare(draft: draft, evidence: review,
+            observation: try XCTUnwrap(fixture.observeRoute(for: draft)), now: Date())
+        fixture.previousFingerprint = try XCTUnwrap(plan.refreshBinding).previousFingerprint
+        let code = InstalledCodeEvidence(binding: binding, observedAt: clock, identifier: identity.appIdentifier,
+            version: identity.version, build: identity.build, signerSHA256: identity.signerSHA256,
+            executableSHA256: hash, profiles: plan.profiles, independentlyRead: true)
+        return Rehearsal(bytes: bytes, plan: plan, fixture: fixture, evidence: WireRefreshEvidence(review),
+                         newFacts: renewed, code: code)
+    }
+
+    private func adapter(_ t: Rehearsal) throws -> RefreshExecutionAdapter {
+        try RefreshExecutionAdapter(candidate: t.bytes, plan: t.plan, channel: WireBoundChannel(provider: t.fixture),
+                                    evidence: t.evidence)
+    }
+
+    private func reviewed(_ c: OperationCoordinator, _ plan: InstallPlan) throws -> OperationRecord {
+        var record = try c.begin(plan)
+        try c.review(&record)
+        try c.authorize(&record, digest: plan.digest)
+        return record
+    }
+
+    func testInPlaceRefreshAcrossBothFramedRoutesWithDurableConsent() throws {
+        for route in [DeviceTransport.usb, .wireless] {
+            let t = try setup(route)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("wire-refresh-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let j = try OperationJournal(folder: folder), c = OperationCoordinator(journal: j, adapter: try adapter(t))
+            var r = try reviewed(c, t.plan)
+            let id = r.id
+            t.fixture.onInstall = {
+                XCTAssertEqual(try? j.read(id).get().state, .dispatchRecorded)
+                t.fixture.evidence = t.code
+                t.evidence.after = t.newFacts
+            }
+            defer { t.fixture.onInstall = nil }
+            XCTAssertEqual(try c.run(&r), .corroborated)
+            XCTAssertEqual(t.fixture.requests, 1)
+            XCTAssertEqual(t.fixture.files.values.first, t.bytes)
+            XCTAssertTrue(j.open.isEmpty)
+            XCTAssertThrowsError(try c.run(&r))
+            XCTAssertEqual(t.fixture.requests, 1)
+        }
+    }
+
+    func testPriorIdentityChangedAtWirePermitCannotRefresh() throws {
+        let t = try setup(.wireless)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("wire-refresh-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let c = OperationCoordinator(journal: try OperationJournal(folder: folder), adapter: try adapter(t))
+        var r = try reviewed(c, t.plan)
+        t.fixture.changePriorAtPermit = true
+        XCTAssertEqual(try c.run(&r), .refused)
+        XCTAssertEqual(t.fixture.requests, 0)
+        XCTAssertEqual(t.fixture.files.values.first, t.bytes)
+    }
+
+    func testLostWireReplyRequiresFreshCodeExpiryAndDataProofAfterRestart() throws {
+        let t = try setup(.wireless)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("wire-refresh-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let j = try OperationJournal(folder: folder), c = OperationCoordinator(journal: j, adapter: try adapter(t))
+        var r = try reviewed(c, t.plan)
+        t.fixture.loseReply = true
+        XCTAssertEqual(try c.run(&r), .awaitingEvidence)
+        XCTAssertEqual(t.fixture.requests, 1)
+        let reopened = try OperationJournal(folder: folder)
+        let recovery = OperationCoordinator(journal: reopened, adapter: try adapter(t))
+        var loaded = try reopened.read(r.id).get()
+        t.evidence.before = nil
+        t.fixture.evidence = t.code
+        XCTAssertEqual(try recovery.settle(&loaded), .awaitingEvidence)
+        let after = t.newFacts
+        t.evidence.after = RefreshFacts(state: after.state, profileSHA256: after.profileSHA256,
+            executableSHA256: after.executableSHA256, sentinelSHA256: String(repeating: "0", count: 64))
+        XCTAssertEqual(try recovery.settle(&loaded), .unresolved)
+        t.evidence.after = after
+        XCTAssertEqual(try recovery.settle(&loaded), .corroborated)
+        XCTAssertEqual(t.fixture.requests, 1)
+        XCTAssertTrue(reopened.open.isEmpty)
     }
 }
