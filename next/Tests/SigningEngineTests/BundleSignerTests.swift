@@ -215,5 +215,47 @@ final class BundleSignerTests: XCTestCase {
         XCTAssertThrowsError(try SigningEngine().verifySigned(app: prepared.app, report: report, parts: signed, profiles: profiles,
                                                               certificate: key.certificates[0]))
     }
+
+    /// An ordinary app (Sentinel built as a normal program, for the simulator) prepared for hosting with a key: its
+    /// program is converted and the app signed again, and codesign finds it valid on disk. With
+    /// CONTINUUM_CONVERTED_OUT=/absolute/new/file.ipa the prepared app is also packed there, for a simulator run.
+    func testAnOrdinaryAppIsConvertedAndSignedForHosting() throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/Sentinel")
+        let app = folder.appendingPathComponent("Payload/Sentinel.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        let sdk = try run("/usr/bin/xcrun", ["--sdk", "iphonesimulator", "--show-sdk-path"]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(try run("/usr/bin/xcrun", ["--sdk", "iphonesimulator", "swiftc", "-parse-as-library", "-O", "-target", "arm64-apple-ios16.0-simulator",
+                                                  "-sdk", sdk, source.appendingPathComponent("SentinelApp.swift").path, "-o", app.appendingPathComponent("Sentinel").path]).status, 0)
+        let template = try String(contentsOf: source.appendingPathComponent("Info.plist"), encoding: .utf8)
+        try Data(template.replacingOccurrences(of: "@IDENTIFIER@", with: "org.continuum.next.sentinel.converted").utf8)
+            .write(to: app.appendingPathComponent("Info.plist"))
+        XCTAssertEqual(try run("/usr/bin/zip", ["-q", "-r", "-X", "ordinary.ipa", "Payload"]).status, 0)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("Payload"))
+        let package = folder.appendingPathComponent("ordinary.ipa")
+        let report = try ContainerEngine().inspect(package)
+        let store = HostedStore(root: folder.appendingPathComponent("root"))
+
+        // Without a key it's refused; with one it's converted and signed.
+        XCTAssertThrowsError(try store.prepare(package, report: report, id: UUID()))
+        let hosted = try store.prepare(package, report: report, id: UUID(), key: key)
+        let program = try Data(contentsOf: store.bundle(hosted).appendingPathComponent("Sentinel"))
+        XCTAssertTrue(ProgramConverter.isLibrary(program))
+        XCTAssertNotNil(ProgramConverter.entryOffset(program))
+        let signature = try CodeSignature(slice: program)
+        XCTAssertTrue(signature.check(slice: program, infoPlist: try Data(contentsOf: store.bundle(hosted).appendingPathComponent("Info.plist")),
+                                      codeResources: try Data(contentsOf: store.bundle(hosted).appendingPathComponent("_CodeSignature/CodeResources"))).ok)
+        let verified = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-vvvv", store.bundle(hosted).path])
+        XCTAssertTrue(verified.output.contains("valid on disk"), verified.output)
+
+        if let out = ProcessInfo.processInfo.environment["CONTINUUM_CONVERTED_OUT"] {
+            let zip = Process()
+            zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            zip.currentDirectoryURL = store.bundle(hosted).deletingLastPathComponent().deletingLastPathComponent()
+            zip.arguments = ["-q", "-r", "-X", out, "Payload"]
+            try zip.run(); zip.waitUntilExit()
+            XCTAssertEqual(zip.terminationStatus, 0)
+        }
+    }
 }
 #endif

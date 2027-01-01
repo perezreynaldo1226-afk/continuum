@@ -22,7 +22,7 @@ let package = Package(
         .target(name: "ContinuumPackage"),
         .target(name: "ContainerEngine", dependencies: ["ContinuumCore", "ContinuumPackage"]),
         // Runs a hosted app inside the host's own process (the iPhone app calls it first thing at launch).
-        .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContinuumCore"]),
+        .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContinuumCore", "ContinuumPackage"]),
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
         // App data: backup, restore and encrypted export, from our phase 4 work.
         .target(name: "DataEngine"),
@@ -34,7 +34,7 @@ let package = Package(
         .testTarget(name: "ContinuumPackageTests", dependencies: ["ContinuumPackage"]),
         .testTarget(name: "ContinuumCoreTests", dependencies: ["ContinuumCore"]),
         .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine", "ContainerRuntime", "ContinuumPackage"]),
-        .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContinuumPackage"]),
+        .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContainerEngine", "ContinuumPackage"]),
         .testTarget(name: "LibraryEngineTests", dependencies: ["LibraryEngine", "ContinuumCore"]),
         .testTarget(name: "LibraryUITests", dependencies: ["LibraryUI", "LibraryEngine", "ContinuumCore"]),
     ]

@@ -2,8 +2,8 @@
 // in App/ and its data in Data/, apart from Continuum's data and every other app's. A launch is a one-time request
 // that Continuum takes when it starts, before any of its own screens; ContainerRuntime then runs the app.
 //
-// Only apps whose program is built to be loaded (a library) can be run for now. An ordinary app program has to be
-// converted and then signed with the owner's certificate first; that comes with the certificate.
+// A program built to be loaded (a library) runs as it is. An ordinary app program is converted (ProgramConverter) and
+// the whole app is then signed again with the owner's key, because its bytes changed; without a key it is refused.
 
 import ContinuumCore
 import ContinuumPackage
@@ -37,8 +37,9 @@ public struct HostedStore: Sendable {
     public func data(_ app: HostedApp) -> URL { folder(app.id).appendingPathComponent("Data", isDirectory: true) }
     var request: URL { hosted.appendingPathComponent("launch.json") }
 
-    /// Unpacks `package` (inspected as `report`) as hosted app `id`, with an empty data folder of its own.
-    public func prepare(_ package: URL, report: PackageReport, id: UUID, now: Date = Date()) throws -> HostedApp {
+    /// Unpacks `package` (inspected as `report`) as hosted app `id`, with an empty data folder of its own. `key`: the
+    /// owner's signing key, needed only when the app's program has to be converted.
+    public func prepare(_ package: URL, report: PackageReport, id: UUID, key: BundleSigner.Key? = nil, now: Date = Date()) throws -> HostedApp {
         let manager = FileManager.default
         if case .failure(let why)? = ContainerEngine().assess(report)[.hosted] { throw why }
         try manager.createDirectory(at: hosted, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -51,6 +52,9 @@ public struct HostedStore: Sendable {
                                                                   format: nil) as? [String: Any]
             guard let executable = info?["CFBundleExecutable"] as? String, !executable.contains("/") else {
                 throw Self.refuse("The app doesn't name its program.")
+            }
+            if key != nil, (try? Self.checkLoadableProgram(unpacked.appendingPathComponent(executable))) == nil {
+                try Self.convertForHosting(app: unpacked, executable: executable, key: key!, now: now)
             }
             try Self.checkLoadableProgram(unpacked.appendingPathComponent(executable))
             let data = folder.appendingPathComponent("Data")
@@ -65,6 +69,24 @@ public struct HostedStore: Sendable {
         } catch {
             try? manager.removeItem(at: folder)
             throw error
+        }
+    }
+
+    /// Converts the app's program to a loadable one and signs the whole app again with `key` (no entitlements: a
+    /// hosted app's code runs with Continuum's).
+    public static func convertForHosting(app: URL, executable: String, key: BundleSigner.Key, now: Date = Date()) throws {
+        let url = app.appendingPathComponent(executable)
+        do {
+            let converted = try ProgramConverter.convert(Data(contentsOf: url))
+            try converted.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        } catch let problem as ProgramConverter.Problem {
+            throw refuse("Its program can't be converted: \(problem.reason).")
+        }
+        // The old seal no longer matches; the new signature writes its own.
+        try? FileManager.default.removeItem(at: app.appendingPathComponent("_CodeSignature"))
+        do { _ = try BundleSigner.sign(bundle: app, entitlements: [:], key: key, now: now) } catch let problem as BundleSigner.Problem {
+            throw refuse("It couldn't be signed: \(problem.reason).")
         }
     }
 

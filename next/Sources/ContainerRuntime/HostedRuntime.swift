@@ -7,7 +7,9 @@
 
 import ContainerEngine
 import ContinuumCore
+import ContinuumPackage
 import Darwin
+import MachO
 import Foundation
 import ObjectiveC
 
@@ -25,8 +27,25 @@ public enum HostedRuntime {
         guard let handle = dlopen(program.path, RTLD_NOW | RTLD_LOCAL) else {
             throw Failure(reason: "\(app.name) couldn't be loaded: \(String(cString: dlerror()))")
         }
-        guard let symbol = dlsym(handle, "main") else { throw Failure(reason: "\(app.name) has no starting point.") }
-        return (unsafeBitCast(symbol, to: (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self), bundle)
+        // A converted app program starts where its LC_MAIN says; a library built for hosting exports main.
+        var start: UnsafeRawPointer?
+        if let offset = (try? Data(contentsOf: program)).flatMap(ProgramConverter.entryOffset), let header = loadedHeader(of: program) {
+            start = header.advanced(by: Int(offset))
+        } else if let symbol = dlsym(handle, "main") {
+            start = UnsafeRawPointer(symbol)
+        }
+        guard let start else { throw Failure(reason: "\(app.name) has no starting point.") }
+        return (unsafeBitCast(start, to: (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self), bundle)
+    }
+
+    /// The header of the loaded image from `program`.
+    static func loadedHeader(of program: URL) -> UnsafeRawPointer? {
+        let wanted = program.resolvingSymlinksInPath().path
+        for index in 0..<_dyld_image_count() {
+            guard let name = _dyld_get_image_name(index), let header = _dyld_get_image_header(index) else { continue }
+            if URL(fileURLWithPath: String(cString: name)).resolvingSymlinksInPath().path == wanted { return UnsafeRawPointer(header) }
+        }
+        return nil
     }
 
     /// Runs `app`; never returns. Call `load` first.
