@@ -3,6 +3,7 @@ import CoreFoundation
 import CryptoKit
 import Darwin
 import Foundation
+import ContinuumCore
 
 // Host-daemon discovery only. An advertised route is not pairing, an
 // authenticated device connection, an installable channel, or a trust verdict.
@@ -97,6 +98,21 @@ enum USBMuxWire {
               n.doubleValue.isFinite, n.doubleValue.rounded(.towardZero) == n.doubleValue,
               n.doubleValue >= 0, n.doubleValue <= Double(UInt32.max) else { return nil }
         return n.uint32Value
+    }
+}
+
+/// A conservative supervised wireless-test gate: no USB attachment may be
+/// advertised by the local mux daemon. This does not lock Xcode's transport.
+public enum WirelessTrialGate {
+    public static func cableFree(_ observation: USBMuxOutcome) -> Bool {
+        guard case .observed(let devices) = observation else { return false }
+        return devices.allSatisfy { $0.usbCount == 0 }
+    }
+
+    public static func requireCableFree() throws {
+        guard cableFree(USBMuxProbe().list()) else {
+            throw EngineError(.connect, .transport, "Disconnect all iOS USB cables and obtain a fresh USBMux observation before the wireless trial.")
+        }
     }
 }
 

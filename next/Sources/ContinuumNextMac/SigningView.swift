@@ -16,6 +16,9 @@ struct SigningView: View {
     @State private var signed: MacSignedFixture?
     @State private var trial: MacDeviceTrialReview?
     @State private var trialResult: MacDeviceTrialResult?
+    @State private var renewal: MacWirelessRenewalReview?
+    @State private var renewalResult: MacDeviceTrialResult?
+    @State private var renewalEvidence: MacWirelessRenewalEvidence?
     @State private var busy = false
     @State private var identityStatus = "Not checked"
     @State private var error: String?
@@ -112,7 +115,7 @@ struct SigningView: View {
                                 Button("Run supervised fresh install…") { runTrial() }
                                     .disabled(busy || trial.existing != nil || trialResult != nil ||
                                               workspace.chosen?.id != trial.device.id || workspace.transport != trial.transport)
-                                Text("Xcode controls the actual transport; this does not prove USB-only or wireless-only installation. No intentional replacement or automatic retry.")
+                                Text("For a wireless trial, disconnect all iOS USB cables. CoreDevice and USBMux are checked before and after; Xcode still manages the actual route. No automatic retry.")
                                     .font(.callout).foregroundStyle(.secondary)
                             }
                             if let trialResult {
@@ -128,6 +131,36 @@ struct SigningView: View {
                                     .font(.callout).foregroundStyle(.secondary)
                             }
                         }
+                        if review != nil {
+                            Divider()
+                            Text("Wireless renewal trial").font(.headline)
+                            Text("Choose Wireless in Install & refresh. Re-sign the same original Sentinel with a later-expiring profile, then keep the cable disconnected.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            Button("Review wireless renewal") { checkRenewal() }
+                                .disabled(busy || signed == nil || workspace.chosen == nil || workspace.transport != .network)
+                            if let renewal {
+                                Text("Current profile: \(renewal.oldProfileExpiry.formatted(date: .abbreviated, time: .shortened))")
+                                Text("New profile: \(renewal.newProfileExpiry.formatted(date: .abbreviated, time: .shortened))")
+                                Text("Sentinel opens before renewal: \(renewal.previousOpens)")
+                                Button("Renew Sentinel wirelessly…") { runRenewal() }
+                                    .disabled(busy || renewalResult != nil || workspace.chosen?.id != renewal.device || workspace.transport != .network)
+                            }
+                            if let renewalResult {
+                                Label(renewalResult.toolReportedSuccess ? "Installer reported success; awaiting Sentinel evidence" : "Installer outcome uncertain; do not retry",
+                                      systemImage: renewalResult.toolReportedSuccess ? "checkmark.circle" : "exclamationmark.triangle")
+                                Text("Open Sentinel on your iPhone, then verify below.")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("Verify renewed Sentinel") { verifyRenewal() }
+                                .disabled(busy || workspace.chosen == nil || workspace.transport != .network)
+                            if let evidence = renewalEvidence {
+                                Label("Sentinel reports newer profile and preserved data", systemImage: "checkmark.circle.fill").foregroundStyle(.teal)
+                                Text("Profile expires \(evidence.profileExpiry.formatted(date: .abbreviated, time: .shortened))")
+                                Text("Open count: \(evidence.continuity.countBefore ?? 0) → \(evidence.continuity.countAfter)")
+                                Text("Controlled fixture self-report, not a general signing or transport attestation.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         if let error {
                             Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                         }
@@ -140,17 +173,24 @@ struct SigningView: View {
         }
         .onChange(of: selectedID) { _ in clearReview() }
         .onChange(of: workspace.package?.digest) { _ in clearReview() }
-        .onChange(of: workspace.selectedDevice) { _ in trial = nil; trialResult = nil }
-        .onChange(of: workspace.transport) { _ in trial = nil; trialResult = nil }
+        .onChange(of: workspace.selectedDevice) { _ in clearDeviceReview() }
+        .onChange(of: workspace.transport) { _ in clearDeviceReview() }
     }
 
     private func clearReview() {
         review = nil
         prepared = nil
         signed = nil
+        clearDeviceReview()
+        error = nil
+    }
+
+    private func clearDeviceReview() {
         trial = nil
         trialResult = nil
-        error = nil
+        renewal = nil
+        renewalResult = nil
+        renewalEvidence = nil
     }
 
     private func discover() {
@@ -292,6 +332,67 @@ struct SigningView: View {
                 trialResult = try await MacSigningWorkflow.runDeviceTrial(signed: signed, review: review, trial: trial)
             } catch {
                 self.error = (error as? EngineError)?.message ?? "The trial stopped. Check the device before trying anything else."
+            }
+        }
+    }
+
+    private func checkRenewal() {
+        guard let signed, let review, let chosen = workspace.chosen, workspace.transport == .network else { return }
+        renewal = nil
+        renewalResult = nil
+        renewalEvidence = nil
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await MacSigningWorkflow.reviewWirelessRenewal(signed: signed, review: review, device: chosen.id)
+                guard workspace.chosen?.id == chosen.id, workspace.transport == .network,
+                      self.signed?.digest == signed.digest else { return }
+                renewal = result
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Renewal review failed."
+            }
+        }
+    }
+
+    private func runRenewal() {
+        guard let signed, let review, let renewal, workspace.chosen?.id == renewal.device,
+              workspace.transport == .network else { return }
+        let alert = NSAlert()
+        alert.messageText = "Renew Sentinel in place?"
+        alert.informativeText = """
+        App: \(renewal.identifier)
+        New profile expiration: \(renewal.newProfileExpiry.formatted())
+        Keep all iOS USB cables disconnected. This replaces the existing disposable Sentinel in place with the same app identity. Data preservation is checked afterward, not guaranteed. Xcode manages the connection; no automatic retry.
+        """
+        alert.addButton(withTitle: "Renew Sentinel")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                renewalResult = try await MacSigningWorkflow.runWirelessRenewal(signed: signed, review: review, trial: renewal)
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Renewal stopped. Verify before doing anything else."
+            }
+        }
+    }
+
+    private func verifyRenewal() {
+        guard let review, let chosen = workspace.chosen, workspace.transport == .network else { return }
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await MacSigningWorkflow.verifyWirelessRenewal(review: review, device: chosen.id)
+                guard workspace.chosen?.id == chosen.id, workspace.transport == .network else { return }
+                renewalEvidence = result
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Renewal evidence is not yet available."
             }
         }
     }

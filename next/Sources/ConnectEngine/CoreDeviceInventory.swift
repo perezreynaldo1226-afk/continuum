@@ -134,7 +134,8 @@ public struct MacCoreDeviceInventory: DeviceInventory {
     public func matchProfileTarget(device: DeviceRecord.ID, transport: DeviceRecord.Transport,
                                    profileDevices: [String]) async throws -> DeviceRecord {
         try await Task.detached(priority: .utility) {
-            try CoreDeviceInventoryReport.matchProfileTarget(
+            if transport == .network { try WirelessTrialGate.requireCableFree() }
+            return try CoreDeviceInventoryReport.matchProfileTarget(
                 Self.readReport(arguments: ["list", "devices"]), device: device,
                 transport: transport, profileDevices: profileDevices)
         }.value
