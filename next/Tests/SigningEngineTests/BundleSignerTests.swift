@@ -1,5 +1,8 @@
 #if os(macOS)
+import ContinuumCore
 import ContinuumPackage
+@testable import ContainerEngine
+@testable import SigningEngine
 import CryptoKit
 import Foundation
 import Security
@@ -71,7 +74,7 @@ final class BundleSignerTests: XCTestCase {
     }
 
     /// A throwaway bundle: an iPhone program, a framework library and an extension program, plus resources.
-    func makeBundle() throws -> URL {
+    func makeBundle(base: String? = nil) throws -> URL {
         let app = folder.appendingPathComponent("Payload/Test.app")
         let manager = FileManager.default
         for dir in ["Frameworks/T.framework", "PlugIns/E.appex", "en.lproj"] {
@@ -90,8 +93,9 @@ final class BundleSignerTests: XCTestCase {
                                                                   "CFBundlePackageType": type, "CFBundleShortVersionString": "1.0"],
                                                format: .xml, options: 0).write(to: app.appendingPathComponent(at))
         }
-        try info("Info.plist", "org.example.test.\(team)", "Test", "APPL")
-        try info("PlugIns/E.appex/Info.plist", "org.example.test.\(team).e", "E", "XPC!")
+        let base = base ?? "org.example.test.\(team)"
+        try info("Info.plist", base, "Test", "APPL")
+        try info("PlugIns/E.appex/Info.plist", base + ".e", "E", "XPC!")
         try info("Frameworks/T.framework/Info.plist", "org.example.t", "T", "FMWK")
         try Data("a resource".utf8).write(to: app.appendingPathComponent("resource.txt"))
         try Data("\"k\" = \"v\";".utf8).write(to: app.appendingPathComponent("en.lproj/Localizable.strings"))
@@ -167,6 +171,49 @@ final class BundleSignerTests: XCTestCase {
         print("CODESIGN VERIFY AFTER CHANGE:", changed.status, changed.output)
         XCTAssertNotEqual(changed.status, 0)
         XCTAssertTrue(changed.output.contains("file modified: ") && changed.output.contains("resource.txt"), changed.output)
+    }
+
+    /// The Signing engine end to end: a package inspected, planned, unpacked, prepared, signed with the test
+    /// certificate and matching test profiles, read back, packed, and the signed package inspected again.
+    func testTheSigningEngineSignsAPackageEndToEnd() throws {
+        let app = try makeBundle(base: "org.example.test")
+        XCTAssertEqual(try run("/usr/bin/zip", ["-q", "-r", "-X", "source.ipa", "Payload"]).status, 0)
+        let source = folder.appendingPathComponent("source.ipa")
+        try FileManager.default.removeItem(at: app.deletingLastPathComponent())
+        let report = try ContainerEngine().inspect(source)
+        let plan = try SigningEngine().plan(report, team: team, existing: [:])
+        XCTAssertEqual(plan.map(\.installedIdentifier), ["org.example.test.\(team)", "org.example.test.\(team).e"])
+        let unpacked = try ContainerEngine().unpack(source, report: report, into: folder.appendingPathComponent("stage"))
+        let prepared = try SigningEngine().prepare(app: unpacked, report: report, plan: plan)
+        func profile(_ identifier: String) throws -> Profile {
+            let plist: [String: Any] = ["UUID": UUID().uuidString, "TeamIdentifier": [team], "CreationDate": Date(timeIntervalSinceNow: -60),
+                                        "ExpirationDate": Date(timeIntervalSinceNow: 7 * 86400), "ProvisionedDevices": ["device-1"],
+                                        "DeveloperCertificates": key.certificates,
+                                        "Entitlements": ["application-identifier": "\(team).\(identifier)", "com.apple.developer.team-identifier": team,
+                                                         "get-task-allow": true, "keychain-access-groups": ["\(team).*"]]]
+            return try Profile(plist: PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+                               file: Data("test profile for \(identifier)".utf8))
+        }
+        let profiles = try Dictionary(uniqueKeysWithValues: plan.map { ($0.installedIdentifier, try profile($0.installedIdentifier)) })
+        let signed = try SigningEngine().sign(prepared, report: report, key: key, profiles: profiles, device: "device-1")
+        XCTAssertEqual(signed.compactMap(\.profile?.team), [team, team])
+        let package = try SigningEngine().pack(prepared, parts: signed, into: folder.appendingPathComponent("signed.ipa"))
+        XCTAssertNotEqual(package.digest, report.digest, "the signed package is a new package")
+        let again = try ContainerEngine().inspect(package.package)
+        XCTAssertEqual(again.parts.filter { $0.kind != .framework }.map(\.identifier), plan.map(\.installedIdentifier))
+        XCTAssertTrue(again.parts.allSatisfy(\.signed), "\(again.parts)")
+        let verified = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-vvvv", prepared.app.path])
+        XCTAssertTrue(verified.output.contains("valid on disk"), verified.output)
+
+        // Read back as signed by another certificate, it's refused.
+        XCTAssertNoThrow(try SigningEngine().verifySigned(app: prepared.app, report: report, parts: signed, profiles: profiles,
+                                                          certificate: key.certificates[0]))
+        XCTAssertThrowsError(try SigningEngine().verifySigned(app: prepared.app, report: report, parts: signed, profiles: profiles,
+                                                              certificate: Data("another certificate".utf8)))
+        // Changing a signed file after signing is caught by the engine's own read-back.
+        try Data("changed".utf8).write(to: prepared.app.appendingPathComponent("resource.txt"))
+        XCTAssertThrowsError(try SigningEngine().verifySigned(app: prepared.app, report: report, parts: signed, profiles: profiles,
+                                                              certificate: key.certificates[0]))
     }
 }
 #endif

@@ -1,16 +1,9 @@
 import ContinuumCore
 import CryptoKit
 import XCTest
+import ContinuumPackage
 @testable import ContainerEngine
 @testable import SigningEngine
-
-final class RecordingTool: Tool, @unchecked Sendable {
-    var calls: [[String]] = []
-    func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: Data) {
-        calls.append([program] + arguments)
-        return (0, Data())
-    }
-}
 
 final class SignerTests: XCTestCase {
     let team = "ABCDE12345"
@@ -88,54 +81,34 @@ final class SignerTests: XCTestCase {
         return (try SigningEngine().prepare(app: app, report: report, plan: plan), report)
     }
 
-    func testPartsAreSignedInsideOutAndNothingIsTrustedUntilReadBack() throws {
-        let (bundle, report) = try prepared()
-        let profiles = ["org.example.a.\(team)": try profile("org.example.a.\(team)"),
-                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget")]
-        let tool = RecordingTool()
-        // The fake codesign "succeeds" but signs nothing, so reading the result back must refuse it.
-        XCTAssertThrowsError(try SigningEngine().sign(bundle, report: report, identity: identity, profiles: profiles,
-                                                      device: "device-1", into: folder.appendingPathComponent("out.ipa"), tool: tool)) { error in
-            XCTAssertTrue((error as? EngineError)?.message.contains("no entitlements in its signature") == true, "\(error)")
-        }
-        let signs = tool.calls.filter { $0.contains("--sign") }
-        XCTAssertEqual(signs.map { URL(fileURLWithPath: $0.last!).lastPathComponent }, ["W.appex", "A.app"])
-        XCTAssertTrue(signs.allSatisfy { $0.contains("--entitlements") && $0.contains(identity) })
-        XCTAssertTrue(tool.calls.contains { $0.contains("--verify") && $0.contains("--strict") })
-        XCTAssertFalse(tool.calls.contains { $0.first == "/usr/bin/ditto" }, "nothing is packed before it checks out")
-        // Each part carries its own profile.
-        XCTAssertEqual(try Data(contentsOf: bundle.app.appendingPathComponent("PlugIns/W.appex/embedded.mobileprovision")),
-                       profiles["org.example.a.\(team).widget"]!.data)
-        let entitlements = try PropertyListSerialization.propertyList(
-            from: Data(contentsOf: URL(fileURLWithPath: signs[0][signs[0].firstIndex(of: "--entitlements")! + 1])), format: nil) as! [String: Any]
-        XCTAssertEqual(entitlements["application-identifier"] as? String, "\(team).org.example.a.\(team).widget")
-    }
-
     func testSigningIsRefusedBeforeAnythingRuns() throws {
         let (bundle, report) = try prepared()
         let app = try profile("org.example.a.\(team)"), widget = try profile("org.example.a.\(team).widget")
         let both = ["org.example.a.\(team)": app, "org.example.a.\(team).widget": widget]
-        let cases: [(String, [String: Profile], String, TimeInterval, String)] = [
-            ("not a hash", both, "device-1", 0, "certificate hash"),
-            (identity, ["org.example.a.\(team)": app], "device-1", 0, "No profile"),
-            (identity, ["org.example.a.\(team)": app, "org.example.a.\(team).widget": try profile("org.example.other")], "device-1", 0, "appIdentifier"),
-            (identity, ["org.example.a.\(team)": app,
-                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", certificates: [Data("other".utf8)])], "device-1", 0, "certificate"),
-            (identity, ["org.example.a.\(team)": app,
-                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", team: "ZZZZZ00000")], "device-1", 0, "2 teams"),
-            (identity, both, "device-2", 0, "device"),
-            (identity, both, "device-1", 8 * 86400, "validity"),
-            (String(repeating: "A", count: 40), both, "device-1", 0, "No profile allows this certificate"),
+        func key(_ certificate: Data, team: String? = nil) -> BundleSigner.Key {
+            BundleSigner.Key(certificates: [certificate], certificateName: "Test", team: team ?? self.team) { _ in
+                XCTFail("nothing is signed when a check fails")
+                throw EngineError(.signing, .identity, "unexpected")
+            }
+        }
+        let cases: [(BundleSigner.Key, [String: Profile], String, TimeInterval, String)] = [
+            (key(Data("other".utf8)), both, "device-1", 0, "No profile allows this certificate"),
+            (key(certificate), ["org.example.a.\(team)": app], "device-1", 0, "No profile"),
+            (key(certificate), ["org.example.a.\(team)": app, "org.example.a.\(team).widget": try profile("org.example.other")], "device-1", 0, "appIdentifier"),
+            (key(certificate), ["org.example.a.\(team)": app,
+                                "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", certificates: [Data("other".utf8)])], "device-1", 0, "certificate"),
+            (key(certificate), ["org.example.a.\(team)": app,
+                                "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", team: "ZZZZZ00000")], "device-1", 0, "2 teams"),
+            (key(certificate), both, "device-2", 0, "device"),
+            (key(certificate), both, "device-1", 8 * 86400, "validity"),
+            (key(certificate, team: "ZZZZZ00000"), both, "device-1", 0, "not the key's"),
         ]
-        for (index, (identity, profiles, device, validity, why)) in cases.enumerated() {
-            let tool = RecordingTool()
-            XCTAssertThrowsError(try SigningEngine().sign(bundle, report: report, identity: identity, profiles: profiles,
-                                                          device: device, minimumValidity: validity,
-                                                          into: folder.appendingPathComponent("out-\(index).ipa"), tool: tool)) { error in
+        for (key, profiles, device, validity, why) in cases {
+            XCTAssertThrowsError(try SigningEngine().sign(bundle, report: report, key: key, profiles: profiles,
+                                                          device: device, minimumValidity: validity)) { error in
                 XCTAssertTrue((error as? EngineError)?.message.contains(why) == true, "\(why): \(error)")
             }
-            XCTAssertTrue(tool.calls.isEmpty, "\(why): nothing runs")
-            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("stage/signing").path), "\(why): nothing is written")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.app.appendingPathComponent("_CodeSignature").path), "\(why): nothing is signed")
             XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.app.appendingPathComponent("embedded.mobileprovision").path), why)
         }
     }
@@ -180,16 +153,16 @@ extension SignerTests {
         let planned = bundle.parts.map { PlannedPart(path: $0.path, originalIdentifier: $0.originalIdentifier,
                                                       installedIdentifier: $0.installedIdentifier, profile: profiles[$0.installedIdentifier]!.metadata) }
         for part in planned { try write(part) }
-        XCTAssertNoThrow(try SigningEngine().verifySigned(app: bundle.app, parts: planned, profiles: profiles, tool: RecordingTool()))
+        XCTAssertNoThrow(try SigningEngine().verifyClaims(app: bundle.app, parts: planned, profiles: profiles))
         // One extra entitlement on the extension, or a wrong application identifier on the app, is refused.
         try write(planned[1]) { $0["com.apple.security.application-groups"] = ["group.other"] }
-        XCTAssertThrowsError(try SigningEngine().verifySigned(app: bundle.app, parts: planned, profiles: profiles, tool: RecordingTool()))
+        XCTAssertThrowsError(try SigningEngine().verifyClaims(app: bundle.app, parts: planned, profiles: profiles))
         try write(planned[1])
         try write(planned[0]) { $0["application-identifier"] = "\(self.team).org.example.a" }
-        XCTAssertThrowsError(try SigningEngine().verifySigned(app: bundle.app, parts: planned, profiles: profiles, tool: RecordingTool()))
+        XCTAssertThrowsError(try SigningEngine().verifyClaims(app: bundle.app, parts: planned, profiles: profiles))
         try write(planned[0])
         // A part carrying the other part's profile is refused.
         try profiles["org.example.a.\(team)"]!.data.write(to: bundle.app.appendingPathComponent("PlugIns/W.appex/embedded.mobileprovision"))
-        XCTAssertThrowsError(try SigningEngine().verifySigned(app: bundle.app, parts: planned, profiles: profiles, tool: RecordingTool()))
+        XCTAssertThrowsError(try SigningEngine().verifyClaims(app: bundle.app, parts: planned, profiles: profiles))
     }
 }
