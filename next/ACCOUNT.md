@@ -9,8 +9,9 @@ Reuses and adapts our audited Phase 4 foundations rather than rewriting from scr
 - **`AppIDBudgetEstimator.swift`** ← `qualification/phase4_gemini/AppIDBudgetEstimator.swift`, adapted to generic `ContinuumCore.PackageReport` + `[PlannedPart]`, preserving overflow-proof slot math and pending-request-aware optional extension savings.
 - **`AccountDiagnostics.swift`** ← `qualification/phase4_gemini/SigningDiagnostics.swift`, preserving strict `(source, code)` allowlisting (never echoes raw error strings) and `.dispatchedOrUncertain` override -> `.neverAutoRetry`.
 - **`AccountEngine.swift`** ← consent-gated `AccountEngine` actor + offline `MockAccountPortalClient` (2FA, teams, portal snapshots, certificate create/revoke, App ID registration, profile fetch).
+- **`AccountUI/` (`AccountViewModel.swift`, `AccountViews.swift`)** ← reusable iOS 16+ & macOS 13+ SwiftUI views + `@MainActor` `AccountViewModel` with explicit consent confirmation dialogs, 2FA prompt, team/capacity/certificate views, and `AccountDiagnostics` guidance.
 
 ## Safety & Limitations
 - **Offline/mock only:** zero real Apple sign-ins, certificate creation/revocation, account mutations, or device actions.
 - **Shared contract proposal:** `AccountEngineAPI` and `EngineKind.account` are proposed on PR #99 before touching `ContinuumCore`.
-- **Verification:** local Linux `git diff --check`, hygiene scan, and brace-depth checks passed; `swift test --filter AccountEngineTests` has **not** run locally (no Swift toolchain on Linux).
+- **Verification:** local Linux `git diff --check`, hygiene scan, and brace-depth checks passed; `swift test --filter Account` has **not** run locally (no Swift toolchain on Linux).
