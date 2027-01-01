@@ -1,0 +1,1762 @@
+diff --git a/LiveContainer/LCBootstrap.m b/LiveContainer/LCBootstrap.m
+index 3a72b6a..0b3aba5 100644
+--- a/LiveContainer/LCBootstrap.m
++++ b/LiveContainer/LCBootstrap.m
+@@ -296,7 +296,7 @@ void overwriteExecPath(const char *newExecPath) {
+     if (!LCSharedUtils.certificatePassword && !isSideStore) {
+ #if !TARGET_OS_SIMULATOR
+         if(@available(iOS 26.0 ,*))  {
+-            return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
++            return @"Apps need a signing certificate to open. In Continuum, go to Settings › Apple Account and sign in.";
+         }
+ #endif
+         if (checkJITEnabled()) init_bypassDyldLibValidation();
+@@ -381,7 +381,7 @@ static void continuumReleaseAppChangeLock(void) {
+     if (!LCSharedUtils.certificatePassword && !isSideStore) {
+ #if !TARGET_OS_SIMULATOR
+         if(@available(iOS 26.0 ,*))  {
+-            return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
++            return @"Apps need a signing certificate to open. In Continuum, go to Settings › Apple Account and sign in.";
+         }
+ #endif
+         // First of all, let's check if we have JIT
+@@ -608,7 +608,15 @@ static void continuumReleaseAppChangeLock(void) {
+     
+     NSString* containerInfoPath = [newHomePath stringByAppendingPathComponent:@"LCContainerInfo.plist"];
+     guestContainerInfo = [NSDictionary dictionaryWithContentsOfFile:containerInfoPath];
+-    
++    // BEGIN CONTINUUM KEYCHAIN GROUP
++    // Keychain group 0 is Continuum's own. An app whose data was kept there,
++    // or that has no group of its own, doesn't open: nothing is moved, copied
++    // or deleted, so whatever it saved stays where it is.
++    if(!isSideStore && ![LCSharedUtils continuumGuestKeychainGroupIsOwn:guestContainerInfo]) {
++        return @"This app's saved sign-ins are in Continuum's own keychain group, or it has none of its own. It can't open until they are moved, which needs your approval. Nothing was changed.";
++    }
++    // END CONTINUUM KEYCHAIN GROUP
++
+     // Other LiveContainer copies must see this app as open before they may
+     // change its files again. A warm app is already covered by its session.
+     if(continuumAppChangeLock < 0) {
+diff --git a/LiveContainer/LCSharedUtils.h b/LiveContainer/LCSharedUtils.h
+index 1cb96e2..ab36ee3 100644
+--- a/LiveContainer/LCSharedUtils.h
++++ b/LiveContainer/LCSharedUtils.h
+@@ -5,6 +5,12 @@
+ + (NSString *)appGroupID;
+ + (NSURL*) appGroupPath;
+ + (NSString *)certificatePassword;
+++ (NSData *)certificateData;
+++ (void)continuumForgetCertificate;
+++ (void)continuumTryCertificate:(NSData *)data password:(NSString *)password serial:(NSString *)serial;
+++ (NSString *)continuumCertificateSource;
+++ (NSString *)continuumCertificateSerial;
+++ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo;
+ + (NSString *)continuumMaintenanceDenial;
+ + (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager;
+ + (NSString *)continuumRecoveryLaunchDenial;
+diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
+index 2ef8c55..4de32e5 100644
+--- a/LiveContainer/LCSharedUtils.m
++++ b/LiveContainer/LCSharedUtils.m
+@@ -1,4 +1,5 @@
+ #import "LCSharedUtils.h"
++#import <Security/Security.h>
+ #import "FoundationPrivate.h"
+ #import "UIKitPrivate.h"
+ #import "utils.h"
+@@ -147,10 +148,112 @@ + (NSURL*) appGroupPath {
+     return appGroupPath;
+ }
+ 
++// BEGIN CONTINUUM NATIVE ACCOUNT
++// One signing certificate, in one place: the item Continuum switches to after
++// a sign-in, holding the certificate and its password together, in the one
++// keychain group Continuum and its background process are both signed for. Nothing copies it. Read once per process and
++// kept, because a guest app's keychain calls are later redirected to its own
++// group; the host forgets it after switching. Until a sign-in has been switched
++// to, a certificate imported the old way still works, and says so.
++static NSData *continuumCertificate = nil;
++static NSString *continuumCertificatePassword = nil;
++static NSString *continuumCertificateSerial = nil;
++static NSString *continuumCertificateSource = nil;
++
++static NSDictionary *continuumSigningItem(NSString *account) {
++    NSString *team = [LCSharedUtils teamIdentifier];
++    if (!team.length) return nil;
++    NSDictionary *query = @{
++        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
++        (__bridge id)kSecAttrService: @"com.continuum.signing",
++        (__bridge id)kSecAttrAccount: account,
++        (__bridge id)kSecAttrAccessGroup: [team stringByAppendingString:@".com.kdt.livecontainer.shared"],
++        (__bridge id)kSecReturnData: @YES,
++        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
++    };
++    CFTypeRef result = NULL;
++    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) != errSecSuccess || !result) return nil;
++    NSData *data = (__bridge_transfer NSData *)result;
++    if (![data isKindOfClass:NSData.class]) return nil;
++    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++    if (![json isKindOfClass:NSDictionary.class] || ![json[@"schema"] isEqual:@1] || ![json[@"team"] isEqual:team]) return nil;
++    NSString *serial = json[@"serial"], *password = json[@"password"], *p12 = json[@"p12"];
++    if (![serial isKindOfClass:NSString.class] || ![password isKindOfClass:NSString.class] || ![p12 isKindOfClass:NSString.class]) return nil;
++    NSData *certificate = [[NSData alloc] initWithBase64EncodedString:p12 options:0];
++    if (!serial.length || !password.length || !certificate.length) return nil;
++    return @{@"p12": certificate, @"password": password, @"serial": serial};
++}
++
++static void continuumLoadCertificate(void) {
++    if (continuumCertificateSource) return;
++    NSDictionary *item = continuumSigningItem(@"active");
++    if (item) {
++        continuumCertificate = item[@"p12"];
++        continuumCertificatePassword = item[@"password"];
++        continuumCertificateSerial = item[@"serial"];
++        continuumCertificateSource = @"signIn";
++        return;
++    }
++    NSUserDefaults* nud = [[NSUserDefaults alloc] initWithSuiteName:[LCSharedUtils appGroupID]] ?: NSUserDefaults.standardUserDefaults;
++    NSData *data = [nud objectForKey:@"LCCertificateData"];
++    NSString *password = [(NSUserDefaults.lcSharedDefaults ?: NSUserDefaults.standardUserDefaults) objectForKey:@"LCCertificatePassword"];
++    if ([data isKindOfClass:NSData.class] && [password isKindOfClass:NSString.class]) {
++        continuumCertificate = data;
++        continuumCertificatePassword = password;
++        continuumCertificateSource = @"imported";
++    } else {
++        continuumCertificateSource = @"none";
++    }
++}
++
+++ (void)continuumForgetCertificate {
++    continuumCertificate = nil;
++    continuumCertificatePassword = nil;
++    continuumCertificateSerial = nil;
++    continuumCertificateSource = nil;
++}
++
++// For one test signature in this process only: the certificate a sign-in has
++// handed over but Continuum has not switched to. Forgotten afterwards.
+++ (void)continuumTryCertificate:(NSData *)data password:(NSString *)password serial:(NSString *)serial {
++    continuumCertificate = data;
++    continuumCertificatePassword = password;
++    continuumCertificateSerial = serial;
++    continuumCertificateSource = @"trial";
++}
++
+++ (NSString *)continuumCertificateSource {
++    continuumLoadCertificate();
++    return continuumCertificateSource;
++}
++
+++ (NSString *)continuumCertificateSerial {
++    continuumLoadCertificate();
++    return continuumCertificateSerial;
++}
++
++// BEGIN CONTINUUM KEYCHAIN GROUP
++// A guest's own keychain group: 1 to 127, recorded as a number (not a
++// boolean). Group 0, a missing one (which LiveContainer used to treat as 0)
++// or anything else isn't.
+++ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo {
++    id recorded = [containerInfo isKindOfClass:NSDictionary.class] ? containerInfo[@"keychainGroupId"] : nil;
++    if (![recorded isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)recorded) == CFBooleanGetTypeID()) return NO;
++    double value = [recorded doubleValue];
++    return value >= 1 && value <= 127 && value == floor(value);
++}
++// END CONTINUUM KEYCHAIN GROUP
++
+++ (NSData *)certificateData {
++    continuumLoadCertificate();
++    return continuumCertificate;
++}
++
+ + (NSString *)certificatePassword {
+-    NSUserDefaults* nud = NSUserDefaults.lcSharedDefaults ?: NSUserDefaults.standardUserDefaults;
+-    return [nud objectForKey:@"LCCertificatePassword"];
++    continuumLoadCertificate();
++    return continuumCertificatePassword;
+ }
++// END CONTINUUM NATIVE ACCOUNT
+ 
+ + (NSString *)continuumFenceDenialRequireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery {
+     NSURL *root = [self appGroupPath];
+diff --git a/LiveContainer/Tweaks/SecItem.m b/LiveContainer/Tweaks/SecItem.m
+index 2f10e03..f526cde 100644
+--- a/LiveContainer/Tweaks/SecItem.m
++++ b/LiveContainer/Tweaks/SecItem.m
+@@ -22,110 +22,96 @@
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ OSStatus (*orig_SecKeyGeneratePair)(CFDictionaryRef query, SecKeyRef *publicKey, SecKeyRef *privateKey) = SecKeyGeneratePair;
+ #pragma clang diagnostic pop
++// BEGIN CONTINUUM GUEST KEYCHAIN ROUTING
++// Every call a guest makes stays in its own group, at the top level and in the
++// private and public key attributes a key call carries. One that can't be
++// routed (key attributes that aren't a dictionary) is refused, not passed on.
++// No call is repeated without the group when the system refuses it: that would
++// reach Continuum's own group (group 0), where its signing certificate is.
+ NSString* accessGroup = nil;
+ NSString* containerId = nil;
+ 
++NSMutableDictionary *continuumGuestRouted(CFDictionaryRef dictionary) {
++    if (!dictionary) return nil;
++    NSMutableDictionary *copy = ((__bridge NSDictionary *)dictionary).mutableCopy;
++    copy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
++    for (id key in @[(__bridge id)kSecPrivateKeyAttrs, (__bridge id)kSecPublicKeyAttrs]) {
++        id nested = copy[key];
++        if (!nested) continue;
++        if (![nested isKindOfClass:NSDictionary.class]) return nil;
++        NSMutableDictionary *nestedCopy = [nested mutableCopy];
++        nestedCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
++        copy[key] = nestedCopy;
++    }
++    return copy;
++}
++
++static void continuumRefuse(CFErrorRef *error) {
++    if (error) *error = (__bridge_retained CFErrorRef)[NSError errorWithDomain:NSOSStatusErrorDomain code:errSecParam userInfo:nil];
++}
++
+ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+-    NSMutableDictionary *attributesCopy = ((__bridge NSDictionary *)attributes).mutableCopy;
+-    attributesCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
++    NSMutableDictionary *attributesCopy = continuumGuestRouted(attributes);
++    if (!attributesCopy) return errSecParam;
+     // for keychain deletion in LCUI
+     attributesCopy[@"alis"] = containerId;
+-    
+-    OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+-    if(status == errSecParam) {
+-        return orig_SecItemAdd(attributes, result);
+-    }
+-    
+-    return status;
++    return orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+ }
+ 
+ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
+-    if(status == errSecParam) {
+-        // if this search don't support kSecAttrAccessGroup, we just use the original search
+-        return orig_SecItemCopyMatching(query, result);
+-    }
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(query);
++    if (!queryCopy) return errSecParam;
++    return orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
+ }
+ 
+ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    
+-    NSMutableDictionary *attrCopy = ((__bridge NSDictionary *)attributesToUpdate).mutableCopy;
+-    attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-
+-    OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
+-
+-    if(status == errSecParam) {
+-        return orig_SecItemUpdate(query, attributesToUpdate);
+-    }
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(query);
++    NSMutableDictionary *attrCopy = continuumGuestRouted(attributesToUpdate);
++    if (!queryCopy || !attrCopy) return errSecParam;
++    return orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
+ }
+ 
+ OSStatus new_SecItemDelete(CFDictionaryRef query){
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
+-    if(status == errSecParam) {
+-        return orig_SecItemDelete(query);
+-    }
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(query);
++    if (!queryCopy) return errSecParam;
++    return orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
+ }
+ 
+ SecKeyRef new_SecKeyCreateRandomKey(CFDictionaryRef parameters, CFErrorRef *error) {
+-    NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+-    paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    SecKeyRef key = orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
+-    if(!key && error && *error) {
+-        CFRelease(*error);
+-        *error = NULL;
+-        key = orig_SecKeyCreateRandomKey(parameters, error);
+-    }
+-    
+-    return key;
++    NSMutableDictionary *paramsCopy = continuumGuestRouted(parameters);
++    if (!paramsCopy) { continuumRefuse(error); return NULL; }
++    return orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
+ }
+ 
+ SecKeyRef new_SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef parameters, CFErrorRef *error) {
+-    NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+-    paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    SecKeyRef key = orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
+-    if(!key && error && *error) {
+-        CFRelease(*error);
+-        *error = NULL;
+-        key = orig_SecKeyCreateWithData(keyData, parameters, error);
+-    }
+-    
+-    return key;
++    NSMutableDictionary *paramsCopy = continuumGuestRouted(parameters);
++    if (!paramsCopy) { continuumRefuse(error); return NULL; }
++    return orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
+ }
+ 
+ OSStatus new_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *publicKey, SecKeyRef *privateKey) {
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    OSStatus status = orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
+-    if(status == errSecParam) {
+-        return orig_SecKeyGeneratePair(parameters, publicKey, privateKey);
+-    }
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(parameters);
++    if (!queryCopy) return errSecParam;
++    return orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
+ }
++// END CONTINUUM GUEST KEYCHAIN ROUTING
+ 
+ void SecItemGuestHooksInit(void)  {
+ 
+     containerId = [NSString stringWithUTF8String:getenv("HOME")].lastPathComponent;
+     NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
+-    int keychainGroupId = [infoDict[@"keychainGroupId"] intValue];
+     NSString* groupId = [LCSharedUtils teamIdentifier];
+-    if(keychainGroupId == 0) {
+-        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared", groupId];
++    // BEGIN CONTINUUM KEYCHAIN GROUP
++    // Group 0 is Continuum's own. A guest gets its group, 1 to 127, and
++    // nothing else: with no group, group 0 or one out of range, every keychain
++    // call it makes goes to a group it isn't signed for, and fails.
++    if([LCSharedUtils continuumGuestKeychainGroupIsOwn:infoDict] && groupId.length) {
++        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d", groupId, [infoDict[@"keychainGroupId"] intValue]];
+     } else {
+-        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d", groupId, keychainGroupId];
++        NSLog(@"[LC] this app has no keychain group of its own; its keychain is closed");
++        accessGroup = @"continuum.no-keychain-group";
+     }
++    // END CONTINUUM KEYCHAIN GROUP
+     
+     // check if the keychain access group is available
+     NSDictionary *query = @{
+@@ -138,8 +124,9 @@ void SecItemGuestHooksInit(void)  {
+     
+     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL);
+     if(status == errSecMissingEntitlement) {
++        // CONTINUUM KEYCHAIN GROUP: still redirected, so the calls fail here
++        // instead of reaching Continuum's own group.
+         NSLog(@"[LC] failed to access keychain access group %@", accessGroup);
+-        return;
+     }
+     
+     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, SecItemAdd, new_SecItemAdd, nil);
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift b/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift
+new file mode 100644
+index 0000000..c9e4599
+--- /dev/null
++++ b/LiveContainerSwiftUI/Continuum/ContinuumAccount.swift
+@@ -0,0 +1,714 @@
++// Continuum's own Apple account screen (native account, part 1). Each fact is shown on its own: the private server
++// set up and reached; this attempt's sign-in; which certificate is in use and where it came from; and a test signature
++// with it. Only a certificate from a sign-in whose test signature checked out makes Continuum ready. SideStore's
++// sign-in does the work in the background process, and every question it has is asked here. Nothing is created in
++// or revoked from the account unless the owner chose it on this screen, for that one sign-in, and no certificate in
++// use is ever offered for revocation.
++
++import CryptoKit
++import Foundation
++import Security
++import SwiftUI
++import UniformTypeIdentifiers
++
++// BEGIN CONTINUUM ACCOUNT RULES (Foundation and Security only)
++/// The device file from the Mac (`private_anisette_mac.py add`): the server's address, its authority, and this iPhone's
++/// own certificate and key. Checked whole before anything is saved.
++struct ContinuumServerFile: Equatable {
++    let origin: URL
++    let authorityPEM: String
++    let authoritySHA256: String
++    let deviceCertificate: Data
++    let deviceKey: Data  // X9.63: 04 || X || Y || D, for SecKeyCreateWithData
++
++    enum Problem: LocalizedError, Equatable {
++        case notTheFile, origin, authority, certificate, key, mismatch
++        var errorDescription: String? {
++            switch self {
++            case .notTheFile: return "This isn't a Continuum device file. Make one on your Mac with private_anisette_mac.py add."
++            case .origin: return "The file's server address isn't an https address with a port."
++            case .authority: return "The file's server authority doesn't match its fingerprint."
++            case .certificate: return "The file's device certificate can't be read."
++            case .key: return "The file's device key can't be read."
++            case .mismatch: return "The file's device key doesn't belong to its certificate."
++            }
++        }
++    }
++
++    static func read(_ data: Data) throws -> ContinuumServerFile {
++        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any], json["schema"] as? Int == 1,
++              let originText = json["origin"] as? String, let ca = json["ca"] as? String,
++              let pinned = json["ca_sha256"] as? String, let device = json["device"] as? String,
++              let deviceKey = json["device_key"] as? String else { throw Problem.notTheFile }
++        guard let origin = origin(originText) else { throw Problem.origin }
++        let digest = SHA256.hash(data: Data(ca.utf8)).map { String(format: "%02x", $0) }.joined()
++        guard digest == pinned.lowercased(), let caDER = pem(ca, "CERTIFICATE"),
++              SecCertificateCreateWithData(nil, caDER as CFData) != nil else { throw Problem.authority }
++        guard let certificateDER = pem(device, "CERTIFICATE"),
++              let certificate = SecCertificateCreateWithData(nil, certificateDER as CFData) else { throw Problem.certificate }
++        let raw: Data?
++        if let sec1 = pem(deviceKey, "EC PRIVATE KEY") {
++            raw = ecPrivateKey(sec1: sec1)
++        } else if let pkcs8 = pem(deviceKey, "PRIVATE KEY") {
++            raw = ecPrivateKey(pkcs8: pkcs8)
++        } else {
++            raw = nil
++        }
++        guard let raw else { throw Problem.key }
++        // The public half of the key must be the certificate's.
++        guard let certificateKey = SecCertificateCopyKey(certificate),
++              let certificatePublic = SecKeyCopyExternalRepresentation(certificateKey, nil) as Data? else { throw Problem.certificate }
++        guard certificatePublic == raw.prefix(65) else { throw Problem.mismatch }
++        return ContinuumServerFile(origin: origin, authorityPEM: ca, authoritySHA256: digest,
++                                   deviceCertificate: certificateDER, deviceKey: raw)
++    }
++
++    /// https, a host, a port, and nothing else.
++    static func origin(_ text: String) -> URL? {
++        guard let c = URLComponents(string: text), c.scheme == "https", let host = c.host, !host.isEmpty, c.port != nil,
++              c.path.isEmpty || c.path == "/", c.query == nil, c.user == nil, c.password == nil, c.fragment == nil else { return nil }
++        return c.url
++    }
++
++    static func pem(_ text: String, _ label: String) -> Data? {
++        guard let start = text.range(of: "-----BEGIN \(label)-----"),
++              let end = text.range(of: "-----END \(label)-----", range: start.upperBound..<text.endIndex) else { return nil }
++        return Data(base64Encoded: String(text[start.upperBound..<end.lowerBound].filter { !$0.isWhitespace }))
++    }
++
++    // MARK: A P-256 private key from its DER, without the keychain.
++
++    /// One DER element: tag, contents, and what follows it.
++    static func element(_ data: Data) -> (tag: UInt8, body: Data, rest: Data)? {
++        let bytes = [UInt8](data)
++        guard bytes.count >= 2 else { return nil }
++        var length = Int(bytes[1]), offset = 2
++        if length & 0x80 != 0 {
++            let count = length & 0x7f
++            guard count >= 1, count <= 2, bytes.count >= 2 + count else { return nil }
++            length = bytes[2..<(2 + count)].reduce(0) { $0 << 8 | Int($1) }
++            offset = 2 + count
++        }
++        guard bytes.count >= offset + length else { return nil }
++        return (bytes[0], Data(bytes[offset..<(offset + length)]), Data(bytes[(offset + length)...]))
++    }
++
++    /// SEC1 ECPrivateKey: SEQUENCE { 1, OCTET STRING d, [0] curve, [1] BIT STRING public }.
++    static func ecPrivateKey(sec1: Data) -> Data? {
++        guard let sequence = element(sec1), sequence.tag == 0x30, let version = element(sequence.body), version.tag == 0x02,
++              version.body == Data([1]), let secret = element(version.rest), secret.tag == 0x04, secret.body.count == 32 else { return nil }
++        var rest = secret.rest
++        var publicKey: Data?
++        while let next = element(rest) {
++            if next.tag == 0xa1, let bits = element(next.body), bits.tag == 0x03, bits.body.count == 66, bits.body.first == 0 {
++                publicKey = bits.body.dropFirst()
++            }
++            rest = next.rest
++        }
++        guard let publicKey, publicKey.first == 0x04 else { return nil }
++        return publicKey + secret.body
++    }
++
++    /// PKCS #8: SEQUENCE { 0, SEQUENCE { ecPublicKey, prime256v1 }, OCTET STRING SEC1 }.
++    static func ecPrivateKey(pkcs8: Data) -> Data? {
++        let prime256v1 = Data([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
++        guard let sequence = element(pkcs8), sequence.tag == 0x30, let version = element(sequence.body), version.tag == 0x02,
++              let algorithm = element(version.rest), algorithm.tag == 0x30, algorithm.body.range(of: prime256v1) != nil,
++              let wrapped = element(algorithm.rest), wrapped.tag == 0x04 else { return nil }
++        return ecPrivateKey(sec1: wrapped.body)
++    }
++}
++
++/// Serials as Apple and the keychain both write them: lowercase hex, no leading zeros.
++enum ContinuumSerial {
++    static func normal(_ serial: String) -> String {
++        let trimmed = serial.lowercased().filter(\.isHexDigit).drop { $0 == "0" }
++        return trimmed.isEmpty ? "0" : String(trimmed)
++    }
++}
++
++/// One certificate as the sign-in shows it.
++struct ContinuumPortalCertificate: Identifiable, Equatable {
++    let serial: String
++    let name: String
++    let machine: String?
++    let expires: Date
++    let signsContinuum: Bool
++    let inUse: Bool
++    let revocable: Bool
++    var id: String { serial }
++
++    static func list(_ value: Any?) -> [ContinuumPortalCertificate] {
++        (value as? [[String: Any]] ?? []).compactMap { item in
++            guard let serial = item["serial"] as? String, let name = item["name"] as? String,
++                  let expires = item["expires"] as? Double else { return nil }
++            return ContinuumPortalCertificate(serial: serial, name: name, machine: item["machine"] as? String,
++                                              expires: Date(timeIntervalSince1970: expires),
++                                              signsContinuum: item["signsContinuum"] as? Bool == true,
++                                              inUse: item["inUse"] as? Bool == true,
++                                              revocable: item["revocable"] as? Bool == true)
++        }
++    }
++}
++
++/// What the screen may send back about a certificate. A revocation is only ever of one the sign-in offered, never of
++/// one Continuum is signed with or one in use, names this question and team, and needs the owner to type the last six
++/// characters of its serial, so it is this certificate they mean. The background checks it all again on a fresh list.
++enum ContinuumCertificateAnswer {
++    static func confirmation(_ serial: String) -> String {
++        String(ContinuumSerial.normal(serial).suffix(6)).uppercased()
++    }
++
++    static func revoke(_ certificate: ContinuumPortalCertificate, signer: String?, typed: String,
++                       question: String?, team: String?) -> [String: Any]? {
++        guard let signer, let question, !question.isEmpty, let team, !team.isEmpty,
++              certificate.revocable, !certificate.signsContinuum, !certificate.inUse,
++              ContinuumSerial.normal(certificate.serial) != ContinuumSerial.normal(signer),
++              typed.trimmingCharacters(in: .whitespaces).uppercased() == confirmation(certificate.serial) else { return nil }
++        return ["action": "revoke", "serial": ContinuumSerial.normal(certificate.serial), "question": question, "team": team]
++    }
++}
++
++/// The certificate a sign-in hands over: both halves in one item, for one team. It is used only if the certificate
++/// inside opens with its password, has its private key, and has the serial the item says.
++struct ContinuumSigningPair: Equatable {
++    let team: String
++    let serial: String
++    let password: String
++    let p12: Data
++
++    static func decode(_ data: Data, team: String) -> ContinuumSigningPair? {
++        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any], json["schema"] as? Int == 1,
++              json["team"] as? String == team, let serial = json["serial"] as? String, !serial.isEmpty,
++              let password = json["password"] as? String, !password.isEmpty,
++              let text = json["p12"] as? String, let p12 = Data(base64Encoded: text), !p12.isEmpty else { return nil }
++        let pair = ContinuumSigningPair(team: team, serial: ContinuumSerial.normal(serial), password: password, p12: p12)
++        return serialInside(p12, password: password) == pair.serial ? pair : nil
++    }
++
++    /// The serial of the certificate in a PKCS #12, if it opens with this password and holds its private key.
++    static func serialInside(_ p12: Data, password: String) -> String? {
++        var options: [String: Any] = [kSecImportExportPassphrase as String: password]
++        if #available(iOS 18.0, macOS 15.0, *) { options[kSecImportToMemoryOnly as String] = true }
++        var items: CFArray?
++        guard SecPKCS12Import(p12 as CFData, options as CFDictionary, &items) == errSecSuccess,
++              let first = (items as? [[String: Any]])?.first, let value = first[kSecImportItemIdentity as String],
++              CFGetTypeID(value as CFTypeRef) == SecIdentityGetTypeID() else { return nil }
++        let identity = value as! SecIdentity
++        var certificate: SecCertificate?, key: SecKey?
++        guard SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess, let certificate,
++              SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess, key != nil,
++              let serial = SecCertificateCopySerialNumberData(certificate, nil) as Data? else { return nil }
++        return ContinuumSerial.normal(serial.map { String(format: "%02x", $0) }.joined())
++    }
++}
++
++/// This screen's account and signing state, kept apart: this attempt's sign-in, and the last test signature. A new
++/// attempt forgets the old result; a failed or cancelled one never leads to a signature test; and a certificate from
++/// a sign-in is switched to only after its own test signature passes. One thing runs at a time.
++struct ContinuumAccountStatus: Equatable {
++    enum SignIn: Equatable { case notThisTime, running, testing(serial: String), signedIn(serial: String), failed(String), cancelled }
++    enum Signature: Equatable { case notChecked, checking, passed(serial: String?, fromSignIn: Bool), failed(String) }
++
++    var signIn = SignIn.notThisTime
++    var signature = Signature.notChecked
++
++    var busy: Bool {
++        if signature == .checking || signIn == .running { return true }
++        if case .testing = signIn { return true }
++        return false
++    }
++
++    /// Ready: the certificate in use came from a sign-in, and a test signature with it passed.
++    var ready: Bool {
++        if case .passed(_, true) = signature { return true }
++        return false
++    }
++
++    mutating func start() -> Bool {
++        guard !busy else { return false }
++        signIn = .running
++        signature = .notChecked
++        return true
++    }
++
++    mutating func signInFailed(_ why: String?, cancelled: Bool) {
++        guard signIn == .running else { return }
++        signIn = cancelled ? .cancelled : .failed(why ?? "Sign-in didn't finish.")
++    }
++
++    /// SideStore finished; its certificate was handed over (a serial) or didn't check out (nil).
++    mutating func handedOver(_ serial: String?) -> Bool {
++        guard signIn == .running else { return false }
++        guard let serial else {
++            signIn = .failed("The certificate from this sign-in didn't check out. The previous one is still in use.")
++            return false
++        }
++        signIn = .testing(serial: serial)
++        signature = .checking
++        return true
++    }
++
++    mutating func trialEnded(passed: Bool, why: String?) {
++        guard case .testing(let serial) = signIn else { return }
++        if passed {
++            signIn = .signedIn(serial: serial)
++            signature = .passed(serial: serial, fromSignIn: true)
++        } else {
++            signIn = .failed("The new certificate's test signature didn't check out. The previous one is still in use.")
++            signature = .failed(why ?? "The test signature didn't check out.")
++        }
++    }
++
++    mutating func beginCheck() -> Bool {
++        guard !busy else { return false }
++        signature = .checking
++        return true
++    }
++
++    mutating func checkEnded(serial: String?, fromSignIn: Bool, passed: Bool, why: String?) {
++        guard signature == .checking, signIn != .running else { return }
++        if case .testing = signIn { return }
++        signature = passed ? .passed(serial: serial, fromSignIn: fromSignIn) : .failed(why ?? "The test signature didn't check out.")
++    }
++}
++// END CONTINUUM ACCOUNT RULES
++
++/// One question from the sign-in, waiting for this screen.
++struct ContinuumAccountQuestion: Identifiable {
++    let id = UUID()
++    let kind: String
++    let fields: [String: Any]
++    let reply: ([String: Any]) -> Void
++}
++
++@available(iOS 17.0, *)
++@MainActor
++final class ContinuumAccountModel: ObservableObject {
++    /// What the background is asked to do. Only signIn can reach Apple.
++    enum Job { case signIn, checkServer(String), testConnection }
++
++    @Published var question: ContinuumAccountQuestion?
++    @Published var engineBusy = false
++    @Published var message: String?
++    @Published var server: URL? = ContinuumPrivateServerStore.origin()
++    @Published var connection: String?
++    @Published var status = ContinuumAccountStatus()
++    @Published var certificateSource = "none"
++    @Published var certificateSerial: String?
++    let signer = LCUtils.continuumSignerSerial()
++    let team = LCSharedUtils.teamIdentifier()
++    private var job = Job.signIn
++    private var cancelledHere = false
++
++    init() { refreshCertificate() }
++
++    var busy: Bool { engineBusy || status.busy }
++
++    func refreshCertificate() {
++        LCSharedUtils.continuumForgetCertificate()
++        certificateSource = LCSharedUtils.continuumCertificateSource() ?? "none"
++        certificateSerial = LCSharedUtils.continuumCertificateSerial()
++    }
++
++    /// Certificates in use here: never offered for revocation.
++    private func protectedSerials() -> [String] {
++        var serials = [signer, LCSharedUtils.continuumCertificateSerial()].compactMap { $0 }
++        if LCSharedUtils.continuumCertificateSource() == "imported", let data = LCSharedUtils.certificateData(),
++           let password = LCSharedUtils.certificatePassword(),
++           let serial = ContinuumSigningPair.serialInside(data, password: password) {
++            serials.append(serial)
++        }
++        return serials.map(ContinuumSerial.normal)
++    }
++
++    // MARK: Private server
++
++    /// Saves a new setup beside the one in use; switches to it only once SideStore has read it too.
++    func importServer(_ result: Result<URL, Error>) {
++        guard !busy else { return }
++        let staged: ContinuumPrivateServerStore.Setup
++        do {
++            let url = try result.get()
++            let access = url.startAccessingSecurityScopedResource()
++            defer { if access { url.stopAccessingSecurityScopedResource() } }
++            staged = try ContinuumPrivateServerStore.stage(try ContinuumServerFile.read(try Data(contentsOf: url)))
++        } catch {
++            message = error.localizedDescription
++            return
++        }
++        run(.checkServer(staged.generation)) { [weak self] error in
++            guard let self else { return }
++            if let error {
++                self.message = "SideStore couldn't read the new setup: \(error.localizedDescription) The private server in use was not changed."
++                return
++            }
++            do {
++                try ContinuumPrivateServerStore.commit(staged)
++                self.server = ContinuumPrivateServerStore.origin()
++                self.connection = nil
++                self.message = "Private server set up. Test the connection before signing in."
++            } catch {
++                self.message = error.localizedDescription
++            }
++        }
++    }
++
++    /// One request to the private server, from the background; Apple isn't contacted.
++    func testConnection() {
++        guard !busy else { return }
++        connection = "Testing…"
++        run(.testConnection) { [weak self] error in
++            self?.connection = error.map { "Not reached: \($0.localizedDescription)" } ?? "Reached"
++        }
++    }
++
++    // MARK: Sign-in
++
++    func signIn() {
++        guard !busy, status.start() else { return }
++        cancelledHere = false
++        message = nil
++        if let team { ContinuumSigningStore.discardStaged(team: team) }
++        run(.signIn) { [weak self] error in self?.signInEnded(error) }
++    }
++
++    private func signInEnded(_ error: NSError?) {
++        guard let team else {
++            status.signInFailed("Continuum could not tell which team it is signed with.", cancelled: false)
++            return
++        }
++        if let error {
++            ContinuumSigningStore.discardStaged(team: team)
++            status.signInFailed(error.localizedDescription, cancelled: cancelledHere)
++            message = cancelledHere ? "Sign-in was cancelled." : error.localizedDescription
++            return
++        }
++        let staged = ContinuumSigningStore.read("staged", team: team)
++        let pair = staged.flatMap { ContinuumSigningPair.decode($0, team: team) }
++        guard status.handedOver(pair?.serial), let staged, let pair else {
++            ContinuumSigningStore.discardStaged(team: team)
++            return
++        }
++        // A test signature with the new certificate, in this process only, before anything uses it.
++        LCSharedUtils.continuumTryCertificate(pair.p12, password: pair.password, serial: pair.serial)
++        LCUtils.validateJITLessSetup { [weak self] success, error in
++            Task { @MainActor in
++                guard let self else { return }
++                var why = error?.localizedDescription
++                var switched = false
++                if success {
++                    do { try ContinuumSigningStore.switchTo(staged, team: team); switched = true } catch { why = error.localizedDescription }
++                } else {
++                    ContinuumSigningStore.discardStaged(team: team)
++                }
++                self.refreshCertificate()
++                self.status.trialEnded(passed: switched, why: why)
++                self.message = switched ? "Signed in. Continuum now signs with the new certificate." : nil
++            }
++        }
++    }
++
++    /// A test signature with the certificate in use, whatever its source; said separately from any sign-in.
++    func checkSigning() {
++        guard !engineBusy, status.beginCheck() else { return }
++        refreshCertificate()
++        guard LCSharedUtils.certificatePassword() != nil else {
++            status.checkEnded(serial: nil, fromSignIn: false, passed: false, why: "No certificate is saved yet.")
++            return
++        }
++        let serial = certificateSerial, fromSignIn = certificateSource == "signIn"
++        LCUtils.validateJITLessSetup { [weak self] success, error in
++            Task { @MainActor in
++                self?.status.checkEnded(serial: serial, fromSignIn: fromSignIn, passed: success, why: error?.localizedDescription)
++            }
++        }
++    }
++
++    // MARK: The bridge
++
++    private func run(_ job: Job, completion: @escaping (NSError?) -> Void) {
++        guard !engineBusy, let runner = NSClassFromString("ContinuumSignInRunner") as? NSObject.Type else {
++            if !engineBusy { completion(NSError(domain: "Continuum", code: 1, userInfo: [NSLocalizedDescriptionKey: "Signing in isn't part of this build."])) }
++            return
++        }
++        engineBusy = true
++        self.job = job
++        let asker: @convention(block) (NSData, @escaping @convention(block) (NSData?) -> Void) -> Void = { [weak self] data, reply in
++            Task { @MainActor in self?.receive(data as Data, reply: reply) ?? reply(nil) }
++        }
++        let done: @convention(block) (NSError?) -> Void = { [weak self] error in
++            Task { @MainActor in
++                self?.engineBusy = false
++                self?.question = nil
++                completion(error)
++            }
++        }
++        _ = runner.perform(NSSelectorFromString("runWithAsker:completion:"), with: unsafeBitCast(asker, to: AnyObject.self),
++                           with: unsafeBitCast(done, to: AnyObject.self))
++    }
++
++    private func receive(_ data: Data, reply: @escaping (NSData?) -> Void) {
++        guard let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++              let session = fields["session"] as? String, let kind = fields["kind"] as? String else {
++            reply(nil)
++            return
++        }
++        let answer: ([String: Any]) -> Void = { [weak self] values in
++            var values = values
++            values["session"] = session
++            if values["cancel"] as? Bool == true { self?.cancelledHere = true }
++            reply((try? JSONSerialization.data(withJSONObject: values)) as NSData?)
++            self?.question = nil
++        }
++        switch (kind, job) {
++        case ("begin", .checkServer(let generation)):
++            answer(["mode": "checkServer", "generation": generation])
++        case ("begin", .testConnection):
++            answer(["mode": "testConnection"])
++        case ("begin", .signIn):
++            var values: [String: Any] = ["mode": "signIn", "team": team ?? "", "protected": protectedSerials()]
++            if let signer { values["signer"] = signer }
++            answer(values)
++        case ("done", _):
++            answer([:])
++        case ("credentials", .signIn), ("code", .signIn), ("delivery", .signIn), ("certificate", .signIn), ("notice", .signIn):
++            question = ContinuumAccountQuestion(kind: kind, fields: fields, reply: answer)
++        default:
++            answer(["cancel": true])
++        }
++    }
++
++    func cancel() {
++        question?.reply(["cancel": true])
++    }
++}
++
++@available(iOS 17.0, *)
++struct ContinuumAccountView: View {
++    @StateObject private var model = ContinuumAccountModel()
++    @State private var importing = false
++    @State private var confirmingReplace = false
++    @State private var blockedApps: [String] = []
++
++    var body: some View {
++        List {
++            Section {
++                LabeledContent("Private server", value: model.server?.host ?? "Not set up")
++                if let connection = model.connection { LabeledContent("Connection", value: connection) }
++                Button(model.server == nil ? "Set Up from File…" : "Replace from File…") {
++                    if model.server == nil { importing = true } else { confirmingReplace = true }
++                }
++                .disabled(model.busy)
++                Button("Test Connection") { model.testConnection() }.disabled(model.busy || model.server == nil)
++            } header: { Text("Private server") } footer: {
++                Text("Make this iPhone's file on your Mac with private_anisette_mac.py add, then choose it here. Sign-in uses only this server. Testing the connection doesn't contact Apple.")
++            }
++            Section {
++                LabeledContent("This sign-in", value: signInText)
++                Button(model.status.signIn == .running ? "Signing In…" : "Sign In") { model.signIn() }
++                    .disabled(model.busy || model.server == nil)
++                if let message = model.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
++            } header: { Text("Apple account") } footer: {
++                Text("Nothing is added to or removed from your account without asking you here first, for that sign-in only.")
++            }
++            if !blockedApps.isEmpty {
++                Section {
++                    ForEach(blockedApps, id: \.self) { Text($0) }
++                } header: { Text("Kept from opening") } footer: {
++                    Text("These apps' saved sign-ins are in Continuum's own keychain group. They don't open until their data is moved, which needs your approval. Nothing was moved or deleted.")
++                }
++            }
++            Section {
++                LabeledContent("Certificate", value: certificateText)
++                LabeledContent("Test signature", value: signatureText)
++                LabeledContent("Ready", value: model.status.ready ? "Yes" : "No")
++                Button("Check Signing") { model.checkSigning() }.disabled(model.busy)
++            } header: { Text("Signing") } footer: {
++                Text("Continuum is ready only when the certificate from a sign-in passes a test signature. A new certificate is used only after its own test signature passes.")
++            }
++        }
++        .navigationTitle("Apple Account")
++        .navigationBarTitleDisplayMode(.inline)
++        .onAppear { blockedApps = SharedModel.continuumAppsInContinuumKeychainGroup() }
++        .confirmationDialog("Replace the private server?", isPresented: $confirmingReplace, titleVisibility: .visible) {
++            Button("Choose a New File…") { importing = true }
++        } message: {
++            Text("The server in use stays until the new file checks out and SideStore can read it.")
++        }
++        .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .data]) { model.importServer($0) }
++        .sheet(item: $model.question) { question in
++            NavigationStack { ContinuumAccountQuestionView(question: question, signer: model.signer) }
++                .interactiveDismissDisabled()
++        }
++    }
++
++    private var signInText: String {
++        switch model.status.signIn {
++        case .notThisTime: return "Not yet"
++        case .running: return "Signing in…"
++        case .testing: return "Testing the new certificate…"
++        case .signedIn: return "Signed in"
++        case .failed(let why): return "Didn't finish: \(why)"
++        case .cancelled: return "Cancelled"
++        }
++    }
++
++    private var certificateText: String {
++        let ending = model.certificateSerial.map { " (…\(ContinuumCertificateAnswer.confirmation($0)))" } ?? ""
++        switch model.certificateSource {
++        case "signIn": return "From sign-in" + ending
++        case "imported": return "Imported earlier, not from sign-in"
++        default: return "None yet"
++        }
++    }
++
++    private var signatureText: String {
++        switch model.status.signature {
++        case .notChecked: return "Not checked"
++        case .checking: return "Checking…"
++        case .passed(_, let fromSignIn): return fromSignIn ? "Passed" : "Passed, with the certificate imported earlier"
++        case .failed(let why): return "Failed: \(why)"
++        }
++    }
++}
++
++@available(iOS 17.0, *)
++struct ContinuumAccountQuestionView: View {
++    let question: ContinuumAccountQuestion
++    let signer: String?
++    @State private var appleID = ""
++    @State private var password = ""
++    @State private var code = ""
++    @State private var chosen: ContinuumPortalCertificate?
++    @State private var typed = ""
++
++    private var error: String? { question.fields["error"] as? String }
++    private var phones: [(id: String, number: String)] {
++        (question.fields["phones"] as? [[String: String]] ?? []).compactMap { p in
++            p["id"].flatMap { id in p["number"].map { (id, $0) } }
++        }
++    }
++
++    var body: some View {
++        Form { content }
++            .navigationTitle(title)
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { question.reply(["cancel": true]) } }
++            }
++    }
++
++    private var title: String {
++        switch question.kind {
++        case "credentials": return "Sign In"
++        case "code", "delivery": return "Verification Code"
++        case "certificate": return "Signing Certificate"
++        default: return "Apple Account"
++        }
++    }
++
++    @ViewBuilder private var content: some View {
++        switch question.kind {
++        case "credentials":
++            Section {
++                TextField("Apple ID", text: $appleID).textContentType(.username).keyboardType(.emailAddress)
++                    .textInputAutocapitalization(.never).autocorrectionDisabled()
++                SecureField("Password", text: $password).textContentType(.password)
++            } footer: {
++                Text(error ?? "Your Apple ID is used only to sign Continuum's apps. Signing in goes through your private server.")
++            }
++            Button("Sign In") { question.reply(["appleID": appleID, "password": password]) }
++                .disabled(appleID.isEmpty || password.isEmpty)
++        case "delivery":
++            Section("Where should the code go?") {
++                Button("My Apple devices") { question.reply(["send": "trustedDevice"]) }
++                ForEach(phones, id: \.id) { phone in
++                    Button("Text \(phone.number)") { question.reply(["send": "sms", "phone": phone.id]) }
++                    Button("Call \(phone.number)") { question.reply(["send": "voice", "phone": phone.id]) }
++                }
++            }
++        case "code":
++            Section {
++                TextField("6-digit code", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode)
++            } footer: { Text(error ?? codeHint) }
++            Button("Continue") { question.reply(["code": code]) }.disabled(code.filter(\.isNumber).count != 6)
++            Section("Didn't get it?") {
++                Button("Send to my Apple devices") { question.reply(["send": "trustedDevice"]) }
++                ForEach(phones, id: \.id) { phone in
++                    Button("Text \(phone.number)") { question.reply(["send": "sms", "phone": phone.id]) }
++                }
++            }
++        case "certificate":
++            certificate
++        default:
++            Section { Text(question.fields["message"] as? String ?? "Apple needs something first.") }
++            Button("OK") { question.reply([:]) }
++        }
++    }
++
++    private var codeHint: String {
++        switch question.fields["mode"] as? String {
++        case "sms": return "Enter the code sent by text message."
++        case "voice": return "Enter the code from the phone call."
++        default: return "Enter the code shown on your Apple devices."
++        }
++    }
++
++    private func answer(_ item: ContinuumPortalCertificate) -> [String: Any]? {
++        ContinuumCertificateAnswer.revoke(item, signer: signer, typed: typed, question: question.fields["question"] as? String,
++                                          team: question.fields["team"] as? String)
++    }
++
++    @ViewBuilder private var certificate: some View {
++        let list = ContinuumPortalCertificate.list(question.fields["certificates"])
++        Section {
++            Text("Continuum needs a signing certificate whose key is on this iPhone. None of the certificates below has its key here.")
++            if question.fields["signerKnown"] as? Bool != true {
++                Text("Continuum couldn't tell which certificate it is signed with, so none can be revoked here.")
++                    .foregroundStyle(.secondary)
++            }
++        }
++        Section("On your account") {
++            ForEach(list) { item in
++                VStack(alignment: .leading, spacing: 4) {
++                    Text(item.name).font(.headline)
++                    if let machine = item.machine { Text("Made by: \(machine)").font(.caption) }
++                    Text("Serial ending \(ContinuumCertificateAnswer.confirmation(item.serial)) · expires \(item.expires.formatted(date: .abbreviated, time: .omitted))")
++                        .font(.caption).foregroundStyle(.secondary)
++                    if item.signsContinuum {
++                        Text("Continuum is signed with this one. It can't be revoked: Continuum would stop opening.")
++                            .font(.caption).foregroundStyle(Color.continuumRenewal)
++                    } else if item.inUse {
++                        Text("Apps here are signed with this one. It can't be revoked here.")
++                            .font(.caption).foregroundStyle(Color.continuumRenewal)
++                    } else if item.revocable {
++                        Button("Revoke This One…", role: .destructive) { chosen = item; typed = "" }
++                    } else {
++                        Text("Continuum can't tell what made this one or what it signs, so it can't be revoked here.")
++                            .font(.caption).foregroundStyle(.secondary)
++                    }
++                }
++                .padding(.vertical, 4)
++            }
++        }
++        Section {
++            Button("Request a New Certificate") { question.reply(["action": "create"]) }
++        } footer: {
++            Text("Apple allows a free account two. If both are in use, Apple refuses and nothing changes.")
++        }
++        if let chosen {
++            Section {
++                Text("Continuum requested \(chosen.name) on this iPhone earlier, and no longer has its key. Revoking it stops every app still signed with it from opening.")
++                Text("To revoke it for this sign-in only, type the last six characters of its serial: \(ContinuumCertificateAnswer.confirmation(chosen.serial))")
++                TextField("Last six characters", text: $typed).textInputAutocapitalization(.characters).autocorrectionDisabled()
++                Button("Revoke and Request a New One", role: .destructive) {
++                    if let answer = answer(chosen) { question.reply(answer) }
++                }
++                .disabled(answer(chosen) == nil)
++            } footer: {
++                Text("Requesting the new certificate is a separate step. If it fails after the revocation, Continuum says so.")
++            }
++        }
++    }
++}
+diff --git a/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift b/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
+index 0db9582..5930103 100644
+--- a/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
++++ b/LiveContainerSwiftUI/Continuum/ContinuumSettings.swift
+@@ -116,7 +116,7 @@ enum ContinuumSettingsTopic: String, CaseIterable, Identifiable, Hashable {
+     var title: String {
+         switch self {
+         case .start: return "Getting Started"
+-        case .account: return "Signing"
++        case .account: return "Apple Account"
+         case .renewal: return "Renewal"
+         case .appearance: return "Library & Appearance"
+         case .storage: return "Storage & Data"
+@@ -128,7 +128,7 @@ enum ContinuumSettingsTopic: String, CaseIterable, Identifiable, Hashable {
+     var subtitle: String {
+         switch self {
+         case .start: return "The steps that make Continuum work"
+-        case .account: return "Certificate and signing"
++        case .account: return "Sign-in, certificate and signing"
+         case .renewal: return "Shown in Activity"
+         case .appearance: return "Layout of the Library"
+         case .storage: return "Space used, app data and containers"
+@@ -152,7 +152,7 @@ enum ContinuumSettingsTopic: String, CaseIterable, Identifiable, Hashable {
+     var keywords: String {
+         switch self {
+         case .start: return "setup welcome steps begin pairing first"
+-        case .account: return "certificate import remove refresh sign signing sidestore password p12"
++        case .account: return "apple id account sign in login certificate signing private server anisette revoke refresh password"
+         case .renewal: return "renew refresh expire expiry schedule activity"
+         case .appearance: return "grid list layout icons names library"
+         case .storage: return "storage space data container delete clean files"
+@@ -222,9 +222,9 @@ struct ContinuumSettingsPage: View {
+             } footer: { Text("Each step says what it needs and why. Nothing is changed until you choose it.") }
+         case .account:
+             Section {
+-                Button("Certificate and Signing…", action: showEngine)
++                NavigationLink { ContinuumAccountView() } label: { Text("Apple Account and Signing") }
+             } footer: {
+-                Text("Importing, refreshing or removing the certificate is done in the full signing settings.")
++                Text("Sign in, get the signing certificate, and check that signing works.")
+             }
+         case .renewal:
+             Section {
+diff --git a/LiveContainerSwiftUI/Models/LCAppModel.swift b/LiveContainerSwiftUI/Models/LCAppModel.swift
+index 30936cb..808143c 100644
+--- a/LiveContainerSwiftUI/Models/LCAppModel.swift
++++ b/LiveContainerSwiftUI/Models/LCAppModel.swift
+@@ -234,7 +234,7 @@ public class LCAppModel: NSObject, ObservableObject {
+                 uiSelectedContainer = newContainer;
+             }
+             appInfo.containers = uiContainers;
+-            newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: Int.random(in: 0..<SharedModel.keychainAccessGroupCount))
++            newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: Int.random(in: SharedModel.guestKeychainGroups)) // CONTINUUM KEYCHAIN GROUP: never group 0
+             appInfo.dataUUID = newName
+             uiDefaultDataFolder = newName
+         }
+diff --git a/LiveContainerSwiftUI/Models/LCContainer.swift b/LiveContainerSwiftUI/Models/LCContainer.swift
+index f656e70..9868976 100644
+--- a/LiveContainerSwiftUI/Models/LCContainer.swift
++++ b/LiveContainerSwiftUI/Models/LCContainer.swift
+@@ -198,7 +198,10 @@ extension LCAppInfo {
+             return dictArr.map{ dict in
+                 let ans = LCContainer(infoDict: dict, isShared: isShared)
+                 if upgrade {
+-                    ans.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier()!, keychainGroupId: 0)
++                    // CONTINUUM KEYCHAIN GROUP: this old container used group 0, now
++                    // Continuum's own. Recorded as it is, so it is blocked at launch
++                    // rather than moved to a new group without its saved sign-ins.
++                    ans.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier()!, keychainGroupId: SharedModel.continuumLegacyKeychainGroup)
+                 }
+                 return ans
+             }
+diff --git a/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
+new file mode 100644
+index 0000000..0490f9f
+--- /dev/null
++++ b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
+@@ -0,0 +1,234 @@
++// The owner's private anisette server, saved on this iPhone for SideStore's sign-in (native account, part 1). Engine
++// side: Continuum's screen chooses the file, ContinuumServerFile checks it whole, and this saves it.
++//
++// A setup is never replaced in place. A new one is written beside the one in use, under its own generation: the
++// device's key and certificate (unless the same ones are already saved) and a record naming them. Continuum switches
++// the "active" pointer to it only after it reads back whole here and SideStore has read it too. Every read is found,
++// absent (the keychain said errSecItemNotFound) or unknown. In this release nothing saved is ever removed: old and
++// unused setups stay, small, beside the one in use. Only the pointer changes.
++
++import Foundation
++import Security
++
++// BEGIN CONTINUUM PRIVATE SERVER STORE (Foundation and Security only)
++/// The keychain calls the store makes, in one place, so the tests can make any of them fail.
++struct ContinuumKeychain {
++    var copy: (_ query: [String: Any]) -> (OSStatus, CFTypeRef?)
++    var add: (_ attributes: [String: Any]) -> OSStatus
++    var update: (_ query: [String: Any], _ changes: [String: Any]) -> OSStatus
++    var delete: (_ query: [String: Any]) -> OSStatus
++
++    static let system = ContinuumKeychain(
++        copy: { query in var item: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &item); return (status, item) },
++        add: { SecItemAdd($0 as CFDictionary, nil) },
++        update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) },
++        delete: { SecItemDelete($0 as CFDictionary) })
++}
++
++/// What a keychain read established.
++enum ContinuumRead<Value: Equatable>: Equatable {
++    case found(Value)
++    case absent                       // errSecItemNotFound, and nothing else
++    case unknown(String)              // any other status, or something that isn't what was saved
++
++    var value: Value? { if case .found(let value) = self { return value }; return nil }
++}
++
++enum ContinuumPrivateServerStore {
++    static let service = "com.continuum.private-anisette"
++    static let labelPrefix = "Continuum private anisette "
++    static let tagPrefix = "com.continuum.private-anisette.key."
++
++    struct Setup: Equatable {
++        let generation: String
++        let origin: URL
++        let authoritySHA256: String
++        let identityLabel: String
++    }
++
++    enum Failure: LocalizedError {
++        case keychain(String, OSStatus), readBack(String), unknown(String)
++        var errorDescription: String? {
++            switch self {
++            case .keychain(let what, let status):
++                return "The keychain refused to save the \(what) (\(status)). The private server in use was not changed."
++            case .readBack(let what):
++                return "The new setup didn't read back whole (\(what)). The private server in use was not changed."
++            case .unknown(let what):
++                return "Continuum can't tell which private server setup is in use: \(what). Nothing saved was removed. Set up from the file again."
++            }
++        }
++    }
++
++    static var keychain = ContinuumKeychain.system
++
++    // MARK: Reading
++
++    private static func base(_ account: String) -> [String: Any] {
++        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
++         kSecAttrAccount as String: account]
++    }
++
++    static func data(_ account: String) -> ContinuumRead<Data> {
++        var query = base(account)
++        query[kSecReturnData as String] = true
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
++        let (status, item) = keychain.copy(query)
++        switch status {
++        case errSecSuccess: return (item as? Data).map { .found($0) } ?? .unknown("not data")
++        case errSecItemNotFound: return .absent
++        default: return .unknown("status \(status)")
++        }
++    }
++
++    static func isGeneration(_ text: String) -> Bool {
++        UUID(uuidString: text) != nil && text == text.lowercased()
++    }
++
++    static func setup(generation: String) -> ContinuumRead<Setup> {
++        guard isGeneration(generation) else { return .unknown("not a generation") }
++        switch data("device." + generation) {
++        case .absent: return .absent
++        case .unknown(let why): return .unknown(why)
++        case .found(let record):
++            guard let json = try? JSONSerialization.jsonObject(with: record) as? [String: Any], json["schema"] as? Int == 2,
++                  let text = json["origin"] as? String, let origin = ContinuumServerFile.origin(text),
++                  let pin = json["ca_sha256"] as? String, let label = json["identity"] as? String,
++                  label.hasPrefix(labelPrefix) else { return .unknown("record not readable") }
++            return .found(Setup(generation: generation, origin: origin, authoritySHA256: pin, identityLabel: label))
++        }
++    }
++
++    /// The pointer as saved: absent, a generation, or unknown.
++    static func pointer() -> ContinuumRead<String> {
++        switch data("active") {
++        case .absent: return .absent
++        case .unknown(let why): return .unknown(why)
++        case .found(let bytes):
++            guard let text = String(data: bytes, encoding: .utf8), isGeneration(text) else { return .unknown("pointer not readable") }
++            return .found(text)
++        }
++    }
++
++    /// The setup in use. A pointer to a record that is missing or unreadable is unknown, not absent.
++    static func active() -> ContinuumRead<Setup> {
++        switch pointer() {
++        case .absent: return .absent
++        case .unknown(let why): return .unknown(why)
++        case .found(let generation):
++            let setup = setup(generation: generation)
++            return setup == .absent ? .unknown("record missing") : setup
++        }
++    }
++
++    static func origin() -> URL? { active().value?.origin }
++
++    static func identity(label: String) -> SecIdentity? {
++        let (status, item) = keychain.copy([kSecClass as String: kSecClassIdentity, kSecAttrLabel as String: label,
++                                            kSecReturnRef as String: true, kSecMatchLimit as String: kSecMatchLimitOne])
++        guard status == errSecSuccess, let item, CFGetTypeID(item) == SecIdentityGetTypeID() else { return nil }
++        return (item as! SecIdentity)
++    }
++
++    /// The label of a saved device certificate with exactly these bytes, if there is one.
++    private static func savedLabel(for certificate: Data) -> String? {
++        let (status, items) = keychain.copy([kSecClass as String: kSecClassCertificate, kSecReturnAttributes as String: true,
++                                             kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitAll])
++        guard status == errSecSuccess, let list = items as? [[String: Any]] else { return nil }
++        return list.first { item in
++            (item[kSecAttrLabel as String] as? String)?.hasPrefix(labelPrefix) == true
++                && item[kSecValueData as String] as? Data == certificate
++        }?[kSecAttrLabel as String] as? String
++    }
++
++    // MARK: Writing
++
++    /// Writes a new generation beside the one in use and checks it reads back whole. Returns it, not yet in use.
++    static func stage(_ file: ContinuumServerFile) throws -> Setup {
++        let generation = UUID().uuidString.lowercased()
++        let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++        let label: String
++        if let saved = savedLabel(for: file.deviceCertificate), identity(label: saved) != nil {
++            label = saved  // The same device certificate and key: reused, not saved twice.
++        } else {
++            label = labelPrefix + generation
++            let attributes: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
++                                             kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
++                                             kSecAttrKeySizeInBits as String: 256]
++            guard let key = SecKeyCreateWithData(file.deviceKey as CFData, attributes as CFDictionary, nil),
++                  let certificate = SecCertificateCreateWithData(nil, file.deviceCertificate as CFData) else {
++                throw ContinuumServerFile.Problem.key
++            }
++            var status = keychain.add([kSecClass as String: kSecClassKey, kSecValueRef as String: key,
++                                       kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8),
++                                       kSecAttrAccessible as String: accessible])
++            guard status == errSecSuccess else { throw Failure.keychain("device key", status) }
++            status = keychain.add([kSecClass as String: kSecClassCertificate, kSecValueRef as String: certificate,
++                                   kSecAttrLabel as String: label, kSecAttrAccessible as String: accessible])
++            guard status == errSecSuccess else { throw Failure.keychain("device certificate", status) }
++        }
++        let record = try JSONSerialization.data(withJSONObject: ["schema": 2, "origin": file.origin.absoluteString,
++                                                                 "ca": file.authorityPEM, "ca_sha256": file.authoritySHA256,
++                                                                 "identity": label])
++        var add = base("device." + generation)
++        add[kSecValueData as String] = record
++        add[kSecAttrAccessible as String] = accessible
++        let status = keychain.add(add)
++        let staged = Setup(generation: generation, origin: file.origin, authoritySHA256: file.authoritySHA256, identityLabel: label)
++        guard status == errSecSuccess else { throw Failure.keychain("record", status) }
++        // Read back: the record, and an identity whose certificate is the file's.
++        guard setup(generation: generation) == .found(staged) else { throw Failure.readBack("record") }
++        var certificate: SecCertificate?
++        guard let identity = identity(label: label), SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess,
++              let certificate, SecCertificateCopyData(certificate) as Data == file.deviceCertificate else {
++            throw Failure.readBack("identity")
++        }
++        return staged
++    }
++
++    /// Points to a staged generation. Both the setup in use and the new one must read back whole first (or there must
++    /// be confirmed to be none in use). If the switch can't be confirmed, the previous pointer is put back; if that can't
++    /// be confirmed either, the state is reported as unknown. Nothing saved is removed.
++    static func commit(_ setup: Setup) throws {
++        let previous = pointer()
++        switch previous {
++        case .unknown(let why):
++            throw Failure.unknown("the setup in use couldn't be read (\(why)), so nothing was switched")
++        case .found(let generation):
++            guard case .found = self.setup(generation: generation) else {
++                throw Failure.unknown("the setup in use couldn't be read, so nothing was switched")
++            }
++        case .absent: break
++        }
++        guard self.setup(generation: setup.generation) == .found(setup) else { throw Failure.readBack("record") }
++        let value = Data(setup.generation.utf8)
++        var status: OSStatus
++        if previous == .absent {
++            var add = base("active")
++            add[kSecValueData as String] = value
++            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++            status = keychain.add(add)
++        } else {
++            status = keychain.update(base("active"), [kSecValueData as String: value])
++        }
++        if status == errSecSuccess, active() == .found(setup) { return }
++        // Not confirmed. Put the previous pointer back, then read it again.
++        let now = pointer()
++        if now != previous {
++            switch previous {
++            case .found(let generation):
++                _ = keychain.update(base("active"), [kSecValueData as String: Data(generation.utf8)])
++            case .absent:
++                // There was none: remove only the pointer this switch is confirmed to have written, never one unread.
++                if now == .found(setup.generation) { _ = keychain.delete(base("active")) }
++            case .unknown: break
++            }
++        }
++        guard pointer() == previous else {
++            throw Failure.unknown("the switch couldn't be confirmed and the previous setup couldn't be put back")
++        }
++        throw status == errSecSuccess ? Failure.readBack("the switch didn't read back; the previous setup is in use")
++                                      : Failure.keychain("switch to the new setup", status)
++    }
++}
++// END CONTINUUM PRIVATE SERVER STORE
+diff --git a/LiveContainerSwiftUI/Utilities/ContinuumSigningStore.swift b/LiveContainerSwiftUI/Utilities/ContinuumSigningStore.swift
+new file mode 100644
+index 0000000..0599eb1
+--- /dev/null
++++ b/LiveContainerSwiftUI/Utilities/ContinuumSigningStore.swift
+@@ -0,0 +1,48 @@
++// The one shared signing certificate (native account, part 1). Engine side. A sign-in hands its certificate over as
++// "staged": one item holding the certificate and its password together, in the one keychain group both Continuum and
++// its background process are signed for (TEAM.com.kdt.livecontainer.shared; LiveContainer also gives it to guest apps
++// in keychain group 0).
++// Continuum switches to it, by updating the single "active" item, only after a test signature with it checks out.
++// Until then, and whenever that fails, the certificate in use stays as it was.
++
++import Foundation
++import Security
++
++enum ContinuumSigningStore {
++    static let service = "com.continuum.signing"
++
++    private static func base(_ account: String, team: String) -> [String: Any] {
++        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
++         kSecAttrAccount as String: account, kSecAttrAccessGroup as String: team + ".com.kdt.livecontainer.shared",
++         kSecAttrSynchronizable as String: false]
++    }
++
++    static func read(_ account: String, team: String) -> Data? {
++        var query = base(account, team: team)
++        query[kSecReturnData as String] = true
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
++        var item: CFTypeRef?
++        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
++        return item as? Data
++    }
++
++    /// Makes the staged certificate the one in use: one item's update (or its first save), then the staged one goes.
++    static func switchTo(_ staged: Data, team: String) throws {
++        var status = SecItemUpdate(base("active", team: team) as CFDictionary, [kSecValueData as String: staged] as CFDictionary)
++        if status == errSecItemNotFound {
++            var add = base("active", team: team)
++            add[kSecValueData as String] = staged
++            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++            status = SecItemAdd(add as CFDictionary, nil)
++        }
++        guard status == errSecSuccess else {
++            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey:
++                "The new certificate passed its test signature, but Continuum couldn't switch to it (\(status)). The previous one is still in use."])
++        }
++        discardStaged(team: team)
++    }
++
++    static func discardStaged(team: String) {
++        SecItemDelete(base("staged", team: team) as CFDictionary)
++    }
++}
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtils.h b/LiveContainerSwiftUI/Utilities/LCUtils.h
+index 6f79328..fd69cb4 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtils.h
++++ b/LiveContainerSwiftUI/Utilities/LCUtils.h
+@@ -28,6 +28,7 @@ uint32_t dyld_get_sdk_version(const struct mach_header* mh);
+ + (void)validateJITLessSetupWithCompletionHandler:(void (^)(BOOL success, NSError *error))completionHandler;
+ + (NSURL *)archiveIPAWithBundleName:(NSString*)newBundleName includingExtraInfoDict:(NSDictionary *)extraInfoDict error:(NSError **)error;
+ + (NSData *)certificateData;
+++ (nullable NSString *)continuumSignerSerial;
+ + (void)launchMultitaskGuestApp:(NSString *)displayName completionHandler:(void (^)(NSNumber *pid, NSError *error))completionHandler API_AVAILABLE(ios(16.0));
+ 
+ 
+diff --git a/LiveContainerSwiftUI/Utilities/LCUtils.m b/LiveContainerSwiftUI/Utilities/LCUtils.m
+index 93d03a0..aad809f 100644
+--- a/LiveContainerSwiftUI/Utilities/LCUtils.m
++++ b/LiveContainerSwiftUI/Utilities/LCUtils.m
+@@ -10,6 +10,7 @@
+ #import "LCAppInfo.h"
+ #import "../MultitaskSupport/DecoratedAppSceneViewController.h"
+ #import "../codesign/CodeSigner.h"
++#import "../codesign/SecStaticCode.h"
+ #import "LiveContainerSwiftUI-Swift.h"
+ 
+ // make SFSafariView happy and open data: URLs
+@@ -24,12 +25,41 @@ @implementation LCUtils
+ #pragma mark Certificate & password
+ 
+ + (NSData *)certificateData {
+-    NSUserDefaults* nud = [[NSUserDefaults alloc] initWithSuiteName:[LCSharedUtils appGroupID]];
+-    if(!nud) {
+-        nud = NSUserDefaults.standardUserDefaults;
++    // CONTINUUM NATIVE ACCOUNT: the one shared certificate.
++    return LCSharedUtils.certificateData;
++}
++
++// BEGIN CONTINUUM NATIVE ACCOUNT
++// The serial of the certificate Continuum itself is signed with, read from its
++// own signature: the one certificate that must never be revoked, because
++// Continuum stops opening without it. Nil when it can't be read.
++extern const CFStringRef kSecCodeInfoCertificates;
++OSStatus SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFlags flags, CFDictionaryRef *information);
++
+++ (NSString *)continuumSignerSerial {
++    SecStaticCodeRef code = NULL;
++    NSURL *url = NSBundle.mainBundle.bundleURL;  // Continuum itself, in its own process
++    if (!url || SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &code) != errSecSuccess || !code) return nil;
++    CFDictionaryRef info = NULL;
++    OSStatus status = SecCodeCopySigningInformation(code, (SecCSFlags)(1 << 1) /* kSecCSSigningInformation */, &info);
++    CFRelease(code);
++    if (status != errSecSuccess || !info) return nil;
++    NSArray *certificates = ((__bridge NSDictionary *)info)[(__bridge NSString *)kSecCodeInfoCertificates];
++    NSString *serial = nil;
++    if ([certificates isKindOfClass:NSArray.class] && certificates.count > 0) {
++        CFDataRef data = SecCertificateCopySerialNumberData((__bridge SecCertificateRef)certificates[0], NULL);
++        if (data) {
++            NSMutableString *hex = [NSMutableString string];
++            const unsigned char *bytes = CFDataGetBytePtr(data);
++            for (CFIndex i = 0; i < CFDataGetLength(data); i++) [hex appendFormat:@"%02x", bytes[i]];
++            CFRelease(data);
++            serial = hex;
++        }
+     }
+-    return [nud objectForKey:@"LCCertificateData"];
++    CFRelease(info);
++    return serial.length ? serial : nil;
+ }
++// END CONTINUUM NATIVE ACCOUNT
+ 
+ 
+ + (void)setCertificatePassword:(NSString *)certPassword {
+diff --git a/LiveContainerSwiftUI/Utilities/Shared.swift b/LiveContainerSwiftUI/Utilities/Shared.swift
+index 904975c..960d3f7 100644
+--- a/LiveContainerSwiftUI/Utilities/Shared.swift
++++ b/LiveContainerSwiftUI/Utilities/Shared.swift
+@@ -109,6 +109,22 @@ class SharedModel: ObservableObject {
+     var mainWindowOpened = false
+     
+     public static let keychainAccessGroupCount = 128
++    // BEGIN CONTINUUM KEYCHAIN GROUP
++    // Group 0 (TEAM.com.kdt.livecontainer.shared) is Continuum's own: its
++    // signing certificate, SideStore's account and the private server's key
++    // are kept there. Guest apps get only groups 1 to 127.
++    public static let guestKeychainGroups = 1..<keychainAccessGroupCount
++    // What an old container that used group 0 is recorded as: blocked at launch.
++    public static let continuumLegacyKeychainGroup = 0
++
++    /// Apps with a data folder outside groups 1 to 127: they don't open until their data is moved, with approval.
++    @MainActor static func continuumAppsInContinuumKeychainGroup() -> [String] {
++        let model = DataManager.shared.model
++        return (model.apps + model.hiddenApps).filter { app in
++            app.uiContainers.contains { !guestKeychainGroups.contains($0.keychainGroupId) }
++        }.map { $0.appInfo.displayName() ?? "?" }
++    }
++    // END CONTINUUM KEYCHAIN GROUP
+ 
+     var canEditAppGrid: Bool { multiLCStatus == 0 }
+ 
+diff --git a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+index 8920fb0..f93affb 100644
+--- a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+@@ -118,7 +118,7 @@ struct LCAppSettingsView: View {
+                         }
+                     }
+                 }
+-                if(model.uiContainers.count < SharedModel.keychainAccessGroupCount) {
++                if(model.uiContainers.count < SharedModel.guestKeychainGroups.count) { // CONTINUUM KEYCHAIN GROUP
+                     Button {
+                         Task{ await createFolder() }
+                     } label: {
+@@ -505,7 +505,7 @@ struct LCAppSettingsView: View {
+         let newContainer = LCContainer(folderName: newName, name: displayName, isShared: model.uiIsShared)
+         // assign keychain group
+         var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
+-        for i in 0..<SharedModel.keychainAccessGroupCount {
++        for i in SharedModel.guestKeychainGroups { // CONTINUUM KEYCHAIN GROUP: never group 0
+             keychainGroupSet.insert(i)
+         }
+         for container in model.uiContainers {
+@@ -570,7 +570,7 @@ struct LCAppSettingsView: View {
+                 container = LCContainer(infoDict: ["folderName": url.lastPathComponent, "name": url.lastPathComponent, "bookmarkData": bookmark], isShared: false)
+                 // assign keychain group
+                 var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
+-                for i in 0..<SharedModel.keychainAccessGroupCount {
++                for i in SharedModel.guestKeychainGroups { // CONTINUUM KEYCHAIN GROUP: never group 0
+                     keychainGroupSet.insert(i)
+                 }
+                 for container in model.uiContainers {
+@@ -849,7 +849,7 @@ extension LCAppSettingsView : LCContainerViewDelegate {
+ 
+ extension LCAppSettingsView : LCSelectContainerViewDelegate {
+     func addContainers(containers: Set<String>) {
+-        if containers.count + model.uiContainers.count > SharedModel.keychainAccessGroupCount {
++        if containers.count + model.uiContainers.count > SharedModel.guestKeychainGroups.count { // CONTINUUM KEYCHAIN GROUP
+             errorInfo = "lc.container.tooMuchContainers".loc
+             errorShow = true
+             return
+@@ -859,20 +859,10 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
+             let newContainer = LCContainer(folderName: folderName, name: folderName, isShared: false)
+             newContainer.loadName()
+             if newContainer.keychainGroupId == -1 {
+-                // assign keychain group for old containers
+-                var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+-                for i in 0..<SharedModel.keychainAccessGroupCount {
+-                    keychainGroupSet.insert(i)
+-                }
+-                for container in model.uiContainers {
+-                    keychainGroupSet.remove(container.keychainGroupId)
+-                }
+-                guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+-                    errorInfo = "lc.container.notEnoughKeychainGroup".loc
+-                    errorShow = true
+-                    return
+-                }
+-                newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
++                // CONTINUUM KEYCHAIN GROUP: an old container with no group used
++                // group 0, now Continuum's own. Recorded as it is, so it is blocked
++                // at launch rather than moved to a new group without its sign-ins.
++                newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: SharedModel.continuumLegacyKeychainGroup)
+             }
+ 
+             
+diff --git a/SideStoreSupport/ContinuumAccountBridge.swift b/SideStoreSupport/ContinuumAccountBridge.swift
+new file mode 100644
+index 0000000..f0a14ed
+--- /dev/null
++++ b/SideStoreSupport/ContinuumAccountBridge.swift
+@@ -0,0 +1,69 @@
++//
++//  ContinuumAccountBridge.swift
++//  SideStoreSupport
++//
++
++import Foundation
++
++// BEGIN CONTINUUM NATIVE ACCOUNT
++// Signing in from Continuum's own screen. SideStore's sign-in runs in the
++// background process; each question it has comes here and goes to the screen,
++// and the screen's answer goes back. Only while a sign-in Continuum started is
++// open: any other question gets no answer.
++final class ContinuumAccountQuestions: @unchecked Sendable {
++    typealias Asker = (Data, @escaping (Data?) -> Void) -> Void
++
++    static let shared = ContinuumAccountQuestions()
++    private let lock = NSLock()
++    private var asker: Asker?
++
++    func begin(_ asker: @escaping Asker) -> Bool {
++        lock.withLock {
++            guard self.asker == nil else { return false }
++            self.asker = asker
++            return true
++        }
++    }
++
++    func end() {
++        lock.withLock { asker = nil }
++    }
++
++    func ask(_ question: Data, reply: @escaping (Data?) -> Void) {
++        guard let asker = lock.withLock({ self.asker }) else {
++            reply(nil)
++            return
++        }
++        DispatchQueue.main.async { asker(question, reply) }
++    }
++}
++
++// Found by name from Continuum's screens, like the renewal runner.
++@available(iOS 17.0, *)
++@objc(ContinuumSignInRunner)
++public final class ContinuumSignInRunner: NSObject {
++    @objc(runWithAsker:completion:)
++    public static func run(asker: @escaping @convention(block) (NSData, @escaping @convention(block) (NSData?) -> Void) -> Void,
++                           completion: @escaping @convention(block) (NSError?) -> Void) {
++        let started = ContinuumAccountQuestions.shared.begin { question, reply in
++            asker(question as NSData) { answer in reply(answer as Data?) }
++        }
++        guard started else {
++            completion(bridgeError("A sign-in is already open."))
++            return
++        }
++        Task {
++            var failure: NSError?
++            do {
++                try await RefreshHandler.refresh(identifier: "ContinuumSignInIntent",
++                                                 mangledName: "9SideStore21ContinuumSignInIntentV",
++                                                 progress: Progress(totalUnitCount: 100))
++            } catch {
++                failure = error as NSError
++            }
++            ContinuumAccountQuestions.shared.end()
++            DispatchQueue.main.async { completion(failure) }
++        }
++    }
++}
++// END CONTINUUM NATIVE ACCOUNT
+diff --git a/SideStoreSupport/SideStore.swift b/SideStoreSupport/SideStore.swift
+index 94ae883..e3a881d 100644
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -847,4 +847,11 @@ final class RefreshHandler: NSObject, RefreshServer, RefreshListenerOwner, Bridg
+     func removePendingNotificationRequests(withIdentifiers identifiers: [String]) {
+         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
+     }
++
++    // CONTINUUM NATIVE ACCOUNT
++    func askAccount(_ question: Data!, reply: ((Data?) -> Void)!) {
++        guard let reply else { return }
++        guard let question else { reply(nil); return }
++        ContinuumAccountQuestions.shared.ask(question, reply: reply)
++    }
+ }
+diff --git a/SideStoreSupport/XPCClient.m b/SideStoreSupport/XPCClient.m
+index 20d9952..fab8a0e 100644
+--- a/SideStoreSupport/XPCClient.m
++++ b/SideStoreSupport/XPCClient.m
+@@ -20,6 +20,40 @@ - (void)performRefreshForRealWithIdentifier:(NSString*)identifier
+ static LiveProcessSideStoreHandler* handler = nil;
+ void installSideStoreHooks(void);
+ 
++// BEGIN CONTINUUM NATIVE ACCOUNT
++// Carries a sign-in question to Continuum. Always replies exactly once: with
++// Continuum's answer, or nil if the connection is gone.
++@interface ContinuumAccountPeer : NSObject
++@end
++
++@implementation ContinuumAccountPeer
++
+++ (void)ask:(NSData *)question reply:(void (^)(NSData *answer))reply {
++    NSXPCConnection *connection = handler.connection;
++    if (!connection || !question) {
++        reply(nil);
++        return;
++    }
++    NSLock *lock = [NSLock new];
++    __block BOOL answered = NO;
++    void (^once)(NSData *) = ^(NSData *answer) {
++        [lock lock];
++        BOOL first = !answered;
++        answered = YES;
++        [lock unlock];
++        if (first) reply(answer);
++    };
++    id<RefreshServer> server = [connection remoteObjectProxyWithErrorHandler:^(NSError *error) {
++        once(nil);
++    }];
++    [server askAccount:question reply:^(NSData *answer) {
++        once(answer);
++    }];
++}
++
++@end
++// END CONTINUUM NATIVE ACCOUNT
++
+ @implementation SideStoreClient
+ 
+ + (SideStoreClient*)shared {
+diff --git a/SideStoreSupport/XPCServer.h b/SideStoreSupport/XPCServer.h
+index ed0c5ce..9ad2f7d 100644
+--- a/SideStoreSupport/XPCServer.h
++++ b/SideStoreSupport/XPCServer.h
+@@ -16,6 +16,9 @@ __attribute__((swift_attr("@Sendable")))
+ - (void)finishedLaunching;
+ - (void)addNotificationRequest:(UNNotificationRequest*)request;
+ - (void)removePendingNotificationRequestsWithIdentifiers:(NSArray<NSString*>*)identifiers;
++// A question from a sign-in that Continuum started (JSON). `reply` gets the
++// answer Continuum's screen gave, or nil when there is nobody to answer.
++- (void)askAccount:(NSData*)question reply:(void (^)(NSData* answer))reply NS_SWIFT_NAME(askAccount(_:reply:));
+ @end
+ 
+ // Local to the host. Not part of the interface exposed to the peer.

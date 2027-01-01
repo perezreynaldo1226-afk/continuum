@@ -1,0 +1,1065 @@
+diff --git a/AltStore/AppDelegate.swift b/AltStore/AppDelegate.swift
+index 3c5f294..5e6cb4d 100644
+--- a/AltStore/AppDelegate.swift
++++ b/AltStore/AppDelegate.swift
+@@ -139,12 +139,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+ //        UserDefaults.standard.setValue(true, forKey: "com.apple.CoreData.SQLDebug")
+         
+ 
+-        // Trigger daily boot sync for Anisette servers if needed
+-        if !UserDefaults.standard.useOnDeviceAnisette{
+-            Task.detached {
+-                await AnisetteServersManager.shared.performDailySyncIfNeeded()
+-            }
+-        }
++        // CONTINUUM NATIVE ACCOUNT: no public anisette server list is fetched;
++        // anisette comes only from the owner's private server.
+ 
+         // Recreate Database if requested
+         // NOTE: Userdefaults are local to the SideStore.app sandbox and are not shared
+diff --git a/AltStore/Core/Extensions/UserDefaults+AltStore.swift b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+index 9c7201e..6524b5b 100644
+--- a/AltStore/Core/Extensions/UserDefaults+AltStore.swift
++++ b/AltStore/Core/Extensions/UserDefaults+AltStore.swift
+@@ -591,8 +591,10 @@ public extension UserDefaults
+ 
+         ] as [String: Any]
+ 
+-        // TODO: temporarily forcing this to be visible in nightlies, remove this in stable release later
+-        UserDefaults.standard.isDebugModeEnabled = true
++        // BEGIN CONTINUUM NATIVE ACCOUNT
++        // Developer options stay off in Continuum, also where an older build saved them on.
++        UserDefaults.standard.isDebugModeEnabled = false
++        // END CONTINUUM NATIVE ACCOUNT
+         
+         UserDefaults.standard.register(defaults: defaults)
+         
+diff --git a/SideStore/Continuum/ContinuumAccount.swift b/SideStore/Continuum/ContinuumAccount.swift
+new file mode 100644
+index 0000000..c37c6f7
+--- /dev/null
++++ b/SideStore/Continuum/ContinuumAccount.swift
+@@ -0,0 +1,839 @@
++//
++//  ContinuumAccount.swift
++//  SideStore
++//
++
++import AppIntents
++import CryptoKit
++import Foundation
++import UIKit
++import Security
++import AnisetteKit
++import SideSign
++
++// BEGIN CONTINUUM NATIVE ACCOUNT
++// Signing in from Continuum's own screens. SideStore does the work here, in the
++// background process. Every question goes to Continuum over the bridge, and
++// Continuum shows it. Nothing here presents a screen.
++
++@available(iOS 17.0, tvOS 17.0, *)
++struct ContinuumSignInIntent: AppIntent, ProgressReportingIntent {
++    static var title: LocalizedStringResource { "Sign In" }
++    static var isDiscoverable: Bool { false } // Only the host starts it.
++
++    init() {}
++
++    func perform() async throws -> some IntentResult {
++        do {
++            try await ContinuumSignIn.run(progress: self.progress)
++        } catch {
++            throw IntentError(error)
++        }
++        return .result()
++    }
++}
++
++enum ContinuumSignIn {
++    static func run(progress: Progress) async throws {
++        progress.totalUnitCount = 1000
++        let asker = ContinuumHostAsker(progress: progress)
++        // Continuum says what to do, which team signs it, which certificate it
++        // is signed with, and which certificates its apps use.
++        let begin = try await asker.ask("begin")
++        switch begin["mode"] as? String {
++        case "checkServer":
++            // A private server Continuum has saved but not yet switched to:
++            // readable from this process too, identity included. Nothing is sent.
++            guard let generation = begin["generation"] as? String else {
++                throw ContinuumAccountError.message("Continuum didn't say which setup to check.")
++            }
++            _ = try ContinuumPrivateServer.load(generation: generation).session()
++            _ = try await asker.ask("done", ["checked": generation])
++            return
++        case "testConnection":
++            // Reaches the private server and nothing else. Apple isn't contacted.
++            try await ContinuumPrivateServer.load().reach()
++            _ = try await asker.ask("done", [:])
++            return
++        case "signIn":
++            break
++        default:
++            throw ContinuumAccountError.message("Continuum asked for something this version can't do.")
++        }
++        guard let team = begin["team"] as? String, !team.isEmpty else {
++            throw ContinuumAccountError.message("Continuum could not tell which team it is signed with.")
++        }
++        try await DatabaseManager.shared.start()
++        // Certificates in use: the ones Continuum named, the ones SideStore's
++        // own apps were signed with, and SideStore's own.
++        var protected = Set((begin["protected"] as? [String] ?? []).map(ContinuumSerial.normal))
++        let database = DatabaseManager.shared.persistentContainer.newBackgroundContext()
++        database.performAndWait {
++            let apps = (try? database.fetch(InstalledApp.fetchRequest())) ?? []
++            protected.formUnion(apps.compactMap(\.certificateSerialNumber).map(ContinuumSerial.normal))
++        }
++        if let own = (try? CertificateManager.shared.loadActiveCertificate())??.certificate.serialNumber {
++            protected.insert(ContinuumSerial.normal(own))
++        }
++        let handler = ContinuumSignInHandler(asker: asker, hostTeam: team,
++                                             signer: (begin["signer"] as? String).map(ContinuumSerial.normal),
++                                             protected: protected)
++        defer { ContinuumRevocationConsent.shared.clear() }
++        let context = StandaloneOperationContext(steps: .signIn,
++                                                 dbBackgroundContext: DatabaseManager.shared.persistentContainer.newBackgroundContext())
++        // This iPhone was registered when Continuum was installed; SideStore
++        // itself is not re-signed here, and no how-to screens exist.
++        let operation = try SignInOperation(context: context, signInHandler: handler, anisetteServerHandler: handler,
++                                            skipDeviceRegistration: true, skipCertificateProvisioning: false,
++                                            skipResign: true, skipHowTos: true)
++        let result: SignInResult
++        do {
++            result = try await operation.execute()
++        } catch {
++            // Say what Apple said, not only that it stopped.
++            throw handler.provisioningError ?? error
++        }
++        guard result.team.identifier == team else {
++            throw ContinuumAccountError.message("This Apple account's team is not the one Continuum is signed with.")
++        }
++        guard let certificate = result.certificate else {
++            throw ContinuumAccountError.message("No signing certificate was set up.")
++        }
++        // Handed to Continuum as one item, not yet in use: Continuum switches to
++        // it only after a test signature with it checks out.
++        let serial = ContinuumSerial.normal(certificate.serialNumber)
++        let p12 = try CertificateManager.convert(certificate, password: certificate.serialNumber)
++        try ContinuumSigningHandoff.stage(ContinuumSigningPair(team: team, serial: serial,
++                                                              password: certificate.serialNumber, p12: p12))
++        _ = try await asker.ask("done", ["serial": serial])
++    }
++}
++
++enum ContinuumAccountError: LocalizedError {
++    case message(String)
++    case cancelled
++    case hostGone
++
++    var errorDescription: String? {
++        switch self {
++        case .message(let text): return text
++        case .cancelled: return "Sign-in was cancelled."
++        case .hostGone: return "Continuum stopped answering. Sign in again from Settings."
++        }
++    }
++}
++
++// Asks Continuum one question and waits for its answer. The peer is in the
++// bridge framework, which this app does not link, so it is found by name.
++final class ContinuumHostAsker: @unchecked Sendable {
++    private let progress: Progress
++    private let session = UUID().uuidString
++
++    init(progress: Progress) { self.progress = progress }
++
++    func ask(_ kind: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
++        var question = fields
++        question["session"] = session
++        question["kind"] = kind
++        let data = try JSONSerialization.data(withJSONObject: question)
++        guard let peer = NSClassFromString("ContinuumAccountPeer") as? NSObject.Type else {
++            throw ContinuumAccountError.hostGone
++        }
++        // The bridge gives up on a task whose progress stays still too long:
++        // each question, and each answer, moves it.
++        bump()
++        defer { bump() }
++        let answer: Data? = await withCheckedContinuation { continuation in
++            let reply: @convention(block) (NSData?) -> Void = { answer in
++                continuation.resume(returning: answer as Data?)
++            }
++            _ = peer.perform(NSSelectorFromString("ask:reply:"), with: data as NSData,
++                             with: unsafeBitCast(reply, to: AnyObject.self))
++        }
++        guard let answer,
++              let json = try? JSONSerialization.jsonObject(with: answer) as? [String: Any],
++              json["session"] as? String == session else {
++            throw ContinuumAccountError.hostGone
++        }
++        if json["cancel"] as? Bool == true { throw ContinuumAccountError.cancelled }
++        return json
++    }
++
++    private func bump() {
++        if progress.completedUnitCount < progress.totalUnitCount - 1 { progress.completedUnitCount += 1 }
++    }
++}
++
++// BEGIN CONTINUUM CERTIFICATE RULES (Foundation only)
++enum ContinuumSerial {
++    // Apple and the keychain write the same serial with and without leading
++    // zeros, in either case.
++    static func normal(_ serial: String) -> String {
++        let hex = serial.lowercased().filter { $0.isHexDigit }
++        let trimmed = hex.drop { $0 == "0" }
++        return trimmed.isEmpty ? "0" : String(trimmed)
++    }
++}
++
++// What Continuum decided about the certificate.
++enum ContinuumCertificateChoice: Equatable {
++    case create
++    case revoke(serial: String)
++}
++
++enum ContinuumCertificateRules {
++    // Which of these may be offered for revocation: only ones identified as
++    // certificates Continuum itself requested on this iPhone (identified), none
++    // in use (protected), none listed twice, and none at all unless the
++    // certificate Continuum is signed with is known and listed exactly once. A
++    // certificate nobody can place is never offered: consent isn't proof of
++    // what it is.
++    static func revocable(_ serials: [String], signer: String?, protected: Set<String>, identified: Set<String>) -> [String] {
++        guard let signer = signer.map(ContinuumSerial.normal) else { return [] }
++        let normal = serials.map(ContinuumSerial.normal)
++        guard normal.filter({ $0 == signer }).count == 1 else { return [] }
++        let protected = Set(protected.map(ContinuumSerial.normal)).union([signer])
++        let identified = Set(identified.map(ContinuumSerial.normal))
++        return normal.filter { serial in
++            identified.contains(serial) && !protected.contains(serial) && normal.filter { $0 == serial }.count == 1
++        }
++    }
++
++    // Checked again on a list read just before revoking.
++    static func mayRevoke(_ serial: String, current: [String], signer: String?, protected: Set<String>,
++                          identified: Set<String>) -> Bool {
++        revocable(current, signer: signer, protected: protected, identified: identified).contains(ContinuumSerial.normal(serial))
++    }
++
++    // Serials this Continuum requested itself, per team, kept on this iPhone.
++    // Added after Apple issues one; never removed, so a lost record only
++    // means fewer are offered.
++    static let requestedKey = "ContinuumRequestedCertificates"
++
++    static func recordRequested(_ serial: String, team: String, in defaults: UserDefaults = .standard) {
++        var all = defaults.dictionary(forKey: requestedKey) as? [String: [String]] ?? [:]
++        all[team, default: []].append(ContinuumSerial.normal(serial))
++        defaults.set(all, forKey: requestedKey)
++    }
++
++    static func requested(team: String, in defaults: UserDefaults = .standard) -> Set<String> {
++        Set((defaults.dictionary(forKey: requestedKey) as? [String: [String]])?[team] ?? [])
++    }
++
++    // Identified: recorded by this Continuum when it requested it, and still
++    // carrying the name it gave it (CertificateProvisioningFlow.requestCertificate).
++    static func identified(serial: String, machineName: String?, deviceName: String, requested: Set<String>) -> Bool {
++        requested.contains(ContinuumSerial.normal(serial)) && madeHere(machineName: machineName, deviceName: deviceName)
++    }
++
++    static func madeHere(machineName: String?, deviceName: String) -> Bool {
++        guard let machineName, !deviceName.isEmpty else { return false }
++        return machineName.hasPrefix("SideStore - ") && machineName.hasSuffix("'s " + deviceName)
++    }
++
++    // The owner's answer to one certificate question. A revocation names this
++    // question, this team and one offered serial; anything else is refused.
++    static func choice(_ answer: [String: Any], question: String, team: String,
++                       offered: [String]) throws -> ContinuumCertificateChoice {
++        switch answer["action"] as? String {
++        case "create":
++            return .create
++        case "revoke":
++            guard answer["question"] as? String == question, answer["team"] as? String == team,
++                  let serial = (answer["serial"] as? String).map(ContinuumSerial.normal),
++                  offered.map(ContinuumSerial.normal).contains(serial) else {
++                throw ContinuumCertificateRefusal.notOffered
++            }
++            return .revoke(serial: serial)
++        default:
++            throw ContinuumCertificateRefusal.cancelled
++        }
++    }
++}
++
++enum ContinuumCertificateRefusal: LocalizedError, Equatable {
++    case notOffered, cancelled, noConsent
++    var errorDescription: String? {
++        switch self {
++        case .notOffered: return "That certificate can't be revoked here. Nothing was revoked."
++        case .cancelled: return "Sign-in was cancelled. Nothing was revoked."
++        case .noConsent: return "Continuum revokes only the one certificate its owner chose for this sign-in. Nothing was revoked."
++        }
++    }
++}
++
++// The owner's consent to one revocation: this team, this serial, once. Granted
++// just before the request, used by it, and gone afterwards. Every revocation
++// SideStore can make passes through take(), whoever asks for it.
++final class ContinuumRevocationConsent: @unchecked Sendable {
++    static let shared = ContinuumRevocationConsent()
++    private let lock = NSLock()
++    private var granted: (team: String, serial: String)?
++
++    func grant(team: String, serial: String) {
++        lock.withLock { granted = (team, ContinuumSerial.normal(serial)) }
++    }
++
++    func take(team: String, serial: String) -> Bool {
++        lock.withLock {
++            defer { granted = nil }
++            guard let granted else { return false }
++            return granted.team == team && granted.serial == ContinuumSerial.normal(serial)
++        }
++    }
++
++    func clear() {
++        lock.withLock { granted = nil }
++    }
++}
++
++// The certificate a sign-in hands to Continuum: one item holding both halves,
++// so a certificate can never be paired with another one's password.
++struct ContinuumSigningPair: Equatable {
++    static let service = "com.continuum.signing"
++    let team: String
++    let serial: String
++    let password: String
++    let p12: Data
++
++    // The one keychain group both Continuum and its background process are
++    // signed for. LiveContainer also gives it to guest apps in keychain group 0.
++    static func group(team: String) -> String { team + ".com.kdt.livecontainer.shared" }
++
++    func encoded() throws -> Data {
++        try JSONSerialization.data(withJSONObject: ["schema": 1, "team": team, "serial": serial,
++                                                    "password": password, "p12": p12.base64EncodedString()],
++                                   options: [.sortedKeys])
++    }
++}
++
++// END CONTINUUM CERTIFICATE RULES
++
++// Puts the new certificate where Continuum looks for one it hasn't switched to
++// yet, in the one group both read. The certificate in use is not touched here.
++enum ContinuumSigningHandoff {
++    static func stage(_ pair: ContinuumSigningPair) throws {
++        let item: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
++                                   kSecAttrService as String: ContinuumSigningPair.service,
++                                   kSecAttrAccount as String: "staged",
++                                   kSecAttrAccessGroup as String: ContinuumSigningPair.group(team: pair.team),
++                                   kSecAttrSynchronizable as String: false]
++        SecItemDelete(item as CFDictionary)
++        var add = item
++        add[kSecValueData as String] = try pair.encoded()
++        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++        let status = SecItemAdd(add as CFDictionary, nil)
++        guard status == errSecSuccess else {
++            throw ContinuumAccountError.message("The new certificate couldn't be handed to Continuum (keychain \(status)). The previous one is still in use.")
++        }
++    }
++}
++
++protocol ContinuumCertificatePolicy: AnyObject {
++    func checkTeam(_ team: ALTTeam) throws
++    func chooseCertificate(_ certificates: [ALTX509Certificate]) async throws -> ContinuumCertificateChoice
++    // The certificate Continuum is signed with. Nil when Continuum could not tell.
++    var signerSerial: String? { get }
++    // Certificates in use by Continuum's apps and SideStore's: never revocable.
++    var protectedSerials: Set<String> { get }
++    // Of these, the ones identified as Continuum's own requests on this iPhone.
++    func identifiedSerials(_ certificates: [ALTX509Certificate]) async -> Set<String>
++}
++
++final class ContinuumSignInHandler: SignInHandler, AnisetteServerHandler, ContinuumCertificatePolicy, @unchecked Sendable {
++    private let asker: ContinuumHostAsker
++    private let hostTeam: String
++    let signerSerial: String?
++    let protectedSerials: Set<String>
++    private var lastError: String?
++    private(set) var provisioningError: Error?
++
++    init(asker: ContinuumHostAsker, hostTeam: String, signer: String?, protected: Set<String>) {
++        self.asker = asker
++        self.hostTeam = hostTeam
++        self.signerSerial = signer
++        self.protectedSerials = protected
++    }
++
++    func credentials() async throws -> (String, String) {
++        var fields: [String: Any] = [:]
++        if let lastError { fields["error"] = lastError }
++        let answer = try await asker.ask("credentials", fields)
++        guard let appleID = answer["appleID"] as? String, let password = answer["password"] as? String,
++              !appleID.isEmpty, !password.isEmpty else {
++            throw ContinuumAccountError.cancelled
++        }
++        return (appleID, password)
++    }
++
++    func handleSignInResult(_ result: Result<(ALTAccount, ALTAppleAPISession), Error>) async {
++        if case .failure(let error) = result {
++            lastError = error.localizedDescription
++        } else {
++            lastError = nil
++        }
++    }
++
++    func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
++        var fields: [String: Any] = [:]
++        if let error = request.error, !error.isEmpty { fields["error"] = error }
++        switch request {
++        case .selectDeliveryMethod(_, let phones):
++            fields["phones"] = Self.phones(phones)
++            return try Self.response(try await asker.ask("delivery", fields))
++        case .trustedDevice:
++            fields["mode"] = "trustedDevice"
++        case .sms(let phones, let active, _):
++            fields["mode"] = "sms"
++            fields["phones"] = Self.phones(phones)
++            fields["active"] = active
++        case .voice(let phones, let active, _):
++            fields["mode"] = "voice"
++            fields["phones"] = Self.phones(phones)
++            fields["active"] = active
++        }
++        return try Self.response(try await asker.ask("code", fields))
++    }
++
++    private static func phones(_ phones: [TrustedPhoneNumber]) -> [[String: String]] {
++        phones.map { ["id": $0.id, "number": $0.number] }
++    }
++
++    static func response(_ answer: [String: Any]) throws -> TwoFactorResponse {
++        if let code = answer["code"] as? String {
++            let digits = code.filter(\.isNumber)
++            guard digits.count == 6 else { throw ContinuumAccountError.message("The code has six digits.") }
++            return .verificationCode(digits)
++        }
++        switch answer["send"] as? String {
++        case "trustedDevice": return .requestTrustedDevice
++        case "sms": if let id = answer["phone"] as? String { return .requestSMS(phoneID: id) }
++        case "voice": if let id = answer["phone"] as? String { return .requestVoice(phoneID: id) }
++        default: break
++        }
++        return .cancel
++    }
++
++    func accountRepair(url: URL, message: String) async -> AccountRepairDecision {
++        // Apple wants something done on its website first. Continuum says so;
++        // nothing is opened from here.
++        _ = try? await asker.ask("notice", ["message": message + " Fix this at appleid.apple.com, then sign in again."])
++        return .cancel
++    }
++
++    func resolveTeam(_ teams: [ALTTeam]) async throws -> ALTTeam {
++        // Only the team Continuum is signed with can sign its apps.
++        guard let team = teams.first(where: { $0.identifier == hostTeam }) else {
++            throw ContinuumAccountError.message("This Apple account has no team that Continuum is signed with.")
++        }
++        return team
++    }
++
++    func checkTeam(_ team: ALTTeam) throws {
++        guard team.identifier == hostTeam else {
++            throw ContinuumAccountError.message("This Apple account's team is not the one Continuum is signed with.")
++        }
++    }
++
++    func identifiedSerials(_ certificates: [ALTX509Certificate]) async -> Set<String> {
++        let deviceName = await UIDevice.current.name
++        let requested = ContinuumCertificateRules.requested(team: hostTeam)
++        return Set(certificates.filter {
++            ContinuumCertificateRules.identified(serial: $0.serialNumber, machineName: $0.machineName, deviceName: deviceName, requested: requested)
++        }.map { ContinuumSerial.normal($0.serialNumber) })
++    }
++
++    func chooseCertificate(_ certificates: [ALTX509Certificate]) async throws -> ContinuumCertificateChoice {
++        let identified = await identifiedSerials(certificates)
++        let offered = ContinuumCertificateRules.revocable(certificates.map(\.serialNumber), signer: signerSerial,
++                                                          protected: protectedSerials, identified: identified)
++        let listed: [[String: Any]] = certificates.map { certificate in
++            let serial = ContinuumSerial.normal(certificate.serialNumber)
++            var item: [String: Any] = ["serial": serial, "name": certificate.name,
++                                       "expires": certificate.expiryDate.timeIntervalSince1970,
++                                       "signsContinuum": serial == signerSerial,
++                                       "inUse": protectedSerials.contains(serial),
++                                       "identified": identified.contains(serial),
++                                       "revocable": offered.contains(serial)]
++            if let machine = certificate.machineName { item["machine"] = machine }
++            return item
++        }
++        let question = UUID().uuidString
++        let answer: [String: Any]
++        do {
++            answer = try await asker.ask("certificate", ["certificates": listed, "signerKnown": signerSerial != nil,
++                                                         "question": question, "team": hostTeam])
++        } catch ContinuumAccountError.cancelled {
++            throw ContinuumCertificateRefusal.cancelled
++        }
++        return try ContinuumCertificateRules.choice(answer, question: question, team: hostTeam, offered: offered)
++    }
++
++    // Never a second try by itself: the owner starts again.
++    func resolveProvisioningError(_ error: Error) async -> ProvisioningErrorDecision {
++        provisioningError = error
++        return .cancel
++    }
++    func resolveDeviceRegistrationErrors(_ error: Error) async -> ProvisioningErrorDecision {
++        provisioningError = error
++        return .cancel
++    }
++
++    func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType) async throws -> RevokeDecision {
++        // Reached only if the Continuum path is bypassed. Revoke nothing.
++        throw ContinuumAccountError.message("Continuum does not revoke certificates this way.")
++    }
++
++    func resolveResign(mismatchReason: CodeSignValidationReason, context: StandaloneOperationContext) async throws -> Bool { false }
++    func resolvePostAuth() async {}
++    func showCertificateSkipAcknowledgment() async {}
++    func showDeviceRegistrationSkipAcknowledgment() async {}
++    func complete() async {}
++    func warnOutdatedAnisetteServer() async throws -> Bool { false }
++}
++
++// MARK: - Private anisette server
++
++// The owner's own anisette server, set up once from the Mac's device file. It
++// is the only source of anisette data: no public list, no on-device library,
++// and nothing to fall back to.
++struct ContinuumPrivateServer: Sendable {
++    // Written by Continuum only. "active" names the setup in use; each setup is
++    // a record "device.<generation>" naming the identity it uses. A new setup is
++    // written beside the old one and switched to only once it checks out.
++    static let service = "com.continuum.private-anisette"
++
++    let generation: String
++    let origin: URL
++    let authority: SecCertificate
++    let authoritySHA256: String
++    let identityLabel: String
++
++    enum Problem: LocalizedError {
++        case notSetUp, unreadable(String)
++        var errorDescription: String? {
++            switch self {
++            case .notSetUp: return "Set up your private server in Continuum's Settings first."
++            case .unreadable(let why): return "The private server setup can't be used: \(why)"
++            }
++        }
++    }
++
++    private static func data(_ account: String) throws -> Data {
++        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
++                                    kSecAttrService as String: service,
++                                    kSecAttrAccount as String: account,
++                                    kSecReturnData as String: true,
++                                    kSecMatchLimit as String: kSecMatchLimitOne]
++        var item: CFTypeRef?
++        let status = SecItemCopyMatching(query as CFDictionary, &item)
++        guard status == errSecSuccess, let data = item as? Data else {
++            if status == errSecItemNotFound { throw Problem.notSetUp }
++            throw Problem.unreadable("keychain status \(status)")
++        }
++        return data
++    }
++
++    // The setup in use, or one named generation.
++    static func load(generation: String? = nil) throws -> ContinuumPrivateServer {
++        let generation = try generation ?? String(decoding: data("active"), as: UTF8.self)
++        guard !generation.isEmpty, generation.allSatisfy({ $0.isHexDigit || $0 == "-" }) else {
++            throw Problem.unreadable("the saved setup name is not valid")
++        }
++        let record = try data("device." + generation)
++        guard let json = try? JSONSerialization.jsonObject(with: record) as? [String: Any],
++              json["schema"] as? Int == 2,
++              let originText = json["origin"] as? String, let origin = ContinuumPinnedSession.origin(originText),
++              let caText = json["ca"] as? String, let pinned = (json["ca_sha256"] as? String)?.lowercased(),
++              let label = json["identity"] as? String, !label.isEmpty,
++              let der = ContinuumPEM.der(caText, label: "CERTIFICATE"),
++              SHA256.hash(data: Data(caText.utf8)).map({ String(format: "%02x", $0) }).joined() == pinned,
++              let authority = SecCertificateCreateWithData(nil, der as CFData) else {
++            throw Problem.unreadable("the saved record is not valid")
++        }
++        return ContinuumPrivateServer(generation: generation, origin: origin, authority: authority,
++                                      authoritySHA256: pinned, identityLabel: label)
++    }
++
++    func identity() throws -> SecIdentity {
++        let query: [String: Any] = [kSecClass as String: kSecClassIdentity,
++                                    kSecAttrLabel as String: identityLabel,
++                                    kSecReturnRef as String: true,
++                                    kSecMatchLimit as String: kSecMatchLimitOne]
++        var item: CFTypeRef?
++        let status = SecItemCopyMatching(query as CFDictionary, &item)
++        guard status == errSecSuccess, let item, CFGetTypeID(item) == SecIdentityGetTypeID() else {
++            throw Problem.unreadable("this iPhone's server identity is missing (\(status))")
++        }
++        return (item as! SecIdentity)
++    }
++
++    func session() throws -> URLSession {
++        ContinuumPinnedSession.make(authority: authority, identity: try identity(), origin: origin)
++    }
++
++    // One read-only request to the private server, to see it answers.
++    func reach() async throws {
++        let session = try session()
++        defer { session.finishTasksAndInvalidate() }
++        var request = URLRequest(url: try ContinuumPinnedSession.endpoint("/v3/client_info", origin: origin))
++        request.timeoutInterval = 20
++        let (data, response) = try await session.data(for: request)
++        guard (response as? HTTPURLResponse)?.statusCode == 200,
++              (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] != nil else {
++            throw Problem.unreadable("the server answered, but not as an anisette server (\((response as? HTTPURLResponse)?.statusCode ?? -1))")
++        }
++    }
++}
++
++enum ContinuumPEM {
++    static func der(_ pem: String, label: String) -> Data? {
++        let begin = "-----BEGIN \(label)-----", end = "-----END \(label)-----"
++        guard let start = pem.range(of: begin), let stop = pem.range(of: end, range: start.upperBound..<pem.endIndex) else {
++            return nil
++        }
++        let body = pem[start.upperBound..<stop.lowerBound].filter { !$0.isWhitespace }
++        return Data(base64Encoded: String(body))
++    }
++}
++
++// BEGIN CONTINUUM PINNED SESSION (Foundation and Security only)
++// Connections to the private server only: its exact scheme, host and port, its
++// own authority as the only trust, this iPhone's certificate when asked, and no
++// redirects at all, so nothing meant for it is ever sent elsewhere.
++enum ContinuumPinnedSession {
++    // https, an address or name, a port, and nothing else.
++    static func origin(_ text: String) -> URL? {
++        guard let components = URLComponents(string: text), components.scheme == "https",
++              let host = components.host, !host.isEmpty, components.port != nil,
++              components.path.isEmpty || components.path == "/", components.query == nil,
++              components.user == nil, components.password == nil, components.fragment == nil else { return nil }
++        return components.url
++    }
++
++    // A fixed path on the origin, as https or, for the provisioning socket, wss.
++    static func endpoint(_ path: String, origin: URL, socket: Bool = false) throws -> URL {
++        guard path.hasPrefix("/v3/"), !path.contains("?"), !path.contains("#"), !path.contains(".."),
++              var components = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
++            throw URLError(.badURL)
++        }
++        components.path = path
++        components.scheme = socket ? "wss" : "https"
++        guard let url = components.url, sameOrigin(url, origin) else { throw URLError(.badURL) }
++        return url
++    }
++
++    static func sameOrigin(_ url: URL, _ origin: URL) -> Bool {
++        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "wss" else { return false }
++        return url.host?.lowercased() == origin.host?.lowercased() && url.port == origin.port
++            && url.user == nil && url.password == nil
++    }
++
++    static func make(authority: SecCertificate, identity: SecIdentity?, origin: URL) -> URLSession {
++        let configuration = URLSessionConfiguration.ephemeral
++        configuration.urlCache = nil
++        configuration.httpCookieStorage = nil
++        configuration.httpShouldSetCookies = false
++        configuration.connectionProxyDictionary = [:]
++        configuration.waitsForConnectivity = false
++        return URLSession(configuration: configuration,
++                          delegate: ContinuumPinnedDelegate(authority: authority, identity: identity, origin: origin),
++                          delegateQueue: nil)
++    }
++}
++
++final class ContinuumPinnedDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
++    private let authority: SecCertificate
++    private let identity: SecIdentity?
++    private let origin: URL
++
++    init(authority: SecCertificate, identity: SecIdentity?, origin: URL) {
++        self.authority = authority
++        self.identity = identity
++        self.origin = origin
++    }
++
++    // Never followed: not to another host, another port, or plain http, and
++    // not even to the same server.
++    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
++                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
++        completionHandler(nil)
++    }
++
++    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
++                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
++        let (disposition, credential) = answer(challenge)
++        completionHandler(disposition, credential)
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
++                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
++        guard let url = task.currentRequest?.url ?? task.originalRequest?.url, ContinuumPinnedSession.sameOrigin(url, origin) else {
++            completionHandler(.cancelAuthenticationChallenge, nil)
++            return
++        }
++        let (disposition, credential) = answer(challenge)
++        completionHandler(disposition, credential)
++    }
++
++    func answer(_ challenge: URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
++        let space = challenge.protectionSpace
++        guard let host = origin.host, space.host.lowercased() == host.lowercased(), space.port == origin.port else {
++            return (.cancelAuthenticationChallenge, nil)
++        }
++        switch space.authenticationMethod {
++        case NSURLAuthenticationMethodServerTrust:
++            guard let trust = space.serverTrust,
++                  SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString)) == errSecSuccess,
++                  SecTrustSetAnchorCertificates(trust, [authority] as CFArray) == errSecSuccess,
++                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess else {
++                return (.cancelAuthenticationChallenge, nil)
++            }
++            var error: CFError?
++            guard SecTrustEvaluateWithError(trust, &error) else { return (.cancelAuthenticationChallenge, nil) }
++            return (.useCredential, URLCredential(trust: trust))
++        case NSURLAuthenticationMethodClientCertificate:
++            guard let identity else { return (.cancelAuthenticationChallenge, nil) }
++            return (.useCredential, URLCredential(identity: identity, certificates: nil, persistence: .none))
++        default:
++            return (.cancelAuthenticationChallenge, nil)
++        }
++    }
++}
++// END CONTINUUM PINNED SESSION
++
++// The same v3 protocol SideSign speaks, through the pinned session only. No v1
++// fallback: the private server answers v3 or not at all.
++struct ContinuumPrivateAnisetteProvider: AnisetteDataProvider, Sendable {
++    var requiresLocalLibraries: Bool { false }
++    let origin: URL
++    let session: URLSession
++
++    private final class Sockets: @unchecked Sendable {
++        private let lock = NSLock()
++        private var counter: UInt32 = 0
++        private var open: [UInt32: URLSessionWebSocketTask] = [:]
++        func store(_ task: URLSessionWebSocketTask) -> UInt32 {
++            lock.withLock { counter &+= 1; if counter == 0 { counter = 1 }; open[counter] = task; return counter }
++        }
++        func take(_ id: UInt32) -> URLSessionWebSocketTask? { lock.withLock { open.removeValue(forKey: id) } }
++    }
++    private static let sockets = Sockets()
++
++    private func endpoint(_ path: String, socket: Bool = false) throws -> URL {
++        guard let url = try? ContinuumPinnedSession.endpoint(path, origin: origin, socket: socket) else {
++            throw SideSign.AnisetteError.invalidURL
++        }
++        return url
++    }
++
++    func getAnisetteHeaders(libDir: String, provisioningDir: String, identifier: [UInt8], adiPb: [UInt8]) async throws -> AnisetteDataResponse {
++        guard !adiPb.isEmpty else { throw SideSign.AnisetteError.invalidAnisetteData }
++        var request = URLRequest(url: try endpoint("/v3/get_headers"))
++        request.httpMethod = "POST"
++        request.timeoutInterval = 30
++        request.cachePolicy = .reloadIgnoringLocalCacheData
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        request.httpBody = try JSONSerialization.data(withJSONObject: [
++            "identifier": identifier.map { String(format: "%02x", $0) }.joined(),
++            "adi_pb": Data(adiPb).base64EncodedString()])
++        let (data, response) = try await session.data(for: request)
++        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
++              let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
++            throw SideSign.AnisetteError.badServerResponse(statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1, payload: "")
++        }
++        if json["result"] == "GetHeadersError" {
++            throw SideSign.AnisetteError.badServerResponse(statusCode: -1, payload: json["message"] ?? "GetHeadersError")
++        }
++        return try AnisetteDataResponse(from: json)
++    }
++
++    func startProvision(libDir: String, provisioningDir: String, identifier: [UInt8], spim: [UInt8]) async throws -> (cpim: Data, session: UInt32) {
++        let socket = session.webSocketTask(with: try endpoint("/v3/provisioning_session", socket: true))
++        socket.resume()
++        do {
++            while true {
++                let json = try await Self.receive(socket)
++                switch json["result"] as? String {
++                case "GiveIdentifier":
++                    try await Self.send(["identifier": identifier.map { String(format: "%02x", $0) }.joined()], socket)
++                case "GiveStartProvisioningData":
++                    try await Self.send(["spim": Data(spim).base64EncodedString()], socket)
++                case "GiveEndProvisioningData":
++                    guard let text = json["cpim"] as? String, let cpim = Data(base64Encoded: text) else {
++                        throw SideSign.AnisetteError.badServerResponse(statusCode: -1, payload: "No cpim")
++                    }
++                    return (cpim, Self.sockets.store(socket))
++                default:
++                    throw SideSign.AnisetteError.badServerResponse(statusCode: -1, payload: json["message"] as? String ?? "Unexpected step")
++                }
++            }
++        } catch {
++            socket.cancel(with: .normalClosure, reason: nil)
++            throw error
++        }
++    }
++
++    func endProvision(libDir: String, provisioningDir: String, identifier: [UInt8], session id: UInt32, ptm: [UInt8], tk: [UInt8]) async throws -> Data {
++        guard let socket = Self.sockets.take(id) else {
++            throw SideSign.AnisetteError.badServerResponse(statusCode: -1, payload: "No provisioning session")
++        }
++        defer { socket.cancel(with: .normalClosure, reason: nil) }
++        try await Self.send(["ptm": Data(ptm).base64EncodedString(), "tk": Data(tk).base64EncodedString()], socket)
++        let json = try await Self.receive(socket)
++        guard json["result"] as? String == "ProvisioningSuccess", let text = json["adi_pb"] as? String,
++              let adiPb = Data(base64Encoded: text), !adiPb.isEmpty else {
++            throw SideSign.AnisetteError.badServerResponse(statusCode: -1, payload: json["message"] as? String ?? "Provisioning failed")
++        }
++        return adiPb
++    }
++
++    private static func send(_ fields: [String: String], _ socket: URLSessionWebSocketTask) async throws {
++        let data = try JSONSerialization.data(withJSONObject: fields)
++        try await socket.send(.string(String(decoding: data, as: UTF8.self)))
++    }
++
++    private static func receive(_ socket: URLSessionWebSocketTask) async throws -> [String: Any] {
++        let text: String
++        switch try await socket.receive() {
++        case .string(let value): text = value
++        case .data(let value): text = String(decoding: value, as: UTF8.self)
++        @unknown default: text = ""
++        }
++        guard let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
++            throw SideSign.AnisetteError.invalidAnisetteData
++        }
++        return json
++    }
++}
++
++enum ContinuumAnisette {
++    // The anisette identity was provisioned through one server: this exact
++    // origin under this authority. Any other starts a new one instead of
++    // reusing it.
++    static let provisionedWith = "ContinuumAnisetteServer"
++
++    static func fetch() async throws -> ALTAnisetteData {
++        let server = try ContinuumPrivateServer.load()
++        let session = try server.session()
++        defer { session.finishTasksAndInvalidate() }
++        let through = server.origin.absoluteString + " " + server.authoritySHA256
++        if UserDefaults.standard.string(forKey: provisionedWith) != through {
++            AnisetteConfigManager.shared.anisetteAdiBlob = nil
++            AnisetteConfigManager.shared.anisetteIdentifier = nil
++        }
++        let provider = ContinuumPrivateAnisetteProvider(origin: server.origin, session: session)
++        let directory = SideSign.AnisetteDataManager.shared.provisioningDir
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        let client = try AnisetteClient(provisioningDir: directory, provider: provider)
++        let existing = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
++        let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
++        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
++        let (raw, fresh) = try await client.getAnisetteData(identifier: identifier, storage: .memory(existingBlob: existing),
++                                                             headers: headers)
++        if let fresh { AnisetteConfigManager.shared.anisetteAdiBlob = fresh.base64EncodedString() }
++        UserDefaults.standard.set(through, forKey: provisionedWith)
++        return try SideSign.AnisetteDataManager.validateAndCreateAnisetteData(from: raw)
++    }
++}
++// END CONTINUUM NATIVE ACCOUNT
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd62860..f9636a4 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -11,62 +11,13 @@ import SideSign
+ 
+ enum AnisetteProvider {
+     static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
+-        if UserDefaults.standard.useOnDeviceAnisette {
+-            debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
+-            return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
+-        } else {
+-            debugLog("[AnisetteProvider] Fetching anisette via remote server...")
+-            return try await fetchRemote(handler: handler)
+-        }
++        // BEGIN CONTINUUM NATIVE ACCOUNT
++        // Only the owner's private server, whatever an older setting says: no
++        // on-device library, no public list, and nothing to fall back to.
++        return try await ContinuumAnisette.fetch()
++        // END CONTINUUM NATIVE ACCOUNT
+     }
++    // CONTINUUM NATIVE ACCOUNT: SideStore's own server list and on-device
++    // library are no longer reached from here.
+ 
+-    private static func fetchRemote(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
+-        let serverUrlStrings = await AnisetteServersManager.shared.getActiveServerURLs()
+-        let servers = serverUrlStrings.compactMap { URL(string: $0) }
+-        guard !servers.isEmpty else {
+-            throw AnisetteError.noServersConfigured
+-        }
+-
+-        let lastServer = UserDefaults.standard.menuAnisetteURL
+-        let startIndex = servers.firstIndex(where: { $0.absoluteString == lastServer }) ?? 0
+-
+-        let provider = SideSign.AnisetteDataManager.shared
+-        let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
+-        let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+-        let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+-
+-        let (anisetteData, newAdiBlob) = try await provider.fetchAnisetteDataWithFailover(
+-            servers: UserDefaults.standard.disableAnisetteRotation ? [servers[startIndex]] : servers,
+-            startIndex: startIndex,
+-            identifier: identifier,
+-            existingAdiBlob: existingBlob,
+-            headers: headers,
+-            onError: { error in
+-                if let anisetteError = error as? SideSign.AnisetteError,
+-                   case .outdatedV1Server(let serverURL, _) = anisetteError {
+-                    if UserDefaults.standard.defaultServerURL == serverURL.absoluteString {
+-                        return true
+-                    }
+-                    if let handler = handler {
+-                        let shouldContinue = try await handler.warnOutdatedAnisetteServer()
+-                        if shouldContinue {
+-                            UserDefaults.standard.defaultServerURL = serverURL.absoluteString
+-                        }
+-                        return shouldContinue
+-                    }
+-                }
+-                return false
+-            },
+-            onSuccess: { successfulServer in
+-                UserDefaults.standard.menuAnisetteURL = successfulServer.absoluteString
+-                debugLog("[AnisetteProvider] Successfully fetched Anisette data from \(successfulServer.absoluteString)")
+-            }
+-        )
+-
+-        if let freshBlob = newAdiBlob {
+-            AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+-        }
+-
+-        return anisetteData
+-    }
+ }
+diff --git a/SideStore/Core/Auth/DeveloperPortalProxy.swift b/SideStore/Core/Auth/DeveloperPortalProxy.swift
+index fff9a54..44392ee 100644
+--- a/SideStore/Core/Auth/DeveloperPortalProxy.swift
++++ b/SideStore/Core/Auth/DeveloperPortalProxy.swift
+@@ -91,6 +91,13 @@ public class DeveloperPortalProxy {
+         try ContinuumPortalGuard.shared.check(.certificate)
+         let session = try await self.getSession()
+         let team = try await self.getTeam(team)
++        // BEGIN CONTINUUM NATIVE ACCOUNT
++        // Every revocation, from any screen or flow: only the one the owner
++        // just chose in Continuum, for this team and this serial, once.
++        guard ContinuumRevocationConsent.shared.take(team: team.identifier, serial: certificate.serialNumber) else {
++            throw ContinuumCertificateRefusal.noConsent
++        }
++        // END CONTINUUM NATIVE ACCOUNT
+         return try await ALTAppleAPI.shared.revokeCertificate(certificate, for: team, session: session)
+     }
+     
+diff --git a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+index 9412a17..3d3ea86 100644
+--- a/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
++++ b/SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift
+@@ -48,6 +48,8 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+     }
+     
+     private func performCertificateResolution(for team: ALTTeam) async throws -> ALTCertificate? {
++        // CONTINUUM NATIVE ACCOUNT: only the team Continuum is signed with.
++        if let policy = self.handler as? ContinuumCertificatePolicy { try policy.checkTeam(team) }
+         let activeCert = CertificateManager.shared.activeCertificate?.certificate
+         let isCustomCert = activeCert?.data.map { data in
+             let details = parseCertificate(derData: data)
+@@ -104,6 +106,12 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+             return cert
+         }
+         
++        // BEGIN CONTINUUM NATIVE ACCOUNT
++        if let policy = self.handler as? ContinuumCertificatePolicy {
++            return try await self.continuumCertificate(portalCertificates: portalCertificates, for: team, policy: policy)
++        }
++        // END CONTINUUM NATIVE ACCOUNT
++
+         if portalCertificates.isEmpty {
+             return try await self.requestCertificate(for: team)
+         } else {
+@@ -111,6 +119,50 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
+         }
+     }
+     
++    // BEGIN CONTINUUM NATIVE ACCOUNT
++    // Nothing is made or revoked unless the owner chose it in Continuum. A
++    // revocation is of one certificate, checked again on a list read just
++    // before, never of one in use, and never a second time. Requesting the new
++    // certificate afterwards is a separate step, reported on its own.
++    private func continuumCertificate(portalCertificates: [ALTX509Certificate], for team: ALTTeam,
++                                      policy: ContinuumCertificatePolicy) async throws -> ALTCertificate {
++        switch try await policy.chooseCertificate(portalCertificates) {
++        case .create:
++            return try await self.continuumRequest(for: team)
++        case .revoke(let serial):
++            let current = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
++            let identified = await policy.identifiedSerials(current)
++            guard ContinuumCertificateRules.mayRevoke(serial, current: current.map(\.serialNumber), signer: policy.signerSerial,
++                                                      protected: policy.protectedSerials, identified: identified),
++                  let certificate = current.first(where: { ContinuumSerial.normal($0.serialNumber) == serial }) else {
++                throw ContinuumAccountError.message("The certificates changed after you chose. Nothing was revoked. Sign in again to see them.")
++            }
++            ContinuumRevocationConsent.shared.grant(team: team.identifier, serial: serial)
++            defer { ContinuumRevocationConsent.shared.clear() }
++            _ = try await DeveloperPortalProxy.shared.revokeCertificate(certificate, team: team)
++            do {
++                return try await self.continuumRequest(for: team)
++            } catch {
++                throw ContinuumAccountError.message("The certificate ending \(serial.suffix(6)) was revoked, but requesting a new one failed: \(error.localizedDescription) Nothing else was changed. Sign in again to request one.")
++            }
++        }
++    }
++
++    // Recorded as Continuum's own only when Apple's fresh list has it, under
++    // the name it was given, and its key is here. Otherwise it is still used,
++    // but never offered for revocation later.
++    private func continuumRequest(for team: ALTTeam) async throws -> ALTCertificate {
++        let certificate = try await self.requestCertificate(for: team)
++        let serial = ContinuumSerial.normal(certificate.serialNumber)
++        let listed = self.portalCertificates?.filter { ContinuumSerial.normal($0.serialNumber) == serial } ?? []
++        if !certificate.privateKey.isEmpty, listed.count == 1,
++           ContinuumCertificateRules.madeHere(machineName: listed[0].machineName, deviceName: await UIDevice.current.name) {
++            ContinuumCertificateRules.recordRequested(serial, team: team.identifier)
++        }
++        return certificate
++    }
++    // END CONTINUUM NATIVE ACCOUNT
++
+     private func requestCertificate(for team: ALTTeam) async throws -> ALTCertificate {
+         let deviceName = await UIDevice.current.name
+         let accountName = team.account?.firstName ?? team.name
+diff --git a/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift b/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift
+index 36bce0b..00135c2 100644
+--- a/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift
++++ b/SideStore/Core/Operations/PipelineOperations/VerifyAppOperation.swift
+@@ -108,8 +108,8 @@ final class VerifyAppOperation: BasePipelineOperation<InstallAppOperationContext
+         self.setProgress(85)
+         
+         // 6. Permissions & Entitlements Verification (for V2+ sources)
+-        if !UserDefaults.standard.permissionCheckingDisabled,
+-           let source = appVersion.app?.source,
++        // CONTINUUM NATIVE ACCOUNT: checked whatever the saved setting says.
++        if let source = appVersion.app?.source,
+            source.isSourceAtLeastV2
+         {
+             try await self.verifyPermissions(of: appBundle, match: appVersion)
