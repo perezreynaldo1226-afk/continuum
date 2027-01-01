@@ -52,6 +52,20 @@ jobs:
           folder="$(mktemp -d)"
           trap 'rm -rf -- "$folder"' EXIT
           bash mac/Fixtures/DeviceTrial/build.sh "$folder"
+      - name: Package native Mac review app (ad-hoc only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash mac/build-review-app.sh "$RUNNER_TEMP/continuum-review-$GITHUB_SHA"
+      - name: Upload Mac review package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Continuum-Review-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/continuum-review-${{ github.sha }}/Continuum-Review.zip
+            ${{ runner.temp }}/continuum-review-${{ github.sha }}/Continuum-Review.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
       - name: Qualify disposable certificate-based local signing (hosted runner only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.certificate_trial }}
         timeout-minutes: 4

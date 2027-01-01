@@ -59,3 +59,13 @@ This is a SwiftPM development executable, not a distributed or notarized .app. N
 - Inspect the pinned versions of adapter candidates, identify dependencies and license obligations before integration. Benchmark startup time, resident memory, install duration and diagnostic specificity with reproducible fixtures; no parallel heavy simulator workload on the owner's 8 GB Mac.
 - Verify no app/account metadata enters logs, and model restart/late success/interruption.
 - Evaluate whether local/private anisette is needed for a Mac workflow versus supported local development tooling; no credentials or live request experiments in the research phase.
+
+## Desktop review bundle
+
+The branch includes a native Install & refresh review tab in addition to Overview and Device trial. Build a local desktop-only preview on a Mac (use a new absolute output directory):
+
+```sh
+bash mac/build-review-app.sh "$HOME/Continuum-Mac-Review-0.1"
+```
+
+It produces `Continuum Review.app`, `Continuum-Review.zip` and a SHA-256 sidecar. The experimental app has a separate Mac bundle identifier, ad-hoc code signature only, and is not notarized or a production release. GitHub's hosted Mac workflow can upload the verified archive as a short-lived private-repo artifact; no actual launch, owner Mac install, Apple identity signing or iPhone actions are implied. Do not bypass macOS security settings. The local source build remains an alternative.
