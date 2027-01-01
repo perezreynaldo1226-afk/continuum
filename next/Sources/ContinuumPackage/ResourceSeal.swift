@@ -1,6 +1,7 @@
 // The bundle seal (_CodeSignature/CodeResources): a hash of every resource file, under the standard iOS rules
-// Apple's codesign writes for an app. The main executable and _CodeSignature aren't sealed; a nested bundle (a
-// framework or extension) is sealed by its CodeDirectory hash and designated requirement instead of its files.
+// Apple's codesign writes for an app. The main executable and the bundle's own _CodeSignature aren't sealed. On iOS a
+// nested framework or extension, signed first, is sealed file by file like everything else (its program and its
+// own CodeResources included), not by CodeDirectory hash as on the Mac; codesign's verification requires that form.
 // Checked byte for byte against seals Apple wrote.
 
 import CryptoKit
@@ -9,16 +10,9 @@ import Foundation
 public enum ResourceSeal {
     public struct Problem: Error, Equatable, Sendable { public let reason: String }
 
-    /// A nested signed bundle, sealed as a whole.
-    public struct Nested: Sendable {
-        public let cdhash: Data
-        public let requirement: String
-        public init(cdhash: Data, requirement: String) { self.cdhash = cdhash; self.requirement = requirement }
-    }
-
-    /// The seal of the bundle at `bundle` with main executable `executable`. `nested`: relative path of each nested
-    /// signed bundle inside it. Symbolic links are refused: an iPhone app has no reason to carry them.
-    public static func build(bundle: URL, executable: String, nested: [String: Nested] = [:]) throws -> Data {
+    /// The seal of the bundle at `bundle` with main executable `executable`. Symbolic links are refused: an iPhone
+    /// app has no reason to carry them.
+    public static func build(bundle: URL, executable: String) throws -> Data {
         let manager = FileManager.default
         var files: [String: Any] = [:], files2: [String: Any] = [:]
         let base = bundle.standardizedFileURL.resolvingSymlinksInPath().path + "/"
@@ -30,11 +24,6 @@ public enum ResourceSeal {
             let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey])
             if values.isSymbolicLink == true { throw Problem(reason: "\(path) is a symbolic link") }
             if path == "_CodeSignature" || path == executable { if values.isDirectory == true { walker.skipDescendants() }; continue }
-            if let seal = nested[path] {
-                files2[path] = ["cdhash": seal.cdhash, "requirement": seal.requirement]
-                walker.skipDescendants()
-                continue
-            }
             guard values.isRegularFile == true else { continue }
             let data = try Data(contentsOf: item)
             let optional = path.range(of: #"^.*\.lproj/"#, options: .regularExpression) != nil
@@ -51,7 +40,6 @@ public enum ResourceSeal {
                 files2[path] = entry
             }
         }
-        guard Set(nested.keys).isSubset(of: Set(files2.keys)) else { throw Problem(reason: "a nested bundle is missing") }
         let root: [String: Any] = ["files": files, "files2": files2, "rules": rules, "rules2": rules2]
         return try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
     }
