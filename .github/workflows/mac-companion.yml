@@ -10,7 +10,8 @@ permissions:
   contents: read
 concurrency:
   group: mac-companion-offline-${{ github.ref }}
-  cancel-in-progress: false
+  # This is independent, disposable, offline CI; superseded branch runs need not block the latest commit.
+  cancel-in-progress: true
 jobs:
   test:
     # Standard Apple Silicon hosted runner, not the iPhone qualification queue.
