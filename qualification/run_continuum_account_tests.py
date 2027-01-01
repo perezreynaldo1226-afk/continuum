@@ -75,21 +75,24 @@ in_order(revoke,"let team = try await self.getTeam(team)","guard ContinuumRevoca
          "throw ContinuumCertificateRefusal.noConsent","ALTAppleAPI.shared.revokeCertificate(",what="a revocation doesn't need the owner's consent first")
 flow=(ss/"SideStore/Core/Auth/Flows/CertificateProvisioningFlow.swift").read_text()
 mine=between(flow,"    // BEGIN CONTINUUM NATIVE ACCOUNT\n    // Nothing is made","    // END CONTINUUM NATIVE ACCOUNT\n\n    private func requestCertificate")
-need(mine.count("revokeCertificate(")==1 and mine.count("requestCertificate(")==2 and not re.search(r"\bfor \w+ in\b|\bwhile\b|\brepeat\b",mine),
+need(mine.count("revokeCertificate(")==1 and mine.count("requestCertificate(")==1 and not re.search(r"\bfor \w+ in\b|\bwhile\b|\brepeat\b",mine),
      "the Continuum path revokes or requests more than once")
 in_order(mine,"case .revoke","fetchCertificates(team: team)","policy.identifiedSerials(current)","ContinuumCertificateRules.mayRevoke(",
          "protected: policy.protectedSerials, identified: identified","ContinuumRevocationConsent.shared.grant(team: team.identifier, serial: serial)",
          "defer { ContinuumRevocationConsent.shared.clear() }","revokeCertificate(","was revoked, but requesting a new one failed",
          what="a revocation isn't checked again on a fresh list, granted once, and its follow-up reported on its own")
-need("            do {\n                return try await self.requestCertificate(for: team)\n            } catch {\n                throw ContinuumAccountError.message(\"The certificate ending" in mine,
+need("            do {\n                return try await self.continuumRequest(for: team)\n            } catch {\n                throw ContinuumAccountError.message(\"The certificate ending" in mine,
      "a failed request after a revocation isn't reported as such")
 need(flow.index("if let policy = self.handler as? ContinuumCertificatePolicy {\n            return try await self.continuumCertificate")<flow.index("if portalCertificates.isEmpty {"),
      "the upstream request or revoke path comes before Continuum's")
 need("if let policy = self.handler as? ContinuumCertificatePolicy { try policy.checkTeam(team) }" in flow,"another team's certificate can be used")
-request=flow.split("private func requestCertificate(for team: ALTTeam)",1)[1].split("\n    }\n",1)[0]
-in_order(request,"createCertificate(machineName: machineName, team: team)",
-         "ContinuumCertificateRules.recordRequested(newPortalCertificate.serialNumber, team: team.identifier)",
-         what="a certificate Continuum requests isn't recorded as its own")
+need(sum(t.count("ContinuumCertificateRules.recordRequested(") for t in sources.values())==1,"a certificate is recorded as Continuum's own elsewhere")
+request=body(flow,"private func continuumRequest(for team: ALTTeam) async throws -> ALTCertificate {")
+in_order(request,"let certificate = try await self.requestCertificate(for: team)","if !certificate.privateKey.isEmpty, listed.count == 1,",
+         "ContinuumCertificateRules.madeHere(machineName: listed[0].machineName","ContinuumCertificateRules.recordRequested(serial, team: team.identifier)",
+         "return certificate",what="a certificate is recorded as Continuum's own before Apple lists it with its name and its key is here")
+need(mine.count("self.continuumRequest(for: team)")==2 and "self.requestCertificate(for: team)" not in mine.replace(request,""),
+     "Continuum's path requests a certificate without recording it")
 identify=body(account,"func identifiedSerials(_ certificates: [ALTX509Certificate]) async -> Set<String> {")
 need("ContinuumCertificateRules.requested(team: hostTeam)" in identify and "ContinuumCertificateRules.identified(serial: $0.serialNumber, machineName: $0.machineName" in identify,
      "a certificate is identified by something other than Continuum's own record and name")
@@ -171,23 +174,23 @@ in_order(imp,"ContinuumPrivateServerStore.stage(try ContinuumServerFile.read(","
 need('.confirmationDialog("Replace the private server?"' in screen and "if model.server == nil { importing = true } else { confirmingReplace = true }" in screen,
      "the private server can be replaced without asking")
 saved=(lc/"LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift").read_text()
+store_section=between(saved,"// BEGIN CONTINUUM PRIVATE SERVER STORE (Foundation and Security only)","// END CONTINUUM PRIVATE SERVER STORE")
+need(not re.search(r"\bSecItem\w+\(",saved.split("// BEGIN CONTINUUM PRIVATE SERVER STORE",1)[0]+saved.split("// END CONTINUUM PRIVATE SERVER STORE",1)[1]),
+     "the store reaches the keychain outside its tested section")
+system=store_section.split("static let system = ContinuumKeychain(",1)[1].split("\n\n",1)[0]
+need(len(re.findall(r"SecItem\w+\(",store_section))==len(re.findall(r"SecItem\w+\(",system))==4,
+     "the store reaches the keychain other than through its one replaceable seam")
 stage=saved.split("static func stage(",1)[1].split("\n    }\n",1)[0]
-need("commit" not in stage and '"active"' not in stage and "SecItemUpdate" not in stage,"staging touches the setup in use")
-need(stage.count("SecItemAdd(")==3 and stage.count("guard status == errSecSuccess else {")==3
+need("commit" not in stage and '"active"' not in stage and "keychain.update" not in stage and "keychain.delete" not in stage,
+     "staging touches the setup in use")
+need(stage.count("keychain.add(")==3 and stage.count("guard status == errSecSuccess else {")==3
      and stage.count("removeItems(label: label); throw Failure.keychain(")==2 and "throw fail(Failure.keychain(\"record\", status))" in stage,
      "a failed write can leave part of a new setup behind")
-in_order(stage,"throw fail(Failure.keychain(\"record\"","guard let setup = setup(generation: generation)","throw fail(Failure.readBack(\"record\"))",
+in_order(stage,"throw fail(Failure.keychain(\"record\"","guard setup(generation: generation) == .found(staged) else { throw fail(Failure.readBack(\"record\")) }",
          "SecIdentityCopyCertificate(identity, &certificate)","throw fail(Failure.readBack(\"identity\"))",what="a new setup isn't read back whole")
-commit=saved.split("static func commit(",1)[1].split("\n    }\n",1)[0]
-in_order(commit,'let previous = data("active")','SecItemUpdate(base("active")',"SecItemAdd(add","if status == errSecSuccess, active() == setup {",
-         "removeAll(except: setup)","return","if restore(previous) && status != errSecSuccess {","discard(setup)","throw Failure.keychain(",
-         "throw Failure.readBack(",what="a switch that can't be confirmed isn't put back, or removes a setup")
-need(commit.count("discard(")==1 and commit.count("removeAll(")==1,"a failed switch removes a setup")
-restore=saved.split("private static func restore(_ previous: Data?) -> Bool {",1)[1].split("\n    }\n",1)[0]
-need('data("active") == previous' in restore and 'data("active") == nil' in restore,"the old pointer isn't read back after it is put back")
 # Every save: on this iPhone only, after first unlock, never synchronized.
 values=re.findall(r"kSecAttrAccessible as String\] = (\w+)|kSecAttrAccessible as String: (\w+)",saved)
-need(saved.count("SecItemUpdate(")==2 and restore.count("SecItemUpdate(")==1 and commit.count("SecItemUpdate(")==1 and "Synchronizable" not in saved and saved.count("SecItemAdd(")==len(values)==4
+need("Synchronizable" not in saved and saved.count("keychain.add(")==len(values)==4
      and all(v in ("accessible","kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly") for pair in values for v in pair if v)
      and "let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in saved,
      "the private server is saved another way")
@@ -335,16 +338,28 @@ int main(void) {
         for (int g = 1; g <= 127; g++) if (![LCSharedUtils continuumGuestKeychainGroupIsOwn:@{@"keychainGroupId": @(g)}]) return 1;
         NSArray *refused = @[@{@"keychainGroupId": @0}, @{}, @{@"keychainGroupId": @128}, @{@"keychainGroupId": @-1},
                              @{@"keychainGroupId": @1.5}, @{@"keychainGroupId": @"5"}, @{@"keychainGroupId": NSNull.null},
-                             @{@"keychainGroupId": @(NAN)}, @{@"keychainGroupId": @(1e300)}];
+                             @{@"keychainGroupId": @(NAN)}, @{@"keychainGroupId": @(1e300)}, @{@"keychainGroupId": @YES},
+                             @{@"keychainGroupId": (__bridge id)kCFBooleanTrue}, @{@"keychainGroupId": @NO}];
         for (NSDictionary *info in refused) if ([LCSharedUtils continuumGuestKeychainGroupIsOwn:info]) { NSLog(@"accepted %@", info); return 1; }
         if ([LCSharedUtils continuumGuestKeychainGroupIsOwn:nil] || [LCSharedUtils continuumGuestKeychainGroupIsOwn:(id)@"x"]) return 1;
     }
-    puts("Keychain group rule: 1 to 127 open; 0, missing, out of range, fractional, or not a number don't.");
+    puts("Keychain group rule: 1 to 127 open; 0, missing, out of range, fractional, a boolean, or not a number don't.");
     return 0;
 }
 """)
     subprocess.run(["clang","-fobjc-arc","-framework","Foundation",str(t/"GroupRule.m"),"-o",str(t/"group-rule")],check=True)
     subprocess.run([str(t/"group-rule")],check=True)
+
+    # The guest keychain hooks as patched, with the system calls replaced by recorders.
+    (t/"Routing.inc").write_text(between(hooks,"// BEGIN CONTINUUM GUEST KEYCHAIN ROUTING","// END CONTINUUM GUEST KEYCHAIN ROUTING"))
+    subprocess.run(["clang","-fobjc-arc","-I",str(t),"-framework","Foundation","-framework","Security",
+                    str(here/"phase6"/"ContinuumGuestKeychainRoutingTests.m"),"-o",str(t/"routing")],check=True)
+    subprocess.run([str(t/"routing")],check=True)
+
+    # The private server store as patched, against a keychain in memory where any call can fail.
+    (t/"Store.swift").write_text("import Foundation\nimport Security\nimport CryptoKit\n"+host_rules+"\n"+store_section)
+    subprocess.run(["swiftc","-parse-as-library",str(t/"Store.swift"),str(here/"phase6"/"ContinuumPrivateServerStoreTests.swift"),"-o",str(t/"store")],check=True)
+    subprocess.run([str(t/"store")],check=True)
 
     # The pinned session, against local servers. Where the redirects point only counts connections.
     reached_http,reached_tls,direct_requests=Counter(),Counter(),Counter()

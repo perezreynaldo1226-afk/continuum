@@ -55,7 +55,7 @@ index 1cb96e2..ab36ee3 100644
  + (NSString *)continuumDirectLaunchDenialForSigningManager:(BOOL)forSigningManager;
  + (NSString *)continuumRecoveryLaunchDenial;
 diff --git a/LiveContainer/LCSharedUtils.m b/LiveContainer/LCSharedUtils.m
-index 2ef8c55..0cbf215 100644
+index 2ef8c55..4de32e5 100644
 --- a/LiveContainer/LCSharedUtils.m
 +++ b/LiveContainer/LCSharedUtils.m
 @@ -1,4 +1,5 @@
@@ -64,7 +64,7 @@ index 2ef8c55..0cbf215 100644
  #import "FoundationPrivate.h"
  #import "UIKitPrivate.h"
  #import "utils.h"
-@@ -147,10 +148,111 @@ + (NSURL*) appGroupPath {
+@@ -147,10 +148,112 @@ + (NSURL*) appGroupPath {
      return appGroupPath;
  }
  
@@ -153,11 +153,12 @@ index 2ef8c55..0cbf215 100644
 +}
 +
 +// BEGIN CONTINUUM KEYCHAIN GROUP
-+// A guest's own keychain group: 1 to 127, recorded as a number. Group 0, a
-+// missing one (which LiveContainer used to treat as 0) or anything else isn't.
++// A guest's own keychain group: 1 to 127, recorded as a number (not a
++// boolean). Group 0, a missing one (which LiveContainer used to treat as 0)
++// or anything else isn't.
 ++ (BOOL)continuumGuestKeychainGroupIsOwn:(NSDictionary *)containerInfo {
 +    id recorded = [containerInfo isKindOfClass:NSDictionary.class] ? containerInfo[@"keychainGroupId"] : nil;
-+    if (![recorded isKindOfClass:NSNumber.class]) return NO;
++    if (![recorded isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)recorded) == CFBooleanGetTypeID()) return NO;
 +    double value = [recorded doubleValue];
 +    return value >= 1 && value <= 127 && value == floor(value);
 +}
@@ -179,95 +180,155 @@ index 2ef8c55..0cbf215 100644
  + (NSString *)continuumFenceDenialRequireNoGuests:(BOOL)requireNoGuests forSigningManager:(BOOL)forSigningManager recovery:(BOOL)recovery {
      NSURL *root = [self appGroupPath];
 diff --git a/LiveContainer/Tweaks/SecItem.m b/LiveContainer/Tweaks/SecItem.m
-index 2f10e03..7c9b346 100644
+index 2f10e03..f526cde 100644
 --- a/LiveContainer/Tweaks/SecItem.m
 +++ b/LiveContainer/Tweaks/SecItem.m
-@@ -22,6 +22,9 @@
+@@ -22,110 +22,96 @@
  #pragma clang diagnostic ignored "-Wdeprecated-declarations"
  OSStatus (*orig_SecKeyGeneratePair)(CFDictionaryRef query, SecKeyRef *publicKey, SecKeyRef *privateKey) = SecKeyGeneratePair;
  #pragma clang diagnostic pop
-+// CONTINUUM KEYCHAIN GROUP: every call a guest makes stays in its own group.
-+// No call is repeated without it when the system refuses it: that would reach
-+// Continuum's own group (group 0), where its signing certificate is.
++// BEGIN CONTINUUM GUEST KEYCHAIN ROUTING
++// Every call a guest makes stays in its own group, at the top level and in the
++// private and public key attributes a key call carries. One that can't be
++// routed (key attributes that aren't a dictionary) is refused, not passed on.
++// No call is repeated without the group when the system refuses it: that would
++// reach Continuum's own group (group 0), where its signing certificate is.
  NSString* accessGroup = nil;
  NSString* containerId = nil;
  
-@@ -32,9 +35,6 @@ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
++NSMutableDictionary *continuumGuestRouted(CFDictionaryRef dictionary) {
++    if (!dictionary) return nil;
++    NSMutableDictionary *copy = ((__bridge NSDictionary *)dictionary).mutableCopy;
++    copy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
++    for (id key in @[(__bridge id)kSecPrivateKeyAttrs, (__bridge id)kSecPublicKeyAttrs]) {
++        id nested = copy[key];
++        if (!nested) continue;
++        if (![nested isKindOfClass:NSDictionary.class]) return nil;
++        NSMutableDictionary *nestedCopy = [nested mutableCopy];
++        nestedCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
++        copy[key] = nestedCopy;
++    }
++    return copy;
++}
++
++static void continuumRefuse(CFErrorRef *error) {
++    if (error) *error = (__bridge_retained CFErrorRef)[NSError errorWithDomain:NSOSStatusErrorDomain code:errSecParam userInfo:nil];
++}
++
+ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+-    NSMutableDictionary *attributesCopy = ((__bridge NSDictionary *)attributes).mutableCopy;
+-    attributesCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
++    NSMutableDictionary *attributesCopy = continuumGuestRouted(attributes);
++    if (!attributesCopy) return errSecParam;
+     // for keychain deletion in LCUI
      attributesCopy[@"alis"] = containerId;
-     
-     OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+-    
+-    OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
 -    if(status == errSecParam) {
 -        return orig_SecItemAdd(attributes, result);
 -    }
-     
-     return status;
+-    
+-    return status;
++    return orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
  }
-@@ -43,10 +43,6 @@ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
-     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
-     OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
+ 
+ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
 -    if(status == errSecParam) {
 -        // if this search don't support kSecAttrAccessGroup, we just use the original search
 -        return orig_SecItemCopyMatching(query, result);
 -    }
-     
-     return status;
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(query);
++    if (!queryCopy) return errSecParam;
++    return orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
  }
-@@ -60,9 +56,6 @@ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUp
  
-     OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
- 
+ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    
+-    NSMutableDictionary *attrCopy = ((__bridge NSDictionary *)attributesToUpdate).mutableCopy;
+-    attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-
+-    OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
+-
 -    if(status == errSecParam) {
 -        return orig_SecItemUpdate(query, attributesToUpdate);
 -    }
-     
-     return status;
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(query);
++    NSMutableDictionary *attrCopy = continuumGuestRouted(attributesToUpdate);
++    if (!queryCopy || !attrCopy) return errSecParam;
++    return orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
  }
-@@ -71,9 +64,6 @@ OSStatus new_SecItemDelete(CFDictionaryRef query){
-     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
-     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
-     OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
+ 
+ OSStatus new_SecItemDelete(CFDictionaryRef query){
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
 -    if(status == errSecParam) {
 -        return orig_SecItemDelete(query);
 -    }
-     
-     return status;
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(query);
++    if (!queryCopy) return errSecParam;
++    return orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
  }
-@@ -82,11 +72,6 @@ SecKeyRef new_SecKeyCreateRandomKey(CFDictionaryRef parameters, CFErrorRef *erro
-     NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
-     paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
-     SecKeyRef key = orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
+ 
+ SecKeyRef new_SecKeyCreateRandomKey(CFDictionaryRef parameters, CFErrorRef *error) {
+-    NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+-    paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    SecKeyRef key = orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
 -    if(!key && error && *error) {
 -        CFRelease(*error);
 -        *error = NULL;
 -        key = orig_SecKeyCreateRandomKey(parameters, error);
 -    }
-     
-     return key;
+-    
+-    return key;
++    NSMutableDictionary *paramsCopy = continuumGuestRouted(parameters);
++    if (!paramsCopy) { continuumRefuse(error); return NULL; }
++    return orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
  }
-@@ -95,11 +80,6 @@ SecKeyRef new_SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef parameters
-     NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
-     paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
-     SecKeyRef key = orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
+ 
+ SecKeyRef new_SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef parameters, CFErrorRef *error) {
+-    NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+-    paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    SecKeyRef key = orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
 -    if(!key && error && *error) {
 -        CFRelease(*error);
 -        *error = NULL;
 -        key = orig_SecKeyCreateWithData(keyData, parameters, error);
 -    }
-     
-     return key;
+-    
+-    return key;
++    NSMutableDictionary *paramsCopy = continuumGuestRouted(parameters);
++    if (!paramsCopy) { continuumRefuse(error); return NULL; }
++    return orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
  }
-@@ -108,9 +88,6 @@ OSStatus new_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *publicKey
-     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
-     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
-     OSStatus status = orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
+ 
+ OSStatus new_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *publicKey, SecKeyRef *privateKey) {
+-    NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
+-    queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+-    OSStatus status = orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
 -    if(status == errSecParam) {
 -        return orig_SecKeyGeneratePair(parameters, publicKey, privateKey);
 -    }
-     
-     return status;
+-    
+-    return status;
++    NSMutableDictionary *queryCopy = continuumGuestRouted(parameters);
++    if (!queryCopy) return errSecParam;
++    return orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
  }
-@@ -119,13 +96,18 @@ void SecItemGuestHooksInit(void)  {
++// END CONTINUUM GUEST KEYCHAIN ROUTING
+ 
+ void SecItemGuestHooksInit(void)  {
  
      containerId = [NSString stringWithUTF8String:getenv("HOME")].lastPathComponent;
      NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
@@ -290,7 +351,7 @@ index 2f10e03..7c9b346 100644
      
      // check if the keychain access group is available
      NSDictionary *query = @{
-@@ -138,8 +120,9 @@ void SecItemGuestHooksInit(void)  {
+@@ -138,8 +124,9 @@ void SecItemGuestHooksInit(void)  {
      
      OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL);
      if(status == errSecMissingEntitlement) {
@@ -1096,20 +1157,45 @@ index f656e70..9868976 100644
              }
 diff --git a/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
 new file mode 100644
-index 0000000..da28638
+index 0000000..2ef2ce0
 --- /dev/null
 +++ b/LiveContainerSwiftUI/Utilities/ContinuumPrivateServerStore.swift
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,271 @@
 +// The owner's private anisette server, saved on this iPhone for SideStore's sign-in (native account, part 1). Engine
 +// side: Continuum's screen chooses the file, ContinuumServerFile checks it whole, and this saves it.
 +//
 +// A setup is never replaced in place. A new one is written beside the one in use, under its own generation: the
 +// device's key and certificate (unless the same ones are already saved) and a record naming them. Continuum switches
-+// the "active" pointer to it only after it reads back whole here and SideStore has read it too; on any failure the
-+// new generation is removed and the one in use is untouched. Old generations are removed only after the switch.
++// the "active" pointer to it only after it reads back whole here and SideStore has read it too. Every read is found,
++// absent (the keychain said errSecItemNotFound) or unknown: nothing is ever deleted on an unknown read. Something is
++// removed only when a fresh read of the pointer shows it isn't in use.
 +
 +import Foundation
 +import Security
++
++// BEGIN CONTINUUM PRIVATE SERVER STORE (Foundation and Security only)
++/// The keychain calls the store makes, in one place, so the tests can make any of them fail.
++struct ContinuumKeychain {
++    var copy: (_ query: [String: Any]) -> (OSStatus, CFTypeRef?)
++    var add: (_ attributes: [String: Any]) -> OSStatus
++    var update: (_ query: [String: Any], _ changes: [String: Any]) -> OSStatus
++    var delete: (_ query: [String: Any]) -> OSStatus
++
++    static let system = ContinuumKeychain(
++        copy: { query in var item: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &item); return (status, item) },
++        add: { SecItemAdd($0 as CFDictionary, nil) },
++        update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) },
++        delete: { SecItemDelete($0 as CFDictionary) })
++}
++
++/// What a keychain read established.
++enum ContinuumRead<Value: Equatable>: Equatable {
++    case found(Value)
++    case absent                       // errSecItemNotFound, and nothing else
++    case unknown(String)              // any other status, or something that isn't what was saved
++
++    var value: Value? { if case .found(let value) = self { return value }; return nil }
++}
 +
 +enum ContinuumPrivateServerStore {
 +    static let service = "com.continuum.private-anisette"
@@ -1124,16 +1210,20 @@ index 0000000..da28638
 +    }
 +
 +    enum Failure: LocalizedError {
-+        case keychain(String, OSStatus), readBack(String)
++        case keychain(String, OSStatus), readBack(String), unknown(String)
 +        var errorDescription: String? {
 +            switch self {
 +            case .keychain(let what, let status):
 +                return "The keychain refused to save the \(what) (\(status)). The private server in use was not changed."
 +            case .readBack(let what):
 +                return "The new setup didn't read back whole (\(what)). The private server in use was not changed."
++            case .unknown(let what):
++                return "Continuum can't tell which private server setup is in use: \(what). Nothing was deleted. Set up from the file again."
 +            }
 +        }
 +    }
++
++    static var keychain = ContinuumKeychain.system
 +
 +    // MARK: Reading
 +
@@ -1142,47 +1232,72 @@ index 0000000..da28638
 +         kSecAttrAccount as String: account]
 +    }
 +
-+    private static func data(_ account: String) -> Data? {
++    static func data(_ account: String) -> ContinuumRead<Data> {
 +        var query = base(account)
 +        query[kSecReturnData as String] = true
 +        query[kSecMatchLimit as String] = kSecMatchLimitOne
-+        var item: CFTypeRef?
-+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-+        return item as? Data
++        let (status, item) = keychain.copy(query)
++        switch status {
++        case errSecSuccess: return (item as? Data).map { .found($0) } ?? .unknown("not data")
++        case errSecItemNotFound: return .absent
++        default: return .unknown("status \(status)")
++        }
 +    }
 +
-+    static func setup(generation: String) -> Setup? {
-+        guard let record = data("device." + generation),
-+              let json = try? JSONSerialization.jsonObject(with: record) as? [String: Any], json["schema"] as? Int == 2,
-+              let text = json["origin"] as? String, let origin = ContinuumServerFile.origin(text),
-+              let pin = json["ca_sha256"] as? String, let label = json["identity"] as? String,
-+              label.hasPrefix(labelPrefix) else { return nil }
-+        return Setup(generation: generation, origin: origin, authoritySHA256: pin, identityLabel: label)
++    static func isGeneration(_ text: String) -> Bool {
++        UUID(uuidString: text) != nil && text == text.lowercased()
 +    }
 +
-+    static func active() -> Setup? {
-+        guard let pointer = data("active") else { return nil }
-+        return setup(generation: String(decoding: pointer, as: UTF8.self))
++    static func setup(generation: String) -> ContinuumRead<Setup> {
++        guard isGeneration(generation) else { return .unknown("not a generation") }
++        switch data("device." + generation) {
++        case .absent: return .absent
++        case .unknown(let why): return .unknown(why)
++        case .found(let record):
++            guard let json = try? JSONSerialization.jsonObject(with: record) as? [String: Any], json["schema"] as? Int == 2,
++                  let text = json["origin"] as? String, let origin = ContinuumServerFile.origin(text),
++                  let pin = json["ca_sha256"] as? String, let label = json["identity"] as? String,
++                  label.hasPrefix(labelPrefix) else { return .unknown("record not readable") }
++            return .found(Setup(generation: generation, origin: origin, authoritySHA256: pin, identityLabel: label))
++        }
 +    }
 +
-+    static func origin() -> URL? { active()?.origin }
++    /// The pointer as saved: absent, a generation, or unknown.
++    static func pointer() -> ContinuumRead<String> {
++        switch data("active") {
++        case .absent: return .absent
++        case .unknown(let why): return .unknown(why)
++        case .found(let bytes):
++            guard let text = String(data: bytes, encoding: .utf8), isGeneration(text) else { return .unknown("pointer not readable") }
++            return .found(text)
++        }
++    }
++
++    /// The setup in use. A pointer to a record that is missing or unreadable is unknown, not absent.
++    static func active() -> ContinuumRead<Setup> {
++        switch pointer() {
++        case .absent: return .absent
++        case .unknown(let why): return .unknown(why)
++        case .found(let generation):
++            let setup = setup(generation: generation)
++            return setup == .absent ? .unknown("record missing") : setup
++        }
++    }
++
++    static func origin() -> URL? { active().value?.origin }
 +
 +    static func identity(label: String) -> SecIdentity? {
-+        let query: [String: Any] = [kSecClass as String: kSecClassIdentity, kSecAttrLabel as String: label,
-+                                    kSecReturnRef as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-+        var item: CFTypeRef?
-+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let item,
-+              CFGetTypeID(item) == SecIdentityGetTypeID() else { return nil }
++        let (status, item) = keychain.copy([kSecClass as String: kSecClassIdentity, kSecAttrLabel as String: label,
++                                            kSecReturnRef as String: true, kSecMatchLimit as String: kSecMatchLimitOne])
++        guard status == errSecSuccess, let item, CFGetTypeID(item) == SecIdentityGetTypeID() else { return nil }
 +        return (item as! SecIdentity)
 +    }
 +
 +    /// The label of a saved device certificate with exactly these bytes, if there is one.
 +    private static func savedLabel(for certificate: Data) -> String? {
-+        let query: [String: Any] = [kSecClass as String: kSecClassCertificate, kSecReturnAttributes as String: true,
-+                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
-+        var items: CFTypeRef?
-+        guard SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess,
-+              let list = items as? [[String: Any]] else { return nil }
++        let (status, items) = keychain.copy([kSecClass as String: kSecClassCertificate, kSecReturnAttributes as String: true,
++                                             kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitAll])
++        guard status == errSecSuccess, let list = items as? [[String: Any]] else { return nil }
 +        return list.first { item in
 +            (item[kSecAttrLabel as String] as? String)?.hasPrefix(labelPrefix) == true
 +                && item[kSecValueData as String] as? Data == certificate
@@ -1195,7 +1310,6 @@ index 0000000..da28638
 +    static func stage(_ file: ContinuumServerFile) throws -> Setup {
 +        let generation = UUID().uuidString.lowercased()
 +        let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-+        var created: String?
 +        let label: String
 +        if let saved = savedLabel(for: file.deviceCertificate), identity(label: saved) != nil {
 +            label = saved  // The same device certificate and key: reused, not saved twice.
@@ -1208,13 +1322,12 @@ index 0000000..da28638
 +                  let certificate = SecCertificateCreateWithData(nil, file.deviceCertificate as CFData) else {
 +                throw ContinuumServerFile.Problem.key
 +            }
-+            created = label
-+            var status = SecItemAdd([kSecClass as String: kSecClassKey, kSecValueRef as String: key,
-+                                     kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8),
-+                                     kSecAttrAccessible as String: accessible] as CFDictionary, nil)
++            var status = keychain.add([kSecClass as String: kSecClassKey, kSecValueRef as String: key,
++                                       kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8),
++                                       kSecAttrAccessible as String: accessible])
 +            guard status == errSecSuccess else { removeItems(label: label); throw Failure.keychain("device key", status) }
-+            status = SecItemAdd([kSecClass as String: kSecClassCertificate, kSecValueRef as String: certificate,
-+                                 kSecAttrLabel as String: label, kSecAttrAccessible as String: accessible] as CFDictionary, nil)
++            status = keychain.add([kSecClass as String: kSecClassCertificate, kSecValueRef as String: certificate,
++                                   kSecAttrLabel as String: label, kSecAttrAccessible as String: accessible])
 +            guard status == errSecSuccess else { removeItems(label: label); throw Failure.keychain("device certificate", status) }
 +        }
 +        let record = try JSONSerialization.data(withJSONObject: ["schema": 2, "origin": file.origin.absoluteString,
@@ -1223,95 +1336,102 @@ index 0000000..da28638
 +        var add = base("device." + generation)
 +        add[kSecValueData as String] = record
 +        add[kSecAttrAccessible as String] = accessible
-+        let status = SecItemAdd(add as CFDictionary, nil)
-+        let fail = { (error: Error) -> Error in
-+            SecItemDelete(base("device." + generation) as CFDictionary)
-+            if let created { removeItems(label: created) }
-+            return error
-+        }
++        let status = keychain.add(add)
++        let staged = Setup(generation: generation, origin: file.origin, authoritySHA256: file.authoritySHA256, identityLabel: label)
++        let fail = { (error: Error) -> Error in discard(staged); return error }
 +        guard status == errSecSuccess else { throw fail(Failure.keychain("record", status)) }
 +        // Read back: the record, and an identity whose certificate is the file's.
-+        guard let setup = setup(generation: generation), setup.origin == file.origin,
-+              setup.authoritySHA256 == file.authoritySHA256, setup.identityLabel == label else {
-+            throw fail(Failure.readBack("record"))
-+        }
++        guard setup(generation: generation) == .found(staged) else { throw fail(Failure.readBack("record")) }
 +        var certificate: SecCertificate?
 +        guard let identity = identity(label: label), SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess,
 +              let certificate, SecCertificateCopyData(certificate) as Data == file.deviceCertificate else {
 +            throw fail(Failure.readBack("identity"))
 +        }
-+        return setup
++        return staged
 +    }
 +
-+    /// Switches to a staged generation, then removes every other one. The switch is one item's update. If it didn't
-+    /// take, or can't be confirmed, the previous pointer is put back and nothing is deleted, unless it is certain the
-+    /// new generation isn't in use: then only that one goes.
++    /// Switches to a staged generation, then removes the others. The setup in use must read back whole first, or be
++    /// confirmed absent: otherwise nothing is switched. If the switch can't be confirmed, the previous pointer is put
++    /// back; if that can't be confirmed either, both are kept and the state is reported as unknown.
 +    static func commit(_ setup: Setup) throws {
-+        let previous = data("active")
++        let previous = pointer()
++        switch previous {
++        case .unknown(let why):
++            throw Failure.unknown("the setup in use couldn't be read (\(why)), so nothing was switched")
++        case .found(let generation):
++            if case .unknown(let why) = self.setup(generation: generation) {
++                throw Failure.unknown("the setup in use couldn't be read (\(why)), so nothing was switched")
++            }
++        case .absent: break
++        }
 +        let value = Data(setup.generation.utf8)
-+        var status = SecItemUpdate(base("active") as CFDictionary, [kSecValueData as String: value] as CFDictionary)
-+        if status == errSecItemNotFound {
++        var status = keychain.update(base("active"), [kSecValueData as String: value])
++        if status == errSecItemNotFound, previous == .absent {
 +            var add = base("active")
 +            add[kSecValueData as String] = value
 +            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-+            status = SecItemAdd(add as CFDictionary, nil)
++            status = keychain.add(add)
 +        }
-+        if status == errSecSuccess, active() == setup {
++        if status == errSecSuccess, active() == .found(setup) {
 +            removeAll(except: setup)
 +            return
 +        }
-+        if restore(previous) && status != errSecSuccess {
-+            discard(setup)  // Refused, and the pointer is confirmed as before: the new generation was never in use.
-+            throw Failure.keychain("switch to the new setup", status)
++        // Not confirmed. If the pointer isn't already back as it was, put it back, then read it again.
++        if pointer() != previous { restore(previous) }
++        guard pointer() == previous else {
++            throw Failure.unknown("the switch couldn't be confirmed and the previous setup couldn't be put back; both were kept")
 +        }
-+        throw Failure.readBack("the switch couldn't be confirmed, so both setups were kept; set up from the file again")
++        discard(setup)
++        throw status == errSecSuccess ? Failure.readBack("the switch didn't read back; the previous setup is in use")
++                                      : Failure.keychain("switch to the new setup", status)
 +    }
 +
-+    /// Puts the pointer back as it was (or absent), and says whether it reads back that way.
-+    private static func restore(_ previous: Data?) -> Bool {
-+        if let previous {
-+            let status = SecItemUpdate(base("active") as CFDictionary, [kSecValueData as String: previous] as CFDictionary)
-+            return (status == errSecSuccess || status == errSecItemNotFound) && data("active") == previous
++    /// Writes the previous pointer back: the same generation, or none if there was none.
++    private static func restore(_ previous: ContinuumRead<String>) {
++        switch previous {
++        case .found(let generation): _ = keychain.update(base("active"), [kSecValueData as String: Data(generation.utf8)])
++        case .absent: _ = keychain.delete(base("active"))
++        case .unknown: break
 +        }
-+        let status = SecItemDelete(base("active") as CFDictionary)
-+        return (status == errSecSuccess || status == errSecItemNotFound) && data("active") == nil
 +    }
 +
-+    /// Removes a staged generation that is not in use, and its key and certificate unless another setup uses them.
++    /// Removes a staged generation, only when a fresh read shows it isn't in use, and its key and certificate only if
++    /// this generation created them (a reused identity belongs to the setup it came from).
 +    static func discard(_ setup: Setup) {
-+        guard active()?.generation != setup.generation else { return }
-+        SecItemDelete(base("device." + setup.generation) as CFDictionary)
-+        if active()?.identityLabel != setup.identityLabel { removeItems(label: setup.identityLabel) }
++        switch pointer() {
++        case .unknown: return
++        case .found(let generation) where generation == setup.generation: return
++        case .found, .absent: break
++        }
++        _ = keychain.delete(base("device." + setup.generation))
++        if setup.identityLabel == labelPrefix + setup.generation { removeItems(label: setup.identityLabel) }
 +    }
 +
 +    private static func removeItems(label: String) {
-+        SecItemDelete([kSecClass as String: kSecClassCertificate, kSecAttrLabel as String: label] as CFDictionary)
++        _ = keychain.delete([kSecClass as String: kSecClassCertificate, kSecAttrLabel as String: label])
 +        let generation = String(label.dropFirst(labelPrefix.count))
-+        SecItemDelete([kSecClass as String: kSecClassKey,
-+                       kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8)] as CFDictionary)
++        _ = keychain.delete([kSecClass as String: kSecClassKey, kSecAttrApplicationTag as String: Data((tagPrefix + generation).utf8)])
 +    }
 +
++    /// After a confirmed switch: every other generation's record, and device certificates and keys no kept record uses.
 +    private static func removeAll(except setup: Setup) {
-+        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-+                                    kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
-+        var items: CFTypeRef?
-+        if SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess, let list = items as? [[String: Any]] {
-+            for account in list.compactMap({ $0[kSecAttrAccount as String] as? String })
-+            where account.hasPrefix("device.") && account != "device." + setup.generation {
-+                SecItemDelete(base(account) as CFDictionary)
-+            }
++        let (status, items) = keychain.copy([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
++                                             kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll])
++        guard status == errSecSuccess, let list = items as? [[String: Any]] else { return }
++        for account in list.compactMap({ $0[kSecAttrAccount as String] as? String })
++        where account.hasPrefix("device.") && account != "device." + setup.generation {
++            _ = keychain.delete(base(account))
 +        }
-+        query = [kSecClass as String: kSecClassCertificate, kSecReturnAttributes as String: true,
-+                 kSecMatchLimit as String: kSecMatchLimitAll]
-+        items = nil
-+        if SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess, let list = items as? [[String: Any]] {
-+            for label in list.compactMap({ $0[kSecAttrLabel as String] as? String })
-+            where label.hasPrefix(labelPrefix) && label != setup.identityLabel {
-+                removeItems(label: label)
-+            }
++        let (certificateStatus, certificates) = keychain.copy([kSecClass as String: kSecClassCertificate, kSecReturnAttributes as String: true,
++                                                               kSecMatchLimit as String: kSecMatchLimitAll])
++        guard certificateStatus == errSecSuccess, let labels = certificates as? [[String: Any]] else { return }
++        for label in labels.compactMap({ $0[kSecAttrLabel as String] as? String })
++        where label.hasPrefix(labelPrefix) && label != setup.identityLabel {
++            removeItems(label: label)
 +        }
 +    }
 +}
++// END CONTINUUM PRIVATE SERVER STORE
 diff --git a/LiveContainerSwiftUI/Utilities/ContinuumSigningStore.swift b/LiveContainerSwiftUI/Utilities/ContinuumSigningStore.swift
 new file mode 100644
 index 0000000..0599eb1
