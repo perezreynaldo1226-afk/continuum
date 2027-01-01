@@ -12,6 +12,7 @@ let package = Package(
         .library(name: "SigningEngine", targets: ["SigningEngine"]),
         .library(name: "ConnectEngine", targets: ["ConnectEngine"]),
         .library(name: "RenewalEngine", targets: ["RenewalEngine"]),
+        .executable(name: "ContinuumNextMac", targets: ["ContinuumNextMac"]),
     ],
     targets: [
         .target(name: "ContinuumCore"),
@@ -19,6 +20,7 @@ let package = Package(
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContainerEngine"]),
         .target(name: "ConnectEngine", dependencies: ["ContinuumCore"]),
         .target(name: "RenewalEngine", dependencies: ["ContinuumCore"]),
+        .executableTarget(name: "ContinuumNextMac", dependencies: ["ContinuumCore", "ContainerEngine", "SigningEngine", "ConnectEngine", "RenewalEngine"]),
         .testTarget(name: "ConnectEngineTests", dependencies: ["ConnectEngine", "ContinuumCore"]),
         .testTarget(name: "RenewalEngineTests", dependencies: ["RenewalEngine", "ContinuumCore"]),
         .testTarget(name: "ContinuumCoreTests", dependencies: ["ContinuumCore"]),
