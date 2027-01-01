@@ -89,8 +89,8 @@ public struct ProfileClaims: Sendable {
                       request.allSatisfy({ !$0.isEmpty && !$0.contains("*") }) else { return false }
                 return Set(request).isSubset(of: Set(grant))
             }
-            // NSDictionary's plist comparison avoids comparing descriptions of heterogeneous values.
-            return NSDictionary(dictionary: ["value": value]).isEqual(to: ["value": allowed])
+            // Exact typed plist comparison; booleans must not match integer 0/1.
+            return EntitlementPlist.equal(value, allowed)
         }
         if !identityMatches || !permissionsMatch { result.append(.entitlements) }
         return result

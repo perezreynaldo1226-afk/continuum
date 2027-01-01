@@ -32,13 +32,15 @@ public struct InstallPlan: Codable, Equatable, Sendable {
     public var signerSHA256: String              // The certificate's fingerprint.
     public var profiles: [String: String]        // Role: the profile's SHA-256.
     public var budget: ResourceBudget
+    public var signingPolicy: SigningPolicy?       // Nil for legacy/simulated records; required for identity qualification.
     public var before: String?                   // For an update: what the iPhone listed for this app beforehand.
 
     public init(kind: Kind, device: String, appIdentifier: String, version: String, build: String, packageSHA256: String,
-                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?) {
+                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?, signingPolicy: SigningPolicy? = nil) {
         (self.kind, self.device, self.appIdentifier, self.version, self.build) = (kind, device, appIdentifier, version, build)
         (self.packageSHA256, self.signedSHA256, self.signerSHA256, self.profiles) = (packageSHA256, signedSHA256, signerSHA256, profiles)
         (self.budget, self.before) = (budget, before)
+        self.signingPolicy = signingPolicy
     }
 
     // Of the plan's canonical JSON (sorted keys): what a yes is bound to.

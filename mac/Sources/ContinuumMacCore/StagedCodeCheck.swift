@@ -22,6 +22,7 @@ public struct StagedCodeCheckReport: Equatable, Sendable {
     public let planDigest: String
     public let checkedFiles: Int
     public let systemToolUsed: Bool
+    public let identityMatched: Bool
     public let installEligible = false
 }
 
@@ -30,22 +31,30 @@ public enum StagedCodeCheck {
     // No archive extraction tool, chmod of existing files, app execution,
     // credential access, or device connection. No production caller.
     public static func probe(candidate: Data, plan: InstallPlan) throws -> StagedCodeCheckReport {
-        try probe(candidate: candidate, plan: plan, systemToolUsed: true, runner: { $0.run() })
+        try probe(candidate: candidate, plan: plan, requestedEntitlements: nil, systemToolUsed: true, runner: { $0.run() })
+    }
+
+    // Additional identity qualification; not an install verdict. Exact requested
+    // entitlement bytes must be bound to the plan before invoking any tool.
+    public static func probeIdentity(candidate: Data, plan: InstallPlan, requestedEntitlements: Data) throws -> StagedCodeCheckReport {
+        try probe(candidate: candidate, plan: plan, requestedEntitlements: requestedEntitlements,
+                  systemToolUsed: true, runner: { $0.run() })
     }
 
     // Internal injection for adversarial tests. An injected success is labelled
     // simulated, not evidence that Apple's verifier ran.
     static func probe(candidate: Data, plan: InstallPlan,
                       runner: (BoundedProcess) -> ProcessOutcome) throws -> StagedCodeCheckReport {
-        try probe(candidate: candidate, plan: plan, systemToolUsed: false, runner: runner)
+        try probe(candidate: candidate, plan: plan, requestedEntitlements: nil, systemToolUsed: false, runner: runner)
     }
 
-    private static func probe(candidate: Data, plan: InstallPlan, systemToolUsed: Bool,
+    private static func probe(candidate: Data, plan: InstallPlan, requestedEntitlements: Data?, systemToolUsed: Bool,
                               runner: (BoundedProcess) -> ProcessOutcome) throws -> StagedCodeCheckReport {
         guard let expected = plan.signedSHA256, validDigest(expected), validDigest(plan.packageSHA256),
               validDigest(plan.signerSHA256), plan.profiles.count == 1,
               let profile = plan.profiles["host"], validDigest(profile), !plan.device.isEmpty
         else { throw StagedCodeCheckProblem.invalidPlan }
+        if let requestedEntitlements { _ = try SigningIdentityMatcher.requested(requestedEntitlements, plan: plan) }
         guard candidate.count <= SigningRehearsal.largest else { throw StagedCodeCheckProblem.unsupportedLayout }
         let bytes = candidate.withUnsafeBytes { Data($0) }
         guard digest(bytes) == expected else { throw StagedCodeCheckProblem.wrongCandidate }
@@ -125,12 +134,19 @@ public enum StagedCodeCheck {
         case .timedOut, .signaled, .outputIncomplete: throw StagedCodeCheckProblem.localCheckIncomplete
         }
 
+        try compareTree(workspace, app: app, expected: expectedFiles, executable: evidence.app.executable)
+        if let requestedEntitlements {
+            guard let program = expectedFiles[evidence.app.executable] else { throw SigningIdentityProblem.unsupportedExecutable }
+            try StagedIdentityVerifier.verify(app: app, program: program, plan: plan, requested: requestedEntitlements, runner: runner)
+        }
+
         // Fail if the verifier (or a concurrent change) changed any byte,
         // permission, link count or entry set. This protects against ordinary
         // changes; the private directory is NOT a sandbox from the same UID.
         try compareTree(workspace, app: app, expected: expectedFiles, executable: evidence.app.executable)
         return StagedCodeCheckReport(candidateSHA256: expected, planDigest: plan.digest,
-                                     checkedFiles: expectedFiles.count, systemToolUsed: systemToolUsed)
+                                     checkedFiles: expectedFiles.count, systemToolUsed: systemToolUsed,
+                                     identityMatched: requestedEntitlements != nil)
     }
 
     private static func makeDirectory(_ url: URL) throws {

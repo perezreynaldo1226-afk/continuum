@@ -63,6 +63,7 @@ final class ProfileClaimsTests: XCTestCase {
             ("com.apple.security.application-groups", ["group.other"] as Any),
             ("keychain-access-groups", ["TEAM.*"] as Any),
             ("get-task-allow", false as Any),
+            ("get-task-allow", 1 as Any),
             ("unlisted-capability", true as Any)
         ] {
             var requested = ent

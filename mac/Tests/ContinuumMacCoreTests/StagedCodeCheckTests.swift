@@ -53,6 +53,7 @@ final class StagedCodeCheckTests: XCTestCase {
         XCTAssertEqual(report.planDigest, p.digest)
         XCTAssertEqual(report.checkedFiles, 5)
         XCTAssertFalse(report.systemToolUsed)
+        XCTAssertFalse(report.identityMatched)
         XCTAssertFalse(report.installEligible)
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(staged).path))
     }
