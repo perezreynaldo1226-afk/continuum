@@ -237,4 +237,100 @@ final class LibraryEngineTests: XCTestCase {
         XCTAssertEqual(entry.record.version, "1.1")
         XCTAssertEqual(entry.record.source.sha256, goodSHA)
     }
+
+    // MARK: - Slice 3: Verified Sentinel Update Handoff to Signing & InstallPlan
+
+    func testSignedUpdateHandoffProducesNotDispatchedInstallPlanAndRejectsMismatches() async throws {
+        struct MockSigningEngine: SigningEngineAPI {
+            func plan(_ report: PackageReport, team: String, existing: [String: String]) throws -> [PlannedPart] {
+                report.parts.map { part in
+                    let installed = existing[part.identifier] ?? "\(team).\(part.identifier)"
+                    return PlannedPart(
+                        path: part.path,
+                        originalIdentifier: part.identifier,
+                        installedIdentifier: installed,
+                        profile: nil
+                    )
+                }
+            }
+        }
+
+        let dir = try makeTempDir()
+        let v1URL = dir.appendingPathComponent("sentinel-1.0.ipa")
+        let v11URL = dir.appendingPathComponent("sentinel-1.1.ipa")
+        let v1Bytes = Data("sentinel-1.0-bytes".utf8)
+        let v11Bytes = Data("sentinel-1.1-verified-bytes".utf8)
+        try v1Bytes.write(to: v1URL)
+        try v11Bytes.write(to: v11URL)
+        let v11SHA = SHA256.hash(data: v11Bytes).map { String(format: "%02x", $0) }.joined()
+        let v11Digest = PackageDigest(size: v11Bytes.count, sha256: v11SHA)
+
+        let store = AppCatalogStore(fileURL: dir.appendingPathComponent("catalog.json"))
+        let packagesDir = dir.appendingPathComponent("packages", isDirectory: true)
+        let importerV1 = LibraryImporter(
+            container: MockContainerEngine(version: "1.0", bundleID: "com.continuum.sentinel", name: "Sentinel", supportedNative: true),
+            catalog: store,
+            packagesDirectory: packagesDir
+        )
+        let (entry1, _) = try await importerV1.importPackage(at: v1URL, origin: .localImport, at: Self.now)
+        let device = DeviceRecord.ID("iphone-1")
+        let evidence = DataEvidence(tokenBefore: "tok", countBefore: 1, tokenAfter: "tok", countAfter: 2, readAt: Self.now)
+        let priorInstall = Installation(
+            device: device,
+            installedIdentifier: "TEAM1.com.continuum.sentinel",
+            team: "TEAM1",
+            installedAt: Self.now,
+            expiresAt: Self.now.addingTimeInterval(600_000),
+            data: .nativeContainer,
+            dataEvidence: evidence
+        )
+        try await store.recordInstallation(priorInstall, for: entry1.id, at: Self.now)
+
+        let importerV11 = LibraryImporter(
+            container: MockContainerEngine(version: "1.1", bundleID: "com.continuum.sentinel", name: "Sentinel", supportedNative: true),
+            catalog: store,
+            packagesDirectory: packagesDir
+        )
+        let planner = SignedUpdatePlanner(importer: importerV11, signer: MockSigningEngine())
+
+        let candidate = SignedUpdatePackage(
+            channel: "sentinel-fixture",
+            sequence: 2,
+            expectedBundleIdentifier: "com.continuum.sentinel",
+            expectedDigest: v11Digest,
+            stagedArtifactURL: v11URL,
+            authenticatedNotes: ["Preserves persistent token"]
+        )
+        let handoff = try await planner.prepareInstallPlan(
+            for: candidate,
+            device: device,
+            team: "TEAM1",
+            at: Self.now.addingTimeInterval(120)
+        )
+
+        XCTAssertEqual(handoff.entry.id, entry1.id)
+        XCTAssertEqual(handoff.entry.record.version, "1.1")
+        XCTAssertEqual(handoff.entry.origin, .signedUpdate(channel: "sentinel-fixture", sequence: 2))
+        XCTAssertTrue(handoff.plan.replacesExisting)
+        XCTAssertEqual(handoff.plan.source, v11Digest)
+        XCTAssertNil(handoff.plan.signedPackage)
+        XCTAssertEqual(handoff.plan.parts.first?.installedIdentifier, "TEAM1.com.continuum.sentinel")
+        XCTAssertEqual(handoff.receipt.outcome, .notDispatched)
+        XCTAssertEqual(handoff.authenticatedNotes, ["Preserves persistent token"])
+
+        // Bundle ID mismatch fails closed.
+        let wrongBundleCandidate = SignedUpdatePackage(
+            channel: "sentinel-fixture",
+            sequence: 2,
+            expectedBundleIdentifier: "com.other.app",
+            expectedDigest: v11Digest,
+            stagedArtifactURL: v11URL
+        )
+        do {
+            _ = try await planner.prepareInstallPlan(for: wrongBundleCandidate, device: device, team: "TEAM1", at: Self.now)
+            XCTFail("Expected bundleIdentifierMismatch")
+        } catch let err as UpdateHandoffError {
+            XCTAssertEqual(err, .bundleIdentifierMismatch(expected: "com.other.app", actual: "com.continuum.sentinel"))
+        }
+    }
 }

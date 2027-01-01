@@ -263,10 +263,12 @@ public struct LibraryImporter: Sendable {
         at sourceURL: URL,
         origin: AppOrigin = .localImport,
         preferredMode: ExecutionMode? = nil,
-        at now: Date = Date()
+        at now: Date = Date(),
+        validateReport: (@Sendable (PackageReport) throws -> Void)? = nil
     ) async throws -> (entry: CatalogEntry, report: PackageReport) {
         // Inspect via shared ContainerEngine (reuses ContinuumPackage readers).
         let report = try container.inspect(sourceURL)
+        try validateReport?(report)
         let assessment = container.assess(report)
         let chosenMode: ExecutionMode
         if let preferredMode {

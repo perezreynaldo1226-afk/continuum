@@ -1,4 +1,4 @@
-# Continuum Next — LibraryEngine & LibraryUI (Vertical Slices 1, 2, 4)
+# Continuum Next — LibraryEngine & LibraryUI (Vertical Slices 1–4)
 
 Gemini-owned **LibraryEngine** and **LibraryUI** for Continuum Next, branched from Claude's consolidated reader commit `cec3c87` (`origin/claude/continuum-next`).
 - `LibraryEngine` depends **only** on `ContinuumCore` — reuses `ContainerEngineAPI` (no duplicate ZIP/IPA parser) and leaves `ContainerEngine`, `SigningEngine`, `ContinuumPackage`, and `ContinuumCore` untouched.
@@ -13,12 +13,12 @@ Gemini-owned **LibraryEngine** and **LibraryUI** for Continuum Next, branched fr
    - Parses standard AltStore/SideStore-compatible JSON feeds with strict size (`2 MiB`), count, deduplication, numeric version sorting, and HTTPS-only URL enforcement (rejects `http://`, embedded credentials, and remote `file://` URLs).
    - Explicitly separates **untrusted third-party app repositories** from **root-signed Continuum/Sentinel publisher channels** (`RenewalEngine` / PR #102).
    - `LibraryDownloadManager` streams downloads in 64 KiB chunks with `onProgress` + `Task.checkCancellation()`, verifies size and optional SHA-256, cleans up partial/corrupt files, and hands directly into `LibraryImporter`.
-3. **Slice 4 — Reusable cross-platform SwiftUI module (`Sources/LibraryUI/`):**
+3. **Slice 3 — Verified Sentinel update handoff (`UpdateInstallPlanner.swift`):**
+   - `SignedUpdatePlanner` bridges `SignedUpdatePackage` (mapped from `RenewalEngine.VerifiedUpdateCandidate`) through pre-commit digest & bundle ID validation, `LibraryImporter`, and `SigningEngineAPI.plan(...)` into an `InstallPlan` + `InstallReceipt`.
+   - Preserves existing per-device `installedIdentifier` (`replacesExisting: true` when already installed) and stops cleanly at `InstallReceipt.Outcome.notDispatched` until signing certificates and Connect dispatch are authorized.
+4. **Slice 4 — Reusable cross-platform SwiftUI module (`Sources/LibraryUI/`):**
    - `LibraryViewModel` (`@MainActor`): manages catalog reload, search/mode filtering, `.ipa` import, repository feed ingestion, update detection, streaming download progress, removal, and plain-language error notices, plus `onRequestInstall` callback for host wiring.
    - `LibraryRootView`, `LibraryAppRow`, `LibraryAppDetailView`, and `RepositoryBrowserView`: iOS 16+ and macOS 13+ compatible, adapting Phase 5 design tokens (`continuumAction`, `continuumRenewal`, 44pt minimum touch targets).
-
-## Planned Next Slice
-- **Slice 3:** Wire verified Sentinel 1.0 → 1.1 candidate from `RenewalEngine.UpdateCoordinator` (PR #102) into `LibraryImporter` → `SigningEngine` (`InstallPlan`, stopping at `outcome: .notDispatched` until certificates and Connect dispatch are ready).
 
 ## Verification & Limitations
 - **Local Linux checks:** `git diff --check`, hygiene check (zero `try!`/`TODO`/`FIXME`/credentials), exact brace balance across all Swift files.
