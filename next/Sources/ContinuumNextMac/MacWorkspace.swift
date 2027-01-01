@@ -14,6 +14,7 @@ final class MacWorkspace: ObservableObject {
     enum Action: String, CaseIterable { case install = "Install", refresh = "Refresh" }
 
     @Published private(set) var package: PackageReport?
+    @Published private(set) var packageURL: URL?
     @Published private(set) var reading = false
     @Published private(set) var packageError: String?
     @Published private(set) var records: [DeviceRecord] = []
@@ -52,6 +53,7 @@ final class MacWorkspace: ObservableObject {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         package = nil
+        packageURL = nil
         packageError = nil
         plannedParts = []
         planError = nil
@@ -62,6 +64,7 @@ final class MacWorkspace: ObservableObject {
                 package = try await Task.detached(priority: .userInitiated) {
                     try ContainerEngine().inspect(url)
                 }.value
+                packageURL = url
             } catch {
                 packageError = (error as? EngineError)?.message ?? "The selected package could not be inspected."
             }
