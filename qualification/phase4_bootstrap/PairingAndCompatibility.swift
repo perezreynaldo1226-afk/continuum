@@ -24,8 +24,8 @@ struct QualifiedOSBuild: Codable, Equatable, Hashable {
     let major: Int
     let minor: Int
     let patch: Int
-    /// Optional exact build identifier (e.g., "24A100"). When non-nil, the device's
-    /// OS build string must match verbatim (no silent assumption across point updates).
+    /// Exact approved build identifier (e.g., "24A100"). Both this value and the
+    /// device's reported OS build must be non-empty and match verbatim.
     let build: String?
 
     init(major: Int, minor: Int, patch: Int, build: String? = nil) {
@@ -38,16 +38,14 @@ struct QualifiedOSBuild: Codable, Equatable, Hashable {
     func matches(os: OperatingSystemVersion, build actualBuild: String?) -> Bool {
         guard os.majorVersion == major,
               os.minorVersion == minor,
-              os.patchVersion == patch else {
+              os.patchVersion == patch,
+              let requiredBuild = build?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !requiredBuild.isEmpty,
+              let actual = actualBuild?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !actual.isEmpty else {
             return false
         }
-        if let requiredBuild = build?.trimmingCharacters(in: .whitespacesAndNewlines), !requiredBuild.isEmpty {
-            guard let actual = actualBuild?.trimmingCharacters(in: .whitespacesAndNewlines), !actual.isEmpty else {
-                return false
-            }
-            return actual == requiredBuild
-        }
-        return true
+        return actual == requiredBuild
     }
 }
 
@@ -559,6 +557,11 @@ enum InstallCompatibilityEvaluator {
             status = .incompatible(reasons: reasons)
         } else if let fallbackNote {
             status = .compatibleWithFallback(method: selectedMethod, note: fallbackNote)
+        } else if selectedMethod == .computerAssistedFallback {
+            status = .compatibleWithFallback(
+                method: .computerAssistedFallback,
+                note: "Computer-assisted installation fallback requires explicit user acceptance."
+            )
         } else {
             status = .compatible(method: selectedMethod)
         }

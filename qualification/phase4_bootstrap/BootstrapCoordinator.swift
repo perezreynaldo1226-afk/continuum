@@ -32,6 +32,8 @@ struct PairingHandoffEvidence: Equatable, Codable, CustomStringConvertible {
 }
 
 /// Immutable receipt binding a staged artifact snapshot to one attempt, device, signer, and digest.
+/// NOTE: In live integration, adapters must bind the authenticated device/session ID, signer
+/// fingerprint, and actual signed staged bytes/profile evidence — never a caller-echoed receipt.
 struct StagedArtifactReceipt: Codable, Equatable {
     let stagingID: UUID
     let attemptID: UUID
@@ -81,6 +83,7 @@ enum BootstrapError: Error, Equatable {
     case pairingInvalid(PairingValidationError)
     case pairingDeviceMismatch
     case compatibilityRefused
+    case registrationsNotConfirmed
     case portalUnusable
     case notEnoughAppIDs
     case noBootSession
@@ -126,6 +129,7 @@ final class BootstrapJournal {
         /// Exact immutable snapshot receipt bound to this attempt, device, signer, and artifact digest.
         var stagedReceipt: StagedArtifactReceipt?
         let requiredRegistrations: [String]
+        let confirmedRegistrations: [String]
         var registered: [String] = []
         /// Set durably BEFORE installer dispatch and NEVER cleared.
         var installDispatched: Bool = false
@@ -295,6 +299,7 @@ final class BootstrapJournal {
         signer: UpdateSigner,
         portal: PortalSnapshot,
         capability: BootstrapCapability,
+        confirmedRegistrations: Set<String> = [],
         allowFallbackMethod: Bool = false,
         at now: Date
     ) throws -> InstallCompatibilityReport {
@@ -303,6 +308,10 @@ final class BootstrapJournal {
         }
         let cleanUDID = expectedDeviceUDID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanUDID.isEmpty else { throw BootstrapError.compatibilityRefused }
+        guard (capability.os.majorVersion, capability.os.minorVersion, capability.os.patchVersion)
+                == (os.majorVersion, os.minorVersion, os.patchVersion) else {
+            throw BootstrapError.compatibilityRefused
+        }
         _ = try verifyPermission(release: release.file, expectedAccepted: release.accepted, certExpiresAt: signer.expiresAt, at: now)
 
         // Verify actual archive bytes against the signed manifest before proceeding.
@@ -317,7 +326,7 @@ final class BootstrapJournal {
             mapping: mapping,
             signer: signer,
             portal: portal,
-            pendingRequests: ledger.openRequests,
+            pendingRequests: ledger.reservations(besides: .bootstrap),
             capability: capability,
             now: now
         )
@@ -335,8 +344,12 @@ final class BootstrapJournal {
             throw BootstrapError.compatibilityRefused
         }
 
-        let id = UUID()
         let missing = budget.missingIDsToRegister
+        guard Set(missing.map { $0.lowercased() }) == Set(confirmedRegistrations.map { $0.lowercased() }) else {
+            throw BootstrapError.registrationsNotConfirmed
+        }
+
+        let id = UUID()
         do {
             try ledger.begin(.bootstrap, id, release.accepted, team: target.team, identifiers: missing)
         } catch UpdateJournalError.staleRelease {
@@ -358,7 +371,8 @@ final class BootstrapJournal {
                 certificateExpiresAt: signer.expiresAt,
                 verifiedPairing: nil,
                 stagedReceipt: nil,
-                requiredRegistrations: missing
+                requiredRegistrations: missing,
+                confirmedRegistrations: missing
             )
         }
         return report
@@ -434,6 +448,9 @@ final class BootstrapJournal {
         }
         guard attempt.verifiedPairing != nil else { throw BootstrapError.pairingRequired }
         guard case .register(let identifier) = next else { throw BootstrapError.wrongPhase }
+        guard attempt.confirmedRegistrations.contains(where: { $0.lowercased() == identifier.lowercased() }) else {
+            throw BootstrapError.registrationsNotConfirmed
+        }
         do {
             _ = try verifyPermission(release: attempt.release, expectedAccepted: attempt.acceptedRelease, certExpiresAt: attempt.certificateExpiresAt, at: now)
             try verifySigner(signer, matches: attempt, at: now)

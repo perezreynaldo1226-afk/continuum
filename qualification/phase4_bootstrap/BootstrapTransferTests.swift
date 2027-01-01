@@ -253,8 +253,13 @@ struct BootstrapTransferTests {
         let signer = UpdateSigner(team: team, certificateSerial: "CERT1", hasPrivateKey: true, expiresAt: now.addingTimeInterval(86_400))
         let portal = PortalSnapshot(team: team, takenAt: now, isComplete: true, identifiers: [], remaining: 5)
 
-        // Exact OS build mismatch falls back honestly.
+        // Exact OS build matching: nil, blank, or mismatched builds MUST return false.
         let qualified = Set([QualifiedOSBuild(major: 27, minor: 0, patch: 0, build: "24A100")])
+        try check(!QualifiedOSBuild(major: 27, minor: 0, patch: 0, build: nil).matches(os: ios27, build: "24A100"), "nil approved build rejected")
+        try check(!QualifiedOSBuild(major: 27, minor: 0, patch: 0, build: "   ").matches(os: ios27, build: "24A100"), "blank approved build rejected")
+        try check(!QualifiedOSBuild(major: 27, minor: 0, patch: 0, build: "24A100").matches(os: ios27, build: nil), "nil device build rejected")
+        try check(!QualifiedOSBuild(major: 27, minor: 0, patch: 0, build: "24A100").matches(os: ios27, build: "  "), "blank device build rejected")
+
         let wrongBuild = InstallCompatibilityEvaluator.evaluate(
             release: release, mapping: defaultMapping(), signer: signer, portal: portal, pendingRequests: [],
             capability: BootstrapCapability(
@@ -263,7 +268,25 @@ struct BootstrapTransferTests {
             ),
             now: now
         )
-        try check(wrongBuild.selectedMethod == .computerAssistedFallback, "unqualified OS build falls back to computer-assisted setup")
+        if case .compatibleWithFallback(let method, let note) = wrongBuild.status {
+            try check(method == .computerAssistedFallback && !note.isEmpty, "unqualified OS build returns compatibleWithFallback")
+        } else {
+            throw TestFailure(message: "expected compatibleWithFallback for unqualified build, got \(wrongBuild.status)")
+        }
+
+        let noQualifiedBuilds = InstallCompatibilityEvaluator.evaluate(
+            release: release, mapping: defaultMapping(), signer: signer, portal: portal, pendingRequests: [],
+            capability: BootstrapCapability(
+                os: ios27, osBuild: nil, qualifiedOnDevicePairingBuilds: [], hasUserConsentedTerminal: true,
+                availableDiskBytes: 500_000_000, requiredDiskBytes: 100_000_000
+            ),
+            now: now
+        )
+        if case .compatibleWithFallback(let method, let note) = noQualifiedBuilds.status {
+            try check(method == .computerAssistedFallback && !note.isEmpty, "missing qualified builds still requires explicit fallback acceptance")
+        } else {
+            throw TestFailure(message: "expected compatibleWithFallback when no qualified builds exist, got \(noQualifiedBuilds.status)")
+        }
 
         // Exact qualified OS/build + consent selects experimental on-device loopback pairing.
         let matched = InstallCompatibilityEvaluator.evaluate(
@@ -337,7 +360,7 @@ struct BootstrapTransferTests {
             let jA = try BootstrapJournal(folder: dirA, ledger: ledgerA, root: root, channel: "beta", os: ios27)
             try jA.adopt(keys)
 
-            let reportA = try jA.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, at: now)
+            let reportA = try jA.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [widgetID], at: now)
             try check(reportA.selectedMethod == .onDeviceLoopbackPairing, "onDeviceLoopbackPairing is reachable end-to-end in BootstrapJournal")
             try check(jA.next == .acquirePairing, "must acquire and verify pairing before any mutation")
 
@@ -442,7 +465,7 @@ struct BootstrapTransferTests {
         let jB = try BootstrapJournal(folder: dirB, ledger: ledgerB, root: root, channel: "beta", os: ios27)
         try jB.adopt(keys)
         try expectThrows(BootstrapError.compatibilityRefused, "shared AccountLedger cross-flow .unknown request blocks bootstrap begin") {
-            _ = try jB.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, at: now)
+            _ = try jB.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [widgetID], at: now)
         }
 
         // Scenario C: Shared AccountLedger (0299939) refuses older bootstrap release after .update accepts newer sequence!
@@ -452,14 +475,14 @@ struct BootstrapTransferTests {
         let ledgerC = try AccountLedger(folder: ledgerDirC)
         let jC = try BootstrapJournal(folder: dirC, ledger: ledgerC, root: root, channel: "beta", os: ios27)
         try jC.adopt(keys)
-        _ = try jC.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, at: now)
+        _ = try jC.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [widgetID], at: now)
         let newerAccepted = AcceptedRelease(sequence: release.manifest.sequence + 1, digest: String(repeating: "f", count: 64), publisher: release.publisher)
         try ledgerC.begin(.update, UUID(), newerAccepted, team: team, identifiers: [])
         try expectThrows(BootstrapError.staleRelease, "newer release accepted by .update blocks older bootstrap pairing step") {
             _ = try jC.acquireAndVerifyPairing(data: rpBytes, verifier: goodVerifier, at: now)
         }
 
-        // Scenario D: Earlier .update plan holds the last free App ID slot; .bootstrap cannot take it until .update releases.
+        // Scenario D: Earlier .update plan holds the last free App ID slot (via reservations(besides:)); .bootstrap cannot take it until .update releases.
         let dirD = workDir.appendingPathComponent("bootD-\(UUID().uuidString)")
         let ledgerDirD = workDir.appendingPathComponent("ledgerD-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: ledgerDirD, withIntermediateDirectories: true)
@@ -469,12 +492,12 @@ struct BootstrapTransferTests {
         try ledgerD.begin(.update, uPlanD, release.accepted, team: team, identifiers: [otherAppID])
         let jD = try BootstrapJournal(folder: dirD, ledger: ledgerD, root: root, channel: "beta", os: ios27)
         try jD.adopt(keys)
-        _ = try jD.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, at: now)
-        _ = try jD.acquireAndVerifyPairing(data: rpBytes, verifier: goodVerifier, at: now)
-        try expectThrows(BootstrapError.notEnoughAppIDs, "earlier .update plan reserves the last remaining App ID slot") {
-            try jD.registerNext(at: now, signer: signer, portal: fourPortal, adapters: adaptersA)
+        try expectThrows(BootstrapError.compatibilityRefused, "earlier .update plan reserves the last remaining App ID slot via reservations(besides:)") {
+            _ = try jD.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [widgetID], at: now)
         }
         try ledgerD.keepPlan(of: .update, only: nil)
+        _ = try jD.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [widgetID], at: now)
+        _ = try jD.acquireAndVerifyPairing(data: rpBytes, verifier: goodVerifier, at: now)
         var dReg = 0
         let dAdapters = BootstrapAdapters(
             registerAppID: { _ in dReg += 1 },
@@ -484,6 +507,35 @@ struct BootstrapTransferTests {
         )
         try jD.registerNext(at: now, signer: signer, portal: fourPortal, adapters: dAdapters)
         try check(dReg == 1 && jD.next == .checkRegistration(widgetID), "bootstrap registers widget once .update plan releases slot")
+
+        // Scenario E: PR #36 narrow policy checks — default refusal of fallback, capability OS vs journal OS,
+        // and explicit confirmation of App ID registrations before dispatch.
+        let dirE = workDir.appendingPathComponent("bootE-\(UUID().uuidString)")
+        let ledgerDirE = workDir.appendingPathComponent("ledgerE-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: ledgerDirE, withIntermediateDirectories: true)
+        let ledgerE = try AccountLedger(folder: ledgerDirE)
+        let jE = try BootstrapJournal(folder: dirE, ledger: ledgerE, root: root, channel: "beta", os: ios27)
+        try jE.adopt(keys)
+
+        let noQualCap = BootstrapCapability(os: ios27, osBuild: nil, qualifiedOnDevicePairingBuilds: [], hasUserConsentedTerminal: true, availableDiskBytes: 500_000_000, requiredDiskBytes: 100_000)
+        try expectThrows(BootstrapError.compatibilityRefused, "fallback refused by default even with no qualified on-device builds") {
+            _ = try jE.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: noQualCap, confirmedRegistrations: [widgetID], allowFallbackMethod: false, at: now)
+        }
+
+        let mismatchedOSCap = BootstrapCapability(os: OperatingSystemVersion(majorVersion: 27, minorVersion: 1, patchVersion: 0), osBuild: "24A100", qualifiedOnDevicePairingBuilds: qualified, hasUserConsentedTerminal: true, availableDiskBytes: 500_000_000, requiredDiskBytes: 100_000)
+        try expectThrows(BootstrapError.compatibilityRefused, "capability OS mismatch vs journal OS refused") {
+            _ = try jE.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: mismatchedOSCap, confirmedRegistrations: [widgetID], at: now)
+        }
+
+        try expectThrows(BootstrapError.registrationsNotConfirmed, "empty confirmedRegistrations refused when widgetID is missing") {
+            _ = try jE.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [], at: now)
+        }
+        try expectThrows(BootstrapError.registrationsNotConfirmed, "extra unrequested confirmedRegistrations refused") {
+            _ = try jE.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: expCap, confirmedRegistrations: [widgetID, "com.example.extra"], at: now)
+        }
+
+        let fallbackReport = try jE.begin(release: release, packageURL: ipaURL, mapping: defaultMapping(), expectedDeviceUDID: udid, signer: signer, portal: fourPortal, capability: noQualCap, confirmedRegistrations: [widgetID.uppercased()], allowFallbackMethod: true, at: now)
+        try check(fallbackReport.selectedMethod == .computerAssistedFallback && jE.attempt?.confirmedRegistrations == [widgetID], "explicit fallback acceptance + case-insensitive confirmedRegistrations accepted")
     }
 
     // MARK: - 4. Secure Device-to-Device Transfer Tests (Commitment-Based Bilateral SAS)
