@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "ContinuumPackage", targets: ["ContinuumPackage"]),
         .library(name: "ContainerEngine", targets: ["ContainerEngine"]),
         .library(name: "ContainerRuntime", targets: ["ContainerRuntime"]),
+        .executable(name: "continuum-host-prep", targets: ["HostedPrep"]),
         .library(name: "SigningEngine", targets: ["SigningEngine"]),
         .library(name: "DataEngine", targets: ["DataEngine"]),
         .library(name: "LibraryEngine", targets: ["LibraryEngine"]),
@@ -22,6 +23,8 @@ let package = Package(
         .target(name: "ContinuumPackage"),
         .target(name: "ContainerEngine", dependencies: ["ContinuumCore", "ContinuumPackage"]),
         // Runs a hosted app inside the host's own process (the iPhone app calls it first thing at launch).
+        // Mac command: prepares an app for hosting, signed with a keychain identity.
+        .executableTarget(name: "HostedPrep", dependencies: ["ContainerEngine", "SigningEngine", "ContinuumCore"]),
         .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContinuumCore", "ContinuumPackage"]),
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
         // App data: backup, restore and encrypted export, from our phase 4 work.

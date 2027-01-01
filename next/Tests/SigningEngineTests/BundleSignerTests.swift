@@ -248,6 +248,16 @@ final class BundleSignerTests: XCTestCase {
         let verified = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-vvvv", store.bundle(hosted).path])
         XCTAssertTrue(verified.output.contains("valid on disk"), verified.output)
 
+        // The Mac step does the same from a package: converted, signed, packed and read back.
+        let output = folder.appendingPathComponent("prepared.ipa")
+        let prepared = try HostedPackaging.prepare(package, into: output, key: key, work: folder.appendingPathComponent("work"))
+        XCTAssertEqual(prepared.app.identifier, "org.continuum.next.sentinel.converted")
+        XCTAssertNotEqual(prepared.digest, report.digest)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("work").path), "its work folder is removed")
+        let again = HostedStore(root: folder.appendingPathComponent("root2"))
+        XCTAssertNoThrow(try again.prepare(output, report: prepared, id: UUID()), "the prepared package is hosted without a key")
+        XCTAssertThrowsError(try HostedPackaging.prepare(package, into: output, key: key, work: folder.appendingPathComponent("work2")), "an existing output")
+
         if let out = ProcessInfo.processInfo.environment["CONTINUUM_CONVERTED_OUT"] {
             let zip = Process()
             zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
