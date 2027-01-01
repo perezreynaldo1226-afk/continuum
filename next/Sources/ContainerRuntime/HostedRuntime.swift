@@ -42,6 +42,14 @@ public enum HostedRuntime {
         if let method = class_getClassMethod(Bundle.self, #selector(getter: Bundle.main)) {
             method_setImplementation(method, imp_implementationWithBlock(replacement))
         }
+        #if canImport(UIKit)
+        // The way back to Continuum. Simulator only: CONTINUUM_RETURN_DEMO=seconds opens the switcher as if the button were tapped.
+        var demo: TimeInterval?
+        #if targetEnvironment(simulator)
+        demo = ProcessInfo.processInfo.environment["CONTINUUM_RETURN_DEMO"].flatMap(TimeInterval.init)
+        #endif
+        ReturnControl.install(app: app, store: store, demo: demo)
+        #endif
         exit(loaded.main(CommandLine.argc, CommandLine.unsafeArgv))
     }
 }

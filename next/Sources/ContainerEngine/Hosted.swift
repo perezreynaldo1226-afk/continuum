@@ -110,11 +110,18 @@ public struct HostedStore: Sendable {
     }
 
     /// The app asked for, if any. The request is used up: a failed start doesn't repeat at the next launch.
-    public func takeLaunch() -> HostedApp? {
+    /// Taking it counts as opening the app (see `lastOpened`).
+    public func takeLaunch(now: Date = Date()) -> HostedApp? {
         guard let data = try? Data(contentsOf: request) else { return nil }
         try? FileManager.default.removeItem(at: request)
-        guard let id = try? JSONDecoder().decode(UUID.self, from: data) else { return nil }
-        return apps().first { $0.id == id }
+        guard let id = try? JSONDecoder().decode(UUID.self, from: data), let app = apps().first(where: { $0.id == id }) else { return nil }
+        try? JSONEncoder().encode(now).write(to: folder(app.id).appendingPathComponent("opened.json"), options: .atomic)
+        return app
+    }
+
+    /// When `app` was last started, if ever.
+    public func lastOpened(_ app: HostedApp) -> Date? {
+        try? JSONDecoder().decode(Date.self, from: Data(contentsOf: folder(app.id).appendingPathComponent("opened.json")))
     }
 }
 

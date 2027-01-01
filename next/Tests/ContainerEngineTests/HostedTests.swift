@@ -62,9 +62,13 @@ final class HostedTests: XCTestCase {
 
         // A launch request is used once.
         XCTAssertNil(store.takeLaunch())
+        XCTAssertNil(store.lastOpened(second))
         try store.requestLaunch(second)
-        XCTAssertEqual(store.takeLaunch(), second)
+        let opened = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(store.takeLaunch(now: opened), second)
         XCTAssertNil(store.takeLaunch())
+        XCTAssertEqual(store.lastOpened(second), opened)
+        XCTAssertNil(store.lastOpened(first))
 
         // Preparing the same id twice is refused; removing keeps the data only when asked.
         XCTAssertThrowsError(try store.prepare(firstPackage, report: ContainerEngine().inspect(firstPackage), id: first.id))

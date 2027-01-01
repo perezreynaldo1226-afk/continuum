@@ -119,7 +119,7 @@ struct HostedView: View {
                     if let app = starting { try? HostEntry.hosted.requestLaunch(app); exit(0) }
                 }
                 Button("Cancel", role: .cancel) { starting = nil }
-            } message: { Text("Continuum closes. Open it again and \(starting?.name ?? "the app") starts inside it. To come back to Continuum, close the app and open Continuum again.") }
+            } message: { Text("Continuum closes. Tap its icon and \(starting?.name ?? "the app") starts inside it. To come back, tap the Continuum button at the top of the app, then Continuum's icon.") }
             .alert("Couldn't run", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") } })) {
                 Button("OK") { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") }
             } message: { Text(problem ?? "") }
