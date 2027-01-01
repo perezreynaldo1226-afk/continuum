@@ -13,6 +13,10 @@ PROBE = False
 TRIAL = False
 # Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
 TRIAL_INVENTORY = False
+# Off until the owner allows prerequisites.py's request to register this iPhone, agreed to alone. It opens nothing else.
+PREREQUISITE_DEVICE = False
+# Off until the owner allows prerequisites.py's one request for a certificate, agreed to alone. It opens nothing else.
+PREREQUISITE_CERTIFICATE = False
 
 
 class Stop(Exception):

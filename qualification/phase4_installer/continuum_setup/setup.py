@@ -20,6 +20,7 @@ INSTALL, RENEW, REPAIR = "install", "renew", "repair"
 PHONE, COMPUTER = "phone", "computer"
 GROUP = "group.com.SideStore.SideStore."      # The one Continuum looks for (LCSharedUtils.m).
 FREE_APPS = 3
+DEVICE_NAME = "iPhone"                         # What Apple lists it as: no name of the owner's.
 RESTART = "Restart your iPhone, then run: continuum continue"
 
 
@@ -53,6 +54,9 @@ class Setup:
         """(the attempt, [what the user has to agree to]). Changes nothing."""
         if self.journal.attempt is not None:
             raise Stop("Another installation is not finished yet. Run: continuum continue")
+        if j.prerequisite_waits(self.journal.folder):
+            raise Stop("The prerequisites have a request Apple hasn't confirmed, or a refusal that needs a review. Nothing was changed. "
+                       "Run: prerequisites look")
         if kind != INSTALL and not REPAIR_IS_DESIGNED:
             raise Stop("Repairing is not available yet. Nothing was changed. Don't delete Continuum: your data is still in it.")
         if self.ledger.open(team.id):
@@ -103,10 +107,16 @@ class Setup:
         if kind != RENEW:
             own = account.own_certificate(team)
             if own is None:
-                ask.append(("certificate", "Apple will be asked for a new signing certificate. Nothing you have is revoked."))
+                ask.append(("certificate", "Apple will be asked for one new signing certificate. This Apple ID has %d that still work. If "
+                                           "Apple has no room for another, it says so, and nothing else happens: no certificate is "
+                                           "ever revoked, and after an unclear answer the request isn't sent again." % len(account.certificates(team))))
             elif before and own["fingerprint"] != before["certificate"]:
                 ask.append(("certificate", "Continuum will be signed with another certificate of the same Apple ID."))
             certificate = own["fingerprint"] if own else None
+        if kind != RENEW and not account.has_device(team, reading.udid):
+            ask.append(("device", "Apple will be asked to register this iPhone (%s, iOS %s (%s), its number ending in %s) to this "
+                                  "Apple ID. It can't be taken off again before the membership year ends." % (
+                                      reading.model or DEVICE_NAME, reading.os, reading.build, reading.udid[-8:])))
         portal, _ = account.app_ids(team)
         missing = [i for i in target["bundles"].values() if not portal.has(i)]
         if missing and kind == RENEW:
@@ -148,6 +158,14 @@ class Setup:
         self.ledger.begin(attempt["id"], release.accepted, attempt["target"]["team"], attempt["register"])
         self.journal.begin(attempt)
 
+    def import_certificate(self, account, team, p12_data, password):
+        """apple.Account.import_certificate, under this Setup's lock (the account ledger's), and not while an installation is open:
+        the key may not change under it. Not offered by any command yet."""
+        if self.journal.attempt is not None or self.journal.record["asked"] or self.ledger.open() or self.ledger.record["plans"] or \
+                j.prerequisite_waits(self.journal.folder):
+            raise Stop("An installation isn't finished. The signing key isn't changed now. Nothing was changed.")
+        return account.import_certificate(team, p12_data, password)
+
     def cancel(self):
         """The names of pairing files that may be left in Continuum's folder."""
         a = self.journal.attempt
@@ -179,14 +197,19 @@ class Setup:
             return self.renew(account, team, phone, reading)
         trust.check_package(path, release)
         package.inspect(path, release)              # Before anything is asked for.
+        if "device" not in a["agreed"] and not account.has_device(team, reading.udid):      # Before anything is asked for.
+            raise Stop("Apple doesn't know this iPhone any more, and registering it wasn't agreed to. Run: continuum cancel")
         certificate = self.certificate(account, team)
-        account.device(team, reading.udid, "iPhone", self.journal)
+        if "device" in a["agreed"]:
+            account.device(team, reading.udid, DEVICE_NAME, self.journal)
         group = account.group(team, a["target"]["group"], self.journal)
         apps = self.register(account, team)
         self.status("Getting permission from Apple")
         profiles = {}
         for role, identifier in a["target"]["bundles"].items():
-            found = account.profile(team, apps[identifier.lower()], a["target"]["group"], group)
+            app = apps[identifier.lower()]
+            found = account.profile(team, app, a["target"]["group"], group, self.journal,
+                                    self.attempt().get("made", {}).get(identifier) == app.id and app.identifier == identifier)
             if not package.fits(found, a["target"], identifier, certificate["fingerprint"], files.now(), reading.udid):
                 raise Stop("Apple's permission doesn't match this iPhone. Nothing was installed. Try again later.")
             profiles[role] = found
@@ -239,7 +262,7 @@ class Setup:
                 continue
             self.status("Asking Apple for " + identifier)
             wanted = [i for i in a["register"] if i != identifier]
-            if not self.ledger.register(identifier, a["id"], team.id, wanted, files.now(), portal, lambda i: account.ask_app_id(team, i)):
+            if not self.ledger.register(identifier, a["id"], team.id, wanted, files.now(), portal, lambda i: self.made(i, account.ask_app_id(team, i))):
                 portal, apps = account.app_ids(team)
                 if identifier not in self.ledger.check_requests(portal, files.now()):
                     raise l.WrongStep()
@@ -247,6 +270,11 @@ class Setup:
         if not all(portal.has(i) for i in a["target"]["bundles"].values()):
             raise l.PortalUnusable()
         return apps
+
+    def made(self, identifier, app):
+        """On disk as soon as Apple's answer is here: which App ID this attempt made, by its portal id. Nothing else ever is."""
+        if app is not None:
+            self.journal.update(made=dict(self.attempt().get("made", {}), **{identifier: app.id}))
 
     def renew(self, account, team, phone, reading):
         """One permission for each part. Each is written down before it is sent, sent once, and settled only by the very

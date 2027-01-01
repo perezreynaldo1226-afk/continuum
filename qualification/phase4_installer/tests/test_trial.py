@@ -1,6 +1,7 @@
 """The trial against the pretend Apple account and iPhone of world.py. Nothing is signed for a real phone, sent or installed."""
 
 import hashlib
+import json
 import os
 import plistlib
 import shutil
@@ -12,7 +13,7 @@ import uuid
 
 import helpers
 import world as w
-from world import TEAM, UDID, World
+from world import DAY, TEAM, UDID, World
 
 import continuum_setup
 from baristore.apple import portal
@@ -348,6 +349,55 @@ class Guard(Case):
         p.seen()
         self.assertEqual(set(p.service.calls), set(trial.READS))
         self.assertEqual((p.device.installs, p.device.sent, p.device.files), (0, [], {}))
+
+
+class CertificateList(Case):
+    """What the inventory says about each certificate: fixed words and dates only."""
+
+    def listed(self, p, extra):
+        real = p.service.listAllDevelopmentCerts
+        p.service.listAllDevelopmentCerts = lambda body: (lambda r: dict(r, certificates=[dict(c, **extra.get(n, {})) for n, c in enumerate(r["certificates"])]))(real(body))
+
+    def test_words_and_dates_only(self):
+        p = self.place()                        # One certificate whose key is here (Place), and one made elsewhere.
+        other = w.issue(w.helpers_key().public_key(), called="Rey Example")
+        p.service.certs.append((other, "ELSEWHERE"))
+        self.listed(p, {0: {"machineName": "BariStore", "serialNumber": "1A2B3C"}, 1: {"machineName": "Rey's MacBook", "serialNumber": "4D5E6F"}})
+        summary = trial.summary(p.seen())
+        found = summary["certificate_list"]
+        self.assertEqual(found["key_file"], "here")
+        self.assertEqual(sorted((c["kind"], c["made_by"], c["works_now"], c["key_here"]) for c in found["certificates"]),
+                         [("Apple Development", "BariStore", True, True), ("Apple Development", "other", True, False)])
+        for c in found["certificates"]:
+            self.assertRegex(c["valid_from"], r"^\d{4}-\d{2}-\d{2}$")
+            self.assertRegex(c["valid_until"], r"^\d{4}-\d{2}-\d{2}$")
+        text = json.dumps(summary)
+        for private in (TEAM, UDID, "MACHINE", "ELSEWHERE", "Rey", "MacBook", "1A2B3C", "4D5E6F", "Test"):
+            self.assertNotIn(private, text)
+        self.assertEqual(set(p.service.calls), set(trial.READS))
+
+    def test_unknown_kind_expired_and_unreadable(self):
+        p = self.place(certificate=False)
+        name = "Developer ID Application: Someone"
+        old = w.issue(w.helpers_key().public_key(), days=1, called="x")
+        p.service.certs.append((old, "M"))
+        real = p.service.listAllDevelopmentCerts
+        p.service.listAllDevelopmentCerts = lambda body: (lambda r: dict(r, certificates=r["certificates"] + [{"certContent": b"junk", "machineId": "M"}]))(real(body))
+        w.Clock.shift = 3 * DAY
+        self.addCleanup(setattr, w.Clock, "shift", 0)
+        found = trial.certificate_list(p.signed_in(), p.team, files.now())
+        self.assertEqual(found["key_file"], "none")
+        self.assertEqual(sorted((c["kind"], c["works_now"], c["key_here"]) for c in found["certificates"]),
+                         [("Apple Development", False, False), ("unreadable", False, False)])
+        self.assertFalse(os.path.lexists(os.path.join(p.home, "tools", "signing-key.der")))        # No key is made by reading.
+        self.assertNotIn(name, json.dumps(found))
+
+    def test_a_damaged_key_file_is_said_not_read_as_a_key(self):
+        p = self.place(certificate=False)
+        os.makedirs(os.path.join(p.home, "tools"), exist_ok=True)
+        files.write(os.path.join(p.home, "tools", "signing-key.der"), b"not a key")
+        self.assertEqual(trial.certificate_list(p.signed_in(), p.team, files.now())["key_file"], "unreadable")
+        self.assertEqual(open(os.path.join(p.home, "tools", "signing-key.der"), "rb").read(), b"not a key")
 
 
 class Before(Case):

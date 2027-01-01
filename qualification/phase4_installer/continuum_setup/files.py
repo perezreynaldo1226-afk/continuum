@@ -80,6 +80,30 @@ def write(path, data):
             os.close(fd)
 
 
+def publish(path, data):
+    """Like write, but only where nothing is, not even a broken link: a hard link from a finished temporary file fails if
+    anything has the name. FileExistsError then, and nothing there is changed."""
+    temporary = path + "." + os.urandom(6).hex() + ".tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(temporary, path, follow_symlinks=False)
+    finally:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+    if os.name == "posix":
+        fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 class Lock:
     """Held until `close`, or until the program ends."""
 

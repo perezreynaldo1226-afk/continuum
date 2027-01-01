@@ -26,12 +26,22 @@ if source["__init__.py"].count("TRIAL = False\n")!=1 or text.count("TRIAL = ")!=
 for word in ("submitDevelopmentCSR","addDevice","addApplicationGroup","assignApplicationGroup","install_profile",".add_profile(",".give_pairing(",".take_back_pairing(","app_container",
              "HOUSE_ARREST","pair_with_file","link.pair","updateAppId","account.certificate(","account.device(","account.group(","p12"):
     if word in trial:raise RuntimeError("trial.py uses "+word)
+# The prerequisites: their own switch, off; only the two requests they were designed for, through Continuum's one way to each.
+pre=source["prerequisites.py"].split('"""',2)[2]
+if any(source["__init__.py"].count(s+" = False\n")!=1 or text.count(s+" = ")!=1 for s in ("PREREQUISITE_DEVICE","PREREQUISITE_CERTIFICATE")) or "check_live" in pre or \
+        pre.count('CHANGES = {"device": "addDevice", "certificate": apple.CERTIFICATE_REQUEST}\n')!=1 or "PREREQUISITE_" in source["trial.py"]+source["phone.py"]+source["apple.py"]+source["setup.py"]+source["journal.py"].replace("PREREQUISITE_STATES","").replace("PREREQUISITES_FOLDER",""):
+    raise RuntimeError("the prerequisites are not switched off by themselves")
+for word in ("addAppId","downloadTeamProvisioningProfile","addApplicationGroup","assignApplicationGroup","updateAppId","install_profile",".add_profile(",
+             ".give_pairing(",".take_back_pairing(",".upload(",".install(","app_container","HOUSE_ARREST","pair_with_file","link.pair","p12","import_certificate",
+             "account.profile(","ask_app_id","sign(","PACKAGE",".change("):
+    if word in pre:raise RuntimeError("prerequisites.py uses "+word)
 for name,call in {"phone.py":"check_live()\n        self.record","apple.py":"check_live()\n    restrict()"}.items():
     if source[name].count(call)!=1:raise RuntimeError(name+" does not check the switch first")
 # What it must never ask for, by itself or through BariStore.
 for word in (".revoke(","revokedevelopment",".uninstall(","remove_profile(","portal.certificate(","service.certificate(","ensure_device(",".group_id(","services.install(","deleteappid"):
     if word in text.lower():raise RuntimeError("not allowed here: "+word)
-if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')!=1 or ".add_app_id(" in text or text.count("services.install_profile(")!=1 or text.count('"submitDevelopmentCSR"')!=1:raise RuntimeError("more than one place asks")
+if text.count('"Command": "Install"')!=1 or text.count('self.change("addAppId"')!=1 or ".add_app_id(" in text or text.count("services.install_profile(")!=1 or text.count('"submitDevelopmentCSR"')!=1 or text.count("self.change(CERTIFICATE_REQUEST")!=1 or \
+        "CERTIFICATE_REQUEST" in text.replace('CERTIFICATE_REQUEST = "submitDevelopmentCSR"',"").replace("self.change(CERTIFICATE_REQUEST","").replace("apple.CERTIFICATE_REQUEST}","",1):raise RuntimeError("more than one place asks")
 wanted=(home/"requirements.txt").read_text().split()[0].split("==")[1]
 try:python=sys.executable if importlib.metadata.version("cryptography")==wanted else None
 except importlib.metadata.PackageNotFoundError:python=None
@@ -69,7 +79,7 @@ with tempfile.TemporaryDirectory() as t:
     finally:
         failed=swift.wait()
     if failed:sys.exit("the Swift side did not compile")
-    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts"):
+    for f in ("test_installer","test_exchange","test_trial","test_prompt","test_signin","test_attempts","test_prerequisites"):
         print(f"Running {f} ({platform.system()}, Python {platform.python_version()})",flush=True)
         subprocess.run([python,"-B","-m","unittest",f],cwd=root/"tests",env={**os.environ,"PYTHONPATH":str(root),"EXCHANGE":str(t/"exchange"),
                        **({"TRIAL_IPA":real} if real else {})},check=True,timeout=300)

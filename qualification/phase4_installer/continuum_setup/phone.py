@@ -78,12 +78,18 @@ class Copy:
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])
 
 
+def model_name(value):
+    """"iPhone16,2", as the phone says it: Apple's kind of name only, nothing of the owner's. Else ""."""
+    return value if isinstance(value, str) and value.isascii() and value.replace(",", "").isalnum() and len(value) <= 32 else ""
+
+
 class Reading:
     """One whole look at the phone."""
 
     def __init__(self, udid, boot, os, build, apps, extensions, profiles, code):
         self.udid, self.boot, self.os, self.build = udid, boot, os, build
         self.apps, self.extensions, self.profiles, self.code = apps, extensions, profiles, code
+        self.model = ""         # "iPhone16,2", as the phone says it: Apple's model name, nothing of the owner's.
 
     def has_profile(self, digest):
         return any(p["digest"] == digest for p in self.profiles)
@@ -166,7 +172,9 @@ class Phone:
                 profiles.append(apple.read_profile(data))
             except Exception:       # Someone else's broken profile is no profile of ours.
                 continue
-        return Reading(*said, apps, extensions, profiles, code_identities(self.session))
+        reading = Reading(*said, apps, extensions, profiles, code_identities(self.session))
+        reading.model = model_name(p.get("ProductType"))
+        return reading
 
     @staticmethod
     def remote(name):
