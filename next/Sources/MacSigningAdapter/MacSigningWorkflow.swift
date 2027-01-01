@@ -279,13 +279,11 @@ public enum MacSigningWorkflow {
                 }
                 try MacCoreDeviceInventory().requireFreshTrialTarget(device: trial.device.id, transport: trial.transport,
                                                                       profileDevices: review.profile.devices, identifier: trial.identifier)
-                try reserveTrial(device: trial.device.id, identifier: trial.identifier, digest: trial.digest)
-                let result = BoundedProcess(executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
-                                            arguments: ["devicectl", "device", "install", "app",
-                                                        "--device", uuid.uuidString, app.path, "--timeout", "90"],
-                                            timeout: 105, limit: 128 << 10).run()
-                if case .exited(let code, _, _, let truncated) = result, code == 0, !truncated { return true }
-                return false
+                let artifact = try trialArtifact(app: app, report: report, signed: signed, review: review)
+                let root = try SentinelTrialJournal.location(device: trial.device.id, identifier: trial.identifier)
+                try SentinelTrialJournal.reserve(root, record: SentinelTrialRecord(artifact: artifact, baseline: nil, recordedAt: Date()))
+                if trial.transport == .network { try WirelessTrialGate.requireCableFree() }
+                return dispatchTrial(app: app, uuid: uuid)
             }
         }.value
         // Always attempt readback, even when the installer returned an error or timed out.
@@ -303,7 +301,7 @@ public enum MacSigningWorkflow {
         return MacDeviceTrialResult(toolReportedSuccess: status, installedObservation: observed, observedRouteAfter: routeStillObserved)
     }
 
-    private static func withTrialApp<T>(signed: MacSignedFixture, review: MacSigningReview,
+    static func withTrialApp<T>(signed: MacSignedFixture, review: MacSigningReview,
                                         operation: (URL, PackageReport) throws -> T) throws -> T {
         guard signed.source == review.source, signed.parts.count == 1,
               let part = signed.parts.first, part.path.isEmpty,
@@ -331,30 +329,41 @@ public enum MacSigningWorkflow {
         return try operation(app, report)
     }
 
-    // Atomic directory reservation prevents a second request, including from another
-    // process. A crashed, uncertain or failed attempt remains reserved for reconciliation.
-    private static func reserveTrial(device: DeviceRecord.ID, identifier: String, digest: PackageDigest) throws {
-        let fm = FileManager.default
-        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            throw EngineError(.connect, .internalFailure, "The local trial journal is unavailable.")
+    static func dispatchTrial(app: URL, uuid: UUID) -> Bool {
+        let result = BoundedProcess(executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
+                                    arguments: ["devicectl", "device", "install", "app",
+                                                "--device", uuid.uuidString, app.path, "--timeout", "90"],
+                                    timeout: 105, limit: 128 << 10).run()
+        if case .exited(let code, _, _, let truncated) = result, code == 0, !truncated { return true }
+        return false
+    }
+
+    static func trialArtifact(app: URL, report: PackageReport, signed: MacSignedFixture,
+                              review: MacSigningReview) throws -> SentinelTrialArtifact {
+        let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appendingPathComponent("Info.plist")), format: nil) as? [String: Any]
+        guard let version = info?["CFBundleShortVersionString"] as? String,
+              let build = info?["CFBundleVersion"] as? String,
+              let executable = info?["CFBundleExecutable"] as? String,
+              !executable.isEmpty, !executable.contains("/"), executable != ".", executable != ".." else {
+            throw EngineError(.signing, .invalidPackage, "The fixture version or executable is missing.")
         }
-        let journal = support.appendingPathComponent("ContinuumNext", isDirectory: true)
-            .appendingPathComponent("device-trials", isDirectory: true)
-        try fm.createDirectory(at: journal, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let key = SHA256.hash(data: Data((device.value + "|" + identifier).utf8)).map { String(format: "%02x", $0) }.joined()
-        let marker = journal.appendingPathComponent(key, isDirectory: true)
-        guard mkdir(marker.path, mode_t(0o700)) == 0 else {
-            throw EngineError(.connect, .needsOwner, "A trial is already reserved or the journal could not be safely written. Reconcile it before any further install.")
+        let input = try FileHandle(forReadingFrom: app.appendingPathComponent(executable))
+        defer { try? input.close() }
+        var hash = SHA256(), total = 0
+        while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            guard chunk.count <= 64 * 1024 * 1024 - total else { throw SentinelTrialJournal.failure() }
+            hash.update(data: chunk)
+            total += chunk.count
         }
-        let intent = marker.appendingPathComponent("dispatch-intent.txt")
-        try Data(("Sentinel trial\nSHA-256: " + digest.sha256 + "\n").utf8).write(to: intent, options: .withoutOverwriting)
-        for url in [intent, marker, journal, journal.deletingLastPathComponent()] {
-            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { throw EngineError(.connect, .internalFailure, "Could not sync the trial journal.") }
-            let result = fsync(fd)
-            close(fd)
-            guard result == 0 else { throw EngineError(.connect, .internalFailure, "Could not sync the trial journal.") }
-        }
+        guard total > 0 else { throw SentinelTrialJournal.failure() }
+        let entitlements = try review.profile.entitlements(for: report.app.identifier).mapValues(\.object)
+        let canonical = try JSONSerialization.data(withJSONObject: entitlements, options: [.sortedKeys])
+        return SentinelTrialArtifact(source: signed.source, signed: signed.digest, identifier: report.app.identifier,
+                                     version: version, build: build,
+                                     executableSHA256: hash.finalize().map { String(format: "%02x", $0) }.joined(),
+                                     profileSHA256: review.profileDigest.sha256, profileExpiry: review.profile.metadata.expiresAt,
+                                     identity: review.identity.id, team: review.profile.metadata.team,
+                                     entitlementSHA256: SentinelTrialJournal.digest(canonical))
     }
 }
 
