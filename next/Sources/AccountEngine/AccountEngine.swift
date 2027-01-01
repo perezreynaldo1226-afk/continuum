@@ -34,19 +34,31 @@ public actor AccountEngine: AccountEngineAPI {
 
     // MARK: - Authentication (Consent-Gated)
 
-    public func signIn(account: AccountRef, consent: AccountMutationConsent) async throws -> AccountSignInResult {
+    public func signIn(
+        account: AccountRef,
+        consent: AccountMutationConsent,
+        at now: Date = Date()
+    ) async throws -> AccountSignInResult {
         try requireConsent(consent, expected: .signIn)
-        return try await portalClient.signIn(account: account, consent: consent)
+        return try await portalClient.signIn(account: account, consent: consent, at: now)
     }
 
-    public func submitTwoFactor(challengeID: String, code: String) async throws -> AccountSessionRef {
-        try await portalClient.submitTwoFactor(challengeID: challengeID, code: code)
+    public func submitTwoFactor(
+        challengeID: String,
+        code: String,
+        at now: Date = Date()
+    ) async throws -> AccountSessionRef {
+        try await portalClient.submitTwoFactor(challengeID: challengeID, code: code, at: now)
     }
 
     // MARK: - Read-Only Portal Queries
 
     public func teams(session: AccountSessionRef) async throws -> [TeamRecord] {
-        try requireValidSession(session, at: Date())
+        try await teams(session: session, at: Date())
+    }
+
+    public func teams(session: AccountSessionRef, at now: Date) async throws -> [TeamRecord] {
+        try requireValidSession(session, at: now)
         return try await portalClient.fetchTeams(session: session)
     }
 
@@ -56,7 +68,11 @@ public actor AccountEngine: AccountEngineAPI {
     }
 
     public func certificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef] {
-        try requireValidSession(session, at: Date())
+        try await certificates(session: session, team: team, at: Date())
+    }
+
+    public func certificates(session: AccountSessionRef, team: String, at now: Date) async throws -> [SigningIdentityRef] {
+        try requireValidSession(session, at: now)
         return try await portalClient.listCertificates(session: session, team: team)
     }
 
@@ -187,8 +203,26 @@ public actor AccountEngine: AccountEngineAPI {
         devices: [DeviceRecord.ID],
         consent: AccountMutationConsent
     ) async throws -> ProfileMetadata {
+        try await profile(
+            session: session,
+            team: team,
+            installedIdentifier: installedIdentifier,
+            devices: devices,
+            consent: consent,
+            at: Date()
+        )
+    }
+
+    public func profile(
+        session: AccountSessionRef,
+        team: String,
+        installedIdentifier: String,
+        devices: [DeviceRecord.ID],
+        consent: AccountMutationConsent,
+        at now: Date
+    ) async throws -> ProfileMetadata {
         try requireConsent(consent, expected: .provisionProfile)
-        try requireValidSession(session, at: Date())
+        try requireValidSession(session, at: now)
         return try await portalClient.fetchProfile(
             session: session,
             team: team,
@@ -245,7 +279,7 @@ public actor MockAccountPortalClient: AccountPortalClient {
         snapshotOffsetSeconds += seconds
     }
 
-    public func signIn(account: AccountRef, consent: AccountMutationConsent) async throws -> AccountSignInResult {
+    public func signIn(account: AccountRef, consent: AccountMutationConsent, at now: Date = Date()) async throws -> AccountSignInResult {
         guard consent.ownerConfirmed, consent.action == .signIn else {
             throw AccountError.consentRequired(.signIn)
         }
@@ -254,7 +288,6 @@ public actor MockAccountPortalClient: AccountPortalClient {
             pendingChallenges[challengeID] = account
             return .twoFactorRequired(challengeID: challengeID)
         }
-        let now = Date()
         return .authenticated(AccountSessionRef(
             account: account,
             sessionID: "mock-session-\(UUID().uuidString)",
@@ -263,7 +296,7 @@ public actor MockAccountPortalClient: AccountPortalClient {
         ))
     }
 
-    public func submitTwoFactor(challengeID: String, code: String) async throws -> AccountSessionRef {
+    public func submitTwoFactor(challengeID: String, code: String, at now: Date = Date()) async throws -> AccountSessionRef {
         guard let account = pendingChallenges[challengeID] else {
             throw AccountError.wrongStep
         }
@@ -274,7 +307,6 @@ public actor MockAccountPortalClient: AccountPortalClient {
             throw AccountError.portalRejected(diag)
         }
         pendingChallenges.removeValue(forKey: challengeID)
-        let now = Date()
         return AccountSessionRef(
             account: account,
             sessionID: "mock-session-\(UUID().uuidString)",

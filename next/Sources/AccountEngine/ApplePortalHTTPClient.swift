@@ -83,7 +83,7 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
         self.endpoints = endpoints
     }
 
-    public func signIn(account: AccountRef, consent: AccountMutationConsent) async throws -> AccountSignInResult {
+    public func signIn(account: AccountRef, consent: AccountMutationConsent, at now: Date = Date()) async throws -> AccountSignInResult {
         guard consent.ownerConfirmed, consent.action == .signIn else {
             throw AccountError.consentRequired(.signIn)
         }
@@ -99,7 +99,6 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
         guard let sessionID = obj["sessionID"] as? String, !sessionID.isEmpty else {
             throw AccountError.portalUnusable
         }
-        let now = Date()
         let ttl = (obj["ttlSeconds"] as? TimeInterval) ?? 3600
         return .authenticated(AccountSessionRef(
             account: account,
@@ -109,7 +108,7 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
         ))
     }
 
-    public func submitTwoFactor(challengeID: String, code: String) async throws -> AccountSessionRef {
+    public func submitTwoFactor(challengeID: String, code: String, at now: Date = Date()) async throws -> AccountSessionRef {
         let url = try endpoints.validatedURL(path: "auth/2fa")
         let payload = try JSONSerialization.data(withJSONObject: ["challengeID": challengeID, "code": code])
         let data = try await postJSON(url: url, body: payload, session: nil, transactionState: .notDispatched)
@@ -119,7 +118,6 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
               let sessionID = obj["sessionID"] as? String else {
             throw AccountError.portalUnusable
         }
-        let now = Date()
         let ttl = (obj["ttlSeconds"] as? TimeInterval) ?? 3600
         return AccountSessionRef(
             account: AccountRef(id: accountID, displayLabel: displayLabel),

@@ -80,7 +80,7 @@ final class ApplePortalHTTPAdapterTests: XCTestCase {
         // 1. Sign in -> authenticated session
         await transport.enqueue(.json(["sessionID": "sess-http-1", "ttlSeconds": 3600]))
         let account = AccountRef(id: "dev@example.com", displayLabel: "dev@example.com")
-        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn)) else {
+        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn), at: Self.now) else {
             return XCTFail("Expected authenticated session")
         }
 
@@ -88,7 +88,7 @@ final class ApplePortalHTTPAdapterTests: XCTestCase {
         await transport.enqueue(.json([
             "teams": [["teamId": "TEAMHTTP1", "name": "Test Team", "isFree": true]],
         ]))
-        let teams = try await engine.teams(session: session)
+        let teams = try await engine.teams(session: session, at: Self.now)
         XCTAssertEqual(teams, [TeamRecord(id: "TEAMHTTP1", name: "Test Team", isFreeAccount: true)])
 
         await transport.enqueue(.json([
@@ -104,7 +104,7 @@ final class ApplePortalHTTPAdapterTests: XCTestCase {
         await transport.enqueue(.json([
             "certificates": [["serialNumber": "ABC123", "expirationDate": expiryISO, "keyReference": "keychain:abc"]],
         ]))
-        let certs = try await engine.certificates(session: session, team: "TEAMHTTP1")
+        let certs = try await engine.certificates(session: session, team: "TEAMHTTP1", at: Self.now)
         XCTAssertEqual(certs.map(\.certificateSerial), ["ABC123"])
 
         // 3. Uncertain timeout during App ID registration -> .ambiguousTransaction + .unknown in ledger

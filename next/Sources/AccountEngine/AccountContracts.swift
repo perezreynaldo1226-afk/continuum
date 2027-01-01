@@ -137,8 +137,8 @@ public enum AccountError: Error, Equatable, Sendable {
 
 /// Mockable Apple Developer Portal client interface (no real network or Apple account calls).
 public protocol AccountPortalClient: Sendable {
-    func signIn(account: AccountRef, consent: AccountMutationConsent) async throws -> AccountSignInResult
-    func submitTwoFactor(challengeID: String, code: String) async throws -> AccountSessionRef
+    func signIn(account: AccountRef, consent: AccountMutationConsent, at now: Date) async throws -> AccountSignInResult
+    func submitTwoFactor(challengeID: String, code: String, at now: Date) async throws -> AccountSessionRef
     func fetchTeams(session: AccountSessionRef) async throws -> [TeamRecord]
     func fetchPortalSnapshot(session: AccountSessionRef, team: String, at now: Date) async throws -> PortalSnapshot
     func listCertificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef]

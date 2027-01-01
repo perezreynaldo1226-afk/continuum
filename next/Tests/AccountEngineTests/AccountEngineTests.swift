@@ -54,20 +54,21 @@ final class AccountEngineTests: XCTestCase {
         let engine = AccountEngine(portalClient: client, ledger: ledger)
         let account = AccountRef(id: "acct-1", displayLabel: "fixture@example.com")
 
-        let challenge = try await engine.signIn(account: account, consent: makeConsent(.signIn))
+        let challenge = try await engine.signIn(account: account, consent: makeConsent(.signIn), at: Self.now)
         guard case .twoFactorRequired(let challengeID) = challenge else {
             return XCTFail("Expected twoFactorRequired")
         }
 
-        let session = try await engine.submitTwoFactor(challengeID: challengeID, code: "654321")
-        let teams = try await engine.teams(session: session)
+        let session = try await engine.submitTwoFactor(challengeID: challengeID, code: "654321", at: Self.now)
+        let teams = try await engine.teams(session: session, at: Self.now)
         XCTAssertEqual(teams.map(\.id), ["MOCKTEAM01"])
 
         let cert = try await engine.createCertificate(
             session: session,
             team: "MOCKTEAM01",
             keyReference: "keychain:mock-cert",
-            consent: makeConsent(.createCertificate)
+            consent: makeConsent(.createCertificate),
+            at: Self.now
         )
         XCTAssertEqual(cert.team, "MOCKTEAM01")
 
@@ -76,7 +77,8 @@ final class AccountEngineTests: XCTestCase {
             team: "MOCKTEAM01",
             installedIdentifier: "MOCKTEAM01.com.continuum.sentinel",
             devices: [DeviceRecord.ID("dev-1")],
-            consent: makeConsent(.provisionProfile)
+            consent: makeConsent(.provisionProfile),
+            at: Self.now
         )
         XCTAssertEqual(profile.certificateSerials, [cert.certificateSerial])
         XCTAssertEqual(profile.deviceCount, 1)
@@ -85,9 +87,10 @@ final class AccountEngineTests: XCTestCase {
             session: session,
             team: "MOCKTEAM01",
             serial: cert.certificateSerial,
-            consent: makeConsent(.revokeCertificate)
+            consent: makeConsent(.revokeCertificate),
+            at: Self.now
         )
-        let remainingCerts = try await engine.certificates(session: session, team: "MOCKTEAM01")
+        let remainingCerts = try await engine.certificates(session: session, team: "MOCKTEAM01", at: Self.now)
         XCTAssertTrue(remainingCerts.isEmpty)
     }
 
@@ -97,7 +100,7 @@ final class AccountEngineTests: XCTestCase {
         let client = MockAccountPortalClient()
         let engine = AccountEngine(portalClient: client, ledger: ledger)
         let account = AccountRef(id: "acct-1", displayLabel: "fixture@example.com")
-        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn)) else {
+        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn), at: Self.now) else {
             return XCTFail("Expected authenticated session")
         }
 
@@ -296,7 +299,7 @@ final class AccountEngineTests: XCTestCase {
         let client = MockAccountPortalClient()
         let engine = AccountEngine(portalClient: client, ledger: ledger)
         let account = AccountRef(id: "acct-1", displayLabel: "fixture@example.com")
-        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn)) else {
+        guard case .authenticated(let session) = try await engine.signIn(account: account, consent: makeConsent(.signIn), at: Self.now) else {
             return XCTFail("Expected authenticated session")
         }
 
