@@ -38,3 +38,10 @@ jobs:
           set -euo pipefail
           unset CONTINUUM_TEST_IPA CONTINUUM_TEST_SHA256
           swift test --jobs 2
+      - name: Build disposable iOS device-evidence fixture (ad-hoc only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder="$(mktemp -d)"
+          trap 'rm -rf -- "$folder"' EXIT
+          bash mac/Fixtures/DeviceTrial/build.sh "$folder"
