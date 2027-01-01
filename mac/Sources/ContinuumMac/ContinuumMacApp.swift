@@ -6,8 +6,14 @@ import ContinuumMacCore
 struct ContinuumMacApp: App {
     var body: some Scene {
         WindowGroup("Continuum") {
-            ReadinessView()
-                .frame(minWidth: 620, minHeight: 720)
+            TabView {
+                ReadinessView()
+                    .tabItem { Label("Overview", systemImage: "square.grid.2x2") }
+                TrialReviewView()
+                    .tabItem { Label("Device trial", systemImage: "checkmark.shield") }
+            }
+            .frame(minWidth: 680, minHeight: 720)
+            .tint(.teal)
         }
     }
 }
@@ -17,6 +23,7 @@ struct ReadinessView: View {
     @State private var checking = false
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 24) {
             HStack(spacing: 12) {
                 Image(systemName: "infinity").font(.system(size: 32, weight: .medium))
@@ -45,11 +52,19 @@ struct ReadinessView: View {
             DevicesBox()
             PackageBox()
             AccountBox()
-            Text("Looking for devices only reads what Xcode's device service knows. Pairing, signing and installation are not implemented.")
-                .font(.callout).foregroundStyle(.secondary)
-            Spacer()
+            GroupBox("Installation and refresh") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Local disposable signing fixture verified in Mac tests", systemImage: "checkmark.circle")
+                    Label("USB and wireless: transfer rehearsal only", systemImage: "lock")
+                    Label("In-place refresh: rehearsal only", systemImage: "lock")
+                    Text("Real device access, Apple account signing and installation are disabled. The Device trial tab compares local files; it does not establish a live route.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+            }
         }
         .padding(28)
+        .frame(maxWidth: 940, alignment: .leading)
+        }
         .tint(Color.teal)
     }
 

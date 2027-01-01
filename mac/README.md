@@ -1,6 +1,6 @@
 # Continuum for Mac — engineering foundation (experimental)
 
-Independent of the iPhone patch series. This is original Swift/SwiftUI code, not a desktop port of LiveContainer or a copy of another signer's interface. The initial slice has one explicit local read-only action: locate Xcode's devicectl. It has no Apple sign-in, device enumeration, pairing, signing, installation, background service or network implementation.
+Independent of the iPhone patch series. This is original Swift/SwiftUI code, not a desktop port of LiveContainer or a copy of another signer's interface. The current experimental app has explicit local read-only tool/device-format and package inspection plus a disposable Device Trial report comparison tab. The domain core has offline provisioning, ad-hoc local signing, USB/wireless transfer and refresh fixture qualifications. Real Apple account sign-in, certificate-based signing, live device routes, pairing, installation and background refresh remain disabled. See [WORKFLOW.md](WORKFLOW.md) for CI and [Device Trial](Fixtures/DeviceTrial/README.md) for physical test prerequisites.
 
 ## Why now
 
@@ -51,7 +51,7 @@ cd mac
 swift test
 swift run ContinuumMac
 ```
-This is a SwiftPM development executable, not a distributed or notarized .app. No automatic tool probe at launch. Only the user can trigger it via Check tools. The first branch was written in an environment without Swift/macOS, so build, UI launch and probe behavior remain unverified until Mac CI or local validation. The unit tests cover planning state and exit classification, not actual device or signing behavior.
+This is a SwiftPM development executable, not a distributed or notarized .app. No automatic tool probe at launch. Only the user can trigger it via Check tools. Apple Silicon hosted Mac CI compiles the executable and exercises offline core fixtures, including real ad-hoc signing and an iOS SDK-built disposable app. Interactive UI launch, actual device inventory/transport, Apple trust and real-key signing qualification remain unverified. Do not use the report-only tab as an install verdict.
 
 ## Open research
 
