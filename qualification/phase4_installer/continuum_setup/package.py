@@ -73,6 +73,31 @@ def sign(path, out, release, target, certificate, profiles, marker, status):
     ipa.write(packing)
 
 
+def asked_by_role(path, release):
+    """{role: what its program asks for}, in an unsigned package, its parts found where `release` says they are."""
+    ipa, found = bundle.Ipa(path), {}
+    main = ipa.main_app()
+    with bundle.archive(path) as reader:
+        for b in release.bundles:
+            at = main.dir + ("/" + b["path"] if b["path"] else "")
+            part = next((x for x in ipa.bundles() if x.dir == at), None)
+            if part is None:
+                raise Stop("A part of the installed version's package is missing (%s)." % b["role"])
+            found[b["role"]] = ipa.signed_entitlements(part.dir + "/" + part.executable, reader) or {}
+    return found
+
+
+def signed_entitlements(path, source, release):
+    """{role: the entitlements its program is signed with}, from the package at `path`."""
+    _, _, parts, _ = inspect(source, release)
+    ipa, found = bundle.Ipa(path), {}
+    with bundle.archive(path) as reader:
+        for b in release.bundles:
+            part = parts[b["path"]]
+            found[b["role"]] = ipa.signed_entitlements(part.dir + "/" + part.executable, reader) or {}
+    return found
+
+
 def check_signed(path, source, release, target, certificate, profiles, marker, now):
     """Reads the finished package from the file, and checks all of it (verify.py). (its size and SHA-256, {role: the cdhashes})"""
     before = trust.digest(path)
@@ -95,6 +120,10 @@ def check_signed(path, source, release, target, certificate, profiles, marker, n
         was, now_is = (plistlib.loads(i.files[part + "/Info.plist"].data) for i in (old, ipa))
         own = {"ALTCertificateID": certificate["serial"]} if part == store.dir else {
             "CFBundleIdentifier": names[part], "ALTAppGroups": [target["group"]], **({phone.MARKER: marker} if part == main.dir else {})}
+        tasks, old_id = was.get("BGTaskSchedulerPermittedIdentifiers"), was.get("CFBundleIdentifier")
+        if part != store.dir and isinstance(tasks, list) and old_id != names[part]:
+            # BariStore keeps the background tasks named by the old identifier, and adds them named by the new one: those alone.
+            own["BGTaskSchedulerPermittedIdentifiers"] = tasks + [t.replace(old_id, names[part], 1) for t in tasks if isinstance(t, str) and old_id in t]
         verify.need(now_is == dict(was, **own), "a changed description")
     with zipfile.ZipFile(path) as z:
         verify.key_file(z.read(store.dir + "/ALTCertificate.p12"), certificate)

@@ -11,6 +11,10 @@ LIVE = False
 PROBE = False
 # Off until the owner allows the one installation of the test app in trial.py. It opens nothing else, and LIVE opens nothing of it.
 TRIAL = False
+# Off until the owner allows backup.py to read the installed Continuum's Documents into a copy on this device. It opens nothing else.
+BACKUP = False
+# Off until the owner allows update_trial.py: a separate test app, version A and then B over it. It opens nothing else.
+UPDATE_TRIAL = False
 # Off until the owner allows the trial's inventory alone: a sign-in that only reads. It opens no request that changes anything.
 TRIAL_INVENTORY = False
 # Off until the owner allows prerequisites.py's request to register this iPhone, agreed to alone. It opens nothing else.
@@ -19,6 +23,8 @@ PREREQUISITE_DEVICE = False
 PREREQUISITE_CERTIFICATE = False
 # Off until the owner allows prerequisites.py's revocation of one certificate they choose, agreed to alone. It opens nothing else.
 PREREQUISITE_REVOKE = False
+# Off until the owner allows the owner's own anisette server (private_anisette.py), used alone. It opens nothing else: no sign-in.
+PRIVATE_ANISETTE = False
 
 
 class Stop(Exception):

@@ -1,4 +1,4 @@
-"""continuum install | repair [--full] | continue | check | cancel | forget | pair [FILE]"""
+"""continuum install | update | repair [--full] | continue | check | cancel | forget | pair [FILE]   [--anisette=NAME]"""
 
 import argparse
 import os
@@ -18,11 +18,13 @@ def folder():
 
 def options(arguments):
     p = argparse.ArgumentParser(prog="continuum", description="Installs or repairs Continuum.")
-    p.add_argument("command", choices=("install", "repair", "continue", "check", "cancel", "forget", "pair"))
-    p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair")
+    p.add_argument("command", choices=("install", "update", "repair", "continue", "check", "cancel", "forget", "pair", "release"))
+    p.add_argument("file", nargs="?", help="a pairing file, for: continuum pair; an update's id, for: continuum release")
     p.add_argument("--full", action="store_true", help="install again over the copy that is there")
     p.add_argument("--copy", help="which copy to repair, if there are more")
     p.add_argument("--release", default=".", help="the folder with keys.json, release.json and Continuum.ipa")
+    p.add_argument("--previous", help="for update: the folder of the installed version, with its release.json and Continuum.ipa")
+    p.add_argument("--anisette", help="the anisette server for this sign-in, by name: one or two of apple.SERVERS, or private alone")
     return p.parse_args(arguments)
 
 
@@ -119,6 +121,9 @@ def read(path):
 def main(arguments=None):
     o = options(arguments)
     check_live()
+    if o.anisette is not None:
+        from . import apple
+        apple.choose_servers(o.anisette)        # Stops, before anything, for a name that isn't one.
     os.umask(0o077)
     home = folder()
     os.makedirs(home, mode=0o700, exist_ok=True)
@@ -133,10 +138,27 @@ def main(arguments=None):
     phone = None
     try:
         if o.command == "cancel":
+            waiting = s.journal.attempt
+            if waiting is not None and waiting.get("kind") == setup.UPDATE and waiting["phase"] == journal.REVIEW:
+                if not yes("This update isn't confirmed. A late install by iOS can't be ruled out, and what is in Continuum wasn't "
+                           "checked. End it anyway, and let other things start again?"):
+                    raise Stop("Nothing was changed.")
+                ident = s.end_review()
+                return say("Kept as an unresolved update, %s: it may still land. Nothing was deleted. Don't remove Continuum. Nothing "
+                           "else starts until it is reviewed and released: continuum release %s" % (ident, ident))
             left = s.cancel()
             for name in left:
                 say("If it is still there, delete this file in Files, in Continuum's folder: " + name)
             return say("Ended. Continuum is on the iPhone, but wasn't confirmed." if left else "Cancelled. Nothing was installed.")
+        if o.command == "release":
+            if not o.file or o.file not in s.journal.unresolved():
+                raise Stop("Name one of the unresolved updates: " + (", ".join(s.journal.unresolved()) or "there are none."))
+            typed = input("The update %s was never confirmed, and may still land later. Type its id again to let other things start: "
+                          % o.file).strip()
+            if typed != o.file:
+                raise Stop("Nothing was changed.")
+            s.release_incident(o.file)
+            return say("Released. It stays on record.")
         if o.command == "forget":
             s.check_nothing_waits()
             if not yes("The signing key and the pairing will be deleted here. A full repair then needs a new certificate, and pairing again. Go on?"):
@@ -160,7 +182,7 @@ def main(arguments=None):
         if o.command != "continue" or (waiting and not waiting["dispatched"] and waiting["phase"] != journal.PRESENT):
             account, team = sign_in(choose=lambda account, pick: account.team(pick))
         if o.command != "continue":
-            kind = setup.INSTALL if o.command == "install" else setup.REPAIR if o.full else setup.RENEW
+            kind = setup.INSTALL if o.command == "install" else setup.UPDATE if o.command == "update" else setup.REPAIR if o.full else setup.RENEW
             attempt, asked = s.plan(kind, setup.PHONE if local else setup.COMPUTER, read(os.path.join(o.release, "keys.json")),
                                     read(os.path.join(o.release, "release.json")), account, team, phone, o.copy)
             for _, text in asked:
@@ -169,15 +191,25 @@ def main(arguments=None):
         with prompt.Waiting(status, "Working", prompt.CHANGING, False, CHANGING_TOO_LONG) as w:
             s.status = w.status
             try:
-                file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"))
+                file = s.run(account, team, phone, os.path.join(o.release, "Continuum.ipa"),
+                             (os.path.join(o.previous, "release.json"), os.path.join(o.previous, "Continuum.ipa")) if o.previous else None)
             finally:
                 s.status = status
-        say("Open Continuum. In Settings, Pairing File, choose the file %s in its own folder. It is deleted afterwards." % file)
-        works = yes("Does Continuum open, and did it take the file?")
+        if s.journal.attempt is not None and s.journal.attempt["kind"] == setup.UPDATE:
+            say("Open Continuum yourself now, and look at it. Answer only after that.")
+            opens = yes("Did it open, and does it show the new version?")
+            data = opens and yes("Are your apps, and what is in them, there as before?")
+            s.confirmed(opens, data, phone)
+            return say("The update is done: it opens, and you saw your apps and their data." if opens and data else
+                       "Noted. Nothing was deleted. Don't remove Continuum. Nothing else starts until this is looked at: "
+                       "run continuum continue once it opens, or continuum cancel to end it as unconfirmed.")
+        say("Open Continuum yourself now. In Settings, Pairing File, choose the file %s in its own folder. It is deleted afterwards. "
+            "Answer only after that." % file)
+        works = yes("Did Continuum open, and did it take the file?")
         for name in s.opened(works, phone):
             say("This file is not the one that was put there, so it was left alone: " + name)
         return say("Continuum opens. Whether it can renew itself shows only at its first renewal: start one in Renewal now, while it still works."
-                   if works else "Nothing was deleted. Don't remove Continuum: your data is still in it.")
+                   if works else "Nothing was deleted. Don't remove Continuum.")
     finally:
         if phone is not None:
             phone.close()

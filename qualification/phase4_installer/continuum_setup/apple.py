@@ -12,6 +12,8 @@ import ssl
 import time
 import urllib.parse
 
+import threading
+
 from baristore import crypto, der, http, state
 from baristore.apple import anisette, gsa, portal
 from baristore.sign import bundle, p12
@@ -21,20 +23,52 @@ from . import Stop, admit, check_live, files, ledger
 # The anisette servers a sign-in may use: SideStore's own (SideStore/anisette-servers, servers.json, checked 2026-12-29:
 # "SideStore (New)" is new.ani.sidestore.io, which SideStore's troubleshooting page names first for login errors). They see that
 # someone signs in, but no name or password. Changed only with a new version of this program; no list from the web.
-SERVERS = {"new": "https://new.ani.sidestore.io", "io": "https://ani.sidestore.io", "app": "https://ani.sidestore.app"}
+# jk and jk2: jkcoxson's, which advertise a current Mac (macOS 27): Apple issues the Xcode token to macOS-library identities, and
+# since October 2026 not to Windows ones (-80046). Chosen by name only; the default stays SideStore's.
+SERVERS = {"new": "https://new.ani.sidestore.io", "io": "https://ani.sidestore.io", "app": "https://ani.sidestore.app",
+           "jk": "https://mac-ani.jkcoxson.com", "jk2": "https://ani.jkcoxson.com"}
 # Two at most at a sign-in, as before (each gets up to gsa.IDENTITIES identities): the first, then the second.
 CHOSEN = ("new", "io")
 ANISETTE = tuple(SERVERS[a] for a in CHOSEN)
 
 
+# The owner's own server (private_anisette.py) when it was chosen by name, alone: then the only one, never with SERVERS.
+PRIVATE = None
+
+
 def choose_servers(text):
-    """The servers for the next sign-in, by name: "io,app". One or two of SERVERS, each once. Stop for anything else."""
+    """The servers for the next sign-in, by name: "io,app". One or two of SERVERS, each once; or "private" alone, while
+    PRIVATE_ANISETTE is on. Stop for anything else."""
+    global CHOSEN, ANISETTE, PRIVATE
     names = tuple(n.strip() for n in str(text).split(","))
+    if "private" in names:
+        from . import PRIVATE_ANISETTE, private_anisette, __main__ as program
+        if names != ("private",):
+            raise Stop("The private anisette server is used alone, never with SideStore's. Nothing was asked.")
+        if not PRIVATE_ANISETTE:
+            raise Stop("This is a test build. It can't use a private anisette server yet. Nothing was asked.")
+        PRIVATE = private_anisette.load(program.folder())
+        CHOSEN, ANISETTE = names, (PRIVATE.origin,)
+        return CHOSEN
     if not 1 <= len(names) <= 2 or len(set(names)) != len(names) or not all(n in SERVERS for n in names):
         raise Stop("The anisette servers are named from these, one or two: %s. Nothing was asked." % ", ".join(SERVERS))
-    global CHOSEN, ANISETTE
-    CHOSEN, ANISETTE = names, tuple(SERVERS[n] for n in names)
+    CHOSEN, ANISETTE, PRIVATE = names, tuple(SERVERS[n] for n in names), None
     return CHOSEN
+
+
+def url(name):
+    """The origin of a chosen server."""
+    return PRIVATE.origin if name == "private" and PRIVATE is not None else SERVERS[name]
+
+
+# BariStore's TLS context (Apple's roots) for everything, except while the private server's provisioning WebSocket opens, in the
+# thread that opens it: then that server's own context. Nothing else ever gets the private CA.
+_tls = http.tls_context
+_scope = threading.local()
+
+
+def _scoped_tls():
+    return PRIVATE.context if PRIVATE is not None and getattr(_scope, "private", False) else _tls()
 GROUPS = "com.apple.security.application-groups"
 CERTIFICATE_REQUEST = "submitDevelopmentCSR"     # The one place a certificate is asked for (Account.certificate).
 APP_GROUPS = "APG3427HIY"           # The App ID feature that lets it have app groups (BariStore's assign_groups).
@@ -50,6 +84,8 @@ class Client(http.Client):
 
     def _connect(self, scheme, host, port, proxy, timeout):
         c = super()._connect(scheme, host, port, proxy, timeout)
+        if PRIVATE is not None and scheme == "https" and (host, port) == (PRIVATE.host, PRIVATE.port):
+            c._context = PRIVATE.context        # The owner's CA and this iPhone's certificate, for that origin only.
         send = c.send
 
         def counted(data):
@@ -105,6 +141,7 @@ def restrict():
     global record
     record = Attempts()
     record.watch()
+    http.tls_context = _scoped_tls
     anisette.SERVERS = list(ANISETTE)
     anisette.refresh = lambda failed=False: None
     anisette.servers = lambda: list(ANISETTE)
@@ -255,12 +292,16 @@ class Attempts:
 
         def websocket(*a, **more):
             server, phase = self.provisioning, self.phase
+            url_ = a[0] if a else more.get("url")
+            _scope.private = PRIVATE is not None and url_ == PRIVATE.websocket
             try:
                 result = REAL["websocket"](*a, **more)
             except BaseException as e:
                 if server is not None:
                     self.anisette_events.append((phase, "provisioning WebSocket", server, provisioning_fault(e)))
                 raise
+            finally:
+                _scope.private = False
             if server is not None:
                 self.anisette_events.append((phase, "provisioning WebSocket", server, "opened"))
             return result
@@ -425,6 +466,8 @@ record = Attempts()
 
 
 def alias(server):
+    if PRIVATE is not None and server == PRIVATE.origin:
+        return "private"
     return next((n for n, url in SERVERS.items() if url == server), "other")
 
 
@@ -554,7 +597,7 @@ def prepare_sign_in(status):
     lines = ["Checking actual anisette headers before asking for credentials:"]
     client = Client(timeout=15, fresh=True)
     for name in CHOSEN:
-        server = SERVERS[name]
+        server = url(name)
         seen = set()
         status("Checking authentication data on " + name)
         try:

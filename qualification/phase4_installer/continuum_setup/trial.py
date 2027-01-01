@@ -1,4 +1,4 @@
-"""python3 -m continuum_setup.trial inventory [--anisette=new,io] | preflight [--anisette=new,io] | run PACKAGE | look | show
+"""python3 -m continuum_setup.trial inventory [--anisette=new,io] | preflight [--anisette=new,io] | run PACKAGE [--anisette=…] | look [--anisette=…] | show
 
 One first installation of a separate test app, once, to see what iOS says about an app that was just signed
 (qualification/FIRST_INSTALL_TRIAL.md). It is not Continuum: no extension, no shared storage, no shared keychain, and a
@@ -269,7 +269,7 @@ def preflight(status, find=None):
     for name in apple.CHOSEN:
         status("Asking the anisette server %s" % name)
         try:
-            apple.REAL["advertised"](client, apple.SERVERS[name])
+            apple.REAL["advertised"](client, apple.url(name))
         except Exception as e:
             lines.append("  anisette %s: %s" % (name, apple.headers_fault(e)))
             continue
@@ -799,10 +799,12 @@ class Trial:
 def main(arguments=None):
     words = sys.argv[1:] if arguments is None else arguments
     check_trial(reading=words[:1] in (["inventory"], ["preflight"]))
-    if words[:1] in (["inventory"], ["preflight"]) and len(words) == 2 and words[1].startswith("--anisette="):
-        apple.choose_servers(words[1].split("=", 1)[1])         # Only from apple.SERVERS, one or two.
-        words = words[:1]
-    if not words or words[0] not in ("inventory", "preflight", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1):
+    if words[:1] in (["inventory"], ["preflight"], ["run"], ["look"]) and len(words) == (3 if words[0] == "run" else 2) and \
+            words[-1].startswith("--anisette="):
+        apple.choose_servers(words[-1].split("=", 1)[1])        # From apple.SERVERS, one or two; or "private" alone.
+        words = words[:-1]
+    if not words or words[0] not in ("inventory", "preflight", "run", "look", "show") or len(words) != (2 if words[0] == "run" else 1) or \
+            words[-1].startswith("--"):
         raise Stop(__doc__.split("\n")[0])
     os.umask(0o077)
     home = program.folder()

@@ -10,6 +10,8 @@ from . import Stop, files, ledger
 PREPARED, STAGED, INSTALLING, PRESENT = "prepared", "staged", "installing", "present"
 # "opened" is only what the user said. It does not prove that Continuum can renew itself.
 OPENED, NOT_INSTALLED, NEEDS_REPAIR = "opened", "notInstalled", "needsRepair"
+# An update whose outcome, or whose launch and data, are not confirmed: open, so that nothing else starts, until it is.
+REVIEW = "review"
 FINISHED = (OPENED, NOT_INSTALLED, NEEDS_REPAIR)
 
 
@@ -76,13 +78,27 @@ class Journal:
             a = self.record["attempt"]
             if self.record["schema"] != 1 or not isinstance(self.record["asked"], dict) or not all(
                     uuid.UUID(u) for u in self.record["uploads"]) or (a is not None and (
-                    a["phase"] not in FINISHED + (PREPARED, STAGED, INSTALLING, PRESENT) or type(a["dispatched"]) is not bool or
+                    a["phase"] not in FINISHED + (PREPARED, STAGED, INSTALLING, PRESENT, REVIEW) or type(a["dispatched"]) is not bool or
                     (a["dispatched"] and not a["boot"]) or not isinstance(a["target"]["bundles"], dict) or not uuid.UUID(a["id"]) or any(
                     type(q["seen"]) is not bool or not q["digest"] or q["until"] < 0 or "boot" not in q for q in a["profiles"].values()) or
                     not isinstance(a["pairings"], list) or not isinstance(a["code"], dict))):
                 raise ValueError("damaged")
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("The record of the installation is damaged. Nothing was changed.") from None
+
+    def unresolved(self):
+        """The ids of updates that were ended unconfirmed and not released after a review."""
+        return [i["id"] for i in self.record.get("incidents", []) if not i.get("released")]
+
+    def keep_incident(self, a):
+        """Kept for good, also when the next attempt replaces this one."""
+        kept = {k: a.get(k) for k in ("id", "kind", "review", "reply", "boot", "udid", "before", "release", "target")}
+        self._save(lambda record: record.setdefault("incidents", []).append(dict(kept, released=False, at=files.now())))
+
+    def release_incident(self, ident):
+        if ident not in self.unresolved():
+            raise Stop("No unresolved update has that id.")
+        self._save(lambda record: [i.update(released=files.now()) for i in record["incidents"] if i["id"] == ident])
 
     @property
     def attempt(self):
@@ -136,6 +152,8 @@ class Journal:
 
     def abandon(self):
         a = self.attempt
+        if a is not None and a.get("kind") == "update" and a["phase"] in (PRESENT, REVIEW):
+            raise Stop("This update isn't confirmed yet, so it can't be cancelled like this. Run: continuum continue")
         if a is not None and a["phase"] == PRESENT:
             # Everything that was asked for is settled. Only the user's part is missing.
             return self.finish(NEEDS_REPAIR)

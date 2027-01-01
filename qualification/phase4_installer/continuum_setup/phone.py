@@ -56,12 +56,17 @@ class Copy:
             self.signer, code = app["SignerIdentity"], reading.code
             inside = [e for e in reading.extensions if self.path and str(e.get("Path")).startswith(self.path + "/")]
             parts = {e["CFBundleIdentifier"]: e for e in [app] + inside}
+            # A first installation on an iPhone that lists no extension at all (iOS 27.3.1 lists none, however asked): the main app
+            # alone, whose signature iOS checked at the installation seals its extensions; each of them still needs its profile below.
+            unseen = self.weaker(reading, code, parts) and not inside and \
+                not any(e.get("CFBundleIdentifier") in self.bundles.values() for e in reading.extensions)
             good = good and isinstance(self.signer, str) and self.signer != "" and len(parts) == len(inside) + 1 and \
-                set(parts) == set(self.bundles.values()) and all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
-                all(code[i]["certificate"] == self.certificate for i in parts) and \
+                (set(parts) == set(self.bundles.values()) or unseen and set(parts) == {self.host}) and \
+                all(p.get("SignerIdentity") == self.signer for p in parts.values()) and \
+                (all(code[i]["certificate"] == self.certificate for i in parts) if not self.weaker(reading, code, parts) else True) and \
                 bool(app["Container"]) and self.group in app["GroupContainers"]
-            self.code = {r: code[i]["cdhash"] for r, i in self.bundles.items()} if good else {}
-            self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items()} if good else {}
+            self.code = {} if self.weaker(reading, code, parts) else {r: code[i]["cdhash"] for r, i in self.bundles.items()} if good else {}
+            self.entitlements = {r: allowed(parts[i], self.team) for r, i in self.bundles.items() if i in parts} if good else {}
             # No other app has this storage.
             good = good and all(self.group in e[apple.GROUPS] for e in self.entitlements.values()) and \
                 set(reading.groups()[self.group]) == set(parts)
@@ -73,6 +78,15 @@ class Copy:
                  apple.has(p["devices"], reading.udid)]
         # Until when it opens: as long as every part has a profile.
         self.until = min(max([p["until"] for p in known if p["identifier"].lower() == i.lower()] or [0]) for i in self.bundles.values())
+        # For a part iOS doesn't list: what its latest profile here allows.
+        latest = {i: max((p for p in known if p["identifier"].lower() == i.lower()), key=lambda p: p["until"], default=None)
+                  for i in self.bundles.values()}
+        self.allowed_before = {r: latest[i]["entitlements"] for r, i in self.bundles.items() if latest[i] is not None}
+
+    @staticmethod
+    def weaker(reading, code, parts):
+        """Only for setup.FIRST_INSTALL_EVIDENCE or RENEWAL_EVIDENCE, which set it on the reading: iOS said nothing of any part's code."""
+        return getattr(reading, "evidence_only", False) is True and not any(i in code for i in parts)
 
     def same_identity(self, other):
         return (self.team, self.host, self.group, self.bundles) == (other["team"], other["bundles"]["host"], other["group"], other["bundles"])
@@ -190,6 +204,15 @@ class Phone:
                     afc.remove(self.remote(name))
         finally:
             afc.close()
+
+    def staged(self, names):
+        """Those of `names` whose upload is still on the iPhone."""
+        afc = services.Afc.open(self.session)
+        try:
+            there = afc.read_dir(services.STAGING)
+        finally:
+            afc.close()
+        return [n for n in names if self.remote(n).rsplit("/", 1)[1] in there]
 
     def upload(self, path, name, checked, status):
         """Sends the package, and reads it back. `checked`: what trust.digest gave for the one that was checked.

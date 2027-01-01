@@ -33,11 +33,11 @@ def compile(out):
                     "-file-prefix-map", "%s=." % HERE, str(HERE / "main.swift"), "-o", str(out)], check=True, cwd=HERE)
 
 
-def package(program, path):
+def package(program, path, info=INFO, name=NAME):
     """The archive with fixed dates, modes and order: the same input gives the same bytes."""
-    root = "Payload/%s.app/" % NAME
-    entries = [(root + "Info.plist", plistlib.dumps(INFO, fmt=plistlib.FMT_XML, sort_keys=True), 0o644),
-               (root + "PkgInfo", b"APPL????", 0o644), (root + NAME, program, 0o755)]
+    root = "Payload/%s.app/" % name
+    entries = [(root + "Info.plist", plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=True), 0o644),
+               (root + "PkgInfo", b"APPL????", 0o644), (root + name, program, 0o755)]
     with zipfile.ZipFile(path, "w") as z:
         for folder in ("Payload/", root):
             info = zipfile.ZipInfo(folder, DATE)

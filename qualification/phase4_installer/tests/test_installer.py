@@ -6,6 +6,7 @@ import io
 import json
 import os
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -733,6 +734,36 @@ class Signed(Case):
             self.assertIn("Signing went wrong", self.after(what))
         self.assertEqual(self.w.device.files, {})
 
+    def test_background_tasks_are_named_by_the_new_identifier_too(self):
+        """BariStore keeps an app's task names and adds them with its new identifier: that, and nothing more, is its description."""
+        names = [BASE + ".bgtask.*", BASE + ".refresh", "fixed.name"]
+        w.make_package(self.w.package, tasks=names)
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.device.faults = {}
+        self.w.begin()
+        self.assertIn("after a restart", self.w.run())
+        with zipfile.ZipFile(io.BytesIO(next(iter(self.w.device.files.values())))) as z:
+            info = plistlib.loads(z.read("Payload/Continuum.app/Info.plist"))
+        self.assertEqual(info["BGTaskSchedulerPermittedIdentifiers"], names + [HOST + ".bgtask.*", HOST + ".refresh"])
+
+    def test_no_other_background_task(self):
+        w.make_package(self.w.package, tasks=[BASE + ".refresh"])
+        self.w.setup.cancel()
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6))
+        self.w.device.faults = {}
+        kept = bundle._follow_watch
+        self.addCleanup(setattr, bundle, "_follow_watch", kept)
+
+        def more(b, info, ids):
+            kept(b, info, ids)
+            if "BGTaskSchedulerPermittedIdentifiers" in info:
+                info["BGTaskSchedulerPermittedIdentifiers"] = info["BGTaskSchedulerPermittedIdentifiers"] + ["other.task"]
+            return True
+        bundle._follow_watch = more
+        self.w.begin()
+        self.assertIn("Signing went wrong (a changed description)", self.w.run())
+
     def test_a_changed_program_alone(self):
         self.w.device.faults = {}
         self.w.run()
@@ -941,6 +972,449 @@ class Signed(Case):
         package.check_signed = swapped
         for change in ({"der": other.public_bytes(w.serialization.Encoding.DER)}, {"key": w.helpers_key()}, {"team": "OTHER"}):
             self.assertIn("Signing went wrong", self.w.run())
+
+
+class FirstInstallEvidence(Case):
+    """setup.FIRST_INSTALL_EVIDENCE: what a real iPhone says, with no word of any part's code, for a first installation only."""
+
+    def setUp(self):
+        super().setUp()
+        kept = (setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE, phone.code_identities)
+        self.addCleanup(lambda: (setattr(setup, "SIGNER_CAN_BE_PROVEN", kept[0]), setattr(setup, "FIRST_INSTALL_EVIDENCE", kept[1]),
+                                 setattr(phone, "code_identities", kept[2])))
+        setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = False, True
+        phone.code_identities = lambda session: {}            # As every iPhone: nothing.
+
+    def test_a_first_installation_ends_opened(self):
+        file = self.w.installed()                            # The pairing file Continuum was given: the end of a first installation.
+        self.assertTrue(file.endswith(".mobiledevicepairing"), file)
+        self.assertIsNone(self.w.setup.journal.attempt)
+        self.assertIn(HOST, self.w.device.apps)
+
+    def test_off_nothing_starts(self):
+        setup.FIRST_INSTALL_EVIDENCE = False
+        self.stops("no way yet to prove", self.w.plan)
+
+    def test_never_for_a_renewal_or_a_repair(self):
+        self.w.installed()
+        for kind in (setup.RENEW, setup.REPAIR):
+            with self.assertRaises(Stop):
+                self.w.plan(kind)
+
+    def test_not_when_a_copy_is_there(self):
+        self.w.installed()
+        self.stops("no way yet to prove", self.w.plan)       # A copy is there: never over it on this evidence.
+
+    def test_the_marker_has_to_name_the_certificate_it_was_signed_with(self):
+        self.w.begin()
+        self.w.run()
+        d = self.w.device
+        d.apps[HOST] = dict(d.apps[HOST], **{phone.MARKER: dict(d.apps[HOST][phone.MARKER], certificate="0" * 64)})
+        self.w.device.restart()
+        self.assertIn("can't be proven", self.w.run())
+
+    def test_the_profiles_have_to_be_listed(self):
+        self.w.begin()
+        self.w.run()
+        self.w.device.profiles = []
+        self.w.device.restart()
+        self.assertIn("can't be proven", self.w.run())
+
+
+class HidingExtensions(Case):
+    """An iPhone like the owner's: iOS 27.3.1 lists no extension, however it is asked, and says nothing of any part's code."""
+
+    def setUp(self):
+        super().setUp()
+        self.kept = kept = (setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE, phone.code_identities, phone.listed)
+        self.addCleanup(lambda: (setattr(setup, "SIGNER_CAN_BE_PROVEN", kept[0]), setattr(setup, "FIRST_INSTALL_EVIDENCE", kept[1]),
+                                 setattr(phone, "code_identities", kept[2]), setattr(phone, "listed", kept[3])))
+        setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = False, True
+        phone.code_identities = lambda session: {}
+        self.shown = None           # Which extensions iOS lists: None for none at all.
+        phone.listed = lambda session, kind, *more: kept[3](session, kind, *more) if kind != "PluginKitPlugin" else \
+            [e for e in kept[3](session, kind, *more) if self.shown is not None and e["CFBundleIdentifier"] in self.shown]
+
+    def installing(self):
+        self.w.begin()
+        self.w.run()
+        self.w.device.restart()
+        return self.w.run()
+
+
+class NoExtensionListed(HidingExtensions):
+    """setup.FIRST_INSTALL_EVIDENCE alone accepts the main app for its extensions."""
+
+    def test_a_first_installation_ends_opened(self):
+        self.assertTrue(self.installing().endswith(".mobiledevicepairing"))
+        self.w.setup.opened(True, self.w.phone)
+        self.assertIsNone(self.w.setup.journal.attempt)
+
+    def test_every_part_still_needs_its_profile(self):
+        self.w.begin()
+        self.w.run()
+        d = self.w.device
+        d.profiles = d.profiles[:-1]
+        d.restart()
+        self.assertIn("can't be proven", self.w.run())
+
+    def test_not_when_ios_lists_some_of_them(self):
+        self.shown = {HOST + w.PARTS["share"][1]}
+        self.assertIn("can't be proven", self.installing())
+
+    def test_not_without_the_switch(self):
+        """With a proven signer, as every other test has it, the main app alone is not the whole copy."""
+        setup.SIGNER_CAN_BE_PROVEN, setup.FIRST_INSTALL_EVIDENCE = True, False
+        phone.code_identities = self.kept[2]
+        self.assertIn("can't be proven", self.installing())
+
+
+class RenewalEvidence(HidingExtensions):
+    """setup.RENEWAL_EVIDENCE: a renewal adds profiles alone, on the evidence a first installation had. Repair stays closed."""
+
+    def setUp(self):
+        super().setUp()
+        kept = (setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED)
+        self.addCleanup(lambda: (setattr(setup, "RENEWAL_EVIDENCE", kept[0]), setattr(setup, "REPAIR_IS_DESIGNED", kept[1])))
+        setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED = True, False
+        self.installing()
+        self.w.setup.opened(True, self.w.phone)
+        self.d = self.w.device
+        self.first, self.installs = dict(self.d.apps[HOST]), self.d.installs
+        self.w.service.calls.clear()
+        Clock.shift = 8 * DAY           # Expired.
+
+    def until(self):
+        r = self.w.phone.read()
+        r.evidence_only = True
+        return r.copies()[0][0].until
+
+    def test_an_expired_copy_opens_again(self):
+        self.assertLess(self.until(), files.now())
+        self.assertEqual(self.w.begin(setup.RENEW), ["method"])
+        self.assertIn(".mobiledevicepairing", self.w.run())
+        self.w.setup.opened(True, self.w.phone)
+        self.assertGreater(self.until(), files.now() + 6 * DAY)
+        self.assertEqual((self.d.installs, self.d.apps[HOST]), (self.installs, self.first))     # The app itself: untouched.
+        self.assertEqual(self.w.service.count("addAppId") + self.w.service.count("submitDevelopmentCSR"), 0)
+
+    def test_repair_stays_closed(self):
+        self.stops("Repairing is not available", self.w.plan, setup.REPAIR)
+
+    def test_off_nothing_is_renewed(self):
+        setup.RENEWAL_EVIDENCE = False
+        self.stops("Repairing is not available", self.w.plan, setup.RENEW)
+
+    def test_a_copy_signed_with_another_certificate_is_not_renewed(self):
+        self.d.apps[HOST] = dict(self.first, **{phone.MARKER: dict(self.first[phone.MARKER], certificate="0" * 64)})
+        with self.assertRaises(Stop):
+            self.w.plan(setup.RENEW)
+
+
+class UpdateEvidence(HidingExtensions):
+    """setup.UPDATE_EVIDENCE: a strictly newer release over the copy, on the first installation's evidence, asking Apple for
+    nothing but profiles, each part asking for what the installed version's own package asked for. It ends with the owner's
+    answers on the new version; anything less stays open for review, and nothing else starts."""
+    CHANGES = ("addAppId", "submitDevelopmentCSR", "addDevice", "addApplicationGroup", "assignApplicationGroupToAppId", "updateAppId",
+               "revokeDevelopmentCert")
+
+    def setUp(self):
+        super().setUp()
+        kept = (setup.UPDATE_EVIDENCE, setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED)
+        self.addCleanup(lambda: (setattr(setup, "UPDATE_EVIDENCE", kept[0]), setattr(setup, "RENEWAL_EVIDENCE", kept[1]),
+                                 setattr(setup, "REPAIR_IS_DESIGNED", kept[2])))
+        setup.UPDATE_EVIDENCE, setup.RENEWAL_EVIDENCE, setup.REPAIR_IS_DESIGNED = True, False, False
+        self.installing()
+        self.w.setup.opened(True, self.w.phone)
+        self.d = self.w.device
+        self.first = dict(self.d.apps[HOST])
+        old = os.path.join(self.w.home, "previous")
+        os.makedirs(old)
+        shutil.copy(self.w.package, os.path.join(old, "Continuum.ipa"))
+        with open(os.path.join(old, "release.json"), "wb") as f:
+            f.write(self.w.manifest)
+        self.previous = (os.path.join(old, "release.json"), os.path.join(old, "Continuum.ipa"))
+        self.newer()
+        self.w.service.calls.clear()
+
+    def newer(self, **more):
+        w.make_package(self.w.package, version="1.1", build="6", **more)
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6, version="1.1", build="6"))
+
+    def go(self, previous=True):
+        self.w.start()
+        try:
+            return self.w.setup.run(self.w.account, self.w.team, self.w.phone, self.w.package, self.previous if previous else None)
+        except Stop as e:
+            return "stop: " + str(e)
+
+    def changes(self):
+        return sum(self.w.service.count(e) for e in self.CHANGES)
+
+    def staged(self):
+        return [q for q in self.d.files if q.startswith(services.STAGING)]
+
+    def phase(self):
+        return (self.w.setup.journal.attempt or {}).get("phase")
+
+    def lost(self):
+        """Dispatched, and iOS installed nothing: the package stays staged until a restart is seen."""
+        self.w.begin(setup.UPDATE)
+        self.d.faults = {"never": True}
+        self.go()
+        self.assertNotEqual(self.staged(), [])
+
+    def test_a_newer_release_replaces_the_copy(self):
+        self.assertEqual(sorted(self.w.begin(setup.UPDATE)), ["data", "method", "parts"])
+        self.assertIn("after a restart", self.go())
+        self.d.restart()
+        self.assertIsNone(self.go())                    # No pairing file: the copy has one.
+        self.w.setup.confirmed(True, True, self.w.phone)
+        self.assertIsNone(self.w.setup.journal.attempt)
+        self.assertEqual(self.d.apps[HOST][phone.MARKER]["sequence"], 6)
+        self.assertEqual((self.changes(), self.staged()), (0, []))
+
+    def continue_with(self, path, previous):
+        self.w.start()
+        try:
+            return self.w.setup.run(self.w.account, self.w.team, self.w.phone, path, previous)
+        except Stop as e:
+            return "stop: " + str(e)
+
+    def test_a_continuation_before_dispatch_needs_the_checked_package(self):
+        self.w.begin(setup.UPDATE)
+        installs = self.d.installs
+        gone = os.path.join(self.w.home, "nowhere", "Continuum.ipa")
+        for path, previous in ((gone, self.previous), (gone, None)):
+            self.assertIn("can't be read", self.continue_with(path, previous))
+        self.assertIn("--previous", self.continue_with(self.w.package, None))
+        self.assertEqual((self.d.installs, self.staged(), self.changes(), self.w.service.count("downloadTeamProvisioningProfile")),
+                         (installs, [], 0, 0))
+        self.assertFalse(self.w.setup.journal.attempt["dispatched"])
+        self.assertIn("after a restart", self.continue_with(self.w.package, self.previous))     # The same package goes on.
+        self.assertEqual(self.d.installs, installs + 1)
+
+    def test_a_continuation_after_dispatch_only_looks_without_the_package(self):
+        self.lost()                                         # Sent; iOS installed nothing.
+        installs, downloads = self.d.installs, self.w.service.count("downloadTeamProvisioningProfile")
+        gone = os.path.join(self.w.home, "nowhere", "Continuum.ipa")
+        said = self.continue_with(gone, None)
+        self.assertNotIn("can't be read", str(said))
+        self.assertTrue(self.w.setup.journal.attempt["dispatched"])
+        self.assertEqual((self.d.installs, self.w.service.count("downloadTeamProvisioningProfile"), self.changes()),
+                         (installs, downloads, 0))
+
+    def test_the_plan_names_every_part_and_asks_for_no_app_id(self):
+        attempt, asked = self.w.plan(setup.UPDATE)
+        said = dict(asked)["parts"]
+        bundles = attempt["target"]["bundles"]
+        self.assertGreater(len(bundles), 1)
+        self.assertIn("Its %d parts keep the App IDs" % len(bundles), said)
+        for role, identifier in bundles.items():
+            self.assertIn("%s %s" % (role, identifier), said)
+        self.assertEqual(attempt["register"], [])
+        self.assertFalse([c for c, _ in asked if c.startswith("app-id:") or c in ("certificate", "device", "exclusive")])
+        self.assertEqual(self.changes(), 0)
+
+    def test_never_the_same_or_an_older_release(self):
+        for sequence in (5, 4):         # The ledger refuses another package for a sequence it accepted, or an older one; the plan, too.
+            self.w.manifest = w.release(w.manifest(self.w.package, sequence=sequence, version="1.1", build="6"))
+            with self.assertRaises(Stop):
+                self.w.plan(setup.UPDATE)
+        self.assertEqual(self.changes(), 0)
+
+    def test_off_nothing_is_updated(self):
+        setup.UPDATE_EVIDENCE = False
+        self.stops("Repairing is not available", self.w.plan, setup.UPDATE)
+
+    def test_switched_off_after_the_plan_nothing_is_asked(self):
+        attempt, asked = self.w.plan(setup.UPDATE)
+        setup.UPDATE_EVIDENCE = False
+        self.stops("switched off", self.w.setup.begin, attempt, [c for c, _ in asked])
+        setup.UPDATE_EVIDENCE = True
+        self.w.setup.begin(attempt, [c for c, _ in asked])
+        setup.UPDATE_EVIDENCE = False
+        self.assertIn("switched off", self.go())
+        self.assertEqual((self.d.installs, self.staged(), self.w.service.count("downloadTeamProvisioningProfile")), (1, [], 0))
+
+    def test_switched_off_after_it_was_sent_it_only_looks(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        setup.UPDATE_EVIDENCE = False
+        self.d.restart()
+        self.assertIsNone(self.go())                    # Read-only, to its end.
+
+    def test_only_with_the_certificate_it_was_signed_with(self):
+        self.d.apps[HOST] = dict(self.first, **{phone.MARKER: dict(self.first[phone.MARKER], certificate="0" * 64)})
+        self.stops("never asks for another one", self.w.plan, setup.UPDATE)
+
+    def test_no_app_id_is_asked_for(self):
+        del self.w.service.apps[next(i for i in self.w.service.apps if i.endswith(w.PARTS["share"][1]))]
+        self.stops("ran out", self.w.plan, setup.UPDATE)
+        self.assertEqual(self.changes(), 0)
+
+    def test_nothing_is_made_again_after_the_plan(self):
+        """Gone between the plan and the run: an App ID or the group. Install's steps would ask Apple again; an update stops."""
+        self.w.begin(setup.UPDATE)
+        share = next(i for i in self.w.service.apps if i.endswith(w.PARTS["share"][1]))
+        kept = self.w.service.apps.pop(share)
+        self.assertIn("App IDs or the storage of this copy changed", self.go())
+        self.w.service.apps[share] = kept
+        self.w.setup.cancel()
+        self.w.service.calls.clear()
+        self.w.begin(setup.UPDATE)
+        self.w.service.groups.clear()
+        self.assertIn("storage of this copy", self.go())
+        self.assertEqual((self.changes(), self.d.installs), (0, 1))
+
+    def test_everything_is_checked_again_right_before_it_is_sent(self):
+        self.w.begin(setup.UPDATE)
+        kept, service = phone.Phone.upload, self.w.service
+        self.addCleanup(setattr, phone.Phone, "upload", kept)
+
+        def upload(self, *a):
+            done = kept(self, *a)
+            service.groups.clear()                          # Gone at Apple after the profiles, before the iPhone is asked.
+            return done
+        phone.Phone.upload = upload
+        self.assertIn("changed at Apple in the meantime", self.go())
+        self.assertEqual((self.d.installs, self.w.setup.journal.attempt["dispatched"]), (1, False))
+
+    def test_every_app_id_is_checked_again_right_before_it_is_sent(self):
+        self.w.begin(setup.UPDATE)
+        kept, service = phone.Phone.upload, self.w.service
+        self.addCleanup(setattr, phone.Phone, "upload", kept)
+        share = next(i for i in service.apps if i.endswith(w.PARTS["share"][1]))
+
+        def upload(self, *a):
+            done = kept(self, *a)
+            service.apps.pop(share)
+            return done
+        phone.Phone.upload = upload
+        self.assertIn("App IDs or the storage of this copy changed", self.go())
+        self.assertEqual((self.d.installs, self.w.setup.journal.attempt["dispatched"]), (1, False))
+
+    def test_the_answers_come_from_the_same_iphone(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        self.d.restart()
+        self.go()
+        self.d.udid = "00008130-0000000000000000"
+        self.stops("another iPhone", self.w.setup.confirmed, True, True, self.w.phone)
+        self.assertEqual(self.phase(), journal.PRESENT)
+
+    def test_the_new_copy_has_to_ask_for_what_it_was_signed_with(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        app = self.d.apps[HOST]
+        self.d.apps[HOST] = dict(app, Entitlements=dict(app["Entitlements"], more=True))
+        self.d.restart()
+        self.assertIn("can't be proven", self.go())
+
+    def test_the_installed_version_is_read_where_its_own_release_says(self):
+        """A newer release may move a part: the installed version's package is read by its own manifest."""
+        moved = dict(w.PARTS, share=("PlugIns/Sharing.appex", w.PARTS["share"][1]))
+        w.make_package(self.w.package, parts=moved, version="1.1", build="6")
+        self.w.manifest = w.release(w.manifest(self.w.package, sequence=6, version="1.1", build="6", bundles=[
+            {"role": r, "path": p, "identifier": BASE + x} for r, (p, x) in moved.items()]))
+        self.w.begin(setup.UPDATE)
+        self.assertIn("after a restart", self.go())
+
+    def test_only_with_the_installed_versions_own_package(self):
+        self.w.begin(setup.UPDATE)
+        self.assertIn("--previous", self.go(previous=False))
+        shutil.copy(self.w.package, self.previous[1])           # Not the one its release names.
+        self.assertIn("--previous", self.go())
+        self.assertEqual((self.d.installs, self.w.service.count("downloadTeamProvisioningProfile")), (1, 0))
+
+    def test_a_part_that_would_ask_for_other_permissions(self):
+        """The keychain of a part iOS doesn't list: only the installed version's package tells what it asked for."""
+        self.newer(keychain=("host", "liveProcess", "share"))
+        self.w.begin(setup.UPDATE)
+        self.assertIn("other permissions than the installed one (share)", self.go())
+        self.assertEqual((self.d.installs, self.staged()), (1, []))
+
+    def test_the_old_release_stays_open_for_review(self):
+        self.lost()
+        self.d.restart()
+        self.assertIn("doesn't prove", self.go())
+        self.assertEqual((self.staged(), self.phase(), self.d.apps[HOST]), ([], journal.REVIEW, self.first))
+        self.assertIn("doesn't prove", self.go())               # Looked at again: the same.
+        self.stops("can't be cancelled like this", self.w.setup.cancel)
+        self.stops("not finished", self.w.plan, setup.UPDATE)   # Nothing else starts.
+        ident = self.w.setup.end_review()                       # The owner's typed decision (continuum cancel): no confirmation.
+        self.assertIsNone(self.w.setup.journal.attempt)
+        self.stops("may still land", self.w.plan, setup.UPDATE)  # Still held back, by this incident alone.
+        self.w.start()
+        self.assertEqual(self.w.setup.journal.unresolved(), [ident])
+        self.w.setup.release_incident(ident)                    # After a review: continuum release ID.
+        self.w.plan(setup.UPDATE)
+        self.assertEqual([i["id"] for i in self.w.setup.journal.record["incidents"]], [ident])    # Kept on record.
+        self.stops("No unresolved update", self.w.setup.release_incident, ident)
+
+    def test_a_late_install_after_the_review_is_seen(self):
+        self.lost()
+        package = next(self.d.files[q] for q in self.staged())
+        self.d.restart()
+        self.go()
+        late = os.path.join(self.w.home, "late.ipa")
+        with open(late, "wb") as f:
+            f.write(package)
+        self.d.add(late)                                        # iOS installed it after all.
+        self.assertIsNone(self.go())
+        self.w.setup.confirmed(True, True, self.w.phone)
+        self.assertEqual(self.d.apps[HOST][phone.MARKER]["sequence"], 6)
+
+    def test_the_old_release_with_the_package_still_there(self):
+        self.lost()
+        self.d.restart()
+        kept = phone.Phone.remove
+        self.addCleanup(setattr, phone.Phone, "remove", kept)
+        phone.Phone.remove = lambda self, names: None
+        self.assertIn("couldn't be taken back", self.go())
+        self.assertEqual(self.phase(), journal.INSTALLING)
+
+    def test_a_stop_while_taking_the_package_back(self):
+        self.lost()
+        self.d.restart()
+        kept = journal.Journal.removed
+        self.addCleanup(setattr, journal.Journal, "removed", kept)
+
+        def once(self, names):
+            journal.Journal.removed = kept
+            raise OSError("stopped")
+        journal.Journal.removed = once
+        with self.assertRaises(OSError):
+            self.go()
+        self.assertEqual((self.phase(), self.staged()), (journal.INSTALLING, []))
+        self.assertIn("doesn't prove", self.go())
+        self.assertEqual(self.phase(), journal.REVIEW)
+
+    def test_a_marker_that_is_neither_is_uncertain(self):
+        self.lost()
+        self.d.apps[HOST] = dict(self.first, **{phone.MARKER: dict(self.first[phone.MARKER], sequence=6)})     # The old digest.
+        self.d.restart()
+        self.assertIn("can't be proven", self.go())
+        self.assertNotEqual(self.staged(), [])          # Nothing is taken away while it is uncertain.
+
+    def test_another_copy_makes_it_uncertain(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        self.d.apps["com.other.app"] = dict(self.d.apps[HOST], CFBundleIdentifier="com.other.app")
+        self.d.restart()
+        self.assertIn("can't be proven", self.go())
+
+    def test_it_ends_only_with_the_owners_answers(self):
+        self.w.begin(setup.UPDATE)
+        self.go()
+        self.d.restart()
+        self.go()
+        self.w.setup.confirmed(True, False, self.w.phone)       # Opens, but the data isn't there.
+        self.assertEqual(self.phase(), journal.REVIEW)
+        self.stops("can't be cancelled like this", self.w.setup.cancel)
+        self.assertIsNone(self.go())                            # Looked at again: asked again.
+        self.w.setup.confirmed(True, True, self.w.phone)
+        self.assertIsNone(self.w.setup.journal.attempt)
 
 
 class Repair(Case):
@@ -1483,7 +1957,7 @@ def closed(f, *a):
         assert "test build" in str(e), e
         return
     raise SystemExit("open: %r %r" % (f, a))
-for words in (["install"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"]):
+for words in (["install"], ["update"], ["repair"], ["repair", "--full"], ["continue"], ["check"], ["cancel"], ["forget"], ["pair"], ["release", "x"]):
     closed(program.main, words)
 closed(phone.Phone, None, None, False)
 closed(apple.sign_in, "a", "b", None, None)
