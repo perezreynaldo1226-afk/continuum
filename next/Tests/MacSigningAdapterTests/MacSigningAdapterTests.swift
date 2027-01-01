@@ -7,14 +7,14 @@ import XCTest
 
 final class MacSigningAdapterTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_000)
-    private let hash = "a9993e364706816aba3e25717850c26c9cd0d89d"
-    private let name = "Apple Development: Fixture"
+    private let fixtureHash = "a9993e364706816aba3e25717850c26c9cd0d89d"
+    private let fixtureName = "Apple Development: Fixture"
     private let team = "ABCDE12345"
     private let bundle = "org.continuum.next.sentinel"
 
     func testLocalIdentityReportAndEmptyAreDistinctFromMalformed() throws {
-        let one = Data("  1) \(hash.uppercased()) \"\(name)\"\n     1 valid identities found\n".utf8)
-        XCTAssertEqual(try LocalSigningInventory.parse(one), [LocalSigningIdentity(fingerprint: hash, label: name)])
+        let one = Data("  1) \(fixtureHash.uppercased()) \"\(fixtureName)\"\n     1 valid identities found\n".utf8)
+        XCTAssertEqual(try LocalSigningInventory.parse(one), [LocalSigningIdentity(fingerprint: fixtureHash, label: fixtureName)])
         XCTAssertEqual(try LocalSigningInventory.parse(Data("0 valid identities found\n".utf8)), [])
         XCTAssertThrowsError(try LocalSigningInventory.parse(Data("not a result".utf8)))
         XCTAssertThrowsError(try LocalSigningInventory.parse(Data("1 valid identities found".utf8)))
@@ -40,12 +40,12 @@ final class MacSigningAdapterTests: XCTestCase {
     }
 
     func testExactIdentifierAndFingerprintRequired() throws {
-        let identity = LocalSigningIdentity(fingerprint: hash, label: name)
+        let identity = LocalSigningIdentity(fingerprint: fixtureHash, label: fixtureName)
         let exact = team + "." + bundle + "." + team
         let p = try profile(identifier: exact, expiry: now.addingTimeInterval(500))
         let review = try MacSigningWorkflow.review(report: report(), identity: identity, profile: p, now: now)
         XCTAssertEqual(review.part.installedIdentifier, bundle + "." + team)
-        let wrong = LocalSigningIdentity(fingerprint: String(repeating: "0", count: 40), label: name)
+        let wrong = LocalSigningIdentity(fingerprint: String(repeating: "0", count: 40), label: fixtureName)
         XCTAssertThrowsError(try MacSigningWorkflow.review(report: report(), identity: wrong, profile: p, now: now))
         let wildcard = try profile(identifier: team + ".*", expiry: now.addingTimeInterval(500))
         XCTAssertThrowsError(try MacSigningWorkflow.review(report: report(), identity: identity, profile: wildcard, now: now))
@@ -53,7 +53,7 @@ final class MacSigningAdapterTests: XCTestCase {
         XCTAssertThrowsError(try MacSigningWorkflow.review(report: report(), identity: identity, profile: expired, now: now))
     }
     func testPreparationRefusesChangedSourceWithoutChangingInput() throws {
-        let identity = LocalSigningIdentity(fingerprint: hash, label: name)
+        let identity = LocalSigningIdentity(fingerprint: fixtureHash, label: fixtureName)
         let p = try profile(identifier: team + "." + bundle + "." + team,
                             expiry: Date().addingTimeInterval(3600))
         let review = try MacSigningWorkflow.review(report: report(), identity: identity, profile: p)
