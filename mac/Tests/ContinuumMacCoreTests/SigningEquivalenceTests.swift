@@ -17,8 +17,10 @@ final class SigningEquivalenceTests: XCTestCase {
         let text = segment("__TEXT", at: 0, size: 256, vm: 4096)
         let link = segment("__LINKEDIT", at: 256, size: UInt64(32 + signatureSize), vm: 4096)
         let command = le32(0x1D) + le32(16) + le32(288) + le32(UInt32(signatureSize))
-        let header = le32(0xFEED_FACF) + le32(0x0100_000C) + le32(0) + le32(2) + le32(3) +
-            le32(UInt32(text.count + link.count + command.count)) + le32(0) + le32(0)
+        var header = Data()
+        let commandSize = UInt32(text.count + link.count + command.count)
+        let fields: [UInt32] = [0xFEED_FACF, 0x0100_000C, 0, 2, 3, commandSize, 0, 0]
+        for field in fields { header.append(le32(field)) }
         let prefix = header + text + link + command
         return prefix + Data(repeating: 0x42, count: 288 - prefix.count) + Data(repeating: signatureByte, count: signatureSize)
     }
