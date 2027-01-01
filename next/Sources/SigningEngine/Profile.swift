@@ -1,6 +1,10 @@
 // Provisioning profiles: what one allows, read from its signed contents, and the entitlements a part is signed with.
+// A profile is accepted only if the shared reader (ContinuumPackage.ProfileClaims) accepts it first, and whether it
+// fits a signing (team, exact app, device, certificate, validity) is that reader's `mismatches`, not a second rule.
 
 import ContinuumCore
+import ContinuumPackage
+import CryptoKit
 import Foundation
 #if os(macOS)
 import Security
@@ -15,10 +19,17 @@ public struct Profile: Sendable {
     public let devices: [String]
     /// The profile file as it is, to embed as embedded.mobileprovision.
     public let data: Data
+    /// The shared reader's claims, which every fit check goes through.
+    public let claims: ProfileClaims
+    private let plistData: Data
 
     /// Reads the plist inside a profile (the CMS content; see `decode` for the envelope).
     public init(plist: Data, file: Data) throws {
         func bad(_ why: String) -> EngineError { EngineError(.signing, .profile, "The profile can't be used: \(why).") }
+        do { claims = try ProfileClaims.readDecodedPayload(plist) } catch {
+            throw bad(error as? ProfileProblem == .unsuitable ? "it is for all devices, not listed ones" : "the shared reader refuses it")
+        }
+        plistData = plist
         guard let root = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any] else { throw bad("unreadable") }
         guard let uuid = root["UUID"] as? String,
               let teams = root["TeamIdentifier"] as? [String], teams.count == 1, let team = teams.first,
@@ -38,6 +49,22 @@ public struct Profile: Sendable {
         metadata = ProfileMetadata(uuid: uuid, team: team, applicationIdentifier: applicationIdentifier, expiresAt: expires,
                                    certificateSerials: certificates.compactMap(Self.serial), deviceCount: devices.count,
                                    entitlementKeys: entitlements.keys.sorted())
+    }
+
+    /// Why this profile can't sign `identifier` with `certificate` for `device` now, in the shared reader's terms
+    /// (empty when it fits). Entitlements: signing uses exactly what the profile grants (`entitlements(for:)`), and the
+    /// signed result is read back and compared with that, so the shared reader's request check isn't applied here.
+    /// Its rule refuses wildcard groups in a request, and real profiles grant `TEAM.*` keychain groups.
+    public func mismatches(signing identifier: String, certificate: Data, device: String, now: Date = Date(),
+                           minimumValidity: TimeInterval = 0) -> [ProfileMismatch] {
+        let granted = (try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])?["Entitlements"]
+        let request = (granted as? [String: Any]).flatMap { try? PropertyListSerialization.data(fromPropertyList: $0, format: .binary, options: 0) } ?? Data()
+        let expectation = ProfileExpectation(team: metadata.team, applicationIdentifier: metadata.team + "." + identifier, device: device,
+                                             certificateSHA256: SHA256.hash(data: certificate).map { String(format: "%02x", $0) }.joined(),
+                                             requestedEntitlements: request)
+        var found = claims.mismatches(for: expectation, now: now, minimumValidity: minimumValidity).filter { $0 != .entitlements }
+        if !covers(identifier), !found.contains(.appIdentifier) { found.append(.appIdentifier) }
+        return found
     }
 
     /// The identifier the profile is for, without the team.

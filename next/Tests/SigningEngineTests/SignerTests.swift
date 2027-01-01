@@ -31,6 +31,7 @@ final class SignerTests: XCTestCase {
                                            "get-task-allow": true, "keychain-access-groups": ["\(team).*"]]
         entitlements.merge(extra) { $1 }
         let plist: [String: Any] = ["UUID": UUID().uuidString, "TeamIdentifier": [team], "ExpirationDate": Date(timeIntervalSinceNow: 7 * 86400),
+                                    "CreationDate": Date(timeIntervalSinceNow: -60),
                                     "Entitlements": entitlements, "DeveloperCertificates": certificates ?? [certificate],
                                     "ProvisionedDevices": ["device-1"]]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
@@ -54,8 +55,10 @@ final class SignerTests: XCTestCase {
 
     func testProfilesWithoutTheRequiredFieldsAreRefused() throws {
         func make(_ edit: (inout [String: Any]) -> Void) throws -> Profile {
-            var plist: [String: Any] = ["UUID": "u", "TeamIdentifier": [team], "ExpirationDate": Date(),
-                                        "Entitlements": ["application-identifier": "\(team).a.b"], "DeveloperCertificates": [certificate]]
+            var plist: [String: Any] = ["UUID": "u", "TeamIdentifier": [team], "ExpirationDate": Date(timeIntervalSinceNow: 86400),
+                                        "CreationDate": Date(timeIntervalSinceNow: -60), "ProvisionedDevices": ["device-1"],
+                                        "Entitlements": ["application-identifier": "\(team).a.b", "com.apple.developer.team-identifier": team],
+                                        "DeveloperCertificates": [certificate]]
             edit(&plist)
             return try Profile(plist: PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0), file: Data())
         }
@@ -64,6 +67,13 @@ final class SignerTests: XCTestCase {
         XCTAssertThrowsError(try make { $0["Entitlements"] = ["application-identifier": "ZZZZZ00000.a.b"] })
         XCTAssertThrowsError(try make { $0["DeveloperCertificates"] = [Data]() })
         XCTAssertThrowsError(try make { $0.removeValue(forKey: "ExpirationDate") })
+        // The shared reader's rules: listed devices only, created before it expires, the team named in its entitlements.
+        XCTAssertThrowsError(try make { $0["ProvisionsAllDevices"] = true }) {
+            XCTAssertTrue(($0 as? EngineError)?.message.contains("all devices") == true, "\($0)")
+        }
+        XCTAssertThrowsError(try make { $0.removeValue(forKey: "ProvisionedDevices") })
+        XCTAssertThrowsError(try make { $0["CreationDate"] = Date(timeIntervalSinceNow: 2 * 86400) })
+        XCTAssertThrowsError(try make { $0["Entitlements"] = ["application-identifier": "\(self.team).a.b"] })
         XCTAssertThrowsError(try make { $0["Entitlements"] = ["application-identifier": "\(self.team).a.b", "com.apple.developer.team-identifier": "ZZZZZ00000"] })
     }
 
@@ -85,7 +95,7 @@ final class SignerTests: XCTestCase {
         let tool = RecordingTool()
         // The fake codesign "succeeds" but signs nothing, so reading the result back must refuse it.
         XCTAssertThrowsError(try SigningEngine().sign(bundle, report: report, identity: identity, profiles: profiles,
-                                                      into: folder.appendingPathComponent("out.ipa"), tool: tool)) { error in
+                                                      device: "device-1", into: folder.appendingPathComponent("out.ipa"), tool: tool)) { error in
             XCTAssertTrue((error as? EngineError)?.message.contains("no entitlements in its signature") == true, "\(error)")
         }
         let signs = tool.calls.filter { $0.contains("--sign") }
@@ -104,18 +114,23 @@ final class SignerTests: XCTestCase {
     func testSigningIsRefusedBeforeAnythingRuns() throws {
         let (bundle, report) = try prepared()
         let app = try profile("org.example.a.\(team)"), widget = try profile("org.example.a.\(team).widget")
-        let cases: [(String, [String: Profile], String)] = [
-            ("not a hash", ["org.example.a.\(team)": app, "org.example.a.\(team).widget": widget], "certificate hash"),
-            (identity, ["org.example.a.\(team)": app], "No profile"),
-            (identity, ["org.example.a.\(team)": app, "org.example.a.\(team).widget": try profile("org.example.other")], "doesn't cover"),
+        let both = ["org.example.a.\(team)": app, "org.example.a.\(team).widget": widget]
+        let cases: [(String, [String: Profile], String, TimeInterval, String)] = [
+            ("not a hash", both, "device-1", 0, "certificate hash"),
+            (identity, ["org.example.a.\(team)": app], "device-1", 0, "No profile"),
+            (identity, ["org.example.a.\(team)": app, "org.example.a.\(team).widget": try profile("org.example.other")], "device-1", 0, "appIdentifier"),
             (identity, ["org.example.a.\(team)": app,
-                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", certificates: [Data("other".utf8)])], "doesn't allow"),
+                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", certificates: [Data("other".utf8)])], "device-1", 0, "certificate"),
             (identity, ["org.example.a.\(team)": app,
-                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", team: "ZZZZZ00000")], "2 teams"),
+                        "org.example.a.\(team).widget": try profile("org.example.a.\(team).widget", team: "ZZZZZ00000")], "device-1", 0, "2 teams"),
+            (identity, both, "device-2", 0, "device"),
+            (identity, both, "device-1", 8 * 86400, "validity"),
+            (String(repeating: "A", count: 40), both, "device-1", 0, "No profile allows this certificate"),
         ]
-        for (index, (identity, profiles, why)) in cases.enumerated() {
+        for (index, (identity, profiles, device, validity, why)) in cases.enumerated() {
             let tool = RecordingTool()
             XCTAssertThrowsError(try SigningEngine().sign(bundle, report: report, identity: identity, profiles: profiles,
+                                                          device: device, minimumValidity: validity,
                                                           into: folder.appendingPathComponent("out-\(index).ipa"), tool: tool)) { error in
                 XCTAssertTrue((error as? EngineError)?.message.contains(why) == true, "\(why): \(error)")
             }

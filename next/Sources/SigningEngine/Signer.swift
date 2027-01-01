@@ -3,6 +3,7 @@
 // Signing goes through Apple's codesign, behind `Tool` so the plan can be tested without any certificate.
 
 import ContainerEngine
+import ContinuumPackage
 import CryptoKit
 import ContinuumCore
 import Foundation
@@ -42,24 +43,31 @@ public struct SignedPackage: Sendable {
 extension SigningEngine {
     /// `identity`: the SHA-1 of the signing certificate in the keychain (as `security find-identity` lists it).
     /// `profiles`: installed identifier → profile. Every planned part needs one.
+    /// `device`: the UDID the app is signed for; every profile must list it. `minimumValidity`: how long every profile
+    /// must still be valid for.
     public func sign(_ prepared: PreparedBundle, report: PackageReport, identity: String, profiles: [String: Profile],
+                     device: String, now: Date = Date(), minimumValidity: TimeInterval = 0,
                      into package: URL, tool: Tool = SystemTool()) throws -> SignedPackage {
         func refuse(_ why: String) -> EngineError { EngineError(.signing, .identity, why) }
         guard identity.count == 40, identity.allSatisfy(\.isHexDigit) else { throw refuse("The signing identity isn't a certificate hash.") }
         try verifyPrepared(app: prepared.app, plan: prepared.parts)
 
+        func sha1(_ der: Data) -> String { Insecure.SHA1.hash(data: der).map { String(format: "%02X", $0) }.joined() }
+        // The certificate is the one the keychain identity names; the profiles must carry exactly it.
+        guard let certificate = profiles.values.lazy.flatMap(\.certificates).first(where: { sha1($0) == identity.uppercased() }) else {
+            throw refuse("No profile allows this certificate.")
+        }
         var planned: [PlannedPart] = []
         for part in prepared.parts {
             guard let profile = profiles[part.installedIdentifier] else { throw refuse("No profile for \(part.installedIdentifier).") }
+            let problems = profile.mismatches(signing: part.installedIdentifier, certificate: certificate, device: device,
+                                              now: now, minimumValidity: minimumValidity)
+            guard problems.isEmpty else {
+                throw refuse("The profile for \(part.installedIdentifier) doesn't fit: \(problems.map(\.rawValue).joined(separator: ", ")).")
+            }
             _ = try profile.entitlements(for: part.installedIdentifier)
             planned.append(PlannedPart(path: part.path, originalIdentifier: part.originalIdentifier,
                                        installedIdentifier: part.installedIdentifier, profile: profile.metadata))
-        }
-        // The certificate must be one every profile allows.
-        for profile in Set(planned.compactMap(\.profile?.uuid)).compactMap({ uuid in profiles.values.first { $0.metadata.uuid == uuid } }) {
-            guard profile.certificates.contains(where: { Insecure.SHA1.hash(data: $0).map { String(format: "%02X", $0) }.joined() == identity.uppercased() }) else {
-                throw refuse("The profile for \(profile.identifier) doesn't allow this certificate.")
-            }
         }
         let teams = Set(planned.compactMap { $0.profile?.team })
         guard teams.count == 1 else { throw refuse("The profiles are for \(teams.count) teams; they must all be one team's.") }
