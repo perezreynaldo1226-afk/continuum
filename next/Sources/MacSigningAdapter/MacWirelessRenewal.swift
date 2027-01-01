@@ -124,7 +124,7 @@ extension MacSigningWorkflow {
             try WirelessTrialGate.requireCableFree()
             let root = try SentinelTrialJournal.location(device: device, identifier: identifier)
             let (cursor, current) = try SentinelTrialJournal.current(root: root, evidence: after)
-            guard let before = current.baseline, after.retainsData(from: before),
+            guard current.updateInputs == nil, let before = current.baseline, after.retainsData(from: before),
                   current.artifact.source == review.source, installed.version == after.version,
                   installed.build == after.build, current.artifact.profileSHA256 == review.profileDigest.sha256,
                   current.artifact.identity == review.identity.id, current.artifact.team == review.profile.metadata.team else {
@@ -171,7 +171,7 @@ extension MacSigningWorkflow {
         return result
     }
 
-    private static func verifiedInstallation(review: MacSigningReview, device: DeviceRecord.ID,
+    static func verifiedInstallation(review: MacSigningReview, device: DeviceRecord.ID,
                                               record: SentinelTrialRecord, evidence: DataEvidence) -> MacVerifiedFixtureInstallation {
         MacVerifiedFixtureInstallation(originalIdentifier: review.part.originalIdentifier, source: record.artifact.source,
             installation: Installation(device: device, installedIdentifier: record.artifact.identifier,

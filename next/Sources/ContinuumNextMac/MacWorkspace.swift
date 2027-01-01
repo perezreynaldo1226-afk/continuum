@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
 final class MacWorkspace: ObservableObject {
     enum Tab: Hashable { case overview, library, install, signing, updates, activity }
     @Published var selectedTab: Tab = .overview
+    @Published var fixtureUpdateInputs: MacFixtureUpdateInputs?
     @Published private(set) var library: LibraryViewModel?
     @Published private(set) var libraryError: String?
     private var renewalEngine: RenewalEngine?

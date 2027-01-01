@@ -19,6 +19,9 @@ struct SigningView: View {
     @State private var renewal: MacWirelessRenewalReview?
     @State private var renewalResult: MacDeviceTrialResult?
     @State private var renewalEvidence: MacWirelessRenewalEvidence?
+    @State private var updateTrial: MacFixtureUpdateReview?
+    @State private var updateResult: MacDeviceTrialResult?
+    @State private var updateEvidence: MacVerifiedFixtureInstallation?
     @State private var fixtureStatus: String?
     @State private var busy = false
     @State private var identityStatus = "Not checked"
@@ -144,6 +147,8 @@ struct SigningView: View {
                                 .disabled(busy || workspace.chosen == nil)
                             if let fixtureStatus { Text(fixtureStatus).font(.callout).foregroundStyle(.secondary) }
                             Divider()
+                            fixtureUpdateSection
+                            Divider()
                             Text("Wireless renewal trial").font(.headline)
                             Text("Choose Wireless in Install & refresh. Re-sign the same original Sentinel with a later-expiring profile, then keep the cable disconnected.")
                                 .font(.callout).foregroundStyle(.secondary)
@@ -188,6 +193,40 @@ struct SigningView: View {
         .onChange(of: workspace.package?.digest) { _ in clearReview() }
         .onChange(of: workspace.selectedDevice) { _ in clearDeviceReview() }
         .onChange(of: workspace.transport) { _ in clearDeviceReview() }
+        .onChange(of: workspace.fixtureUpdateInputs) { _ in updateTrial = nil; updateResult = nil; updateEvidence = nil }
+    }
+
+    private var fixtureUpdateSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Physical Sentinel update trial").font(.headline)
+            Text("Run the offline Update Lab, then choose and sign that exact 1.1 IPA with the original Sentinel profile. Select USB or cable-free Wireless. This is a disposable fixture test, not a production publisher update.")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("Review fixture update") { checkUpdate() }
+                .disabled(busy || signed == nil || workspace.chosen == nil ||
+                          workspace.fixtureUpdateInputs?.candidate != signed?.source)
+            if let updateTrial {
+                Text("Version 1.0 → 1.1 · Existing identifier: \(updateTrial.identifier)")
+                Text("Profile expiry unchanged: \(updateTrial.profileExpiry.formatted())")
+                Text("Opens before update: \(updateTrial.previousOpens)")
+                Button("Update Sentinel in place…") { runUpdate() }
+                    .disabled(busy || updateResult != nil || workspace.chosen?.id != updateTrial.device ||
+                              workspace.transport != updateTrial.transport || workspace.fixtureUpdateInputs != updateTrial.inputs)
+            }
+            if let updateResult {
+                Label(updateResult.toolReportedSuccess ? "Installer reported success; awaiting Sentinel evidence" : "Installer outcome uncertain; do not retry",
+                      systemImage: updateResult.toolReportedSuccess ? "checkmark.circle" : "exclamationmark.triangle")
+                Text("Open Sentinel on the iPhone and then verify below. Do not uninstall.")
+                    .foregroundStyle(.secondary)
+            }
+            Button("Verify updated Sentinel") { verifyUpdate() }
+                .disabled(busy || workspace.chosen == nil)
+            if updateEvidence != nil {
+                Label("Sentinel 1.1 reports the same data token and an increased open count", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.teal)
+                Text("Controlled fixture self-report, not independent installed-code attestation.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func clearReview() {
@@ -204,6 +243,9 @@ struct SigningView: View {
         renewal = nil
         renewalResult = nil
         renewalEvidence = nil
+        updateTrial = nil
+        updateResult = nil
+        updateEvidence = nil
         fixtureStatus = nil
     }
 
@@ -352,6 +394,75 @@ struct SigningView: View {
                 trialResult = try await MacSigningWorkflow.runDeviceTrial(signed: signed, review: review, trial: trial)
             } catch {
                 self.error = (error as? EngineError)?.message ?? "The trial stopped. Check the device before trying anything else."
+            }
+        }
+    }
+
+    private func checkUpdate() {
+        guard let signed, let review, let chosen = workspace.chosen,
+              let inputs = workspace.fixtureUpdateInputs, inputs.candidate == signed.source else { return }
+        let transport = workspace.transport
+        updateTrial = nil
+        updateResult = nil
+        updateEvidence = nil
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await MacSigningWorkflow.reviewFixtureUpdate(signed: signed, review: review,
+                    device: chosen.id, transport: transport, inputs: inputs)
+                guard workspace.chosen?.id == chosen.id, workspace.transport == transport,
+                      workspace.fixtureUpdateInputs == inputs, self.signed?.digest == signed.digest else { return }
+                updateTrial = result
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Fixture update review failed."
+            }
+        }
+    }
+
+    private func runUpdate() {
+        guard let signed, let review, let updateTrial, updateResult == nil,
+              workspace.chosen?.id == updateTrial.device, workspace.transport == updateTrial.transport,
+              workspace.fixtureUpdateInputs == updateTrial.inputs else { return }
+        let alert = NSAlert()
+        alert.messageText = "Update disposable Sentinel from 1.0 to 1.1?"
+        alert.informativeText = """
+        App: \(updateTrial.identifier)
+        Route: \(updateTrial.transport == .usb ? "USB" : "Wireless (keep all iOS USB cables disconnected)")
+        The existing signed app will be replaced in place using its unchanged profile and identifier, with no new App ID. Data preservation must be verified after opening Sentinel. Xcode manages the actual connection; no automatic retry or deletion.
+        """
+        alert.addButton(withTitle: "Update Sentinel")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                updateResult = try await MacSigningWorkflow.runFixtureUpdate(signed: signed, review: review, trial: updateTrial)
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Update stopped. Verify before doing anything else."
+            }
+        }
+    }
+
+    private func verifyUpdate() {
+        guard let review, let chosen = workspace.chosen else { return }
+        let transport = workspace.transport
+        updateEvidence = nil
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await MacSigningWorkflow.verifyFixtureUpdate(review: review, device: chosen.id, transport: transport)
+                guard workspace.chosen?.id == chosen.id, workspace.transport == transport,
+                      self.review?.source == result.source else { return }
+                updateEvidence = result
+                fixtureStatus = await workspace.recordFixtureInstallation(result)
+            } catch {
+                self.error = (error as? EngineError)?.message ?? "Update evidence is not yet available."
             }
         }
     }

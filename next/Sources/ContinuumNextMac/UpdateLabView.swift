@@ -1,10 +1,12 @@
 import AppKit
 import MacUpdateLab
+import MacSigningAdapter
 import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
 struct UpdateLabView: View {
+    @ObservedObject var workspace: MacWorkspace
     @State private var original: URL?
     @State private var update: URL?
     @State private var running = false
@@ -20,11 +22,11 @@ struct UpdateLabView: View {
                 GroupBox("Fixture packages") {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Button("Choose 1.0 IPA") { original = choose(); result = nil; error = nil }
+                            Button("Choose 1.0 IPA") { original = choose(); result = nil; workspace.fixtureUpdateInputs = nil; error = nil }
                             Text(original?.lastPathComponent ?? "Not selected").foregroundStyle(.secondary)
                         }
                         HStack {
-                            Button("Choose 1.1 IPA") { update = choose(); result = nil; error = nil }
+                            Button("Choose 1.1 IPA") { update = choose(); result = nil; workspace.fixtureUpdateInputs = nil; error = nil }
                             Text(update?.lastPathComponent ?? "Not selected").foregroundStyle(.secondary)
                         }
                         Button("Run offline update rehearsal", action: run)
@@ -43,6 +45,8 @@ struct UpdateLabView: View {
                             Text(result.stableIdentifier).font(.caption.monospaced()).textSelection(.enabled)
                             Text("Update SHA-256: \(result.candidateDigest.sha256)").font(.caption.monospaced()).textSelection(.enabled)
                             ForEach(result.authenticatedNotes, id: \.self) { Text($0) }
+                            Text("For a physical trial, choose this same 1.1 IPA in Signing, sign with the existing Sentinel profile, then review the fixture update. Lab keys are disposable; this is not a production release authorization.")
+                                .font(.callout).foregroundStyle(.secondary)
                             Label("Not dispatched — actual data preservation is not proven", systemImage: "info.circle")
                                 .foregroundStyle(.secondary)
                         }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -64,12 +68,15 @@ struct UpdateLabView: View {
         running = true
         error = nil
         result = nil
+        workspace.fixtureUpdateInputs = nil
         Task {
             defer { running = false }
             do {
-                result = try await Task.detached(priority: .userInitiated) {
+                let checked = try await Task.detached(priority: .userInitiated) {
                     try await SentinelUpdateLab.run(original: original, update: update)
                 }.value
+                result = checked
+                workspace.fixtureUpdateInputs = MacFixtureUpdateInputs(original: checked.originalDigest, candidate: checked.candidateDigest)
             } catch {
                 self.error = "Rehearsal refused: \(String(describing: error))"
             }

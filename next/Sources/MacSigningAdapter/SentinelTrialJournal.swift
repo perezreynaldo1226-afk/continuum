@@ -56,10 +56,51 @@ struct SentinelTrialArtifact: Codable, Equatable, Sendable {
     }
 }
 
+/// Exact local inputs exercised by the offline fixture lab. Not production publisher trust.
+public struct MacFixtureUpdateInputs: Codable, Equatable, Sendable {
+    public let original: PackageDigest
+    public let candidate: PackageDigest
+    public init(original: PackageDigest, candidate: PackageDigest) {
+        self.original = original
+        self.candidate = candidate
+    }
+}
+
+extension SentinelTrialArtifact {
+    func permitsUpdate(to newer: SentinelTrialArtifact, inputs: MacFixtureUpdateInputs, now: Date) -> Bool {
+        source == inputs.original && newer.source == inputs.candidate && source != newer.source &&
+        version == "1.0" && build == "1" && newer.version == "1.1" && newer.build == "2" &&
+        identifier == newer.identifier && identity == newer.identity && team == newer.team &&
+        entitlementSHA256 == newer.entitlementSHA256 && signed != newer.signed &&
+        profileSHA256 == newer.profileSHA256 && profileExpiry == newer.profileExpiry &&
+        certificateExpiry == newer.certificateExpiry && effectiveExpiry > now &&
+        profileExpiry.timeIntervalSinceReferenceDate.isFinite &&
+        certificateExpiry.timeIntervalSinceReferenceDate.isFinite
+    }
+}
+
 struct SentinelTrialRecord: Codable, Equatable, Sendable {
     let artifact: SentinelTrialArtifact
     let baseline: SentinelEvidence?
     let recordedAt: Date
+    // Absent in existing fresh and renewal records; preserve their decoding and rules.
+    let updateInputs: MacFixtureUpdateInputs?
+
+    init(artifact: SentinelTrialArtifact, baseline: SentinelEvidence?, recordedAt: Date,
+         updateInputs: MacFixtureUpdateInputs? = nil) {
+        self.artifact = artifact
+        self.baseline = baseline
+        self.recordedAt = recordedAt
+        self.updateInputs = updateInputs
+    }
+
+    func follows(_ prior: SentinelTrialRecord) -> Bool {
+        guard let baseline, prior.artifact.matches(baseline) else { return false }
+        if let updateInputs {
+            return prior.artifact.permitsUpdate(to: artifact, inputs: updateInputs, now: recordedAt)
+        }
+        return prior.artifact.permitsRenewal(to: artifact, now: recordedAt)
+    }
 }
 
 enum SentinelTrialJournal {
@@ -108,9 +149,8 @@ enum SentinelTrialJournal {
         for _ in 0..<128 {
             let record = try read(cursor)
             if let prior {
-                guard let baseline = record.baseline, prior.artifact.matches(baseline),
-                      prior.artifact.permitsRenewal(to: record.artifact, now: record.recordedAt) else { throw failure() }
-            } else if record.baseline != nil { throw failure() }
+                guard record.follows(prior) else { throw failure() }
+            } else if record.baseline != nil || record.updateInputs != nil { throw failure() }
             let next = cursor.appendingPathComponent("renewal", isDirectory: true)
             // If another attempt is recorded, only a matching later launch can settle it.
             if fm.fileExists(atPath: next.path) {
