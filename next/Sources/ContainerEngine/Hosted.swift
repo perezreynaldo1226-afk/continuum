@@ -1,0 +1,125 @@
+// Hosted apps: each app Continuum runs inside itself has its own folder under Continuum's storage, with the app
+// in App/ and its data in Data/, apart from Continuum's data and every other app's. A launch is a one-time request
+// that Continuum takes when it starts, before any of its own screens; ContainerRuntime then runs the app.
+//
+// Only apps whose program is built to be loaded (a library) can be run for now. An ordinary app program has to be
+// converted and then signed with the owner's certificate first; that comes with the certificate.
+
+import ContinuumCore
+import ContinuumPackage
+import Foundation
+
+public struct HostedApp: Codable, Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let name: String
+    public let bundleIdentifier: String
+    /// The app folder's name (like Sentinel.app) and its program's name.
+    public let appFolder: String
+    public let executable: String
+    public let source: PackageDigest
+    public let preparedAt: Date
+
+    /// Where its data is, for the shared Installation record.
+    public var dataLocation: Installation.DataLocation { .hosted(folder: "Hosted/\(id.uuidString)/Data") }
+}
+
+public struct HostedStore: Sendable {
+    public let root: URL
+    public init(root: URL) { self.root = root }
+
+    static func refuse(_ why: String) -> EngineError { EngineError(.container, .invalidPackage, why) }
+
+    var hosted: URL { root.appendingPathComponent("Hosted", isDirectory: true) }
+    func folder(_ id: UUID) -> URL { hosted.appendingPathComponent(id.uuidString, isDirectory: true) }
+    public func bundle(_ app: HostedApp) -> URL {
+        folder(app.id).appendingPathComponent("App/Payload", isDirectory: true).appendingPathComponent(app.appFolder, isDirectory: true)
+    }
+    public func data(_ app: HostedApp) -> URL { folder(app.id).appendingPathComponent("Data", isDirectory: true) }
+    var request: URL { hosted.appendingPathComponent("launch.json") }
+
+    /// Unpacks `package` (inspected as `report`) as hosted app `id`, with an empty data folder of its own.
+    public func prepare(_ package: URL, report: PackageReport, id: UUID, now: Date = Date()) throws -> HostedApp {
+        let manager = FileManager.default
+        if case .failure(let why)? = ContainerEngine().assess(report)[.hosted] { throw why }
+        try manager.createDirectory(at: hosted, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let folder = folder(id)
+        guard !manager.fileExists(atPath: folder.path) else { throw Self.refuse("That app is already prepared.") }
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            let unpacked = try ContainerEngine().unpack(package, report: report, into: folder.appendingPathComponent("App"))
+            let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: unpacked.appendingPathComponent("Info.plist")),
+                                                                  format: nil) as? [String: Any]
+            guard let executable = info?["CFBundleExecutable"] as? String, !executable.contains("/") else {
+                throw Self.refuse("The app doesn't name its program.")
+            }
+            try Self.checkLoadableProgram(unpacked.appendingPathComponent(executable))
+            let data = folder.appendingPathComponent("Data")
+            for path in ["Documents", "Library/Preferences", "Library/Caches", "tmp"] {
+                try manager.createDirectory(at: data.appendingPathComponent(path), withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+            }
+            let app = HostedApp(id: id, name: report.name, bundleIdentifier: report.app.identifier, appFolder: unpacked.lastPathComponent,
+                                executable: executable, source: report.digest, preparedAt: now)
+            try JSONEncoder().encode(app).write(to: folder.appendingPathComponent("app.json"), options: .atomic)
+            return app
+        } catch {
+            try? manager.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    /// A program Continuum can load: a thin arm64 library. An ordinary app program is refused with the reason.
+    public static func checkLoadableProgram(_ program: URL) throws {
+        let handle = try FileHandle(forReadingFrom: program)
+        defer { try? handle.close() }
+        let header = try handle.read(upToCount: 16) ?? Data()
+        guard header.count == 16, header.u32(0) == 0xFEED_FACF, header.u32(4) == 0x0100_000C else {
+            throw refuse("Its program isn't a single arm64 program.")
+        }
+        switch header.u32(12) {
+        case 6: return
+        case 2: throw refuse("Its program is an ordinary app program. Running it inside Continuum needs it converted and signed with your certificate, which isn't built yet.")
+        default: throw refuse("Its program is neither an app nor a library.")
+        }
+    }
+
+    public func apps() -> [HostedApp] {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: hosted, includingPropertiesForKeys: nil)) ?? []
+        return folders.compactMap { try? JSONDecoder().decode(HostedApp.self, from: Data(contentsOf: $0.appendingPathComponent("app.json"))) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Removes the app and, unless `keepingData`, its data.
+    public func remove(_ app: HostedApp, keepingData: Bool = false) throws {
+        let manager = FileManager.default
+        if keepingData {
+            try manager.removeItem(at: folder(app.id).appendingPathComponent("App"))
+            try manager.removeItem(at: folder(app.id).appendingPathComponent("app.json"))
+        } else {
+            try manager.removeItem(at: folder(app.id))
+        }
+        if let pending = try? JSONDecoder().decode(UUID.self, from: Data(contentsOf: request)), pending == app.id {
+            try? manager.removeItem(at: request)
+        }
+    }
+
+    /// Asks for `app` to run the next time Continuum starts.
+    public func requestLaunch(_ app: HostedApp) throws {
+        guard apps().contains(app) else { throw Self.refuse("That app isn't prepared.") }
+        try JSONEncoder().encode(app.id).write(to: request, options: .atomic)
+    }
+
+    /// The app asked for, if any. The request is used up: a failed start doesn't repeat at the next launch.
+    public func takeLaunch() -> HostedApp? {
+        guard let data = try? Data(contentsOf: request) else { return nil }
+        try? FileManager.default.removeItem(at: request)
+        guard let id = try? JSONDecoder().decode(UUID.self, from: data) else { return nil }
+        return apps().first { $0.id == id }
+    }
+}
+
+private extension Data {
+    func u32(_ at: Int) -> UInt32 {
+        (0..<4).reduce(UInt32(0)) { $0 | UInt32(self[startIndex + at + $1]) << (8 * UInt32($1)) }
+    }
+}

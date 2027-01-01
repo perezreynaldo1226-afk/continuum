@@ -1,15 +1,34 @@
 // Continuum Next for iPhone: the first host. The Library (import from Files, repositories, updates) is Gemini's
-// LibraryUI over the shared engines; Engines lists what each engine can do. Nothing here signs, installs or uses an
-// account yet.
+// LibraryUI over the shared engines; Hosted runs apps inside Continuum, each with its own data; Engines lists what
+// each engine can do. Nothing here signs, installs or uses an account yet.
 
 import ContainerEngine
+import ContainerRuntime
 import ContinuumCore
 import LibraryEngine
 import LibraryUI
 import SigningEngine
 import SwiftUI
 
+/// Before any of Continuum's own interface: if a hosted app was asked for, it runs instead, in this process.
 @main
+enum HostEntry {
+    static let hosted = HostedStore(root: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0])
+
+    static func main() {
+        if let app = hosted.takeLaunch() {
+            do {
+                let loaded = try HostedRuntime.load(app, store: hosted)
+                HostedRuntime.run(app, store: hosted, loaded: loaded)
+            } catch {
+                // Continuum starts as usual and says why.
+                UserDefaults.standard.set((error as? HostedRuntime.Failure)?.reason ?? "\(app.name) couldn't start.", forKey: "hostedFailure")
+            }
+        }
+        ContinuumNextApp.main()
+    }
+}
+
 struct ContinuumNextApp: App {
     @StateObject private var library = LibraryHost.make()
     @State private var tab = "library"
@@ -18,20 +37,92 @@ struct ContinuumNextApp: App {
         WindowGroup {
             TabView(selection: $tab) {
                 LibraryRootView(viewModel: library).tabItem { Label("Library", systemImage: "square.stack") }.tag("library")
+                HostedView(library: library).tabItem { Label("Hosted", systemImage: "shippingbox") }.tag("hosted")
                 EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
             }
             #if targetEnvironment(simulator)
             // Simulator only, for demonstrations: CONTINUUM_IMPORT=path1:path2 imports those files at launch,
-            // CONTINUUM_TAB=engines shows the Engines tab.
+            // CONTINUUM_TAB=engines shows the Engines tab, CONTINUUM_HOST=1 prepares every Library app that can be
+            // hosted and asks for the first to run at the next launch.
             .task {
                 let environment = ProcessInfo.processInfo.environment
                 await library.reload()
                 for path in (environment["CONTINUUM_IMPORT"] ?? "").split(separator: ":") {
                     _ = await library.importPackage(from: URL(fileURLWithPath: String(path)))
                 }
+                if environment["CONTINUUM_HOST"] == "1" {
+                    for entry in library.entries { try? HostedView.prepare(entry, library: library) }
+                    if let first = HostEntry.hosted.apps().first { try? HostEntry.hosted.requestLaunch(first) }
+                }
                 if let wanted = environment["CONTINUUM_TAB"] { tab = wanted }
             }
             #endif
+        }
+    }
+}
+
+// MARK: Hosted
+
+struct HostedView: View {
+    @ObservedObject var library: LibraryViewModel
+    @State private var apps = HostEntry.hosted.apps()
+    @State private var problem = UserDefaults.standard.string(forKey: "hostedFailure")
+    @State private var starting: HostedApp?
+
+    /// Prepares a Library app to run inside Continuum, with an empty data folder of its own.
+    static func prepare(_ entry: CatalogEntry, library: LibraryViewModel) throws {
+        guard !HostEntry.hosted.apps().contains(where: { $0.id == entry.id }) else { return }
+        guard let package = library.importer.stagedURL(for: entry) else { throw EngineError(.container, .invalidPackage, "The Library has no copy of it.") }
+        let report = try ContainerEngine().inspect(package)
+        guard report.digest == entry.record.source else { throw EngineError(.container, .invalidPackage, "The Library's copy changed.") }
+        _ = try HostEntry.hosted.prepare(package, report: report, id: entry.id)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(apps) { app in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name).font(.headline)
+                                Text(app.bundleIdentifier).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Run") { starting = app }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .onDelete { offsets in
+                        for app in offsets.map({ apps[$0] }) { try? HostEntry.hosted.remove(app) }
+                        apps = HostEntry.hosted.apps()
+                    }
+                } footer: {
+                    Text("Each app runs inside Continuum with its own data, apart from Continuum's and every other app's. Removing one deletes its data.")
+                }
+                let candidates = library.entries.filter { entry in !apps.contains { $0.id == entry.id } }
+                if !candidates.isEmpty {
+                    Section("From the Library") {
+                        ForEach(candidates) { entry in
+                            Button("Prepare \(entry.record.name)") {
+                                do { try Self.prepare(entry, library: library) } catch { problem = (error as? EngineError)?.message ?? "It couldn't be prepared." }
+                                apps = HostEntry.hosted.apps()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Hosted")
+            .overlay { if apps.isEmpty && library.entries.isEmpty { ContentUnavailableView("Nothing hosted", systemImage: "shippingbox", description: Text("Import an app in the Library first.")) } }
+            .onAppear { apps = HostEntry.hosted.apps() }
+            .alert("Run \(starting?.name ?? "")?", isPresented: Binding(get: { starting != nil }, set: { if !$0 { starting = nil } })) {
+                Button("Close and Run") {
+                    if let app = starting { try? HostEntry.hosted.requestLaunch(app); exit(0) }
+                }
+                Button("Cancel", role: .cancel) { starting = nil }
+            } message: { Text("Continuum closes. Open it again and \(starting?.name ?? "the app") starts inside it. To come back to Continuum, close the app and open Continuum again.") }
+            .alert("Couldn't run", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") } })) {
+                Button("OK") { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") }
+            } message: { Text(problem ?? "") }
         }
     }
 }

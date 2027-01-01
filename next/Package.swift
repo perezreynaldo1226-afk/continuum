@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "ContinuumCore", targets: ["ContinuumCore"]),
         .library(name: "ContinuumPackage", targets: ["ContinuumPackage"]),
         .library(name: "ContainerEngine", targets: ["ContainerEngine"]),
+        .library(name: "ContainerRuntime", targets: ["ContainerRuntime"]),
         .library(name: "SigningEngine", targets: ["SigningEngine"]),
         .library(name: "DataEngine", targets: ["DataEngine"]),
         .library(name: "LibraryEngine", targets: ["LibraryEngine"]),
@@ -20,6 +21,8 @@ let package = Package(
         // Portable package, signature and profile readers, shared by every engine and both hosts.
         .target(name: "ContinuumPackage"),
         .target(name: "ContainerEngine", dependencies: ["ContinuumCore", "ContinuumPackage"]),
+        // Runs a hosted app inside the host's own process (the iPhone app calls it first thing at launch).
+        .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContinuumCore"]),
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
         // App data: backup, restore and encrypted export, from our phase 4 work.
         .target(name: "DataEngine"),
@@ -30,7 +33,7 @@ let package = Package(
         .testTarget(name: "DataEngineTests", dependencies: ["DataContractTests"]),
         .testTarget(name: "ContinuumPackageTests", dependencies: ["ContinuumPackage"]),
         .testTarget(name: "ContinuumCoreTests", dependencies: ["ContinuumCore"]),
-        .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine", "ContinuumPackage"]),
+        .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine", "ContainerRuntime", "ContinuumPackage"]),
         .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContinuumPackage"]),
         .testTarget(name: "LibraryEngineTests", dependencies: ["LibraryEngine", "ContinuumCore"]),
         .testTarget(name: "LibraryUITests", dependencies: ["LibraryUI", "LibraryEngine", "ContinuumCore"]),
