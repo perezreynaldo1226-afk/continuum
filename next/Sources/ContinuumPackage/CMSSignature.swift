@@ -14,7 +14,7 @@ public enum CMSSignature {
     /// `certificates`: the signing certificate's DER first, then any intermediates to include.
     public static func build(directories: [Data], certificates: [Data], signingTime: Date,
                              sign: (Data) throws -> Data) throws -> Data {
-        guard let first = directories.first, let leaf = certificates.first else { throw Problem(reason: "nothing to sign") }
+        guard !directories.isEmpty, let leaf = certificates.first else { throw Problem(reason: "nothing to sign") }
         let (issuer, serial) = try issuerAndSerial(leaf)
         let sha256 = oid([2, 16, 840, 1, 101, 3, 4, 2, 1])
         let data = oid([1, 2, 840, 113549, 1, 7, 1])
