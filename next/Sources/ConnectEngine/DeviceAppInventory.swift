@@ -62,11 +62,28 @@ extension MacCoreDeviceInventory {
     /// Apple does not provide an atomic no-replacement or transport-lock primitive here.
     public func requireFreshTrialTarget(device: DeviceRecord.ID, transport: DeviceRecord.Transport,
                                         profileDevices: [String], identifier: String) throws {
+        if transport == .network { try WirelessTrialGate.requireCableFree() }
         _ = try CoreDeviceInventoryReport.matchProfileTarget(Self.readReport(arguments: ["list", "devices"]),
                                                              device: device, transport: transport, profileDevices: profileDevices)
         guard try Self.readApp(device: device, identifier: identifier) == nil else {
             throw EngineError(.connect, .device, "The selected app is already listed on this device; no trial was dispatched.")
         }
+    }
+
+    /// Synchronous final read-only observation for a renewal worker.
+    public func requireRenewalTarget(device: DeviceRecord.ID, profileDevices: [String],
+                                     identifier: String) throws -> DeviceAppObservation {
+        try WirelessTrialGate.requireCableFree()
+        _ = try CoreDeviceInventoryReport.matchProfileTarget(Self.readReport(arguments: ["list", "devices"]),
+                                                             device: device, transport: .network, profileDevices: profileDevices)
+        guard let app = try Self.readApp(device: device, identifier: identifier) else {
+            throw EngineError(.connect, .device, "The existing Sentinel installation is not listed.")
+        }
+        guard app.builtByDeveloper == true else {
+            throw EngineError(.connect, .identity, "The installed Sentinel is not reported as a development app.")
+        }
+        try WirelessTrialGate.requireCableFree()
+        return app
     }
 
     /// Query only the explicitly selected app on the explicitly selected device.
