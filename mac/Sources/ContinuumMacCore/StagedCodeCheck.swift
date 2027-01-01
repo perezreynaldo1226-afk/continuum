@@ -41,6 +41,13 @@ public enum StagedCodeCheck {
                   systemToolUsed: true, runner: { $0.run() })
     }
 
+    // Only the disposable hosted-runner certificate fixture calls this.
+    // Static signature and exact leaf proof are distinct from Apple identity.
+    static func probeDisposableCMS(candidate: Data, plan: InstallPlan, requestedEntitlements: Data, leaf: Data) throws -> StagedCodeCheckReport {
+        try probe(candidate: candidate, plan: plan, requestedEntitlements: requestedEntitlements, fixtureLeaf: leaf,
+                  systemToolUsed: true, runner: { $0.run() })
+    }
+
     // Internal injection for adversarial tests. An injected success is labelled
     // simulated, not evidence that Apple's verifier ran.
     static func probe(candidate: Data, plan: InstallPlan,
@@ -48,7 +55,7 @@ public enum StagedCodeCheck {
         try probe(candidate: candidate, plan: plan, requestedEntitlements: nil, systemToolUsed: false, runner: runner)
     }
 
-    private static func probe(candidate: Data, plan: InstallPlan, requestedEntitlements: Data?, systemToolUsed: Bool,
+    private static func probe(candidate: Data, plan: InstallPlan, requestedEntitlements: Data?, fixtureLeaf: Data? = nil, systemToolUsed: Bool,
                               runner: (BoundedProcess) -> ProcessOutcome) throws -> StagedCodeCheckReport {
         guard let expected = plan.signedSHA256, validDigest(expected), validDigest(plan.packageSHA256),
               validDigest(plan.signerSHA256), plan.profiles.count == 1,
@@ -137,7 +144,11 @@ public enum StagedCodeCheck {
         try compareTree(workspace, app: app, expected: expectedFiles, executable: evidence.app.executable)
         if let requestedEntitlements {
             guard let program = expectedFiles[evidence.app.executable] else { throw SigningIdentityProblem.unsupportedExecutable }
-            try StagedIdentityVerifier.verify(app: app, program: program, plan: plan, requested: requestedEntitlements, runner: runner)
+            if let fixtureLeaf {
+                try StagedIdentityVerifier.verifyDisposableCMS(app: app, program: program, plan: plan, requested: requestedEntitlements, leaf: fixtureLeaf, runner: runner)
+            } else {
+                try StagedIdentityVerifier.verify(app: app, program: program, plan: plan, requested: requestedEntitlements, runner: runner)
+            }
         }
 
         // Fail if the verifier (or a concurrent change) changed any byte,
@@ -146,7 +157,7 @@ public enum StagedCodeCheck {
         try compareTree(workspace, app: app, expected: expectedFiles, executable: evidence.app.executable)
         return StagedCodeCheckReport(candidateSHA256: expected, planDigest: plan.digest,
                                      checkedFiles: expectedFiles.count, systemToolUsed: systemToolUsed,
-                                     identityMatched: requestedEntitlements != nil)
+                                     identityMatched: requestedEntitlements != nil && fixtureLeaf == nil)
     }
 
     static func makeDirectory(_ url: URL) throws {

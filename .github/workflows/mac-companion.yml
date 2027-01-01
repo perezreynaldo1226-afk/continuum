@@ -45,3 +45,8 @@ jobs:
           folder="$(mktemp -d)"
           trap 'rm -rf -- "$folder"' EXIT
           bash mac/Fixtures/DeviceTrial/build.sh "$folder"
+      - name: Qualify disposable certificate-based local signing (hosted runner only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash mac/Fixtures/DeviceTrial/hosted-cms-trial.sh

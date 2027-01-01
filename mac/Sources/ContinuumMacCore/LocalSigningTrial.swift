@@ -1,5 +1,7 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 enum LocalSigningTrialProblem: Error, Equatable, Sendable {
     case invalidPlan, unsupportedOriginal, unsafeTree, toolFailed, wrongEntitlements, tooLarge
@@ -14,6 +16,7 @@ struct LocalSigningTrialResult: Sendable {
     let equivalence: SigningEquivalenceReport
     let staticVerification: StagedCodeCheckReport
     let systemSignerUsed: Bool
+    let disposableCertificateMatched: Bool
     let installEligible = false
 }
 
@@ -37,9 +40,36 @@ enum LocalSigningTrial {
                  draft: draft, systemSignerUsed: false, runner: runner)
     }
 
+    private struct DisposableCMS {
+        let keychain: URL
+        let leaf: Data
+        var selector: String { Insecure.SHA1.hash(data: leaf).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    // No keychain selector is exposed in the Mac application. This is gated
+    // to the actual hosted runner's unique generated fixture certificate.
+    static func signHostedCMS(original: Data, replacementProfile: Data, entitlements: Data, draft: InstallPlan,
+                              keychain: URL, leaf: Data) throws -> LocalSigningTrialResult {
+        let env = ProcessInfo.processInfo.environment
+        guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted",
+              draft.appIdentifier == DeviceTrialReportCheck.identifier, keychain.isFileURL,
+              let temp = env["RUNNER_TEMP"], keychain.path.hasPrefix(temp + "/continuum-cms."),
+              keychain.lastPathComponent == "fixture.keychain-db",
+              env["CONTINUUM_CI_CMS_KEYCHAIN"] == keychain.path,
+              SigningIdentityMatcher.digest(leaf) == draft.signerSHA256,
+              let cert = SecCertificateCreateWithData(nil, leaf as CFData) else { throw LocalSigningTrialProblem.invalidPlan }
+        var name: CFString?
+        guard SecCertificateCopyCommonName(cert, &name) == errSecSuccess,
+              let name, (name as String).hasPrefix("Continuum Disposable Code Signing ") else {
+            throw LocalSigningTrialProblem.invalidPlan
+        }
+        return try sign(original: original, replacementProfile: replacementProfile, entitlements: entitlements, draft: draft,
+                        systemSignerUsed: true, cms: DisposableCMS(keychain: keychain, leaf: leaf), runner: { $0.run() })
+    }
+
     private static func sign(original: Data, replacementProfile: Data, entitlements: Data, draft: InstallPlan,
-                             systemSignerUsed: Bool, runner: (BoundedProcess) -> ProcessOutcome) throws -> LocalSigningTrialResult {
-        guard draft.signedSHA256 == nil, draft.signerSHA256 == fixtureSigner,
+                             systemSignerUsed: Bool, cms: DisposableCMS? = nil, runner: (BoundedProcess) -> ProcessOutcome) throws -> LocalSigningTrialResult {
+        guard draft.signedSHA256 == nil, draft.signerSHA256 == (cms.map { SigningIdentityMatcher.digest($0.leaf) } ?? fixtureSigner),
               draft.transportBinding == nil, draft.refreshBinding == nil, draft.budget == ResourceBudget(),
               draft.profiles.count == 1, !replacementProfile.isEmpty,
               replacementProfile.count <= SigningRehearsal.largest,
@@ -116,9 +146,11 @@ enum LocalSigningTrial {
             try StagedCodeCheck.writeNew(content, to: app.appendingPathComponent(name), mode: name == executable ? 0o700 : 0o600)
         }
         try StagedCodeCheck.writeNew(requested, to: entitlementFile, mode: 0o600)
+        var arguments = ["--force", "--sign", cms?.selector ?? "-", "--timestamp=none", "--identifier", draft.appIdentifier]
+        if let cms { arguments += ["--keychain", cms.keychain.path] }
+        arguments += ["--entitlements", entitlementFile.path, app.path]
         let command = BoundedProcess(executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: ["--force", "--sign", "-", "--timestamp=none", "--identifier", draft.appIdentifier,
-                        "--entitlements", entitlementFile.path, app.path], timeout: 30, limit: 256 * 1024)
+            arguments: arguments, timeout: 30, limit: 256 * 1024)
         guard case let .exited(status, _, _, truncated) = runner(command), status == 0, !truncated else {
             throw LocalSigningTrialProblem.toolFailed
         }
@@ -140,16 +172,22 @@ enum LocalSigningTrial {
             output[root + name] = bytes
         }
         guard let signed = output[root + executable], let actual = try? CodeSignatureReader.claims(signed),
-              actual.identifier == draft.appIdentifier, actual.kind == .adhoc,
+              actual.identifier == draft.appIdentifier, actual.kind == (cms == nil ? .adhoc : .cms),
               let xml = actual.entitlements, let plist = EntitlementPlist.read(xml),
               EntitlementPlist.equal(requestedPlist, plist) else { throw LocalSigningTrialProblem.wrongEntitlements }
         let candidate = try StoredSigningArchive.encode(output, executable: root + executable)
         var plan = draft
         plan.signedSHA256 = SigningIdentityMatcher.digest(candidate)
         let equivalence = try SigningRehearsal.qualifyEquivalence(original: source, candidate: candidate, plan: plan)
-        let verification = try StagedCodeCheck.probe(candidate: candidate, plan: plan)
+        let verification: StagedCodeCheckReport
+        if let cms {
+            verification = try StagedCodeCheck.probeDisposableCMS(candidate: candidate, plan: plan, requestedEntitlements: requested, leaf: cms.leaf)
+        } else {
+            verification = try StagedCodeCheck.probe(candidate: candidate, plan: plan)
+        }
         return LocalSigningTrialResult(candidate: candidate, candidateSHA256: plan.signedSHA256!,
-                                       equivalence: equivalence, staticVerification: verification, systemSignerUsed: systemSignerUsed)
+                                       equivalence: equivalence, staticVerification: verification, systemSignerUsed: systemSignerUsed,
+                                       disposableCertificateMatched: cms != nil)
     }
 
     private static func names(_ url: URL) throws -> Set<String> {

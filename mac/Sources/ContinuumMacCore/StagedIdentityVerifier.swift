@@ -19,6 +19,32 @@ enum StagedIdentityVerifier {
         }
         try SigningIdentityMatcher.matchClaims(claims, plan: plan, requested: requested)
 
+        let actual = try display(app: app, runner: runner)
+        try SigningIdentityMatcher.matchSystem(display: actual.display, entitlements: actual.entitlements,
+                                              leafDER: actual.leaf, plan: plan, requested: requested)
+    }
+
+    // A real, non-Apple disposable leaf can prove local CMS and exact
+    // entitlement readback, but not Apple team or provisioning authority.
+    // Never relax the production identity matcher above to accept it.
+    static func verifyDisposableCMS(app: URL, program: Data, plan: InstallPlan, requested: Data, leaf: Data,
+                                    runner: (BoundedProcess) -> ProcessOutcome) throws {
+        let expected = try SigningIdentityMatcher.requested(requested, plan: plan)
+        guard program.u32(0) == 0xFEED_FACF, program.u32(4) == 0x0100_000C,
+              let claims = try? CodeSignatureReader.claims(program), claims.kind == .cms, !claims.adhoc,
+              claims.identifier == plan.appIdentifier, claims.cdhashes.count == 1,
+              let xml = claims.entitlements, let plist = EntitlementPlist.read(xml),
+              EntitlementPlist.equal(expected, plist) else { throw SigningIdentityProblem.missingSignatureEvidence }
+        let actual = try display(app: app, runner: runner)
+        guard actual.leaf == leaf, SigningIdentityMatcher.digest(actual.leaf) == plan.signerSHA256 else {
+            throw SigningIdentityProblem.wrongCertificate
+        }
+        guard let verified = EntitlementPlist.read(actual.entitlements), EntitlementPlist.equal(expected, verified) else {
+            throw SigningIdentityProblem.wrongEntitlements
+        }
+    }
+
+    private static func display(app: URL, runner: (BoundedProcess) -> ProcessOutcome) throws -> (display: Data, entitlements: Data, leaf: Data) {
         var template = Array(FileManager.default.temporaryDirectory
             .appendingPathComponent("continuum-signing-leaf.XXXXXX").path.utf8CString)
         guard let path = template.withUnsafeMutableBufferPointer({ buffer -> String? in
@@ -40,8 +66,7 @@ enum StagedIdentityVerifier {
         guard SecCertificateCreateWithData(nil, leaf as CFData) != nil else {
             throw SigningIdentityProblem.missingSignatureEvidence
         }
-        try SigningIdentityMatcher.matchSystem(display: stderr, entitlements: stdout, leafDER: leaf,
-                                              plan: plan, requested: requested)
+        return (stderr, stdout, leaf)
     }
 
     private static func readLeaf(_ url: URL) throws -> Data {

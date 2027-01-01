@@ -242,4 +242,46 @@ final class StagedCodeCheckTests: XCTestCase {
             return command.run()
         }) { XCTAssertEqual($0 as? LocalSigningTrialProblem, .unsafeTree) }
     }
+
+    // Separate hosted-Mac CI step creates the disposable CA and leaf in a
+    // private ephemeral keychain. This test never selects the login keychain.
+    func testRealHostedCMSFixture() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted",
+              let appPath = env["CONTINUUM_CI_CMS_SOURCE_APP"],
+              let keychainPath = env["CONTINUUM_CI_CMS_KEYCHAIN"],
+              let leafPath = env["CONTINUUM_CI_CMS_CERT"] else {
+            throw XCTSkip("disposable hosted CMS identity not provided")
+        }
+        let app = URL(fileURLWithPath: appPath)
+        let leaf = try Data(contentsOf: URL(fileURLWithPath: leafPath))
+        var zip = ZipFixture()
+        for name in ["Info.plist", "DeviceTrial", "embedded.mobileprovision", "_CodeSignature/CodeResources"] {
+            zip.add("Payload/DeviceTrial.app/" + name, try Data(contentsOf: app.appendingPathComponent(name)), method: 0)
+        }
+        let original = zip.bytes
+        let replacementProfile = Data("synthetic replacement profile, NOT Apple authorization".utf8)
+        let id = DeviceTrialReportCheck.identifier
+        let entitlements = PackageInspectionTests.plist([
+            "application-identifier": "FIXTURE." + id,
+            "com.apple.developer.team-identifier": "FIXTURE",
+            "get-task-allow": true
+        ])
+        let draft = InstallPlan(kind: .fresh, device: "disposable-hosted-fixture", appIdentifier: id, version: "1.0", build: "1",
+            packageSHA256: sha(original), signedSHA256: nil, signerSHA256: sha(leaf), profiles: ["host": sha(replacementProfile)],
+            budget: ResourceBudget(), before: nil,
+            signingPolicy: SigningPolicy(team: "FIXTURE", applicationIdentifier: "FIXTURE." + id, entitlementsSHA256: sha(entitlements)))
+        let result = try LocalSigningTrial.signHostedCMS(original: original, replacementProfile: replacementProfile,
+            entitlements: entitlements, draft: draft, keychain: URL(fileURLWithPath: keychainPath), leaf: leaf)
+        XCTAssertTrue(result.systemSignerUsed)
+        XCTAssertTrue(result.disposableCertificateMatched)
+        XCTAssertTrue(result.staticVerification.systemToolUsed)
+        XCTAssertFalse(result.staticVerification.identityMatched) // no Apple team identity claim
+        XCTAssertFalse(result.installEligible)
+        XCTAssertFalse(result.equivalence.installEligible)
+        let signedZip = try ZipArchive(data: result.candidate)
+        let program = try signedZip.read(try XCTUnwrap(signedZip.entries.first { $0.name == "Payload/DeviceTrial.app/DeviceTrial" }))
+        XCTAssertEqual(try CodeSignatureReader.claims(program).kind, .cms)
+        XCTAssertEqual(result.equivalence.candidateSHA256, sha(program))
+    }
 }
