@@ -1,0 +1,75 @@
+name: Mac companion offline tests
+on:
+  push:
+    branches: ['chatgpt/mac-execution-safety']
+    paths:
+      - 'mac/**'
+      - '.github/workflows/mac-companion.yml'
+  workflow_dispatch:
+    inputs:
+      certificate_trial:
+        description: 'Run the separate disposable certificate trial (no trust changes; may fail qualification)'
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: mac-companion-offline-${{ github.ref }}
+  # This is independent, disposable, offline CI; superseded branch runs need not block the latest commit.
+  cancel-in-progress: true
+jobs:
+  test:
+    # Standard Apple Silicon hosted runner, not the iPhone qualification queue.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Record toolchain and revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+      - name: Build and run offline Mac fixtures
+        working-directory: mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CONTINUUM_TEST_IPA CONTINUUM_TEST_SHA256
+          CONTINUUM_CI_READ_MUX=1 swift test --jobs 2
+      - name: Build disposable iOS device-evidence fixture (ad-hoc only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder="$(mktemp -d)"
+          trap 'rm -rf -- "$folder"' EXIT
+          bash mac/Fixtures/DeviceTrial/build.sh "$folder"
+      - name: Package native Mac review app (ad-hoc only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash mac/build-review-app.sh "$RUNNER_TEMP/continuum-review-$GITHUB_SHA"
+      - name: Upload Mac review package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Continuum-Review-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/continuum-review-${{ github.sha }}/Continuum-Review.zip
+            ${{ runner.temp }}/continuum-review-${{ github.sha }}/Continuum-Review.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Qualify disposable certificate-based local signing (hosted runner only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.certificate_trial }}
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash mac/Fixtures/DeviceTrial/hosted-cms-trial.sh

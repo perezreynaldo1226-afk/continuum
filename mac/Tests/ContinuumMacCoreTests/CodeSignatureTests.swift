@@ -134,4 +134,61 @@ final class CodeSignatureTests: XCTestCase {
         guard case let .success(c)? = e.claims[""] else { return XCTFail() }
         XCTAssertEqual(c.identifier, "com.example.tool")
     }
+
+    // Small synthetic structures: these boundary tests need no compiler or signing identity.
+    private func be(_ n: UInt32) -> Data { Data(withUnsafeBytes(of: n.bigEndian, Array.init)) }
+    private func beWide(_ n: UInt64) -> Data { Data(withUnsafeBytes(of: n.bigEndian, Array.init)) }
+    private func le(_ n: UInt32) -> Data { Data(withUnsafeBytes(of: n.littleEndian, Array.init)) }
+
+    private func fat64(_ ranges: [(UInt64, UInt64)]) -> Data {
+        var d = be(0xCAFE_BABF) + be(UInt32(ranges.count))
+        for (offset, size) in ranges {
+            d += be(0) + be(0) + beWide(offset) + beWide(size) + be(0) + be(0)
+        }
+        d += Data(repeating: 0, count: 128)
+        return d
+    }
+
+    func testFat64RangesAreCheckedBeforeConversion() throws {
+        XCTAssertEqual(try CodeSignatureReader.sliceRanges(fat64([(72, 8), (80, 8)])), [72..<80, 80..<88])
+        for bad in [fat64([(UInt64.max, 8)]), fat64([(40, UInt64.max)]), fat64([(8, 8)])] {
+            XCTAssertThrowsError(try CodeSignatureReader.sliceRanges(bad)) {
+                XCTAssertEqual($0 as? SignatureProblem, .malformed("slice range"))
+            }
+        }
+        XCTAssertThrowsError(try CodeSignatureReader.sliceRanges(Data(fat64([(72, 8), (80, 8)]).prefix(40)))) {
+            XCTAssertEqual($0 as? SignatureProblem, .malformed("slice table"))
+        }
+        XCTAssertThrowsError(try CodeSignatureReader.sliceRanges(fat64([(72, 16), (80, 8)]))) {
+            XCTAssertEqual($0 as? SignatureProblem, .malformed("overlapping slices"))
+        }
+    }
+
+    func testUndersizedSignatureCommandIsRefused() {
+        // A Mach-O with a command that claims to be 8 bytes rather than the required 16.
+        var d = le(0xFEED_FACF) + Data(repeating: 0, count: 12)
+        d += le(1) + le(8) + Data(repeating: 0, count: 8)
+        d += le(0x1D) + le(8)
+        XCTAssertThrowsError(try CodeSignatureReader.claims(d)) {
+            XCTAssertEqual($0 as? SignatureProblem, .malformed("signature command size"))
+        }
+    }
+
+    func testSuperblobRejectsAliasAndOverlappingSlots() {
+        func blob(_ secondType: UInt32, _ secondOffset: UInt32) -> Data {
+            var d = be(0xFADE_0CC0) + be(44) + be(2)
+            d += be(1) + be(28) + be(secondType) + be(secondOffset)
+            d += be(0xFADE_0B01) + be(16) + be(0xFADE_0B01) + be(8)
+            return d
+        }
+        for (data, reason) in [(blob(1, 36), "duplicate blob slot"),
+                               (blob(2, 28), "overlapping blobs"),
+                               (blob(2, 36), "overlapping blobs"),
+                               (blob(2, 12), "blob offset")] {
+            XCTAssertThrowsError(try CodeSignatureReader.superBlob(data)) {
+                XCTAssertEqual($0 as? SignatureProblem, .malformed(reason))
+            }
+        }
+    }
+
 }

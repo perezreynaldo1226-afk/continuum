@@ -33,8 +33,10 @@ public enum CodeSignatureReader {
     static let mostSlices = 8
 
     public static func claims(_ data: Data) throws -> SignatureClaims {
-        let slices = try sliceRanges(data)
-        let all = try slices.map { try claims(slice: data.subdata(in: $0)) }
+        // Data slices can have a nonzero startIndex; normalize before using byte offsets.
+        let bytes = Data(data)
+        let slices = try sliceRanges(bytes)
+        let all = try slices.map { try claims(slice: bytes.subdata(in: $0)) }
         guard let first = all.first else { throw SignatureProblem.notAProgram }
         guard all.allSatisfy({ $0.identifier == first.identifier && $0.teamID == first.teamID && $0.adhoc == first.adhoc &&
                                $0.hasCMS == first.hasCMS && $0.entitlements == first.entitlements }) else { throw SignatureProblem.slicesDisagree }
@@ -48,13 +50,22 @@ public enum CodeSignatureReader {
             let wide = d.be32(0) == 0xCAFE_BABF
             let n = Int(d.be32(4))
             guard n > 0, n <= mostSlices else { throw SignatureProblem.malformed("slice count") }
-            return try (0..<n).map { i in
-                let at = 8 + i * (wide ? 32 : 20)
-                let offset = wide ? Int(d.be64(at + 8)) : Int(d.be32(at + 8))
-                let size = wide ? Int(d.be64(at + 16)) : Int(d.be32(at + 12))
-                guard offset >= 0, size > 0, offset <= d.count, size <= d.count - offset else { throw SignatureProblem.malformed("slice range") }
-                return offset ..< offset + size
+            let stride = wide ? 32 : 20, tableEnd = 8 + n * (wide ? 32 : 20)
+            guard tableEnd <= d.count else { throw SignatureProblem.malformed("slice table") }
+            var ranges: [Range<Int>] = []
+            for i in 0..<n {
+                let at = 8 + i * stride
+                let rawOffset = wide ? d.be64(at + 8) : UInt64(d.be32(at + 8))
+                let rawSize = wide ? d.be64(at + 16) : UInt64(d.be32(at + 12))
+                guard let offset = Int(exactly: rawOffset), let size = Int(exactly: rawSize),
+                      offset >= tableEnd, size > 0, offset <= d.count, size <= d.count - offset else {
+                    throw SignatureProblem.malformed("slice range")
+                }
+                let range = offset ..< offset + size
+                guard !ranges.contains(where: { $0.overlaps(range) }) else { throw SignatureProblem.malformed("overlapping slices") }
+                ranges.append(range)
             }
+            return ranges
         default:
             guard d.u32(0) == 0xFEED_FACF else { throw SignatureProblem.notAProgram }
             return [0 ..< d.count]
@@ -64,19 +75,22 @@ public enum CodeSignatureReader {
     static func claims(slice d: Data) throws -> SignatureClaims {
         guard d.u32(0) == 0xFEED_FACF else { throw SignatureProblem.notAProgram }
         let commands = Int(d.u32(16)), size = Int(d.u32(20))
-        guard 32 + size <= d.count, commands <= 4096 else { throw SignatureProblem.malformed("load commands") }
+        guard d.count >= 32, size <= d.count - 32, commands <= 4096, commands <= size / 8 else { throw SignatureProblem.malformed("load commands") }
         var at = 32, signature: Range<Int>?
         for _ in 0..<commands {
+            guard at <= 32 + size - 8 else { throw SignatureProblem.malformed("load command header") }
             let cmd = d.u32(at), length = Int(d.u32(at + 4))
             guard length >= 8, at + length <= 32 + size else { throw SignatureProblem.malformed("load command") }
             if cmd == 0x1D {                         // LC_CODE_SIGNATURE
                 guard signature == nil else { throw SignatureProblem.malformed("two signatures") }
+                guard length == 16 else { throw SignatureProblem.malformed("signature command size") }
                 let off = Int(d.u32(at + 8)), len = Int(d.u32(at + 12))
-                guard len > 0, off <= d.count, len <= d.count - off else { throw SignatureProblem.malformed("signature range") }
+                guard len > 0, off >= 32 + size, off <= d.count, len <= d.count - off else { throw SignatureProblem.malformed("signature range") }
                 signature = off ..< off + len
             }
             at += length
         }
+        guard at == 32 + size else { throw SignatureProblem.malformed("load commands size") }
         guard let range = signature else { throw SignatureProblem.unsigned }
         return try superBlob(d.subdata(in: range))
     }
@@ -86,12 +100,18 @@ public enum CodeSignatureReader {
         let length = Int(s.be32(4)), count = Int(s.be32(8))
         guard length >= 12, length <= s.count, count <= 64, 12 + count * 8 <= length else { throw SignatureProblem.malformed("superblob size") }
         var directories: [(type: UInt32, blob: Data)] = [], entitlements: Data?, cms: Data?
+        let tableEnd = 12 + count * 8
+        var slots = Set<UInt32>(), ranges: [Range<Int>] = []
         for i in 0..<count {
             let type = s.be32(12 + i * 8), offset = Int(s.be32(16 + i * 8))
-            guard offset + 8 <= length else { throw SignatureProblem.malformed("blob offset") }
+            guard slots.insert(type).inserted else { throw SignatureProblem.malformed("duplicate blob slot") }
+            guard offset >= tableEnd, offset <= length - 8 else { throw SignatureProblem.malformed("blob offset") }
             let blobLength = Int(s.be32(offset + 4))
-            guard blobLength >= 8, offset + blobLength <= length else { throw SignatureProblem.malformed("blob length") }
-            let blob = s.subdata(in: offset ..< offset + blobLength), magic = blob.be32(0)
+            guard blobLength >= 8, blobLength <= length - offset else { throw SignatureProblem.malformed("blob length") }
+            let range = offset ..< offset + blobLength
+            guard !ranges.contains(where: { $0.overlaps(range) }) else { throw SignatureProblem.malformed("overlapping blobs") }
+            ranges.append(range)
+            let blob = s.subdata(in: range), magic = blob.be32(0)
             switch (type, magic) {
             case (0, 0xFADE_0C02), (0x1000 ... 0x1004, 0xFADE_0C02): directories.append((type, blob))
             case (5, 0xFADE_7171): entitlements = blob.subdata(in: 8 ..< blob.count)

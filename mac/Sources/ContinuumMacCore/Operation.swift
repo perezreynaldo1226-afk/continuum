@@ -32,13 +32,19 @@ public struct InstallPlan: Codable, Equatable, Sendable {
     public var signerSHA256: String              // The certificate's fingerprint.
     public var profiles: [String: String]        // Role: the profile's SHA-256.
     public var budget: ResourceBudget
+    public var transportBinding: TransportBinding? // Nil for existing simulated plans; real routes require explicit choice.
+    public var signingPolicy: SigningPolicy?       // Nil for legacy/simulated records; required for identity qualification.
+    public var refreshBinding: RefreshBinding?      // Exact in-place refresh evidence; nil for ordinary updates.
     public var before: String?                   // For an update: what the iPhone listed for this app beforehand.
 
     public init(kind: Kind, device: String, appIdentifier: String, version: String, build: String, packageSHA256: String,
-                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?) {
+                signedSHA256: String?, signerSHA256: String, profiles: [String: String], budget: ResourceBudget, before: String?, signingPolicy: SigningPolicy? = nil, transportBinding: TransportBinding? = nil, refreshBinding: RefreshBinding? = nil) {
         (self.kind, self.device, self.appIdentifier, self.version, self.build) = (kind, device, appIdentifier, version, build)
         (self.packageSHA256, self.signedSHA256, self.signerSHA256, self.profiles) = (packageSHA256, signedSHA256, signerSHA256, profiles)
         (self.budget, self.before) = (budget, before)
+        self.signingPolicy = signingPolicy
+        self.transportBinding = transportBinding
+        self.refreshBinding = refreshBinding
     }
 
     // Of the plan's canonical JSON (sorted keys): what a yes is bound to.
@@ -77,6 +83,11 @@ public enum OperationError: Error, Equatable, Sendable {
     case recordNotWritten
     case staleRecord
     case journalUnreadable
+    case operationInProgress
+    case recordAlreadyExists
+    case invalidNewRecord
+    case transportNotReady(TransportBlocker)
+    case refreshNotReady
 }
 
 public struct OperationRecord: Codable, Equatable, Sendable {
@@ -96,7 +107,7 @@ public struct OperationRecord: Codable, Equatable, Sendable {
     public let id: UUID
     public let plan: InstallPlan
     public let planDigest: String
-    public internal(set) var revision = 0       // Raised by one with every write.
+    public internal(set) var revision = 0       // Advances on every write and at least once per transition.
     public private(set) var state: OperationState
     public private(set) var consentDigest: String?
     public private(set) var consentUsed = false
@@ -172,22 +183,48 @@ public struct OperationJournal: Sendable {
         return try body()
     }
 
+    // Separate nonblocking execution lease: held across staging, send, and settlement.
+    // The short journal lock is nested inside this lease, never the reverse. Closing the descriptor
+    // (including on process death) releases the lease; the durable record still prevents replay.
+    func withExecutionLease<T>(_ body: () throws -> T) throws -> T {
+        let fd = Darwin.open(folder.appendingPathComponent(".execution-lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw OperationError.journalUnreadable }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw OperationError.operationInProgress }
+            throw OperationError.journalUnreadable
+        }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
     // A new record, only while nothing else is open.
     public func create(_ record: OperationRecord) throws {
         try locked {
+            guard record.isConsistent, record.state == .inspected, record.steps.count == 1,
+                  record.revision == 0, record.consentDigest == nil, !record.consentUsed else { throw OperationError.invalidNewRecord }
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { throw OperationError.journalUnreadable }
+            guard !names.contains(url(record.id).lastPathComponent) else { throw OperationError.recordAlreadyExists }
             guard open.isEmpty else { throw OperationError.anotherOperationIsOpen }
             try write(record)
         }
     }
 
     // `change` applied to the record as it is on disk, if `copy` is exactly that record; written with the next revision.
-    public func update(_ copy: OperationRecord, _ change: (inout OperationRecord) throws -> Void) throws -> OperationRecord {
+    func update(_ copy: OperationRecord, _ change: (inout OperationRecord) throws -> Void) throws -> OperationRecord {
         try locked {
             guard let disk = try? read(copy.id).get() else { throw OperationError.damagedRecord(copy.id.uuidString) }
             guard disk == copy else { throw OperationError.staleRecord }
             var next = disk
             try change(&next)
-            next.revision = disk.revision + 1
+            guard next.id == disk.id, next.plan == disk.plan, next.planDigest == disk.planDigest,
+                  next.steps.starts(with: disk.steps) else { throw OperationError.staleRecord }
+            // A recovery can atomically record awaitingEvidence and corroborated.
+            // Preserve the history lower bound even for multi-transition writes.
+            let advance = max(1, next.steps.count - disk.steps.count)
+            guard disk.revision <= Int.max - advance else { throw OperationError.staleRecord }
+            next.revision = disk.revision + advance
+            guard next.isConsistent else { throw OperationError.damagedRecord(copy.id.uuidString) }
             try write(next)
             return next
         }
@@ -259,7 +296,7 @@ public struct OperationCoordinator: Sendable {
 
     public func begin(_ plan: InstallPlan) throws -> OperationRecord {
         let r = OperationRecord(plan: plan)
-        try journal.create(r)
+        try journal.withExecutionLease { try journal.create(r) }
         return r
     }
 
@@ -267,10 +304,28 @@ public struct OperationCoordinator: Sendable {
 
     public func authorize(_ r: inout OperationRecord, digest: String) throws { r = try journal.update(r) { try $0.authorize(digest: digest) } }
 
-    public func withdraw(_ r: inout OperationRecord) throws { r = try journal.update(r) { try $0.move(to: .withdrawn) } }
+    public func withdraw(_ r: inout OperationRecord) throws {
+        try journal.withExecutionLease { r = try journal.update(r) { try $0.move(to: .withdrawn) } }
+    }
 
     // Claim the yes, stage, record the dispatch, send once, then look. Returns the state it ends in.
     public func run(_ r: inout OperationRecord) throws -> OperationState {
+        try journal.withExecutionLease { try runWhileLeased(&r) }
+    }
+
+    private func runWhileLeased(_ r: inout OperationRecord) throws -> OperationState {
+        // Validate the current persisted copy before asking a route adapter for
+        // fresh read-only evidence. Legacy simulation remains unchanged.
+        if r.plan.transportBinding != nil || r.plan.refreshBinding != nil {
+            let copy = r
+            try journal.locked {
+                guard try journal.read(copy.id).get() == copy else { throw OperationError.staleRecord }
+                guard copy.state == .authorized, !copy.consentUsed else { throw OperationError.consentAlreadyUsed }
+                guard journal.open.allSatisfy({ (try? $0.get().id) == copy.id }) else { throw OperationError.anotherOperationIsOpen }
+            }
+            try requireRoute(r.plan)
+            try requireRefresh(r.plan)
+        }
         // The claim: under the lock, from the record on disk, with no other operation open. A second claim finds the
         // yes used, or the copy stale, and stops.
         r = try journal.update(r) { disk in
@@ -280,6 +335,12 @@ public struct OperationCoordinator: Sendable {
         }
         guard (try? adapter.stageAndVerify(r.plan)) == true else {
             r = try journal.update(r) { try $0.move(to: .withdrawn, note: "staging failed; nothing was sent") }
+            return r.state
+        }
+        // A changed/stale route after upload must not send an install request.
+        // The adapter must enforce this same session at actual dispatch too.
+        do { try requireRoute(r.plan); try requireRefresh(r.plan) } catch {
+            r = try journal.update(r) { try $0.move(to: .withdrawn, note: "selected route or refresh evidence no longer ready; nothing was sent") }
             return r.state
         }
         // On disk, synced, before the request exists. If this throws, nothing is sent.
@@ -292,15 +353,46 @@ public struct OperationCoordinator: Sendable {
             case let .unknown(why): try disk.move(to: .awaitingEvidence, note: why)
             }
         }
-        if r.state == .awaitingEvidence { return try settle(&r) }
+        if r.state == .awaitingEvidence { return try settleWhileLeased(&r) }
         return r.state
+    }
+
+    private func requireRefresh(_ plan: InstallPlan) throws {
+        guard plan.refreshBinding != nil else { return }
+        guard plan.kind == .update, plan.transportBinding != nil,
+              let provider = adapter as? RefreshPreflightProviding else { throw OperationError.refreshNotReady }
+        do { try provider.refreshPreflight(plan) } catch { throw OperationError.refreshNotReady }
+    }
+
+    private func requireRoute(_ plan: InstallPlan) throws {
+        guard plan.transportBinding != nil else { return }
+        guard let provider = adapter as? RouteObservationProviding, let observation = provider.observeRoute(for: plan) else {
+            throw OperationError.transportNotReady(.missingObservation)
+        }
+        if case let .blocked(reason) = TransportGate.evaluate(plan: plan, observation: observation, now: Date()) {
+            throw OperationError.transportNotReady(reason)
+        }
     }
 
     // Reads the iPhone again; never sends. Also the way on after an interruption that left `dispatchRecorded`.
     public func settle(_ r: inout OperationRecord) throws -> OperationState {
+        try journal.withExecutionLease { try settleWhileLeased(&r) }
+    }
+
+    private func settleWhileLeased(_ r: inout OperationRecord) throws -> OperationState {
+        // Validate on disk before invoking even the read-only adapter.
+        let copy = r
+        try journal.locked {
+            guard try journal.read(copy.id).get() == copy else { throw OperationError.staleRecord }
+            guard journal.open.allSatisfy({ (try? $0.get().id) == copy.id }) else { throw OperationError.anotherOperationIsOpen }
+        }
         guard [.dispatchRecorded, .awaitingEvidence, .unresolved].contains(r.state) else {
             throw OperationError.notAllowed(from: r.state, to: .corroborated)
         }
+        try requireRoute(r.plan)
+        // Do not re-check the old inventory after dispatch: it should have
+        // changed. Require a refresh-aware adapter for post-install evidence.
+        if r.plan.refreshBinding != nil, !(adapter is RefreshPreflightProviding) { throw OperationError.refreshNotReady }
         let found = adapter.reconcile(r.plan)
         r = try journal.update(r) { disk in
             if disk.state == .dispatchRecorded { try disk.move(to: .awaitingEvidence, note: "after an interruption; nothing was sent again") }
