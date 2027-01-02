@@ -34,6 +34,12 @@ public struct SigningEngineBundleAdapter: BundleSigningAdapter {
         profilesByPath: [String: ProfileMetadata]
     ) async throws -> URL {
         let report = try container.inspect(sourcePackage)
+        guard report.digest == plan.source else {
+            throw EngineError(.container, .invalidPackage, "Source package fingerprint changed before signing.")
+        }
+        guard Set(profilesByPath.keys) == Set(plan.parts.map(\.path)) else {
+            throw EngineError(.signing, .profile, "Provisioning profiles must match the exact planned non-framework paths.")
+        }
         try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
         let unpackDir = workingDirectory.appendingPathComponent("unpack-\(plan.id.uuidString)", isDirectory: true)
         let unpackedApp = try container.unpack(sourcePackage, report: report, into: unpackDir)
@@ -42,8 +48,7 @@ public struct SigningEngineBundleAdapter: BundleSigningAdapter {
 
         var profiles: [String: Profile] = [:]
         for part in plan.parts {
-            let metadata = profilesByPath[part.path] ?? part.profile
-            guard let metadata else {
+            guard let metadata = profilesByPath[part.path] else {
                 #if os(macOS)
                 try? FileManager.default.removeItem(at: unpackDir)
                 #endif

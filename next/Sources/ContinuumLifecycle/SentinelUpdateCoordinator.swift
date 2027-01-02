@@ -143,13 +143,20 @@ public struct SentinelUpdateCoordinator: Sendable {
         }
 
         let basePlan = prepared.handoff.plan
+        guard identity.team == team else {
+            throw EngineError(.signing, .identity, "Signing identity team \(identity.team) does not match \(team).")
+        }
+        guard Set(profilesByPath.keys) == Set(basePlan.parts.map(\.path)) else {
+            throw EngineError(.signing, .profile, "Provisioning profiles must match the exact planned non-framework paths.")
+        }
+
         let signedParts = try basePlan.parts.map { part in
-            let profile = profilesByPath[part.path] ?? part.profile
-            if let profile {
-                let expectedAppID = "\(team).\(part.installedIdentifier)"
-                guard profile.applicationIdentifier == expectedAppID else {
-                    throw EngineError(.signing, .profile, "Provisioning profile App ID \(profile.applicationIdentifier) does not match \(expectedAppID).")
-                }
+            guard let profile = profilesByPath[part.path] else {
+                throw EngineError(.signing, .profile, "Missing provisioning profile for \(part.installedIdentifier).")
+            }
+            let expectedAppID = "\(team).\(part.installedIdentifier)"
+            guard profile.team == team, profile.applicationIdentifier == expectedAppID else {
+                throw EngineError(.signing, .profile, "Provisioning profile App ID \(profile.applicationIdentifier) does not match \(expectedAppID).")
             }
             return PlannedPart(
                 path: part.path,
@@ -164,6 +171,10 @@ public struct SentinelUpdateCoordinator: Sendable {
             identity: identity,
             profilesByPath: profilesByPath
         )
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: signedURL.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            throw EngineError(.signing, .unsupported, "Signed IPA archive is required before install dispatch.")
+        }
         let signedData = try Data(contentsOf: signedURL)
         let signedHex = SHA256.hash(data: signedData).map { String(format: "%02x", $0) }.joined()
         let signedDigest = PackageDigest(size: signedData.count, sha256: signedHex)
@@ -181,46 +192,59 @@ public struct SentinelUpdateCoordinator: Sendable {
             signedPackage: signedDigest
         )
 
-        if let currentInstallation {
+        let isLaterExpiryRenewal = currentInstallation.flatMap { existing in
+            existing.expiresAt.map { prior in
+                signedParts.allSatisfy { ($0.profile?.expiresAt ?? .distantPast) > prior }
+            }
+        } ?? false
+
+        if let currentInstallation, isLaterExpiryRenewal {
             try await renewalEngine.begin(job: jobID, plan: signedPlan, current: currentInstallation, now: now)
         }
         let receipt = try await connector.install(signedPlan, signedPackage: signedURL)
 
         let resolvedEvidence: DataEvidence?
-        if let dataEvidence {
-            resolvedEvidence = dataEvidence
-        } else if receipt.outcome == .confirmed, let currentInstallation, let dataEngine {
+        if receipt.outcome == .confirmed, let currentInstallation, let dataEngine {
             resolvedEvidence = try await dataEngine.verifyContinuity(for: currentInstallation, after: receipt, at: receipt.completedAt)
+        } else if receipt.outcome == .confirmed, currentInstallation != nil {
+            resolvedEvidence = dataEvidence
         } else {
             resolvedEvidence = nil
         }
 
-        if currentInstallation != nil {
+        if currentInstallation != nil, isLaterExpiryRenewal {
             try await renewalEngine.reconcile(job: jobID, receipt: receipt, evidence: resolvedEvidence)
         }
 
         var recorded = false
-        if receipt.outcome == .confirmed,
-           let hostPart = signedPlan.parts.first(where: { $0.path.isEmpty }) ?? signedPlan.parts.first {
-            let dataLocation: Installation.DataLocation = (signedPlan.mode == .native)
-                ? .nativeContainer
-                : .hosted(folder: prepared.handoff.entry.record.bundleIdentifier)
-            let installation = Installation(
-                device: signedPlan.device,
-                installedIdentifier: hostPart.installedIdentifier,
-                team: team,
-                installedAt: receipt.completedAt,
-                expiresAt: receipt.profileExpiry,
-                data: dataLocation,
-                dataEvidence: resolvedEvidence
-            )
-            try await catalog.recordInstallation(
-                installation,
-                for: prepared.handoff.entry.id,
-                at: receipt.completedAt,
-                expectedSource: signedPlan.source
-            )
-            recorded = true
+        if receipt.outcome == .confirmed {
+            guard receipt.plan == signedPlan.id,
+                  receipt.sent == signedDigest,
+                  receipt.readBack.count == signedPlan.parts.count,
+                  Set(receipt.readBack) == Set(signedPlan.parts.map(\.installedIdentifier)) else {
+                throw EngineError(.connect, .invalidPackage, "Install receipt does not match the signed plan or installed identifiers.")
+            }
+            if let hostPart = signedPlan.parts.first(where: { $0.path.isEmpty }) ?? signedPlan.parts.first {
+                let dataLocation: Installation.DataLocation = (signedPlan.mode == .native)
+                    ? .nativeContainer
+                    : .hosted(folder: prepared.handoff.entry.record.bundleIdentifier)
+                let installation = Installation(
+                    device: signedPlan.device,
+                    installedIdentifier: hostPart.installedIdentifier,
+                    team: team,
+                    installedAt: receipt.completedAt,
+                    expiresAt: receipt.profileExpiry,
+                    data: dataLocation,
+                    dataEvidence: resolvedEvidence
+                )
+                try await catalog.recordInstallation(
+                    installation,
+                    for: prepared.handoff.entry.id,
+                    at: receipt.completedAt,
+                    expectedSource: signedPlan.source
+                )
+                recorded = true
+            }
         }
         return ExecutedSelfUpdate(receipt: receipt, recordedInstallation: recorded)
     }
