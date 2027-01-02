@@ -59,7 +59,7 @@ struct SigningView: View {
                                 Text(identity.label + " · " + String(identity.id.prefix(8))).tag(Optional(identity.id))
                             }
                         }.disabled(busy || identities.isEmpty)
-                        Text("Existing local identities only. No certificate is created, revoked or exported.")
+                        Text("Checking local identities does not create, revoke or export certificates.")
                             .font(.callout).foregroundStyle(.secondary)
                     }.padding(8)
                 }
@@ -187,6 +187,8 @@ struct SigningView: View {
                             .font(.callout).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
+                IdentityHandoffView(workspace: workspace, controller: workspace.identityHandoff,
+                                    signingReview: review, busy: $busy)
             }.padding(24).frame(maxWidth: 940, alignment: .leading)
         }
         .onChange(of: selectedID) { _ in clearReview() }
