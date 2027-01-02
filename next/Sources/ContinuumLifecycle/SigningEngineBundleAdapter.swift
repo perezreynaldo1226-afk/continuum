@@ -34,13 +34,19 @@ public struct SigningEngineBundleAdapter: BundleSigningAdapter {
         profilesByPath: [String: ProfileMetadata]
     ) async throws -> URL {
         let report = try container.inspect(sourcePackage)
-        let prepared = try signing.prepare(app: sourcePackage, report: report, plan: plan.parts)
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        let unpackDir = workingDirectory.appendingPathComponent("unpack-\(plan.id.uuidString)", isDirectory: true)
+        let unpackedApp = try container.unpack(sourcePackage, report: report, into: unpackDir)
+        let prepared = try signing.prepare(app: unpackedApp, report: report, plan: plan.parts)
         let key = try keyProvider(identity)
 
         var profiles: [String: Profile] = [:]
         for part in plan.parts {
             let metadata = profilesByPath[part.path] ?? profilesByPath[""] ?? part.profile
             guard let metadata else {
+                #if os(macOS)
+                try? FileManager.default.removeItem(at: unpackDir)
+                #endif
                 throw EngineError(.signing, .profile, "Missing provisioning profile metadata for \(part.installedIdentifier).")
             }
             profiles[part.installedIdentifier] = try profileProvider(metadata)
@@ -55,7 +61,7 @@ public struct SigningEngineBundleAdapter: BundleSigningAdapter {
         )
 
         #if os(macOS)
-        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: unpackDir) }
         let outputURL = workingDirectory.appendingPathComponent("\(plan.id.uuidString)-signed.ipa")
         let packed = try signing.pack(prepared, parts: signedParts, into: outputURL)
         return packed.package

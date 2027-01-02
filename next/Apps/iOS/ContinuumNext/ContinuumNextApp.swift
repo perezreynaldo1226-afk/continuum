@@ -3,6 +3,7 @@
 // each engine can do. Nothing here signs, installs or uses an account yet.
 
 import AccountEngine
+import AccountUI
 import ConnectEngine
 import ContainerEngine
 import ContainerRuntime
@@ -74,6 +75,7 @@ enum HostEntry {
 
 struct ContinuumNextApp: App {
     @StateObject private var library = LibraryHost.make()
+    @StateObject private var account = AccountHost.make()
     @State private var tab = "library"
     @State private var crash: CrashLog.Report?
 
@@ -82,6 +84,7 @@ struct ContinuumNextApp: App {
             TabView(selection: $tab) {
                 LibraryRootView(viewModel: library).tabItem { Label("Library", systemImage: "square.stack") }.tag("library")
                 HostedView(library: library).tabItem { Label("Hosted", systemImage: "shippingbox") }.tag("hosted")
+                AccountRootView(viewModel: account).tabItem { Label("Account", systemImage: "person.crop.circle") }.tag("account")
                 EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
             }
             .alert(crash.map { "Closed unexpectedly: \($0.code)" } ?? "", isPresented: Binding(get: { crash != nil }, set: { if !$0 { crash = nil } })) {
@@ -190,6 +193,22 @@ struct HostedView: View {
 }
 
 // MARK: Library (Gemini's LibraryEngine and LibraryUI, with the shared ContainerEngine as its package reader)
+
+@MainActor
+enum AccountHost {
+    static func make() -> AccountViewModel {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Account")
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let ledger = AccountLedgerStore(fileURL: root.appendingPathComponent("ledger.json"))
+        let guardStore = SignInAttemptGuard(fileURL: root.appendingPathComponent("signin-guard.json"))
+        let engine = AccountEngine(
+            portalClient: MockAccountPortalClient(),
+            ledger: ledger,
+            attemptGuard: guardStore
+        )
+        return AccountViewModel(engine: engine)
+    }
+}
 
 @MainActor
 enum LibraryHost {
