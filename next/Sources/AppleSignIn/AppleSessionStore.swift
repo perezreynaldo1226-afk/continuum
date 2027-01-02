@@ -67,6 +67,7 @@ public struct KeychainAppleSessionStore: AppleSessionStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: accountKey,
+            kSecUseDataProtectionKeychain as String: kCFBooleanTrue as Any,
         ]
         SecItemDelete(baseQuery as CFDictionary)
 
@@ -85,6 +86,7 @@ public struct KeychainAppleSessionStore: AppleSessionStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: accountEmail.lowercased(),
+            kSecUseDataProtectionKeychain as String: kCFBooleanTrue as Any,
             kSecReturnData as String: kCFBooleanTrue as Any,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -102,6 +104,7 @@ public struct KeychainAppleSessionStore: AppleSessionStore {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: accountEmail.lowercased(),
+            kSecUseDataProtectionKeychain as String: kCFBooleanTrue as Any,
         ]
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {

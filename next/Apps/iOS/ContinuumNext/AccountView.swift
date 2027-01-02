@@ -100,8 +100,12 @@ final class AccountModel: ObservableObject {
         case .signedIn(let session):
             if let email = activeEmail, !email.isEmpty {
                 let label = session.name.isEmpty ? email : session.name
-                try? sessionStore.save(StoredAppleSession(account: AccountRef(id: email, displayLabel: label), session: session))
-                UserDefaults.standard.set(email, forKey: Self.lastEmailKey)
+                do {
+                    try sessionStore.save(StoredAppleSession(account: AccountRef(id: email, displayLabel: label), session: session))
+                    HostEntry.settings.set(email, forKey: Self.lastEmailKey)
+                } catch {
+                    problem = "Signed in, but the session couldn't be saved to Keychain; you may need to sign in again next launch."
+                }
             }
             try await activateSession(session)
         }
@@ -124,12 +128,12 @@ final class AccountModel: ObservableObject {
 
     func restoreSessionIfAvailable() async {
         guard server != nil, phase == .signedOut,
-              let email = UserDefaults.standard.string(forKey: Self.lastEmailKey),
+              let email = HostEntry.settings.string(forKey: Self.lastEmailKey),
               let stored = try? sessionStore.load(accountEmail: email) else { return }
         let session = stored.developerSession
         if let expires = session.expires, expires <= Date() {
             try? sessionStore.delete(accountEmail: email)
-            UserDefaults.standard.removeObject(forKey: Self.lastEmailKey)
+            HostEntry.settings.removeObject(forKey: Self.lastEmailKey)
             return
         }
         activeEmail = email
@@ -141,10 +145,10 @@ final class AccountModel: ObservableObject {
     }
 
     func signOut() {
-        if let email = activeEmail ?? UserDefaults.standard.string(forKey: Self.lastEmailKey) {
+        if let email = activeEmail ?? HostEntry.settings.string(forKey: Self.lastEmailKey) {
             try? sessionStore.delete(accountEmail: email)
         }
-        UserDefaults.standard.removeObject(forKey: Self.lastEmailKey)
+        HostEntry.settings.removeObject(forKey: Self.lastEmailKey)
         activeEmail = nil
         services = nil; team = nil; certificates = []; selectedCertificateSerial = nil; profiles = [:]; phase = .signedOut
     }
