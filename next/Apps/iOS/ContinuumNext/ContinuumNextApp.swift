@@ -13,6 +13,7 @@ import LocalAuthentication
 import Security
 import SigningEngine
 import SwiftUI
+import UserNotifications
 import UniformTypeIdentifiers
 
 /// Before any of Continuum's own interface: if a hosted app was asked for, it runs instead, in this process.
@@ -32,6 +33,8 @@ enum HostEntry {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let running = app.map { "\($0.name) (\($0.bundleIdentifier)), hosted in Continuum \(version)" } ?? "Continuum \(version)"
         CrashLog.start(in: problems, running: running)
+        // Removing an app also cancels its reminders.
+        HostedStore.onRemove = { HostedNotifications.removeAll(of: $0) }
         #if targetEnvironment(simulator)
         // Simulator only, to check problem reports: CONTINUUM_CRASH_TEST=1 ends this run with a failed check.
         if ProcessInfo.processInfo.environment["CONTINUUM_CRASH_TEST"] == "1" {
@@ -62,6 +65,32 @@ enum HostEntry {
                 catch { return "refused: \(error.localizedDescription)" }
             }
             try? result.write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("restore.txt"), atomically: true, encoding: .utf8)
+            exit(0)
+        }
+        // Simulator only, to check reminders: CONTINUUM_REMINDER_SEED=1 schedules one of Continuum's own (a hosted
+        // app mustn't see or cancel it); CONTINUUM_REMINDER_REPORT=1 writes every scheduled reminder and its owner
+        // to Documents/reminders.txt, then quits.
+        if ProcessInfo.processInfo.environment["CONTINUUM_REMINDER_SEED"] == "1" {
+            // Quiet ("provisional") permission needs no prompt, so the check runs without a tap.
+            let done = DispatchSemaphore(value: 0)
+            UNUserNotificationCenter.current().requestAuthorization(options: [.provisional, .alert]) { granted, error in
+                let content = UNMutableNotificationContent(); content.title = "Continuum"
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "continuum.own", content: content,
+                                                                             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3600, repeats: false))) { error in
+                    NSLog("CONTINUUM-REMINDER-SEED granted %d, scheduled: %@", granted ? 1 : 0, error.map { "\($0)" } ?? "yes")
+                    done.signal()
+                }
+            }
+            done.wait()
+        }
+        if ProcessInfo.processInfo.environment["CONTINUUM_REMINDER_REPORT"] == "1" {
+            let done = DispatchSemaphore(value: 0)
+            UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
+                let lines = requests.map { "\($0.identifier) \(HostedNotifications.owner($0.content.userInfo).map { $0 == hosted.apps().first?.id ? "hosted" : "other" } ?? "continuum")" }.sorted()
+                try? lines.joined(separator: ", ").write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("reminders.txt"), atomically: true, encoding: .utf8)
+                done.signal()
+            }
+            done.wait()
             exit(0)
         }
         // Simulator only, to check removal: CONTINUUM_REMOVE=<id> removes that hosted app with its data, then quits.
@@ -97,7 +126,38 @@ enum HostEntry {
                 settings.set(reason, forKey: "hostedFailure")
             }
         }
+        DispatchQueue.global(qos: .utility).async { HostedNotifications.removeLeftovers(keeping: Set(hosted.apps().map(\.id))) }
+        // Taps on reminders while Continuum shows its own screens (a hosted app's go through its relay instead).
+        UNUserNotificationCenter.current().delegate = ReminderRoute.shared
         ContinuumNextApp.main()
+    }
+}
+
+/// A tapped reminder of a hosted app, while Continuum shows its own screens: the Hosted tab offers to run that app
+/// (iOS can't start it in the same launch).
+final class ReminderRoute: NSObject, ObservableObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = ReminderRoute()
+    @MainActor @Published var app: HostedApp?
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completion([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completion: @escaping () -> Void) {
+        let owner = HostedNotifications.owner(response.notification.request.content.userInfo)
+        completion()
+        guard let owner else { return }
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.app = HostEntry.hosted.apps().first { $0.id == owner } } }
+    }
+}
+
+extension ContinuumNextApp {
+    /// iOS put the shared file in Continuum's own Inbox; once handled (or turned down), it goes.
+    func discardIncoming() {
+        if let file = incoming, file.path.contains("/Inbox/") { try? FileManager.default.removeItem(at: file) }
+        incoming = nil
     }
 }
 
@@ -105,6 +165,10 @@ struct ContinuumNextApp: App {
     @StateObject private var library = LibraryHost.make()
     @State private var tab = "library"
     @State private var crash: CrashLog.Report?
+    @StateObject private var reminders = ReminderRoute.shared
+    /// A file shared to Continuum ("Open in Continuum") while it shows its own screens.
+    @State private var incoming: URL?
+    @State private var received: (file: String, app: HostedApp)?
 
     var body: some Scene {
         WindowGroup {
@@ -120,6 +184,29 @@ struct ContinuumNextApp: App {
                 Text("While running \(crash?.running ?? ""). The report is kept in Engines › Problem reports; copy it to pass it on.")
             }
             .onAppear { crash = CrashLog.unseen(in: HostEntry.problems).first }
+            .onReceive(reminders.$app) { if $0 != nil { tab = "hosted" } }
+            .onOpenURL { url in if url.isFileURL { incoming = url } }
+            .confirmationDialog("Open \(incoming?.lastPathComponent ?? "")", isPresented: Binding(get: { incoming != nil }, set: { if !$0 { discardIncoming() } }), titleVisibility: .visible) {
+                if let file = incoming {
+                    if file.pathExtension.lowercased() == "ipa" {
+                        Button("Add to Library") { Task { _ = await library.importPackage(from: file); discardIncoming(); tab = "library" } }
+                    }
+                    ForEach(HostEntry.hosted.apps()) { app in
+                        Button("Give to \(app.name)") {
+                            do { try HostEntry.hosted.receive(file, for: app); received = (file.lastPathComponent, app) } catch { }
+                            discardIncoming()
+                        }
+                    }
+                }
+            } message: {
+                Text(HostEntry.hosted.apps().isEmpty ? "No apps run in Continuum yet." : "It goes into that app's files (its Inbox folder). While an app runs in Continuum, a file you share to Continuum goes to that app, if it opens files.")
+            }
+            .alert("Given to \(received?.app.name ?? "")", isPresented: Binding(get: { received != nil }, set: { if !$0 { received = nil } })) {
+                Button("Close and Run") { if let app = received?.app { try? HostEntry.hosted.requestLaunch(app); exit(0) } }
+                Button("Later", role: .cancel) { received = nil }
+            } message: {
+                Text("\(received?.file ?? "The file") is in \(received?.app.name ?? "the app")'s files, in its Inbox folder. Run it to use it: Continuum closes, then tap Continuum's icon.")
+            }
             // Apps used since their last backup are backed up now, one at a time, while Continuum is open.
             .task { await Backups.shared.automaticBackups() }
             #if targetEnvironment(simulator)
@@ -137,6 +224,8 @@ struct ContinuumNextApp: App {
                     if let first = HostEntry.hosted.apps().first { try? HostEntry.hosted.requestLaunch(first) }
                 }
                 if let wanted = environment["CONTINUUM_TAB"] { tab = wanted }
+                // CONTINUUM_OPEN_TEST=<file>: as if that file were shared to Continuum.
+                if let path = environment["CONTINUUM_OPEN_TEST"] { incoming = URL(fileURLWithPath: path) }
             }
             #endif
         }
@@ -273,6 +362,11 @@ struct HostedView: View {
             .navigationTitle("Hosted")
             .overlay { if apps.isEmpty && library.entries.isEmpty { ContentUnavailableView("Nothing hosted", systemImage: "shippingbox", description: Text("Import an app in the Library first.")) } }
             .onAppear { apps = HostEntry.hosted.apps() }
+            .onReceive(ReminderRoute.shared.$app) { app in
+                guard let app else { return }
+                ReminderRoute.shared.app = nil
+                if app.id != HostEntry.running?.id { starting = app }
+            }
             .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
                 do { try backups.chooseFolder(result.get()) } catch { problem = error.localizedDescription }
             }

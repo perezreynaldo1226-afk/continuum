@@ -6,6 +6,7 @@ import AVKit
 import BackgroundTasks
 import Photos
 import SwiftUI
+import UserNotifications
 
 @main
 struct ProbeApp: App {
@@ -75,6 +76,14 @@ final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDeleg
         let suite = UserDefaults(suiteName: "group.org.example.probe")
         suite?.set("shared-\(count)", forKey: "probe.shared")
         report["groupSettings"] = suite?.string(forKey: "probe.shared") ?? "none"
+        // The Core Foundation way of saving settings, for "this app": counts on like settingsOpens, and must land
+        // in the same place (the hosted app's own settings, not Continuum's).
+        let cfKey = "probe.cfOpens" as CFString
+        let cfCount = ((CFPreferencesCopyAppValue(cfKey, kCFPreferencesCurrentApplication) as? Int) ?? 0) + 1
+        CFPreferencesSetAppValue(cfKey, cfCount as CFNumber, kCFPreferencesCurrentApplication)
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        report["cfOpens"] = cfCount
+        report["cfSeenByDefaults"] = UserDefaults.standard.integer(forKey: "probe.cfOpens")
         // App group folder.
         if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.example.probe") {
             let file = group.appendingPathComponent("shared.txt")
@@ -97,6 +106,21 @@ final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDeleg
         if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene, let window = scene.windows.first {
             report["window"] = window.bounds.width > window.bounds.height ? "landscape" : "portrait"
             report["look"] = window.traitCollection.userInterfaceStyle == .dark ? "dark" : "light"
+        }
+        // Reminders (CONTINUUM_PROBE_REMINDERS=1): schedules one, then reports what it can see, clears all it can,
+        // and reports again; =add only schedules one.
+        if let mode = ProcessInfo.processInfo.environment["CONTINUUM_PROBE_REMINDERS"] {
+            let center = UNUserNotificationCenter.current()
+            let content = UNMutableNotificationContent(); content.title = "Probe"
+            try? await center.add(UNNotificationRequest(identifier: "probe.daily", content: content,
+                                                        trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3600, repeats: false)))
+            try? await Task.sleep(for: .seconds(1))
+            report["remindersSeen"] = await center.pendingNotificationRequests().map(\.identifier).sorted().joined(separator: ",")
+            if mode == "1" {
+                center.removeAllPendingNotificationRequests()
+                try? await Task.sleep(for: .seconds(1))
+                report["remindersAfterClearing"] = await center.pendingNotificationRequests().map(\.identifier).sorted().joined(separator: ",")
+            }
         }
         report["background"] = (try? String(contentsOf: documents.appendingPathComponent("background.txt"), encoding: .utf8)) ?? "not asked"
         save()

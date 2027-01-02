@@ -65,7 +65,47 @@ static OSStatus confined_SecItemDelete(CFDictionaryRef query) {
     return status;
 }
 
+// MARK: settings asked for through Core Foundation
+
+static CFStringRef settingsDomain, hostedIdentifier;
+
+static CFStringRef mapped(CFStringRef application) {
+    if (settingsDomain == NULL || application == NULL) return application;
+    if (CFEqual(application, kCFPreferencesCurrentApplication) || (hostedIdentifier && CFEqual(application, hostedIdentifier))) return settingsDomain;
+    return application;
+}
+
+static CFPropertyListRef confined_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef app) { return CFPreferencesCopyAppValue(key, mapped(app)); }
+static void confined_CFPreferencesSetAppValue(CFStringRef key, CFPropertyListRef value, CFStringRef app) { CFPreferencesSetAppValue(key, value, mapped(app)); }
+static Boolean confined_CFPreferencesAppSynchronize(CFStringRef app) { return CFPreferencesAppSynchronize(mapped(app)); }
+static Boolean confined_CFPreferencesGetAppBooleanValue(CFStringRef key, CFStringRef app, Boolean *valid) { return CFPreferencesGetAppBooleanValue(key, mapped(app), valid); }
+static CFIndex confined_CFPreferencesGetAppIntegerValue(CFStringRef key, CFStringRef app, Boolean *valid) { return CFPreferencesGetAppIntegerValue(key, mapped(app), valid); }
+static CFPropertyListRef confined_CFPreferencesCopyValue(CFStringRef key, CFStringRef app, CFStringRef user, CFStringRef host) { return CFPreferencesCopyValue(key, mapped(app), user, host); }
+static void confined_CFPreferencesSetValue(CFStringRef key, CFPropertyListRef value, CFStringRef app, CFStringRef user, CFStringRef host) { CFPreferencesSetValue(key, value, mapped(app), user, host); }
+static CFDictionaryRef confined_CFPreferencesCopyMultiple(CFArrayRef keys, CFStringRef app, CFStringRef user, CFStringRef host) { return CFPreferencesCopyMultiple(keys, mapped(app), user, host); }
+static void confined_CFPreferencesSetMultiple(CFDictionaryRef set, CFArrayRef remove, CFStringRef app, CFStringRef user, CFStringRef host) { CFPreferencesSetMultiple(set, remove, mapped(app), user, host); }
+static Boolean confined_CFPreferencesSynchronize(CFStringRef app, CFStringRef user, CFStringRef host) { return CFPreferencesSynchronize(mapped(app), user, host); }
+static CFArrayRef confined_CFPreferencesCopyKeyList(CFStringRef app, CFStringRef user, CFStringRef host) { return CFPreferencesCopyKeyList(mapped(app), user, host); }
+
+bool continuum_confine_settings(CFStringRef domain, CFStringRef identifier) {
+    if (settingsDomain != NULL || domain == NULL || CFStringGetLength(domain) == 0) return false;
+    settingsDomain = CFStringCreateCopy(kCFAllocatorDefault, domain);
+    hostedIdentifier = identifier ? CFStringCreateCopy(kCFAllocatorDefault, identifier) : NULL;
+    return true;
+}
+
 static const struct { const char *symbol; void *replacement; } replacements[] = {
+    {"_CFPreferencesCopyAppValue", (void *)confined_CFPreferencesCopyAppValue},
+    {"_CFPreferencesSetAppValue", (void *)confined_CFPreferencesSetAppValue},
+    {"_CFPreferencesAppSynchronize", (void *)confined_CFPreferencesAppSynchronize},
+    {"_CFPreferencesGetAppBooleanValue", (void *)confined_CFPreferencesGetAppBooleanValue},
+    {"_CFPreferencesGetAppIntegerValue", (void *)confined_CFPreferencesGetAppIntegerValue},
+    {"_CFPreferencesCopyValue", (void *)confined_CFPreferencesCopyValue},
+    {"_CFPreferencesSetValue", (void *)confined_CFPreferencesSetValue},
+    {"_CFPreferencesCopyMultiple", (void *)confined_CFPreferencesCopyMultiple},
+    {"_CFPreferencesSetMultiple", (void *)confined_CFPreferencesSetMultiple},
+    {"_CFPreferencesSynchronize", (void *)confined_CFPreferencesSynchronize},
+    {"_CFPreferencesCopyKeyList", (void *)confined_CFPreferencesCopyKeyList},
     {"_SecItemAdd", (void *)confined_SecItemAdd},
     {"_SecItemCopyMatching", (void *)confined_SecItemCopyMatching},
     {"_SecItemUpdate", (void *)confined_SecItemUpdate},

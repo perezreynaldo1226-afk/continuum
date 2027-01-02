@@ -84,6 +84,8 @@ public enum HostedRuntime {
     /// Runs `app`; never returns. Call `load` first.
     public static func run(_ app: HostedApp, store: HostedStore,
                            loaded: (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle, keychain: String)) -> Never {
+        // Its Core Foundation settings calls go to its own settings too (UserDefaults is handled below).
+        _ = continuum_confine_settings(HostedStore.settingsDomain(app.id) as CFString, app.bundleIdentifier as CFString)
         // Its keychain calls go to its own group from here on (its program and frameworks, now and later).
         guard continuum_confine_keychain(loaded.keychain as CFString, store.bundle(app).path) else {
             fatalError("\(app.name)'s keychain couldn't be confined")
@@ -149,6 +151,12 @@ public enum HostedRuntime {
         if let method = class_getInstanceMethod(FileManager.self, #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))) {
             method_setImplementation(method, imp_implementationWithBlock(groupFolder))
         }
+        #if canImport(UserNotifications) && canImport(UIKit)
+        // Reminders: its own only; a tap on another hosted app's offers to switch to that app.
+        HostedNotifications.confine(app: app.id) { other in
+            MainActor.assumeIsolated { if let target = store.apps().first(where: { $0.id == other }) { ReturnControl.offerSwitch(from: app, to: target, store: store) } }
+        }
+        #endif
         // Bundle.main is the app's own bundle from here on.
         let bundle = loaded.bundle
         let replacement: @convention(block) (AnyObject) -> Bundle = { _ in bundle }
