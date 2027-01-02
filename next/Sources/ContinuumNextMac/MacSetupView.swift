@@ -15,6 +15,9 @@ struct MacSetupView: View {
     @State private var signedArtifact: MacBootstrapSignedArtifact?
     @State private var installReview: MacBootstrapInstallReview?
     @State private var confirmSign = false
+    @State private var slotAttestation = ""
+    @State private var installConsent = ""
+    @State private var installAttempted = false
 
     private var identity: LocalSigningIdentity? { identities.first { $0.id == identityID } }
 
@@ -79,6 +82,8 @@ struct MacSetupView: View {
                             Button("Get Continuum profile from Account") { workspace.selectedTab = .account }
                                 .disabled(busy || !result.pin.hostedGroupContract)
                             #endif
+                            Button("Check previous install attempt") { observePreviousInstall(result) }.disabled(busy)
+                            Button("Restore saved profile") { restoreProfile(result) }.disabled(busy || !result.pin.hostedGroupContract)
                             Button("Choose existing Continuum profile for review…") { chooseSigningProfile(result) }.disabled(busy || !result.pin.hostedGroupContract)
                             if !result.pin.hostedGroupContract {
                                 Text("This pinned source does not declare the reviewed 17-group template. Signing unavailable.")
@@ -93,7 +98,22 @@ struct MacSetupView: View {
                                 Button("Check first-install target") { checkInstall(signed) }.disabled(busy)
                             }
                             if let observed = installReview {
-                                Text("Fresh target observed for \(observed.identifier). Installation still locked pending slot and physical qualification.")
+                                Text("Fresh target observed for \(observed.identifier).")
+                                #if CONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_OWNER_SLOT_TRIAL
+                                if let signed = signedArtifact, matches(signed.review.plan), !installAttempted {
+                                    Text("Only for an approved physical trial. Continuum cannot determine active app slots from App ID capacity or device inventory. Independently verify that this iPhone has a free development app slot. If unknown, stop.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    TextField("Type SLOT VERIFIED after independent verification", text: $slotAttestation)
+                                        .disabled(busy)
+                                    TextField("Type INSTALL CONTINUUM to authorize this install", text: $installConsent)
+                                        .disabled(busy)
+                                    Button("Install Continuum once on selected USB device") { installOnce(signed, observed) }
+                                        .disabled(busy || slotAttestation != "SLOT VERIFIED" || installConsent != "INSTALL CONTINUUM")
+                                }
+                                #else
+                                Text("Installation locked until independent slot verification and the supervised physical trial are approved.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                #endif
                             }
                             #else
                             Text("Signing remains locked until the explicit Continuum signing trial is qualified.")
@@ -125,6 +145,44 @@ struct MacSetupView: View {
 
     private func invalidateSigning() {
         workspace.bootstrapSigningReview = nil; signedArtifact = nil; installReview = nil; confirmSign = false
+        slotAttestation = ""; installConsent = ""
+    }
+
+    private func observePreviousInstall(_ plan: MacBootstrapReview) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard !busy, matches(plan) else { return }
+        busy = true; message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let status = try await MacBootstrapSigning.observeReservedInstall(plan: plan)
+                guard matches(plan) else { return }
+                message = status
+            } catch { message = "Previous install outcome could not be checked. Do not retry an uncertain attempt." }
+        }
+        #endif
+    }
+
+    private func restoreProfile(_ plan: MacBootstrapReview) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard !busy, matches(plan) else { return }
+        invalidateSigning(); busy = true; message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let recovered = try await Task.detached(priority: .utility) {
+                    try MacBootstrapRecovery.restore(plan: plan, directory: MacBootstrapRecovery.directory())
+                }.value
+                guard matches(plan) else { return }
+                guard let recovered else {
+                    message = "No saved profile for this exact build, certificate and device. Check Account recovery."
+                    return
+                }
+                workspace.bootstrapSigningReview = recovered
+                message = "Saved profile reverified. No Apple request was made."
+            } catch { message = "Saved profile could not be reverified; no Apple request was made." }
+        }
+        #endif
     }
 
     private func chooseSigningProfile(_ plan: MacBootstrapReview) {
@@ -175,6 +233,7 @@ struct MacSetupView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let directory = panel.url else { return }
         busy = true; signedArtifact = nil; installReview = nil; message = ""
+        slotAttestation = ""; installConsent = ""
         Task {
             defer { busy = false }
             do {
@@ -195,6 +254,7 @@ struct MacSetupView: View {
         #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
         guard !busy, matches(signed.review.plan) else { return }
         busy = true; installReview = nil; message = ""
+        slotAttestation = ""; installConsent = ""
         Task {
             defer { busy = false }
             do {
@@ -204,6 +264,27 @@ struct MacSetupView: View {
                 guard matches(signed.review.plan) else { message = "Selection changed."; return }
                 installReview = checked
             } catch { message = "Fresh install target or signed archive could not be verified." }
+        }
+        #endif
+    }
+
+    private func installOnce(_ signed: MacBootstrapSignedArtifact, _ checked: MacBootstrapInstallReview) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_OWNER_SLOT_TRIAL
+        guard !busy, !installAttempted, matches(signed.review.plan),
+              workspace.bootstrapReview.map({ MacBootstrapProvisioning.samePlan($0, signed.review.plan) }) == true,
+              slotAttestation == "SLOT VERIFIED", installConsent == "INSTALL CONTINUUM" else { return }
+        let slot = slotAttestation, consent = installConsent
+        busy = true; installAttempted = true; installReview = nil
+        slotAttestation = ""; installConsent = ""; message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await MacBootstrapSigning.installWithOwnerSlotAttestation(signed, reviewed: checked,
+                    slotAttestation: slot, typedConsent: consent)
+                message = MacBootstrapSigning.installObservationMessage(result, expected: checked)
+            } catch {
+                message = "Install was refused or its outcome is unknown. Do not retry or remove an app; check the device first."
+            }
         }
         #endif
     }

@@ -205,12 +205,7 @@ public enum MacBootstrapSigning {
     /// Key only by opaque CoreDevice ID and exact new identifier (hashed).
     /// Successful or uncertain attempts both remain reserved, including restarts.
     public static func reserveInstall(device: DeviceRecord.ID, identifier: String, directory: URL) throws {
-        let prefix = "org.continuum.next."
-        let suffix = identifier.dropFirst(prefix.count)
-        guard UUID(uuidString: device.value) != nil, identifier.hasPrefix(prefix), suffix.utf8.count == 10,
-              suffix.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }) else { throw refusal("Invalid setup attempt scope.") }
-        let key = SHA256.hash(data: Data((device.value.lowercased() + "\\n" + identifier).utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let key = try installAttemptKey(device: device, identifier: identifier)
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let marker = directory.appendingPathComponent(key + ".attempt")
@@ -224,7 +219,78 @@ public enum MacBootstrapSigning {
         guard fsync(parent) == 0 else { throw refusal("Install reservation could not be confirmed.") }
     }
 
-    /// Separately compiled, deliberately not called by the Setup UI yet.
+    private static func installAttemptKey(device: DeviceRecord.ID, identifier: String) throws -> String {
+        let prefix = "org.continuum.next."
+        let suffix = identifier.dropFirst(prefix.count)
+        guard UUID(uuidString: device.value) != nil, identifier.hasPrefix(prefix), suffix.utf8.count == 10,
+              suffix.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }) else { throw refusal("Invalid setup attempt scope.") }
+        return SHA256.hash(data: Data((device.value.lowercased() + "\\n" + identifier).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// A reserved attempt alone proves nothing about whether installation happened.
+    public static func hasInstallReservation(device: DeviceRecord.ID, identifier: String, directory: URL) throws -> Bool {
+        let marker = directory.appendingPathComponent(try installAttemptKey(device: device, identifier: identifier) + ".attempt")
+        let fd = open(marker.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 && errno == ENOENT { return false }
+        guard fd >= 0 else { throw refusal("Install reservation could not be inspected.") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0, info.st_nlink == 1,
+              info.st_size == 0 else { throw refusal("Install reservation is invalid.") }
+        return true
+    }
+
+    public static func observeReservedInstall(plan: MacBootstrapReview) async throws -> String {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard plan.parts.count == 1, let part = plan.parts.first,
+              part.originalIdentifier == "org.continuum.next", part.installedIdentifier == "org.continuum.next." + plan.team,
+              let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { throw refusal("Invalid setup scope.") }
+        let directory = root.appendingPathComponent("ContinuumNext/bootstrap-install-attempts", isDirectory: true)
+        guard try hasInstallReservation(device: plan.device, identifier: part.installedIdentifier, directory: directory) else {
+            return "No local install attempt reserved for this device and App ID."
+        }
+        let inventory = MacCoreDeviceInventory()
+        let before = try await Task.detached(priority: .utility) { try inventory.provisioningDevice(device: plan.device) }.value
+        let observation = try await inventory.inspectApp(device: plan.device, identifier: part.installedIdentifier)
+        let after = try await Task.detached(priority: .utility) { try inventory.provisioningDevice(device: plan.device) }.value
+        guard before == after else { throw refusal("USB device selection changed.") }
+        if let observation, observation.version == plan.pin.version, observation.build == plan.pin.build,
+           observation.builtByDeveloper == true {
+            return "Reserved attempt; matching development app listed. Launch, installed signature and profile still unproven. Do not retry."
+        }
+        return "Reserved attempt; expected app not confirmed. Outcome remains unknown. Do not retry."
+        #else
+        throw refusal("Setup review is disabled.")
+        #endif
+    }
+
+    /// Explicit owner attestation is not an automated slot measurement.
+    /// This extra build flag is separate from the underlying installer.
+    public static func installWithOwnerSlotAttestation(_ signed: MacBootstrapSignedArtifact,
+        reviewed: MacBootstrapInstallReview, slotAttestation: String, typedConsent: String) async throws -> MacBootstrapInstallResult {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_OWNER_SLOT_TRIAL
+        guard slotAttestation == "SLOT VERIFIED" else { throw refusal("An independent slot check is required.") }
+        return try await install(signed, reviewed: reviewed, typedConsent: typedConsent, availableSlotConfirmed: true)
+        #else
+        throw refusal("Owner-attested first-install trial is disabled.")
+        #endif
+    }
+
+    /// The tool's claimed result and inventory observation are intentionally
+    /// separate. Neither establishes launch, exact bytes, data or profile expiry.
+    public static func installObservationMessage(_ result: MacBootstrapInstallResult, expected: MacBootstrapInstallReview) -> String {
+        let tool = result.toolReportedSuccess ? "Installer reported success." : "Installer did not report success."
+        guard result.routeObservedAfter, let app = result.observation,
+              app.device == expected.device, app.identifier == expected.identifier,
+              app.version == expected.version, app.build == expected.build, app.builtByDeveloper == true else {
+            return tool + " Matching app and route not confirmed. Do not retry; inspect the device."
+        }
+        return tool + " Matching development app listed. Launch and installed signature are not proven. Do not repeat installation."
+    }
+
+    /// Separately compiled underlying installer.
     /// Caller must obtain an independent slot check and typed consent first.
     /// Apple owns the actual transport: USB observation is not an atomic route lock.
     /// No existing installation is knowingly replaced, no uninstall, no retry.

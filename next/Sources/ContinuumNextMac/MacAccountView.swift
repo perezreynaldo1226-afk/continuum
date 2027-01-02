@@ -87,6 +87,7 @@ private struct MacAccountTrialView: View {
     @State private var bootstrapCheck: MacBootstrapAccountCheck?
     @State private var provisioningCheck: MacBootstrapProvisioningCheck?
     @State private var confirmProvisioning = false
+    @State private var recoveryPhase: MacBootstrapRecovery.Phase?
 
     var body: some View {
         GroupBox("Supervised account trial") {
@@ -119,8 +120,17 @@ private struct MacAccountTrialView: View {
                         if let checked = provisioningCheck, sameSelection(checked.plan, session: session) {
                             Text(checked.capacity.missing.isEmpty ? "Existing App ID found." : "One new App ID required: " + checked.identifier)
                             Text("Existing certificate and registered USB device matched. No app has been installed.").font(.caption)
-                            Button("Review profile request…") { confirmProvisioning = true }
-                                .disabled(fetching || model.isBusy || !checked.capacity.canFitAppIDs)
+                            if recoveryPhase == .newRequest {
+                                Button("Review profile request…") { confirmProvisioning = true }
+                                    .disabled(fetching || model.isBusy || !checked.capacity.canFitAppIDs)
+                            } else if recoveryPhase == .registrationReserved, MacBootstrapProvisioning.canResume(checked, phase: .registrationReserved) {
+                                Text("Previous App ID now confirmed. No profile request was reserved.")
+                                Button("Resume with existing App ID…") { confirmProvisioning = true }
+                                    .disabled(fetching || model.isBusy)
+                            } else {
+                                Text("Prior request remains reserved. Try Restore saved profile in Setup. If none is available, reconcile manually; no retry or new registration.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         #endif
                     }
@@ -170,7 +180,7 @@ private struct MacAccountTrialView: View {
         } message: { checked in
             Text("For " + checked.identifier + ". " + (checked.capacity.missing.isEmpty ?
                 "Uses the existing App ID." : "May consume one of your available App IDs.") +
-                " Uses only the existing certificate and registered device. No signing, installation or certificate changes.")
+                " Uses only the existing certificate and registered device. The verified profile is saved privately on this Mac for recovery. No signing, installation or certificate changes.")
         }
         .confirmationDialog("Fetch a later profile for the existing Sentinel App ID?", isPresented: $confirm) {
             Button("Fetch profile") { fetch() }
@@ -188,14 +198,18 @@ private struct MacAccountTrialView: View {
     private func checkProvisioning(_ plan: MacBootstrapReview) {
         #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
         guard !fetching, !model.isBusy, let session = model.session, sameSelection(plan, session: session) else { return }
-        fetching = true; provisioningCheck = nil; message = ""
+        fetching = true; provisioningCheck = nil; recoveryPhase = nil; message = ""
         Task {
             defer { fetching = false }
             do {
                 let checked = try await MacBootstrapProvisioning.check(plan: plan, session: session, engine: model.engine, portal: coordinator.portal)
                 guard sameSelection(plan, session: session) else { return }
+                let phase = try MacBootstrapRecovery.phase(identifier: checked.identifier, team: plan.team,
+                    directory: MacBootstrapRecovery.directory())
+                recoveryPhase = phase
                 provisioningCheck = checked
-                message = checked.capacity.canFitAppIDs ? "Ready for a separate profile request confirmation." : "App ID capacity or unsettled requests require review."
+                message = phase == .newRequest && checked.capacity.canFitAppIDs ? "Ready for a separate profile request confirmation." :
+                    "Review the request or recovery status before continuing."
             } catch { message = "Existing certificate, registered USB device or complete account capacity could not be confirmed." }
         }
         #endif
@@ -204,7 +218,10 @@ private struct MacAccountTrialView: View {
     private func acquireProvisioning(_ checked: MacBootstrapProvisioningCheck) {
         #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
         guard !fetching, !model.isBusy, let session = model.session, sameSelection(checked.plan, session: session) else { return }
-        fetching = true; provisioningCheck = nil; message = ""; workspace.bootstrapSigningReview = nil
+        guard let phase = recoveryPhase,
+              phase == .newRequest || MacBootstrapProvisioning.canResume(checked, phase: phase) else { return }
+        let resume = phase == .registrationReserved
+        fetching = true; provisioningCheck = nil; recoveryPhase = nil; message = ""; workspace.bootstrapSigningReview = nil
         let now = Date()
         let registration = checked.capacity.missing.isEmpty ? nil : AccountMutationConsent(action: .registerAppID,
             summary: checked.identifier, ownerConfirmed: true, confirmedAt: now)
@@ -214,13 +231,13 @@ private struct MacAccountTrialView: View {
             do {
                 let review = try await MacBootstrapProvisioning.acquire(review: checked, engine: model.engine, portal: coordinator.portal,
                     registration: registration, profileConsent: profile,
-                    directory: coordinator.attemptDirectory.appendingPathComponent("bootstrap", isDirectory: true)) {
+                    directory: MacBootstrapRecovery.directory(), resume: resume) {
                         sameSelection(checked.plan, session: session)
                     }
                 guard sameSelection(review.plan, session: session) else { return }
                 workspace.bootstrapSigningReview = review
                 workspace.selectedTab = .setup
-                message = "Profile verified. Review before signing."
+                message = "Profile verified and saved privately on this Mac. Review before signing."
             } catch {
                 message = "Profile acquisition was not confirmed. No signing or install occurred. An App ID may have been registered; reserved requests require reconciliation before retry."
             }
