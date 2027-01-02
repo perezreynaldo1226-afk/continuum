@@ -28,8 +28,8 @@ step still needs the owner's approval at that moment, in chat.** Separate approv
 - **Evidence:** pass or fail, with a screenshot or the app's own report. It must not contain IPs, device
   identifiers, email addresses, team IDs, keys or pairing data. An installer's exit code or an app listing alone
   proves nothing.
-- **The Mac:** at least 15 GB free before stage 1 (**open: 6.37 GiB now**; see Blockers). The owner's iPhone backup
-  isn't touched.
+- **The Mac:** at least 15 GB free before stage 1 (20 GiB after the owner-approved cleanup on 2027-01-02). The
+  owner's iPhone backup isn't touched. Check again right before stage 1.
 
 ## Stages
 
@@ -129,8 +129,8 @@ Set up from scratch, with no Mac terminal step, in two to three steps.
 
 ## Blockers before stage 1
 
-- **Mac storage:** 6.37 GiB free against the 15 GB floor. The owner decides between external storage for build and
-  report folders, and cleaning up only disposable build data. The iPhone backup stays.
+- ~~Mac storage~~: resolved. The owner chose to clean up disposable build data, and 20 GiB is free (the backup is
+  untouched).
 - **Codex #110 native bridge:** linked read-only only. The write feature, the iOS link with a consistent deployment
   target, and the physical peer proof are still open (needed for 5b).
 - **The Sentinel-first ordering** (1b before 1c) stands unless the owner relaxes it.
