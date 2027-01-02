@@ -5,8 +5,10 @@
 //   Apple network calls unless an authorized transport is injected by the host).
 // - Enforces HTTPS-only + explicit host allowlist (rejects `http://`, embedded credentials,
 //   and untrusted hosts).
-// - Never echoes raw server error messages; maps known portal codes via `AccountDiagnostics`.
-// - Never persists passwords, session tokens, or private keys.
+// - Speaks Apple Developer Portal XML property-list (`text/x-xml-plist`) wire format
+//   for `QH65B2` portal endpoints (`listTeams`, `listAppIds`, certificates, profiles).
+// - Never echoes raw server error messages; maps known numeric/typed portal codes via
+//   `AccountDiagnostics`. Never persists passwords, session tokens, or private keys.
 
 import ContinuumCore
 import Foundation
@@ -27,6 +29,7 @@ public struct FixtureAnisetteProvider: AnisetteHeaderProvider {
         "X-Apple-I-MD": "fixture-md",
         "X-Apple-I-MD-M": "fixture-md-m",
         "X-Apple-I-MD-RINFO": "17106176",
+        "X-MMe-Client-Info": "<MacBookPro18,1> <macOS;15.0;24A335> <com.apple.AuthKit/1>",
     ]) {
         self.fixedHeaders = fixedHeaders
     }
@@ -41,13 +44,16 @@ public struct FixtureAnisetteProvider: AnisetteHeaderProvider {
 public struct PortalEndpointConfiguration: Equatable, Sendable {
     public let baseURL: URL
     public let allowedHosts: Set<String>
+    public let protocolVersion: String
 
     public init(
         baseURL: URL = URL(string: "https://developerservices2.apple.com/services/QH65B2")!,
-        allowedHosts: Set<String> = ["developerservices2.apple.com", "gsa.apple.com", "appstoreconnect.apple.com"]
+        allowedHosts: Set<String> = ["developerservices2.apple.com", "gsa.apple.com", "appstoreconnect.apple.com"],
+        protocolVersion: String = "QH65B2"
     ) {
         self.baseURL = baseURL
         self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
+        self.protocolVersion = protocolVersion
     }
 
     public func validatedURL(path: String) throws -> URL {
@@ -65,9 +71,8 @@ public struct PortalEndpointConfiguration: Equatable, Sendable {
 }
 
 /// `AccountPortalClient` implementation using injectable `PortalHTTPTransport` and
-/// `AnisetteHeaderProvider`. Interactive Grandslam/SRP sign-in must be supplied by an
-/// authorized host transport; this adapter handles authenticated portal JSON/REST calls
-/// and fails closed on untrusted URLs or ambiguous network timeouts.
+/// `AnisetteHeaderProvider`. Uses Apple's XML property-list (`QH65B2`) wire format
+/// for Developer Portal endpoints and fails closed on untrusted URLs or ambiguous timeouts.
 public actor ApplePortalHTTPClient: AccountPortalClient {
     private let transport: any PortalHTTPTransport
     private let anisette: any AnisetteHeaderProvider
@@ -88,11 +93,7 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
             throw AccountError.consentRequired(.signIn)
         }
         let url = try endpoints.validatedURL(path: "auth/signin")
-        let payload = try JSONSerialization.data(withJSONObject: ["account": account.id])
-        let data = try await postJSON(url: url, body: payload, session: nil, transactionState: .notDispatched)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw AccountError.portalUnusable
-        }
+        let obj = try await postPlist(url: url, fields: ["account": account.id], session: nil, transactionState: .notDispatched)
         if let challenge = obj["challengeID"] as? String, !challenge.isEmpty {
             return .twoFactorRequired(challengeID: challenge)
         }
@@ -110,10 +111,13 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
 
     public func submitTwoFactor(challengeID: String, code: String, at now: Date = Date()) async throws -> AccountSessionRef {
         let url = try endpoints.validatedURL(path: "auth/2fa")
-        let payload = try JSONSerialization.data(withJSONObject: ["challengeID": challengeID, "code": code])
-        let data = try await postJSON(url: url, body: payload, session: nil, transactionState: .notDispatched)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let accountID = obj["accountID"] as? String,
+        let obj = try await postPlist(
+            url: url,
+            fields: ["challengeID": challengeID, "code": code],
+            session: nil,
+            transactionState: .notDispatched
+        )
+        guard let accountID = obj["accountID"] as? String,
               let displayLabel = obj["displayLabel"] as? String,
               let sessionID = obj["sessionID"] as? String else {
             throw AccountError.portalUnusable
@@ -129,9 +133,8 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
 
     public func fetchTeams(session: AccountSessionRef) async throws -> [TeamRecord] {
         let url = try endpoints.validatedURL(path: "listTeams.action")
-        let data = try await postJSON(url: url, body: Data("{}".utf8), session: session, transactionState: .notDispatched)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawTeams = obj["teams"] as? [[String: Any]] else {
+        let obj = try await postPlist(url: url, fields: [:], session: session, transactionState: .notDispatched)
+        guard let rawTeams = obj["teams"] as? [[String: Any]] else {
             throw AccountError.portalUnusable
         }
         return rawTeams.compactMap { item in
@@ -145,10 +148,13 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
 
     public func fetchPortalSnapshot(session: AccountSessionRef, team: String, at now: Date) async throws -> PortalSnapshot {
         let url = try endpoints.validatedURL(path: "ios/listAppIds.action")
-        let body = try JSONSerialization.data(withJSONObject: ["teamId": team])
-        let data = try await postJSON(url: url, body: body, session: session, transactionState: .notDispatched)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawIDs = obj["appIds"] as? [[String: Any]] else {
+        let obj = try await postPlist(
+            url: url,
+            fields: ["teamId": team],
+            session: session,
+            transactionState: .notDispatched
+        )
+        guard let rawIDs = obj["appIds"] as? [[String: Any]] else {
             throw AccountError.portalUnusable
         }
         let identifiers = rawIDs.compactMap { $0["identifier"] as? String }
@@ -165,17 +171,18 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
 
     public func listCertificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef] {
         let url = try endpoints.validatedURL(path: "ios/listAllDevelopmentCerts.action")
-        let body = try JSONSerialization.data(withJSONObject: ["teamId": team])
-        let data = try await postJSON(url: url, body: body, session: session, transactionState: .notDispatched)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawCerts = obj["certificates"] as? [[String: Any]] else {
+        let obj = try await postPlist(
+            url: url,
+            fields: ["teamId": team],
+            session: session,
+            transactionState: .notDispatched
+        )
+        guard let rawCerts = obj["certificates"] as? [[String: Any]] else {
             throw AccountError.portalUnusable
         }
-        let formatter = ISO8601DateFormatter()
         return rawCerts.compactMap { item in
             guard let serial = item["serialNumber"] as? String,
-                  let expiryStr = item["expirationDate"] as? String,
-                  let expiresAt = formatter.date(from: expiryStr) else { return nil }
+                  let expiresAt = Self.parseDate(item["expirationDate"]) else { return nil }
             let keyRef = (item["keyReference"] as? String) ?? "keychain:\(serial)"
             return SigningIdentityRef(team: team, certificateSerial: serial, expiresAt: expiresAt, keyReference: keyRef)
         }
@@ -191,12 +198,15 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
             throw AccountError.consentRequired(.createCertificate)
         }
         let url = try endpoints.validatedURL(path: "ios/submitDevelopmentCSR.action")
-        let body = try JSONSerialization.data(withJSONObject: ["teamId": team, "keyReference": keyReference])
-        let data = try await postJSON(url: url, body: body, session: session, transactionState: .dispatchedOrUncertain)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let serial = obj["serialNumber"] as? String,
-              let expiryStr = obj["expirationDate"] as? String,
-              let expiresAt = ISO8601DateFormatter().date(from: expiryStr) else {
+        let obj = try await postPlist(
+            url: url,
+            fields: ["teamId": team, "keyReference": keyReference],
+            session: session,
+            transactionState: .dispatchedOrUncertain
+        )
+        let certDict = (obj["certRequest"] as? [String: Any]) ?? obj
+        guard let serial = certDict["serialNumber"] as? String,
+              let expiresAt = Self.parseDate(certDict["expirationDate"]) else {
             throw AccountError.portalUnusable
         }
         return SigningIdentityRef(team: team, certificateSerial: serial, expiresAt: expiresAt, keyReference: keyReference)
@@ -212,8 +222,12 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
             throw AccountError.consentRequired(.revokeCertificate)
         }
         let url = try endpoints.validatedURL(path: "ios/revokeDevelopmentCert.action")
-        let body = try JSONSerialization.data(withJSONObject: ["teamId": team, "serialNumber": serial])
-        _ = try await postJSON(url: url, body: body, session: session, transactionState: .dispatchedOrUncertain)
+        _ = try await postPlist(
+            url: url,
+            fields: ["teamId": team, "serialNumber": serial],
+            session: session,
+            transactionState: .dispatchedOrUncertain
+        )
     }
 
     public func registerAppID(
@@ -232,8 +246,12 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
         } catch {
             throw AppIDRequestNotSent()
         }
-        let body = try JSONSerialization.data(withJSONObject: ["teamId": team, "identifier": identifier, "name": name])
-        _ = try await postJSON(url: url, body: body, session: session, transactionState: .dispatchedOrUncertain)
+        _ = try await postPlist(
+            url: url,
+            fields: ["teamId": team, "identifier": identifier, "name": name],
+            session: session,
+            transactionState: .dispatchedOrUncertain
+        )
     }
 
     public func fetchProfile(
@@ -247,22 +265,25 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
             throw AccountError.consentRequired(.provisionProfile)
         }
         let url = try endpoints.validatedURL(path: "ios/downloadTeamProvisioningProfile.action")
-        let body = try JSONSerialization.data(withJSONObject: [
-            "teamId": team,
-            "bundleId": installedIdentifier,
-            "devices": devices.map(\.value),
-        ])
-        let data = try await postJSON(url: url, body: body, session: session, transactionState: .notDispatched)
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let uuid = obj["uuid"] as? String,
-              let appID = obj["applicationIdentifier"] as? String,
-              let expiryStr = obj["expirationDate"] as? String,
-              let expiresAt = ISO8601DateFormatter().date(from: expiryStr) else {
+        let obj = try await postPlist(
+            url: url,
+            fields: [
+                "teamId": team,
+                "bundleId": installedIdentifier,
+                "deviceIds": devices.map(\.value),
+            ],
+            session: session,
+            transactionState: .notDispatched
+        )
+        let profileDict = (obj["provisioningProfile"] as? [String: Any]) ?? obj
+        guard let uuid = (profileDict["UUID"] as? String) ?? (profileDict["uuid"] as? String),
+              let appID = (profileDict["appId"] as? String) ?? (profileDict["applicationIdentifier"] as? String),
+              let expiresAt = Self.parseDate(profileDict["expirationDate"]) else {
             throw AccountError.portalUnusable
         }
-        let serials = (obj["certificateSerials"] as? [String]) ?? []
-        let deviceCount = (obj["deviceCount"] as? Int) ?? devices.count
-        let entitlements = (obj["entitlementKeys"] as? [String]) ?? []
+        let serials = (profileDict["certificateSerials"] as? [String]) ?? []
+        let deviceCount = (profileDict["deviceCount"] as? Int) ?? devices.count
+        let entitlements = (profileDict["entitlementKeys"] as? [String]) ?? []
         return ProfileMetadata(
             uuid: uuid,
             team: team,
@@ -274,21 +295,32 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
         )
     }
 
-    // MARK: - Request Execution & Safe Error Mapping
+    // MARK: - XML Property-List Wire Format & Safe Error Mapping
 
-    private func postJSON(
+    private func postPlist(
         url: URL,
-        body: Data,
+        fields: [String: Any],
         session: AccountSessionRef?,
         transactionState: TransactionDispatchState
-    ) async throws -> Data {
+    ) async throws -> [String: Any] {
+        var envelope: [String: Any] = [
+            "protocolVersion": endpoints.protocolVersion,
+            "requestId": UUID().uuidString,
+            "userLocale": ["en_US"],
+        ]
+        for (key, value) in fields {
+            envelope[key] = value
+        }
+        let body = try PropertyListSerialization.data(fromPropertyList: envelope, format: .xml, options: 0)
+
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("text/x-xml-plist", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/x-xml-plist", forHTTPHeaderField: "Accept")
+        request.setValue("com.apple.gs.xcode.auth", forHTTPHeaderField: "X-Apple-App-Info")
         if let session {
-            request.setValue(session.sessionID, forHTTPHeaderField: "X-Continuum-Session-Ref")
+            request.setValue(session.sessionID, forHTTPHeaderField: "X-Apple-GS-Token")
         }
         let anisetteHeaders = try await anisette.headers(at: Date())
         for (key, value) in anisetteHeaders {
@@ -310,8 +342,22 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
             throw AccountError.portalRejected(diag)
         }
 
-        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let portalCode = obj["errorCode"] as? String, !portalCode.isEmpty {
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            let diag = AccountDiagnostics.classify(
+                AccountErrorInput(source: "portal", code: nil, transactionState: transactionState)
+            )
+            throw AccountError.portalRejected(diag)
+        }
+
+        if let resultCode = obj["resultCode"] as? Int, resultCode != 0 {
+            let mapped = Self.mapPortalResultCode(resultCode)
+            let diag = AccountDiagnostics.classify(
+                AccountErrorInput(source: "portal", code: mapped, transactionState: transactionState)
+            )
+            throw AccountError.portalRejected(diag)
+        }
+
+        if let portalCode = obj["errorCode"] as? String, !portalCode.isEmpty {
             let diag = AccountDiagnostics.classify(
                 AccountErrorInput(source: "portal", code: portalCode, transactionState: transactionState)
             )
@@ -325,7 +371,32 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
             throw AccountError.portalRejected(diag)
         }
 
-        return data
+        return obj
+    }
+
+    private static func mapPortalResultCode(_ code: Int) -> String? {
+        switch code {
+        case -20101, -20209:
+            return "incorrectcredentials"
+        case -22406, -22421, -80046:
+            return "invalidanisettedata"
+        case 35, 7460:
+            return "maximumappidlimitreached"
+        case 9401, 9412:
+            return "bundleidentifierunavailable"
+        case 7252, 7465:
+            return "toomanycertificates"
+        case 8200, 8201:
+            return "missingprovisioningprofile"
+        default:
+            return nil
+        }
+    }
+
+    private static func parseDate(_ raw: Any?) -> Date? {
+        if let date = raw as? Date { return date }
+        if let str = raw as? String { return ISO8601DateFormatter().date(from: str) }
+        return nil
     }
 
     private static func isPreDispatchFailure(_ error: URLError) -> Bool {
