@@ -63,6 +63,23 @@ enum ReturnControl {
     }
 }
 
+extension ReturnControl {
+    /// A reminder of another hosted app was tapped: offer to switch to it (iOS can't start it in this process).
+    @MainActor static func offerSwitch(from running: HostedApp, to app: HostedApp, store: HostedStore) {
+        guard var top = window?.rootViewController else { return }
+        while let next = top.presentedViewController { top = next }
+        let alert = UIAlertController(title: "Open \(app.name)?",
+                                      message: "That reminder is \(app.name)'s. \(running.name) closes; its data is kept. Then tap Continuum's icon and \(app.name) starts.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Close \(running.name) and Switch", style: .default) { _ in
+            try? store.requestLaunch(app)
+            exit(0)
+        })
+        top.present(alert, animated: true)
+    }
+}
+
 /// Touches that don't land on the button (or what it opens) go to the app underneath.
 final class PassThroughWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {

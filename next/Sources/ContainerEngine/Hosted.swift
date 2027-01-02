@@ -181,7 +181,29 @@ public struct HostedStore: Sendable {
     }
 
     /// Removes the app and, unless `keepingData`, its data.
+    /// A file shared to Continuum for this app: copied into its Documents/Inbox (where iOS puts files an app is
+    /// given), under its own name, or "name 2.ext" and so on if that's taken. Returns where it went.
+    @discardableResult
+    public func receive(_ file: URL, for app: HostedApp) throws -> URL {
+        let manager = FileManager.default
+        let inbox = data(app).appendingPathComponent("Documents/Inbox", isDirectory: true)
+        try manager.createDirectory(at: inbox, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let base = file.deletingPathExtension().lastPathComponent, ext = file.pathExtension
+        var target = inbox.appendingPathComponent(file.lastPathComponent)
+        var n = 2
+        while manager.fileExists(atPath: target.path) {
+            target = inbox.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"); n += 1
+        }
+        try manager.copyItem(at: file, to: target)
+        return target
+    }
+
+    /// Called whenever an app is removed, with its id: for what the system keeps about it outside its folder, such
+    /// as its scheduled reminders. Set once by the app.
+    nonisolated(unsafe) public static var onRemove: ((UUID) -> Void)?
+
     public func remove(_ app: HostedApp, keepingData: Bool = false) throws {
+        defer { Self.onRemove?(app.id) }
         let manager = FileManager.default
         if keepingData {
             try manager.removeItem(at: folder(app.id).appendingPathComponent("App"))
@@ -200,14 +222,20 @@ public struct HostedStore: Sendable {
     /// The name of a hosted app's own settings; its app group settings are "<name>.<group>".
     public static func settingsDomain(_ id: UUID) -> String { "org.continuum.next.hosted.\(id.uuidString.lowercased())" }
 
-    /// Removes the app's settings (its own and its groups'), which the system keeps in Continuum's Preferences.
-    func removeSettings(_ id: UUID) {
+    static var preferences: URL { FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Preferences") }
+
+    /// The app's settings domains that exist: its own, and "<domain>.<group>" for each app group it used.
+    public func settingsDomains(_ id: UUID) -> [String] {
         let domain = Self.settingsDomain(id)
-        let preferences = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Preferences")
-        let names = ((try? FileManager.default.contentsOfDirectory(atPath: preferences.path)) ?? [])
+        return ((try? FileManager.default.contentsOfDirectory(atPath: Self.preferences.path)) ?? [])
             .filter { $0.hasSuffix(".plist") }.map { String($0.dropLast(6)) }
-            .filter { $0 == domain || $0.hasPrefix(domain + ".") }
-        for name in names {
+            .filter { $0 == domain || $0.hasPrefix(domain + ".") }.sorted()
+    }
+
+    /// Removes the app's settings (its own and its groups'), which the system keeps in Continuum's Preferences.
+    public func removeSettings(_ id: UUID) {
+        let preferences = Self.preferences
+        for name in settingsDomains(id) {
             UserDefaults.standard.removePersistentDomain(forName: name)
             // Let the settings service finish writing before the (now empty) file goes.
             CFPreferencesAppSynchronize(name as CFString)

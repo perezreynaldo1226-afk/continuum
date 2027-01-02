@@ -16,6 +16,9 @@ import ObjectiveC
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(BackgroundTasks) && os(iOS)
+import BackgroundTasks
+#endif
 
 public enum HostedRuntime {
     public struct Failure: Error, Equatable { public let reason: String }
@@ -81,6 +84,8 @@ public enum HostedRuntime {
     /// Runs `app`; never returns. Call `load` first.
     public static func run(_ app: HostedApp, store: HostedStore,
                            loaded: (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle, keychain: String)) -> Never {
+        // Its Core Foundation settings calls go to its own settings too (UserDefaults is handled below).
+        _ = continuum_confine_settings(HostedStore.settingsDomain(app.id) as CFString, app.bundleIdentifier as CFString)
         // Its keychain calls go to its own group from here on (its program and frameworks, now and later).
         guard continuum_confine_keychain(loaded.keychain as CFString, store.bundle(app).path) else {
             fatalError("\(app.name)'s keychain couldn't be confined")
@@ -107,6 +112,34 @@ public enum HostedRuntime {
         } else {
             fatalError("\(app.name)'s settings couldn't be kept apart")
         }
+        #if canImport(BackgroundTasks) && os(iOS)
+        // Background tasks: iOS only runs those named in Continuum's own Info.plist, and may stop an app that
+        // registers any other. So a task Continuum doesn't list is answered "not available" (false), which apps
+        // are written to handle; asking to schedule it then fails with an error, as it would anywhere it's off.
+        let permitted = Set(Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? [])
+        let register = NSSelectorFromString("registerForTaskWithIdentifier:usingQueue:launchHandler:")
+        if let method = class_getInstanceMethod(BGTaskScheduler.self, register) {
+            typealias Register = @convention(c) (AnyObject, Selector, NSString, AnyObject?, AnyObject) -> Bool
+            let original = unsafeBitCast(method_getImplementation(method), to: Register.self)
+            let guarded: @convention(block) (AnyObject, NSString, AnyObject?, AnyObject) -> Bool = { scheduler, identifier, queue, handler in
+                permitted.contains(identifier as String) ? original(scheduler, register, identifier, queue, handler) : false
+            }
+            method_setImplementation(method, imp_implementationWithBlock(guarded))
+        }
+        // Scheduling a task that was never registered stops the app (iOS asserts), so for one Continuum doesn't list,
+        // the answer is the ordinary error instead: "not permitted".
+        let submit = NSSelectorFromString("submitTaskRequest:error:")
+        if let method = class_getInstanceMethod(BGTaskScheduler.self, submit) {
+            typealias Submit = @convention(c) (AnyObject, Selector, BGTaskRequest, UnsafeMutablePointer<NSError?>?) -> Bool
+            let original = unsafeBitCast(method_getImplementation(method), to: Submit.self)
+            let guarded: @convention(block) (AnyObject, BGTaskRequest, UnsafeMutablePointer<NSError?>?) -> Bool = { scheduler, request, error in
+                if permitted.contains(request.identifier) { return original(scheduler, submit, request, error) }
+                error?.pointee = NSError(domain: BGTaskScheduler.errorDomain, code: BGTaskScheduler.Error.notPermitted.rawValue)
+                return false
+            }
+            method_setImplementation(method, imp_implementationWithBlock(guarded))
+        }
+        #endif
         // App groups: each group the app asks for is a folder in its own data (it has no real group entitlement).
         let groups = URL(fileURLWithPath: data).appendingPathComponent("AppGroups", isDirectory: true)
         let groupFolder: @convention(block) (FileManager, String) -> URL? = { manager, identifier in
@@ -118,6 +151,12 @@ public enum HostedRuntime {
         if let method = class_getInstanceMethod(FileManager.self, #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))) {
             method_setImplementation(method, imp_implementationWithBlock(groupFolder))
         }
+        #if canImport(UserNotifications) && canImport(UIKit)
+        // Reminders: its own only; a tap on another hosted app's offers to switch to that app.
+        HostedNotifications.confine(app: app.id) { other in
+            MainActor.assumeIsolated { if let target = store.apps().first(where: { $0.id == other }) { ReturnControl.offerSwitch(from: app, to: target, store: store) } }
+        }
+        #endif
         // Bundle.main is the app's own bundle from here on.
         let bundle = loaded.bundle
         let replacement: @convention(block) (AnyObject) -> Bundle = { _ in bundle }

@@ -48,5 +48,15 @@
 	<string>Probe checks the camera prompt.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Probe checks the photos prompt.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>org.example.probe.refresh</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>@ORIENTATION@</string>
+	</array>
+	<key>UIUserInterfaceStyle</key>
+	<string>@STYLE@</string>
 </dict>
 </plist>

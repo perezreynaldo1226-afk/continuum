@@ -422,9 +422,11 @@ extension UpdateContractTests {
             // What cannot be read is no evidence, and what could not be read before may be lost.
             let (root, _, _) = try prepare(start) { _ in }, folder = root.appendingPathComponent("live/Groups/g")
             let restore = try open(root)
+            // Its own permissions go back afterwards (they depend on the umask it was made under; they're checked).
+            let mode = try manager.attributesOfItem(atPath: folder.path)[.posixPermissions] as! NSNumber
             chmod(folder.path, 0)
             try require(restore.condition(.restored) == .changed && restore.recoverable() == [.original], "unreadable data")
-            chmod(folder.path, 0o755)
+            chmod(folder.path, mode_t(mode.uint16Value))
             try require(restore.finish() == .verified, "readable again")
             let closed = root.appendingPathComponent("live/Groups/closed")
             try manager.createDirectory(at: closed, withIntermediateDirectories: false)
@@ -976,7 +978,12 @@ extension UpdateContractTests {
                 ("one file is missing", { try manager.removeItem(at: $0.appendingPathComponent("Data/C/added")) }, false),
                 ("one file is different, but as long", { try write("NEW", $0.appendingPathComponent("Data/C/added")) }, false),
                 ("one file has other rights", { chmod($0.appendingPathComponent("Data/C/added").path, 0o600) }, false),
-                ("one folder has other rights", { chmod($0.appendingPathComponent("Data/C").path, 0o700) }, false),
+                ("one folder has other rights", { backup in
+                    // Other than it was, whatever the umask made it.
+                    let folder = backup.appendingPathComponent("Data/C").path
+                    let mode = try manager.attributesOfItem(atPath: folder)[.posixPermissions] as! NSNumber
+                    chmod(folder, mode.uint16Value & 0o777 == 0o700 ? 0o750 : 0o700)
+                }, false),
                 ("one folder was opened to delete it", { chmod($0.appendingPathComponent("Data/A/locked").path, 0o700) }, true),
                 ("one file is elsewhere", { try manager.moveItem(at: $0.appendingPathComponent("Data/C/added"), to: $0.appendingPathComponent("Data/C/moved")) }, false)
             ] as [(String, (URL) throws -> Void, Bool)] {

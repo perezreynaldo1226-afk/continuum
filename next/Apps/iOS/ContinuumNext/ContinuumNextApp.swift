@@ -17,6 +17,8 @@ import RenewalEngine
 import Security
 import SigningEngine
 import SwiftUI
+import UserNotifications
+import UniformTypeIdentifiers
 
 /// Before any of Continuum's own interface: if a hosted app was asked for, it runs instead, in this process.
 @main
@@ -35,6 +37,8 @@ enum HostEntry {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let running = app.map { "\($0.name) (\($0.bundleIdentifier)), hosted in Continuum \(version)" } ?? "Continuum \(version)"
         CrashLog.start(in: problems, running: running)
+        // Removing an app also cancels its reminders.
+        HostedStore.onRemove = { HostedNotifications.removeAll(of: $0) }
         #if targetEnvironment(simulator)
         // Simulator only, to check problem reports: CONTINUUM_CRASH_TEST=1 ends this run with a failed check.
         if ProcessInfo.processInfo.environment["CONTINUUM_CRASH_TEST"] == "1" {
@@ -46,6 +50,51 @@ enum HostEntry {
         // identity there, signs the unsigned app there with it, removes the identity and writes what happened.
         if let folder = ProcessInfo.processInfo.environment["CONTINUUM_IDENTITY_TEST"] {
             IdentitySelfTest.run(URL(fileURLWithPath: folder))
+            exit(0)
+        }
+        // Simulator only, to check backups: CONTINUUM_BACKUP_SETUP=<folder> makes that the backup folder, with a test
+        // password; CONTINUUM_RESTORE_TEST=<file> restores the first hosted app from that backup, notes the result in
+        // Documents/restore.txt, and quits.
+        if let folder = ProcessInfo.processInfo.environment["CONTINUUM_BACKUP_SETUP"] {
+            MainActor.assumeIsolated {
+                try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+                try? Backups.shared.chooseFolder(URL(fileURLWithPath: folder))
+                try? Backups.shared.setPassword("simulator test password")
+            }
+        }
+        if let file = ProcessInfo.processInfo.environment["CONTINUUM_RESTORE_TEST"] {
+            let result = MainActor.assumeIsolated { () -> String in
+                guard let target = hosted.apps().first else { return "no app" }
+                do { try Backups.shared.restore(target, from: URL(fileURLWithPath: file), password: nil); return "restored" }
+                catch { return "refused: \(error.localizedDescription)" }
+            }
+            try? result.write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("restore.txt"), atomically: true, encoding: .utf8)
+            exit(0)
+        }
+        // Simulator only, to check reminders: CONTINUUM_REMINDER_SEED=1 schedules one of Continuum's own (a hosted
+        // app mustn't see or cancel it); CONTINUUM_REMINDER_REPORT=1 writes every scheduled reminder and its owner
+        // to Documents/reminders.txt, then quits.
+        if ProcessInfo.processInfo.environment["CONTINUUM_REMINDER_SEED"] == "1" {
+            // Quiet ("provisional") permission needs no prompt, so the check runs without a tap.
+            let done = DispatchSemaphore(value: 0)
+            UNUserNotificationCenter.current().requestAuthorization(options: [.provisional, .alert]) { granted, error in
+                let content = UNMutableNotificationContent(); content.title = "Continuum"
+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "continuum.own", content: content,
+                                                                             trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3600, repeats: false))) { error in
+                    NSLog("CONTINUUM-REMINDER-SEED granted %d, scheduled: %@", granted ? 1 : 0, error.map { "\($0)" } ?? "yes")
+                    done.signal()
+                }
+            }
+            done.wait()
+        }
+        if ProcessInfo.processInfo.environment["CONTINUUM_REMINDER_REPORT"] == "1" {
+            let done = DispatchSemaphore(value: 0)
+            UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
+                let lines = requests.map { "\($0.identifier) \(HostedNotifications.owner($0.content.userInfo).map { $0 == hosted.apps().first?.id ? "hosted" : "other" } ?? "continuum")" }.sorted()
+                try? lines.joined(separator: ", ").write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("reminders.txt"), atomically: true, encoding: .utf8)
+                done.signal()
+            }
+            done.wait()
             exit(0)
         }
         // Simulator only, to check removal: CONTINUUM_REMOVE=<id> removes that hosted app with its data, then quits.
@@ -81,7 +130,38 @@ enum HostEntry {
                 settings.set(reason, forKey: "hostedFailure")
             }
         }
+        DispatchQueue.global(qos: .utility).async { HostedNotifications.removeLeftovers(keeping: Set(hosted.apps().map(\.id))) }
+        // Taps on reminders while Continuum shows its own screens (a hosted app's go through its relay instead).
+        UNUserNotificationCenter.current().delegate = ReminderRoute.shared
         ContinuumNextApp.main()
+    }
+}
+
+/// A tapped reminder of a hosted app, while Continuum shows its own screens: the Hosted tab offers to run that app
+/// (iOS can't start it in the same launch).
+final class ReminderRoute: NSObject, ObservableObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = ReminderRoute()
+    @MainActor @Published var app: HostedApp?
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completion([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completion: @escaping () -> Void) {
+        let owner = HostedNotifications.owner(response.notification.request.content.userInfo)
+        completion()
+        guard let owner else { return }
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.app = HostEntry.hosted.apps().first { $0.id == owner } } }
+    }
+}
+
+extension ContinuumNextApp {
+    /// iOS put the shared file in Continuum's own Inbox; once handled (or turned down), it goes.
+    func discardIncoming() {
+        if let file = incoming, file.path.contains("/Inbox/") { try? FileManager.default.removeItem(at: file) }
+        incoming = nil
     }
 }
 
@@ -89,6 +169,10 @@ struct ContinuumNextApp: App {
     @StateObject private var library = LibraryHost.make()
     @State private var tab = "library"
     @State private var crash: CrashLog.Report?
+    @StateObject private var reminders = ReminderRoute.shared
+    /// A file shared to Continuum ("Open in Continuum") while it shows its own screens.
+    @State private var incoming: URL?
+    @State private var received: (file: String, app: HostedApp)?
 
     var body: some Scene {
         WindowGroup {
@@ -105,6 +189,31 @@ struct ContinuumNextApp: App {
                 Text("While running \(crash?.running ?? ""). The report is kept in Engines › Problem reports; copy it to pass it on.")
             }
             .onAppear { crash = CrashLog.unseen(in: HostEntry.problems).first }
+            .onReceive(reminders.$app) { if $0 != nil { tab = "hosted" } }
+            .onOpenURL { url in if url.isFileURL { incoming = url } }
+            .confirmationDialog("Open \(incoming?.lastPathComponent ?? "")", isPresented: Binding(get: { incoming != nil }, set: { if !$0 { discardIncoming() } }), titleVisibility: .visible) {
+                if let file = incoming {
+                    if file.pathExtension.lowercased() == "ipa" {
+                        Button("Add to Library") { Task { _ = await library.importPackage(from: file); discardIncoming(); tab = "library" } }
+                    }
+                    ForEach(HostEntry.hosted.apps()) { app in
+                        Button("Give to \(app.name)") {
+                            do { try HostEntry.hosted.receive(file, for: app); received = (file.lastPathComponent, app) } catch { }
+                            discardIncoming()
+                        }
+                    }
+                }
+            } message: {
+                Text(HostEntry.hosted.apps().isEmpty ? "No apps run in Continuum yet." : "It goes into that app's files (its Inbox folder). While an app runs in Continuum, a file you share to Continuum goes to that app, if it opens files.")
+            }
+            .alert("Given to \(received?.app.name ?? "")", isPresented: Binding(get: { received != nil }, set: { if !$0 { received = nil } })) {
+                Button("Close and Run") { if let app = received?.app { try? HostEntry.hosted.requestLaunch(app); exit(0) } }
+                Button("Later", role: .cancel) { received = nil }
+            } message: {
+                Text("\(received?.file ?? "The file") is in \(received?.app.name ?? "the app")'s files, in its Inbox folder. Run it to use it: Continuum closes, then tap Continuum's icon.")
+            }
+            // Apps used since their last backup are backed up now, one at a time, while Continuum is open.
+            .task { await Backups.shared.automaticBackups() }
             #if targetEnvironment(simulator)
             // Simulator only, for demonstrations: CONTINUUM_IMPORT=path1:path2 imports those files at launch,
             // CONTINUUM_TAB=engines shows the Engines tab, CONTINUUM_HOST=1 prepares every Library app that can be
@@ -120,6 +229,8 @@ struct ContinuumNextApp: App {
                     if let first = HostEntry.hosted.apps().first { try? HostEntry.hosted.requestLaunch(first) }
                 }
                 if let wanted = environment["CONTINUUM_TAB"] { tab = wanted }
+                // CONTINUUM_OPEN_TEST=<file>: as if that file were shared to Continuum.
+                if let path = environment["CONTINUUM_OPEN_TEST"] { incoming = URL(fileURLWithPath: path) }
             }
             #endif
         }
@@ -161,6 +272,15 @@ struct HostedView: View {
     @State private var problem = HostEntry.settings.string(forKey: "hostedFailure")
     @State private var starting: HostedApp?
     @State private var preparing: UUID?
+    @StateObject private var backups = Backups.shared
+    @State private var removing: HostedApp?
+    @State private var choosingFolder = false
+    @State private var settingPassword = false
+    @State private var restoringApp: HostedApp?
+    @State private var restoreFile: URL?
+    @State private var restorePassword = ""
+    @State private var askPassword = false
+    @State private var done: String?
 
     /// Prepares a Library app to run inside Continuum, with an empty data folder of its own.
     /// Unpacks (and, when needed, converts) the Library's copy away from the main thread, so a large app doesn't
@@ -192,6 +312,11 @@ struct HostedView: View {
                                     } icon: { Image(systemName: "exclamationmark.triangle") }
                                         .font(.caption).foregroundStyle(.orange)
                                 }
+                                if backups.working == app.id {
+                                    Text("Backing up…").font(.caption).foregroundStyle(.secondary)
+                                } else if let last = backups.lastBackup(app) {
+                                    Text("Backed up \(last.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                             if let resume, app.id == HostEntry.running?.id {
@@ -200,13 +325,27 @@ struct HostedView: View {
                                 Button("Run") { starting = app }.buttonStyle(.borderedProminent)
                             }
                         }
-                    }
-                    .onDelete { offsets in
-                        for app in offsets.map({ apps[$0] }) { try? HostEntry.hosted.remove(app) }
-                        apps = HostEntry.hosted.apps()
+                        .contextMenu {
+                            Button("Back Up Now", systemImage: "arrow.up.doc") { backUp(app) }.disabled(!backups.ready || app.id == HostEntry.running?.id)
+                            Button("Restore from Backup…", systemImage: "arrow.counterclockwise") { restoringApp = app }.disabled(app.id == HostEntry.running?.id)
+                            Button("Remove…", systemImage: "trash", role: .destructive) { removing = app }.disabled(app.id == HostEntry.running?.id)
+                        }
+                        .swipeActions {
+                            if app.id != HostEntry.running?.id { Button("Remove", role: .destructive) { removing = app } }
+                        }
                     }
                 } footer: {
-                    Text("Each app runs inside Continuum with its own data, apart from Continuum's and every other app's. Removing one deletes its data.\n\nWhile an app runs, the Continuum button sits at the screen edge and shrinks to a thin line; tap it to bring it back, tap again for Continuum, or drag it where it's out of the way.")
+                    Text("Each app runs inside Continuum with its own data, apart from Continuum's and every other app's. Press and hold an app to back it up, restore it or remove it.\n\nWhile an app runs, the Continuum button sits at the screen edge and shrinks to a thin line; tap it to bring it back, tap again for Continuum, or drag it where it's out of the way.")
+                }
+                Section {
+                    if let name = backups.folderName {
+                        LabeledContent("Folder", value: name)
+                    }
+                    Button(backups.folderName == nil ? "Choose Backup Folder…" : "Change Folder…") { choosingFolder = true }
+                    Button(backups.hasPassword ? "Change Backup Password…" : "Set Backup Password…") { settingPassword = true }
+                    Toggle("Back Up After Use", isOn: $backups.automatic).disabled(!backups.ready)
+                } header: { Text("Backups") } footer: {
+                    Text("Each app's data is saved as an encrypted file in a folder you choose, such as iCloud Drive or On My iPhone. It's kept even if Continuum is deleted. After you've used an app, it's backed up the next time Continuum opens; the newest \(Backups.keep) of each app are kept. Its settings are included; logins an app keeps in its keychain aren't, so you may need to sign in again after a restore.")
                 }
                 let candidates = library.entries.filter { entry in !apps.contains { $0.id == entry.id } }
                 if !candidates.isEmpty {
@@ -228,6 +367,45 @@ struct HostedView: View {
             .navigationTitle("Hosted")
             .overlay { if apps.isEmpty && library.entries.isEmpty { ContentUnavailableView("Nothing hosted", systemImage: "shippingbox", description: Text("Import an app in the Library first.")) } }
             .onAppear { apps = HostEntry.hosted.apps() }
+            .onReceive(ReminderRoute.shared.$app) { app in
+                guard let app else { return }
+                ReminderRoute.shared.app = nil
+                if app.id != HostEntry.running?.id { starting = app }
+            }
+            .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
+                do { try backups.chooseFolder(result.get()) } catch { problem = error.localizedDescription }
+            }
+            .fileImporter(isPresented: Binding(get: { restoringApp != nil && restoreFile == nil && !askPassword }, set: { if !$0 && restoreFile == nil { restoringApp = nil } }),
+                          allowedContentTypes: [.item]) { result in
+                restoreFile = try? result.get()
+            }
+            .sheet(isPresented: $settingPassword) { BackupPasswordSheet() }
+            .confirmationDialog("Replace \(restoringApp?.name ?? "")'s data with this backup?", isPresented: Binding(get: { restoreFile != nil && !askPassword }, set: { if !$0 && !askPassword { restoreFile = nil; restoringApp = nil } }), titleVisibility: .visible) {
+                Button("Replace Its Data", role: .destructive) { restore(password: nil) }
+                Button("Cancel", role: .cancel) { restoreFile = nil; restoringApp = nil }
+            } message: { Text("What it has now is replaced by the backup. Logins kept in its keychain stay as they are.") }
+            .alert("Backup password", isPresented: $askPassword) {
+                SecureField("Password", text: $restorePassword)
+                Button("Restore") { restore(password: restorePassword) }
+                Button("Cancel", role: .cancel) { restoreFile = nil; restoringApp = nil; restorePassword = "" }
+            } message: { Text("The password this backup was made with.") }
+            .confirmationDialog("Remove \(removing?.name ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+                if let app = removing {
+                    if backups.ready {
+                        Button("Back Up, Then Remove") {
+                            Task {
+                                do { try await backups.backUp(app); try HostEntry.hosted.remove(app) } catch { problem = error.localizedDescription }
+                                apps = HostEntry.hosted.apps()
+                            }
+                        }
+                    }
+                    Button("Remove, Keep Its Data") { try? HostEntry.hosted.remove(app, keepingData: true); apps = HostEntry.hosted.apps() }
+                    Button("Remove With Its Data", role: .destructive) { try? HostEntry.hosted.remove(app); apps = HostEntry.hosted.apps() }
+                }
+            } message: {
+                Text(backups.ready ? "Removing it with its data deletes its data for good, unless it's backed up." : "Removing it with its data deletes its data for good. Set up Backups below to keep a copy.")
+            }
+            .alert("Done", isPresented: Binding(get: { done != nil }, set: { if !$0 { done = nil } })) { Button("OK") { done = nil } } message: { Text(done ?? "") }
             .alert("Run \(starting?.name ?? "")?", isPresented: Binding(get: { starting != nil }, set: { if !$0 { starting = nil } })) {
                 Button("Close and Run") {
                     if let app = starting { try? HostEntry.hosted.requestLaunch(app); exit(0) }
@@ -238,7 +416,7 @@ struct HostedView: View {
                 Text("\(closing) Tap Continuum's icon and \(starting?.name ?? "the app") starts inside it. To see Continuum while it runs, tap the Continuum button at the edge of the screen (it shrinks to a thin line after a few seconds; tap it once to bring it back), then Continuum.")
             }
             .alert("Couldn't run", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil; HostEntry.settings.removeObject(forKey: "hostedFailure") } })) {
-                Button("OK") { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") }
+                Button("OK") { problem = nil; HostEntry.settings.removeObject(forKey: "hostedFailure") }
             } message: { Text(problem ?? "") }
         }
     }
@@ -478,3 +656,217 @@ enum IdentitySelfTest {
     }
 }
 #endif
+
+// MARK: Backups of hosted apps' data
+
+/// Hosted apps' data, backed up as encrypted files into a folder the user chose in Files (iCloud Drive or On My
+/// iPhone), outside Continuum, so it outlives Continuum being deleted. The password is set once and kept in
+/// Continuum's keychain for automatic backups; it's typed again only to restore somewhere it isn't saved.
+@MainActor
+final class Backups: ObservableObject {
+    static let shared = Backups()
+    static let keep = 3
+    @Published private(set) var folderName: String?
+    @Published private(set) var hasPassword = false
+    @Published var automatic: Bool { didSet { HostEntry.settings.set(automatic, forKey: "backupAutomatic") } }
+    @Published private(set) var working: UUID?
+
+    private init() {
+        automatic = HostEntry.settings.object(forKey: "backupAutomatic") as? Bool ?? true
+        hasPassword = Self.savedPassword() != nil
+        folderName = (try? withFolder { $0.lastPathComponent })
+    }
+
+    var ready: Bool { folderName != nil && hasPassword }
+
+    // MARK: Folder
+
+    func chooseFolder(_ url: URL) throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        HostEntry.settings.set(try url.bookmarkData(), forKey: "backupFolder")
+        folderName = url.lastPathComponent
+    }
+
+    func withFolder<T>(_ body: (URL) throws -> T) throws -> T {
+        guard let bookmark = HostEntry.settings.data(forKey: "backupFolder") else { throw Failure("Choose a backup folder first.") }
+        var stale = false
+        let url = try URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if stale { HostEntry.settings.set(try? url.bookmarkData(), forKey: "backupFolder") }
+        return try body(url)
+    }
+
+    // MARK: Password (Continuum's own keychain group)
+
+    static let passwordItem: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "org.continuum.next.backup",
+                                                kSecAttrAccount: "password", kSecUseDataProtectionKeychain: true]
+
+    static func savedPassword() -> String? {
+        var result: CFTypeRef?
+        var query = passwordItem; query[kSecReturnData] = true
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func setPassword(_ password: String) throws {
+        guard password.count >= HostedAppBackup.minimumPasswordLength else { throw Failure(HostedAppBackup.Problem.weakPassword.words) }
+        SecItemDelete(Self.passwordItem as CFDictionary)
+        var item = Self.passwordItem
+        item[kSecValueData] = Data(password.utf8)
+        item[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Failure("The password couldn't be saved.") }
+        hasPassword = true
+    }
+
+    // MARK: Backing up and restoring
+
+    static var work: URL { HostEntry.root.appendingPathComponent("BackupWork", isDirectory: true) }
+    static var available: Int {
+        Int((try? HostEntry.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0)
+    }
+
+    static func stampFile(_ app: HostedApp) -> URL { HostEntry.hosted.data(app).deletingLastPathComponent().appendingPathComponent("backed-up.json") }
+
+    func lastBackup(_ app: HostedApp) -> Date? { try? JSONDecoder().decode(Date.self, from: Data(contentsOf: Self.stampFile(app))) }
+
+    /// Whether the app was used since its last backup (or never backed up).
+    func needsBackup(_ app: HostedApp) -> Bool {
+        guard let opened = HostEntry.hosted.lastOpened(app) else { return false }
+        return lastBackup(app).map { opened > $0 } ?? true
+    }
+
+    func backUp(_ app: HostedApp) async throws {
+        guard app.id != HostEntry.running?.id else { throw Failure("\(app.name) is running; it's backed up once it's closed.") }
+        guard let password = Self.savedPassword() else { throw Failure("Set a backup password first.") }
+        working = app.id
+        defer { working = nil }
+        let data = HostEntry.hosted.data(app), identifier = app.bundleIdentifier, name = app.name
+        let settings = try Self.exportSettings(app)
+        defer { try? FileManager.default.removeItem(at: settings) }
+        try withFolder { folder in
+            let target = folder.appendingPathComponent(HostedAppBackup.fileName(app: name, at: Date()))
+            try HostedAppBackup.create(data: data, settings: settings, identifier: identifier, to: target, password: password,
+                                       work: Self.work, available: Self.available)
+            Self.prune(folder, app: name)
+        }
+        try JSONEncoder().encode(Date()).write(to: Self.stampFile(app), options: .atomic)
+    }
+
+    /// Keeps the newest `keep` backups of the app in the folder; older ones of it go. Other files are untouched.
+    static func prune(_ folder: URL, app: String) {
+        let sample = HostedAppBackup.fileName(app: app, at: Date(timeIntervalSince1970: 0))
+        let prefix = String(sample.dropLast("1970-01-01 000000.\(HostedAppBackup.fileExtension)".count))
+        let mine = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { name in
+            guard name.hasPrefix(prefix) else { return false }
+            let rest = name.dropFirst(prefix.count)
+            return rest.range(of: #"^\d{4}-\d{2}-\d{2} \d{6}\."# + HostedAppBackup.fileExtension + "$", options: .regularExpression) != nil
+        }.sorted()
+        for old in mine.dropLast(keep) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(old)) }
+    }
+
+    func restore(_ app: HostedApp, from file: URL, password typed: String?) throws {
+        guard app.id != HostEntry.running?.id else { throw Failure("Close \(app.name) first, then restore it.") }
+        guard let password = typed ?? Self.savedPassword() else { throw Failure(HostedAppBackup.Problem.wrongPassword.words) }
+        let scoped = file.startAccessingSecurityScopedResource()
+        defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        try HostedAppBackup.restore(file, identifier: app.bundleIdentifier, password: password, into: HostEntry.hosted.data(app),
+                                    work: Self.work, available: Self.available) { saved in try Self.importSettings(saved, into: app) }
+    }
+
+    /// The app's settings (kept by the system in Continuum's Preferences, not its data folder), as files: "app.plist"
+    /// for its own, "<group>.plist" for each app group. Named without the app's id, so they fit a new install too.
+    static func exportSettings(_ app: HostedApp) throws -> URL {
+        let folder = work.appendingPathComponent("settings-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let domain = HostedStore.settingsDomain(app.id)
+        for name in HostEntry.hosted.settingsDomains(app.id) {
+            CFPreferencesAppSynchronize(name as CFString)
+            guard let values = HostEntry.settings.persistentDomain(forName: name) else { continue }
+            let key = name == domain ? "app" : String(name.dropFirst(domain.count + 1))
+            let bytes = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+            try bytes.write(to: folder.appendingPathComponent(key + ".plist"), options: .atomic)
+        }
+        return folder
+    }
+
+    /// Replaces the app's settings with the saved ones.
+    static func importSettings(_ folder: URL, into app: HostedApp) throws {
+        HostEntry.hosted.removeSettings(app.id)
+        let domain = HostedStore.settingsDomain(app.id)
+        for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where file.pathExtension == "plist" {
+            let key = file.deletingPathExtension().lastPathComponent
+            guard key == "app" || HostedRuntime.isGroupName(key),
+                  let values = try PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any] else { continue }
+            let name = key == "app" ? domain : "\(domain).\(key)"
+            HostEntry.settings.setPersistentDomain(values, forName: name)
+            CFPreferencesAppSynchronize(name as CFString)
+        }
+    }
+
+    /// Backs up, one at a time, every app used since its last backup. Only at a normal launch (nothing hosted running).
+    func automaticBackups() async {
+        guard automatic, ready, HostEntry.running == nil else { return }
+        for app in HostEntry.hosted.apps() where needsBackup(app) { try? await backUp(app) }
+    }
+
+    struct Failure: Error, LocalizedError { let words: String; init(_ words: String) { self.words = words }; var errorDescription: String? { words } }
+}
+
+/// Setting the backup password once.
+struct BackupPasswordSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var first = ""
+    @State private var second = ""
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("Password", text: $first).textContentType(.newPassword)
+                    SecureField("Same password again", text: $second).textContentType(.newPassword)
+                } footer: {
+                    Text("At least \(HostedAppBackup.minimumPasswordLength) characters. Continuum remembers it on this iPhone for automatic backups. You need it to restore a backup on a new install, and it can't be recovered, so keep it somewhere safe. Backups can hold personal data from your apps.")
+                }
+                if let problem { Text(problem).foregroundStyle(.red) }
+            }
+            .navigationTitle("Backup Password")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard first == second else { problem = "The two passwords aren't the same."; return }
+                        do { try Backups.shared.setPassword(first); dismiss() } catch { problem = error.localizedDescription }
+                    }
+                    .disabled(first.isEmpty)
+                }
+            }
+        }
+    }
+}
+
+extension HostedView {
+    func backUp(_ app: HostedApp) {
+        Task {
+            do { try await backups.backUp(app); done = "\(app.name) is backed up." } catch { problem = error.localizedDescription }
+            apps = HostEntry.hosted.apps()
+        }
+    }
+
+    func restore(password: String?) {
+        guard let app = restoringApp, let file = restoreFile else { return }
+        do {
+            try backups.restore(app, from: file, password: password)
+            done = "\(app.name)'s data is restored."
+            restoreFile = nil; restoringApp = nil; restorePassword = ""; askPassword = false
+        } catch HostedAppBackup.Problem.wrongPassword where password == nil {
+            askPassword = true
+        } catch {
+            problem = error.localizedDescription
+            restoreFile = nil; restoringApp = nil; restorePassword = ""; askPassword = false
+        }
+    }
+}
