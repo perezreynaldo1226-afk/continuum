@@ -479,6 +479,31 @@ public actor LibraryDownloadManager {
         }
         return try await importer.importPackage(at: stagedURL, origin: origin, at: now)
     }
+
+    /// Fetches and parses a repository feed JSON from a validated URL (bounded to `RepositoryCatalog.maxFeedBytes`).
+    public func fetchRepository(
+        from url: URL,
+        allowLocalFixtureURLs: Bool = false
+    ) async throws -> RepositoryCatalog {
+        let validatedURL = try RepositoryCatalog.validatedURL(url.absoluteString, allowLocal: allowLocalFixtureURLs)
+        try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        let stagedFeedURL = stagingDirectory.appendingPathComponent("\(UUID().uuidString).feed.json")
+        defer { try? FileManager.default.removeItem(at: stagedFeedURL) }
+
+        _ = try await transport.download(
+            from: validatedURL,
+            to: stagedFeedURL,
+            maxBytes: RepositoryCatalog.maxFeedBytes,
+            expectedSize: nil,
+            onProgress: nil
+        )
+        let data = try Data(contentsOf: stagedFeedURL)
+        return try RepositoryCatalog.parse(
+            data: data,
+            sourceURL: validatedURL,
+            allowLocalFixtureURLs: allowLocalFixtureURLs
+        )
+    }
 }
 
 /// Durable file-backed store for user-subscribed third-party repositories.

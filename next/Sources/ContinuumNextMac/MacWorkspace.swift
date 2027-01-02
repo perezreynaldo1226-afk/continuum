@@ -35,7 +35,7 @@ final class MacWorkspace: ObservableObject {
     @Published var fixtureUpdateInputs: MacFixtureUpdateInputs?
     @Published private(set) var library: LibraryViewModel?
     @Published private(set) var libraryError: String?
-    private var renewalEngine: RenewalEngine?
+    private var renewalSchedule: MacRenewalSchedule?
     let identityHandoff = MacHandoffController()
 
     enum Action: String, CaseIterable { case install = "Install", refresh = "Refresh" }
@@ -62,6 +62,7 @@ final class MacWorkspace: ObservableObject {
     @Published private(set) var plannedParts: [PlannedPart] = []
     @Published private(set) var planError: String?
     @Published private(set) var jobs: [RenewalJob] = []
+    @Published private(set) var renewalNames: [UUID: String] = [:]
     @Published private(set) var activityMessage = "Not loaded"
     @Published private(set) var loadingActivity = false
 
@@ -71,11 +72,12 @@ final class MacWorkspace: ObservableObject {
             return
         }
         let hostRoot = support.appendingPathComponent("ContinuumNext", isDirectory: true)
-        if let planner = try? RenewalPlanner() {
-            renewalEngine = RenewalEngine(file: hostRoot.appendingPathComponent("renewal.json"), planner: planner)
-        }
         let root = hostRoot.appendingPathComponent("library", isDirectory: true)
         let catalog = AppCatalogStore(fileURL: root.appendingPathComponent("catalog.json"))
+        if let planner = try? RenewalPlanner() {
+            let engine = RenewalEngine(file: hostRoot.appendingPathComponent("renewal.json"), planner: planner)
+            renewalSchedule = MacRenewalSchedule(catalog: catalog, engine: engine)
+        }
         let importer = LibraryImporter(container: ContainerEngine(), catalog: catalog,
                                        packagesDirectory: root.appendingPathComponent("packages", isDirectory: true))
         let downloads = LibraryDownloadManager(transport: HTTPSLibraryDownloadTransport(),
@@ -211,42 +213,63 @@ final class MacWorkspace: ObservableObject {
         }
     }
 
-    /// Only controlled fixture evidence produced by the Mac trial adapter can reach this path.
-    /// The catalog's source compare-and-write prevents a later import being mistaken for the installed artifact.
+    /// Only the supervised adapter can produce this verified installation.
     func recordFixtureInstallation(_ verified: MacVerifiedFixtureInstallation) async -> String {
-        guard let library, let renewalEngine else { return "Fixture verified; catalog or renewal journal unavailable." }
+        guard let library, let renewalSchedule else { return "Fixture verified; catalog or renewal journal unavailable." }
+        guard !loadingActivity else { return "Fixture verified. Wait for the local schedule operation, then read evidence again; do not reinstall." }
+        loadingActivity = true
+        defer { loadingActivity = false }
         do {
-            guard let entry = try await library.store.entry(bundleIdentifier: verified.originalIdentifier),
-                  entry.record.mode == .native, entry.record.source == verified.source else {
-                return "Fixture verified. Import the original IPA into Library to track its renewal schedule."
+            switch try await renewalSchedule.record(verified) {
+            case .sourceNotInLibrary:
+                return "Fixture verified. Import the matching original IPA into Library to track renewal."
+            case .recorded(let snapshot):
+                await library.reload()
+                applySchedule(snapshot)
+                return "Fixture verified and its renewal schedule updated."
+            case .savedSchedulePending:
+                await library.reload()
+                jobs = []
+                renewalNames = [:]
+                activityMessage = "Installation saved. Rebuild the local schedule in Activity; no reinstall is needed."
+                return activityMessage
             }
-            try await library.store.recordInstallation(verified.installation, for: entry.id, expectedSource: verified.source)
-            await library.reload()
-            let entries = try await library.store.entries()
-            jobs = try await renewalEngine.update(apps: entries.map(\.record))
-            activityMessage = "\(jobs.count) renewal job(s) recorded. Automatic dispatch is not enabled."
-            return "Fixture verified and its renewal schedule updated."
         } catch {
-            return "Fixture verification succeeded; saving its catalog or renewal schedule failed."
+            return "Fixture evidence was read, but its catalog record was not accepted. Review the saved installation; do not reinstall blindly."
         }
     }
 
-    /// Reads a local journal only. The future installation coordinator writes it.
-    func readActivity() {
+    private func applySchedule(_ snapshot: MacRenewalScheduleSnapshot) {
+        jobs = snapshot.jobs
+        renewalNames = snapshot.names
+        activityMessage = jobs.isEmpty ? "No recorded renewal jobs." :
+            "\(jobs.count) recorded renewal job(s). Automatic dispatch is not enabled."
+    }
+
+    /// Read the saved journal, or explicitly rebuild reminders from the saved
+    /// catalog. Neither path contacts an account or device.
+    func readActivity(rebuild: Bool = false) {
         guard !loadingActivity else { return }
         loadingActivity = true
         Task {
             defer { loadingActivity = false }
+            guard let renewalSchedule else {
+                activityMessage = "Application Support is unavailable."
+                return
+            }
             do {
-                guard let renewalEngine else {
-                    activityMessage = "Application Support is unavailable."
-                    return
+                let snapshot: MacRenewalScheduleSnapshot
+                if rebuild {
+                    snapshot = try await renewalSchedule.rebuild()
+                } else {
+                    snapshot = try await renewalSchedule.read()
                 }
-                jobs = try await renewalEngine.jobs()
-                activityMessage = jobs.isEmpty ? "No recorded renewal jobs." : "\(jobs.count) recorded renewal job(s)."
+                applySchedule(snapshot)
             } catch {
                 jobs = []
-                activityMessage = "The local renewal journal could not be read."
+                renewalNames = [:]
+                activityMessage = rebuild ? "Local schedule rebuild failed. Saved installation data was not changed; review the journal." :
+                    "The local renewal journal or catalog could not be read."
             }
         }
     }

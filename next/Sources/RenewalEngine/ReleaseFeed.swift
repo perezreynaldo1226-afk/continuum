@@ -425,3 +425,88 @@ public final class GitHubReleaseTransport: NSObject, ReleaseTransport, URLSessio
         succeeded = true
     }
 }
+
+/// Resolves GitHub Releases API JSON (`/repos/{owner}/{repo}/releases/latest`) into
+/// validated `ReleaseResourceRef` / `ChannelFeedPointer` entries without ever requiring
+/// the user to visit GitHub manually.
+public enum GitHubReleasesIndex {
+    public struct ResolvedRelease: Equatable, Sendable {
+        public let tagName: String
+        public let pointerRef: ReleaseResourceRef?
+        public let feedPointer: ChannelFeedPointer?
+    }
+
+    public static func latestReleaseAPIURL(owner: String, repository: String) throws -> URL {
+        guard isSafeSegment(owner), isSafeSegment(repository) else {
+            throw ReleaseTransportError.invalidResource
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api.github.com"
+        components.path = "/repos/\(owner)/\(repository)/releases/latest"
+        guard let url = components.url else { throw ReleaseTransportError.invalidResource }
+        return url
+    }
+
+    public static func parseRelease(
+        data: Data,
+        appIdentifier: String,
+        channel: String,
+        pointerAssetName: String = "channel-feed.json",
+        keyListAssetName: String = "keys.json",
+        manifestAssetName: String = "manifest.json",
+        artifactAssetName: String? = nil,
+        allowedHosts: Set<String> = GitHubReleaseTransport.defaultAllowedHosts
+    ) throws -> ResolvedRelease {
+        guard data.count <= UpdateTrust.maxBytes,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = (root["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !tag.isEmpty,
+              let assets = root["assets"] as? [[String: Any]] else {
+            throw ReleaseTransportError.invalidResource
+        }
+
+        var urlsByName: [String: URL] = [:]
+        for asset in assets {
+            guard let name = (asset["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty,
+                  let rawURL = asset["browser_download_url"] as? String,
+                  let url = URL(string: rawURL) else {
+                continue
+            }
+            try GitHubReleaseTransport.validateURL(url, allowedHosts: allowedHosts)
+            guard urlsByName[name] == nil else { throw ReleaseTransportError.invalidResource }
+            urlsByName[name] = url
+        }
+
+        let pointerRef = urlsByName[pointerAssetName].map { ReleaseResourceRef.remoteHTTPS($0) }
+        let candidateNames = urlsByName.keys.filter { $0.hasSuffix(".ipa") }
+        let selectedArtifact = artifactAssetName ?? (candidateNames.count == 1 ? candidateNames.first : nil)
+        let feedPointer: ChannelFeedPointer?
+        if let keysURL = urlsByName[keyListAssetName],
+           let manifestURL = urlsByName[manifestAssetName],
+           let ipaName = selectedArtifact,
+           let artifactURL = urlsByName[ipaName] {
+            feedPointer = ChannelFeedPointer(
+                appIdentifier: appIdentifier,
+                channel: channel,
+                keyListRef: .remoteHTTPS(keysURL),
+                manifestRef: .remoteHTTPS(manifestURL),
+                artifactRef: .remoteHTTPS(artifactURL)
+            )
+        } else {
+            feedPointer = nil
+        }
+
+        guard pointerRef != nil || feedPointer != nil else {
+            throw ReleaseTransportError.invalidResource
+        }
+        return ResolvedRelease(tagName: tag, pointerRef: pointerRef, feedPointer: feedPointer)
+    }
+
+    private static func isSafeSegment(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 100 && value != "." && !value.contains("..") &&
+            value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
+                (97...122).contains($0) || $0 == 45 || $0 == 95 || $0 == 46 }
+    }
+}

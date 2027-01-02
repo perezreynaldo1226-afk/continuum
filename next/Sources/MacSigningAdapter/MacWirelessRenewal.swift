@@ -105,6 +105,7 @@ extension MacSigningWorkflow {
         do {
             let observed = try await inventory.inspectApp(device: trial.device, identifier: trial.identifier)
             _ = try await inventory.matchProfileTarget(device: trial.device, transport: .network, profileDevices: review.profile.devices)
+            try WirelessTrialGate.requireCableFree()
             return MacDeviceTrialResult(toolReportedSuccess: status, installedObservation: observed, observedRouteAfter: true)
         } catch {
             return MacDeviceTrialResult(toolReportedSuccess: status, installedObservation: nil, observedRouteAfter: false)
@@ -127,13 +128,15 @@ extension MacSigningWorkflow {
             guard current.updateInputs == nil, let before = current.baseline, after.retainsData(from: before),
                   current.artifact.source == review.source, installed.version == after.version,
                   installed.build == after.build, current.artifact.profileSHA256 == review.profileDigest.sha256,
-                  current.artifact.identity == review.identity.id, current.artifact.team == review.profile.metadata.team else {
+                  current.artifact.identity == review.identity.id, current.artifact.team == review.profile.metadata.team,
+                  current.artifact.effectiveExpiry > Date() else {
                 throw EngineError(.renewal, .profile, "The renewed Sentinel has not provided matching new-profile and continuity evidence.")
             }
             let old = try SentinelTrialJournal.priorRecord(for: cursor)
-            guard old.artifact.matches(before), old.artifact.permitsRenewal(to: current.artifact, now: current.recordedAt) else {
+            guard current.follows(old) else {
                 throw SentinelTrialJournal.failure()
             }
+            try WirelessTrialGate.requireCableFree()
             let continuity = DataEvidence(tokenBefore: before.token, countBefore: before.opens,
                                           tokenAfter: after.token, countAfter: after.opens, readAt: Date())
             let verified = verifiedInstallation(review: review, device: device, record: current, evidence: continuity)

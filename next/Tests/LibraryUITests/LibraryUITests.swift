@@ -153,4 +153,87 @@ final class LibraryUITests: XCTestCase {
         XCTAssertNil(added)
         XCTAssertNotNil(vm.problemMessage)
     }
+
+    func testViewModelFetchesRefreshesRepositoriesAndRecordsInstallation() async throws {
+        let dir = try makeTempDir()
+        let store = AppCatalogStore(fileURL: dir.appendingPathComponent("catalog.json"))
+        let repoStore = RepositoryStore(fileURL: dir.appendingPathComponent("repositories.json"))
+        let importer = LibraryImporter(
+            container: MockUIContainerEngine(version: "1.0", bundleID: "com.continuum.sentinel", name: "Sentinel"),
+            catalog: store,
+            packagesDirectory: dir.appendingPathComponent("packages", isDirectory: true)
+        )
+        let dlManager = LibraryDownloadManager(
+            transport: FixtureLibraryDownloadTransport(),
+            stagingDirectory: dir.appendingPathComponent("staging", isDirectory: true),
+            importer: importer
+        )
+        let vm = LibraryViewModel(
+            store: store,
+            importer: importer,
+            downloadManager: dlManager,
+            repositoryStore: repoStore
+        )
+
+        let ipaV1 = dir.appendingPathComponent("sentinel-1.0.ipa")
+        try Data("v1".utf8).write(to: ipaV1)
+        let imported = await vm.importPackage(from: ipaV1)
+        XCTAssertNotNil(imported)
+
+        let feedURL = dir.appendingPathComponent("feed.json")
+        func writeFeed(version: String, ipaURL: URL) throws {
+            let json = """
+            {
+              "name": "Fixture Refresh Repo",
+              "identifier": "org.continuum.fixture.refresh",
+              "apps": [
+                {
+                  "name": "Sentinel",
+                  "bundleIdentifier": "com.continuum.sentinel",
+                  "versions": [
+                    { "version": "\(version)", "downloadURL": "\(ipaURL.absoluteString)" }
+                  ]
+                }
+              ]
+            }
+            """
+            try Data(json.utf8).write(to: feedURL)
+        }
+
+        try writeFeed(version: "1.1", ipaURL: ipaV1)
+        let added = await vm.addRepository(fromURL: feedURL, allowLocalFixtureURLs: true)
+        XCTAssertEqual(added?.apps.first?.latestVersion?.version, "1.1")
+        XCTAssertEqual(vm.availableUpdate(for: imported!)?.version.version, "1.1")
+
+        // Update feed on disk to 1.2 and refresh
+        try writeFeed(version: "1.2", ipaURL: ipaV1)
+        await vm.refreshRepositories(allowLocalFixtureURLs: true)
+        XCTAssertNil(vm.problemMessage)
+        XCTAssertEqual(vm.availableUpdate(for: imported!)?.version.version, "1.2")
+
+        // Corrupt feed on disk: refresh surfaces problemMessage but preserves existing 1.2 repository
+        try Data("{corrupt".utf8).write(to: feedURL)
+        await vm.refreshRepositories(allowLocalFixtureURLs: true)
+        XCTAssertNotNil(vm.problemMessage)
+        XCTAssertEqual(vm.repositories.first?.apps.first?.latestVersion?.version, "1.2")
+
+        // Record installation after authoritative readback
+        let install = Installation(
+            device: DeviceRecord.ID("device-1"),
+            installedIdentifier: "com.continuum.sentinel.team1",
+            team: "TEAM1",
+            installedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            expiresAt: Date(timeIntervalSince1970: 1_700_604_800),
+            data: .nativeContainer,
+            dataEvidence: nil
+        )
+        let original = try XCTUnwrap(imported)
+        await vm.recordInstallation(install, for: original.id, expectedSource: PackageDigest(size: 1, sha256: String(repeating: "0", count: 64)))
+        XCTAssertNotNil(vm.problemMessage)
+        let unchanged = try await store.entry(id: original.id)
+        XCTAssertEqual(unchanged?.record.installations.count, 0)
+        await vm.recordInstallation(install, for: original.id, expectedSource: original.record.source)
+        XCTAssertEqual(vm.entries.first?.record.installations.count, 1)
+        XCTAssertEqual(vm.entries.first?.record.installations.first?.installedIdentifier, "com.continuum.sentinel.team1")
+    }
 }

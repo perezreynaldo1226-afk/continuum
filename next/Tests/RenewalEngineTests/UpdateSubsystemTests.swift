@@ -382,4 +382,234 @@ final class UpdateSubsystemTests: XCTestCase {
         XCTAssertThrowsError(try GitHubReleaseTransport.validateURL(URL(string: "https://user:pass@github.com/a/b")!))
         XCTAssertThrowsError(try GitHubReleaseTransport.releaseAssetURL(owner: "a", repository: "b", tag: "../escape", assetName: "x.ipa"))
     }
+
+    func testGitHubReleasesIndexParsesAssetsAndRejectsUnsafeURLs() throws {
+        let apiURL = try GitHubReleasesIndex.latestReleaseAPIURL(owner: "perezreynaldo1226-afk", repository: "continuum")
+        XCTAssertEqual(apiURL.absoluteString, "https://api.github.com/repos/perezreynaldo1226-afk/continuum/releases/latest")
+        XCTAssertThrowsError(try GitHubReleasesIndex.latestReleaseAPIURL(owner: "../evil", repository: "continuum"))
+        XCTAssertThrowsError(try GitHubReleasesIndex.latestReleaseAPIURL(owner: "a%2Fb", repository: "continuum"))
+        XCTAssertThrowsError(try GitHubReleasesIndex.latestReleaseAPIURL(owner: "a\\b", repository: "continuum"))
+
+        let goodJSON = """
+        {
+          "tag_name": "sentinel-1.1",
+          "assets": [
+            {"name": "keys.json", "browser_download_url": "https://github.com/perezreynaldo1226-afk/continuum/releases/download/sentinel-1.1/keys.json"},
+            {"name": "manifest.json", "browser_download_url": "https://github.com/perezreynaldo1226-afk/continuum/releases/download/sentinel-1.1/manifest.json"},
+            {"name": "sentinel-1.1.ipa", "browser_download_url": "https://objects.githubusercontent.com/sentinel-1.1.ipa"}
+          ]
+        }
+        """.data(using: .utf8)!
+        let resolved = try GitHubReleasesIndex.parseRelease(
+            data: goodJSON,
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture"
+        )
+        XCTAssertEqual(resolved.tagName, "sentinel-1.1")
+        XCTAssertNotNil(resolved.feedPointer)
+
+        var index = try XCTUnwrap(JSONSerialization.jsonObject(with: goodJSON) as? [String: Any])
+        let assets = try XCTUnwrap(index["assets"] as? [[String: String]])
+        index["assets"] = assets + [assets[0]]
+        XCTAssertThrowsError(try GitHubReleasesIndex.parseRelease(
+            data: JSONSerialization.data(withJSONObject: index),
+            appIdentifier: Self.sentinelID, channel: "sentinel-fixture"
+        ))
+        index["assets"] = assets + [["name": "another.ipa", "browser_download_url": "https://objects.githubusercontent.com/another.ipa"]]
+        XCTAssertThrowsError(try GitHubReleasesIndex.parseRelease(
+            data: JSONSerialization.data(withJSONObject: index),
+            appIdentifier: Self.sentinelID, channel: "sentinel-fixture"
+        ))
+
+        let badJSON = """
+        {
+          "tag_name": "sentinel-1.1",
+          "assets": [
+            {"name": "keys.json", "browser_download_url": "https://evil.example.com/keys.json"}
+          ]
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try GitHubReleasesIndex.parseRelease(
+            data: badJSON,
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture"
+        ))
+    }
+
+    @MainActor
+    func testUpdateViewModelCheckDownloadAndReadyFlow() async throws {
+        let dir = try makeTempDir()
+        let stagingDir = dir.appendingPathComponent("staging", isDirectory: true)
+        let stateURL = dir.appendingPathComponent("state.json")
+        let rootPriv = Curve25519.Signing.PrivateKey()
+        let pubPriv = Curve25519.Signing.PrivateKey()
+        let root = UpdateRoot(keys: ["r1": rootPriv.publicKey.rawRepresentation])
+
+        let artifactData = Data(repeating: 0x5A, count: 96 * 1024)
+        let artifactURL = dir.appendingPathComponent("sentinel-1.1.ipa")
+        try artifactData.write(to: artifactURL)
+
+        let keysURL = dir.appendingPathComponent("keys.json")
+        let keyListData = try makeKeyList(
+            owner: rootPriv,
+            rootID: "r1",
+            keys: [("p1", pubPriv, ["sentinel-fixture"], -60, 3600)],
+            epoch: 1,
+            releaseFloor: 0
+        )
+        try keyListData.write(to: keysURL)
+
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        let manifestPayload = try makeManifest(
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture",
+            sequence: 2,
+            version: "1.1",
+            artifactBytes: artifactData,
+            notes: ["Authenticated Sentinel 1.1 note"]
+        )
+        let signedManifest = try makeSignedFile(
+            payload: manifestPayload,
+            key: pubPriv,
+            id: "p1",
+            context: UpdateTrust.context
+        )
+        try signedManifest.write(to: manifestURL)
+        let pointerURL = dir.appendingPathComponent("channel.json")
+        try JSONEncoder().encode(ChannelFeedPointer(
+            appIdentifier: Self.sentinelID, channel: "sentinel-fixture",
+            keyListRef: .localFile(keysURL), manifestRef: .localFile(manifestURL), artifactRef: .localFile(artifactURL)
+        )).write(to: pointerURL)
+
+        let coordinator = UpdateCoordinator(
+            root: root,
+            transport: LocalFixtureTransport(),
+            stateStore: UpdateStateStore(fileURL: stateURL)
+        )
+        var readyCandidate: VerifiedUpdateCandidate?
+        let vm = UpdateViewModel(coordinator: coordinator) { candidate in
+            readyCandidate = candidate
+        }
+
+        await vm.checkForUpdates(
+            pointerRef: .localFile(pointerURL),
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture",
+            installedSequence: 1,
+            os: Self.ios17,
+            now: Self.now
+        )
+        guard case .available(let release) = vm.state else {
+            return XCTFail("Expected .available state, got \(vm.state)")
+        }
+        XCTAssertEqual(release.manifest.notes, ["Authenticated Sentinel 1.1 note"])
+
+        await vm.downloadAndVerify(stagingDirectory: stagingDir, os: Self.ios17, now: Self.now)
+        guard case .readyToInstall(let candidate) = vm.state else {
+            return XCTFail("Expected .readyToInstall state, got \(vm.state)")
+        }
+        XCTAssertEqual(candidate.release.manifest.version, "1.1")
+        XCTAssertEqual(readyCandidate?.artifact, candidate.artifact)
+
+        // The host may already be using this verified candidate. Reset must
+        // leave its file intact until ownership-aware cleanup is implemented.
+        vm.reset()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: candidate.stagedArtifactURL.path))
+        XCTAssertEqual(vm.state, .idle)
+    }
+
+    @MainActor
+    func testViewModelChecksGitHubReleaseIndexEndToEnd() async throws {
+        let dir = try makeTempDir()
+        let stateURL = dir.appendingPathComponent("state.json")
+        let rootPriv = Curve25519.Signing.PrivateKey()
+        let pubPriv = Curve25519.Signing.PrivateKey()
+        let root = UpdateRoot(keys: ["r1": rootPriv.publicKey.rawRepresentation])
+
+        let artifactData = Data(repeating: 0x3C, count: 64 * 1024)
+        let keyListData = try makeKeyList(
+            owner: rootPriv,
+            rootID: "r1",
+            keys: [("p1", pubPriv, ["sentinel-release"], -60, 3600)],
+            epoch: 1,
+            releaseFloor: 0
+        )
+        let manifestPayload = try makeManifest(
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-release",
+            sequence: 3,
+            version: "1.2",
+            artifactBytes: artifactData,
+            notes: ["GitHub release 1.2"]
+        )
+        let signedManifest = try makeSignedFile(
+            payload: manifestPayload,
+            key: pubPriv,
+            id: "p1",
+            context: UpdateTrust.context
+        )
+
+        let latestURL = "https://api.github.com/repos/continuum/sentinel/releases/latest"
+        let keysURL = "https://github.com/continuum/sentinel/releases/download/v1.2/keys.json"
+        let manifestURL = "https://github.com/continuum/sentinel/releases/download/v1.2/manifest.json"
+        let artifactURL = "https://github.com/continuum/sentinel/releases/download/v1.2/sentinel-1.2.ipa"
+        let releaseJSON = """
+        {
+          "tag_name": "v1.2",
+          "assets": [
+            { "name": "keys.json", "browser_download_url": "\(keysURL)" },
+            { "name": "manifest.json", "browser_download_url": "\(manifestURL)" },
+            { "name": "sentinel-1.2.ipa", "browser_download_url": "\(artifactURL)" }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        struct MockGitHubTransport: ReleaseTransport {
+            let responses: [String: Data]
+            func fetchMetadata(_ source: ReleaseResourceRef, maxBytes: Int) async throws -> Data {
+                guard case .remoteHTTPS(let url) = source,
+                      let data = responses[url.absoluteString] else {
+                    throw ReleaseTransportError.httpStatus(404)
+                }
+                guard data.count <= maxBytes else { throw ReleaseTransportError.responseTooLarge }
+                return data
+            }
+            func downloadArtifact(
+                _ source: ReleaseResourceRef,
+                to destination: URL,
+                expectedSize: Int,
+                onProgress: (@Sendable (Int64, Int64?) -> Void)?
+            ) async throws {
+                throw ReleaseTransportError.httpStatus(501)
+            }
+        }
+
+        let coordinator = UpdateCoordinator(
+            root: root,
+            transport: MockGitHubTransport(responses: [
+                latestURL: releaseJSON,
+                keysURL: keyListData,
+                manifestURL: signedManifest,
+            ]),
+            stateStore: UpdateStateStore(fileURL: stateURL)
+        )
+        let vm = UpdateViewModel(coordinator: coordinator)
+        await vm.checkGitHubRelease(
+            owner: "continuum",
+            repository: "sentinel",
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-release",
+            installedSequence: 2,
+            os: Self.ios17,
+            now: Self.now
+        )
+        guard case .available(let release) = vm.state else {
+            return XCTFail("Expected .available state, got \(vm.state)")
+        }
+        XCTAssertEqual(release.manifest.version, "1.2")
+        XCTAssertEqual(release.manifest.sequence, 3)
+        XCTAssertEqual(vm.feed?.artifactRef, .remoteHTTPS(URL(string: artifactURL)!))
+        XCTAssertFalse(RenewalEngine.capabilities.isEmpty)
+        XCTAssertTrue(RenewalEngine.capabilities.allSatisfy { $0.engine == .renewal })
+    }
 }
