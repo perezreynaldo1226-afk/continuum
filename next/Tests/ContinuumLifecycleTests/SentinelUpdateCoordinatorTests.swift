@@ -422,4 +422,138 @@ final class SentinelUpdateCoordinatorTests: XCTestCase {
             XCTAssertEqual(error.kind, .invalidPackage)
         }
     }
+
+    func testExecutePreparedUpdateSupportsFreshInstallAndRejectsBareProfileAppID() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lifecycle-fresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let catalog = AppCatalogStore(fileURL: dir.appendingPathComponent("catalog.json"))
+        let packagesDir = dir.appendingPathComponent("packages", isDirectory: true)
+        let v1URL = dir.appendingPathComponent("sentinel-1.0.ipa")
+        try Data("sentinel-1.0".utf8).write(to: v1URL)
+        let importer = LibraryImporter(
+            container: MockContainer(version: "1.0", bundleID: Self.sentinelID, name: "Sentinel"),
+            catalog: catalog,
+            packagesDirectory: packagesDir
+        )
+        let (entry, _) = try await importer.importPackage(at: v1URL, at: Self.now)
+        let stagedV1 = try XCTUnwrap(importer.stagedURL(for: entry))
+        let device = DeviceRecord.ID("device-1")
+        let team = "TEAM000001"
+        let installedID = "\(team).\(Self.sentinelID)"
+        let planner = SignedUpdatePlanner(importer: importer, signer: MockSigner())
+        let handoff = try await planner.prepareInstallPlan(
+            for: SignedUpdatePackage(
+                channel: "stable",
+                sequence: 1,
+                expectedBundleIdentifier: Self.sentinelID,
+                expectedDigest: entry.record.source,
+                stagedArtifactURL: stagedV1
+            ),
+            device: device,
+            team: team,
+            at: Self.now
+        )
+        let identity = SigningIdentityRef(
+            team: team,
+            certificateSerial: "SERIAL01",
+            expiresAt: Self.now.addingTimeInterval(7 * 86_400),
+            keyReference: "key-1"
+        )
+        let portal = MockAccountPortalClient(teams: [TeamRecord(id: team, name: "Personal", isFreeAccount: true)])
+        let accountEngine = AccountEngine(portalClient: portal, ledger: AccountLedgerStore(fileURL: dir.appendingPathComponent("ledger.json")))
+        let coordinator = SentinelUpdateCoordinator(
+            planner: planner,
+            provisioningFlow: AccountProvisioningFlow(engine: accountEngine)
+        )
+        let renewalEngine = try RenewalEngine(
+            file: dir.appendingPathComponent("renewals.json"),
+            planner: RenewalPlanner()
+        )
+        struct LocalMockSigner: BundleSigningAdapter {
+            let signedURL: URL
+            func sign(plan: InstallPlan, sourcePackage: URL, identity: SigningIdentityRef, profilesByPath: [String: ProfileMetadata]) async throws -> URL { signedURL }
+        }
+        struct LocalMockConnector: ConnectEngineAPI {
+            let expiry: Date
+            func devices() async throws -> [DeviceRecord] { [] }
+            func install(_ plan: InstallPlan, signedPackage: URL) async throws -> InstallReceipt {
+                InstallReceipt(
+                    plan: plan.id,
+                    completedAt: SentinelUpdateCoordinatorTests.now,
+                    sent: plan.signedPackage ?? plan.source,
+                    readBack: plan.parts.map(\.installedIdentifier),
+                    outcome: .confirmed,
+                    profileExpiry: expiry
+                )
+            }
+        }
+
+        // 1. Bare App ID (missing team prefix) must be rejected
+        let bareProfile = ProfileMetadata(
+            uuid: UUID().uuidString,
+            team: team,
+            applicationIdentifier: installedID,
+            expiresAt: Self.now.addingTimeInterval(7 * 86_400),
+            certificateSerials: ["SERIAL01"],
+            deviceCount: 1,
+            entitlementKeys: []
+        )
+        let badPrepared = PreparedSelfUpdate(
+            handoff: handoff,
+            provisioning: .ready(identity: identity, profilesByPath: ["": bareProfile], registeredIDs: [])
+        )
+        do {
+            _ = try await coordinator.executePreparedUpdate(
+                badPrepared,
+                sourcePackage: stagedV1,
+                jobID: UUID(),
+                currentInstallation: nil,
+                team: team,
+                signer: LocalMockSigner(signedURL: stagedV1),
+                connector: LocalMockConnector(expiry: Self.now.addingTimeInterval(7 * 86_400)),
+                renewalEngine: renewalEngine,
+                catalog: catalog,
+                at: Self.now
+            )
+            XCTFail("Expected bare App ID rejection")
+        } catch let error as EngineError {
+            XCTAssertEqual(error.engine, .signing)
+            XCTAssertEqual(error.kind, .profile)
+        }
+
+        // 2. Full <team>.<installedID> fresh install succeeds and records installation
+        let validProfile = ProfileMetadata(
+            uuid: UUID().uuidString,
+            team: team,
+            applicationIdentifier: "\(team).\(installedID)",
+            expiresAt: Self.now.addingTimeInterval(7 * 86_400),
+            certificateSerials: ["SERIAL01"],
+            deviceCount: 1,
+            entitlementKeys: []
+        )
+        let goodPrepared = PreparedSelfUpdate(
+            handoff: handoff,
+            provisioning: .ready(identity: identity, profilesByPath: ["": validProfile], registeredIDs: [])
+        )
+        let expiry = Self.now.addingTimeInterval(7 * 86_400)
+        let executed = try await coordinator.executePreparedUpdate(
+            goodPrepared,
+            sourcePackage: stagedV1,
+            jobID: UUID(),
+            currentInstallation: nil,
+            team: team,
+            signer: LocalMockSigner(signedURL: stagedV1),
+            connector: LocalMockConnector(expiry: expiry),
+            renewalEngine: renewalEngine,
+            catalog: catalog,
+            at: Self.now
+        )
+        XCTAssertTrue(executed.recordedInstallation)
+        XCTAssertEqual(executed.receipt.outcome, .confirmed)
+        let updatedEntry = try await catalog.entry(id: entry.id)
+        XCTAssertEqual(updatedEntry?.record.installations.count, 1)
+        XCTAssertEqual(updatedEntry?.record.installations.first?.expiresAt, expiry)
+    }
 }

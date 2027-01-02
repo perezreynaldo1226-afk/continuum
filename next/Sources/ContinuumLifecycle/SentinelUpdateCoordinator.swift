@@ -117,7 +117,7 @@ public struct SentinelUpdateCoordinator: Sendable {
         _ prepared: PreparedSelfUpdate,
         sourcePackage: URL,
         jobID: UUID,
-        currentInstallation: Installation,
+        currentInstallation: Installation?,
         team: String,
         signer: any BundleSigningAdapter,
         connector: any ConnectEngineAPI,
@@ -138,17 +138,17 @@ public struct SentinelUpdateCoordinator: Sendable {
             throw EngineError(.container, .invalidPackage, "Source package fingerprint does not match the prepared install plan.")
         }
 
-        if let dataEngine {
+        if let currentInstallation, let dataEngine {
             try await dataEngine.prepareBackup(for: currentInstallation, at: now)
         }
 
         let basePlan = prepared.handoff.plan
         let signedParts = try basePlan.parts.map { part in
-            let profile = profilesByPath[part.path] ?? profilesByPath[""] ?? part.profile
+            let profile = profilesByPath[part.path] ?? part.profile
             if let profile {
                 let expectedAppID = "\(team).\(part.installedIdentifier)"
-                guard profile.applicationIdentifier == expectedAppID || profile.applicationIdentifier == part.installedIdentifier else {
-                    throw EngineError(.signing, .profile, "Provisioning profile App ID \(profile.applicationIdentifier) does not match \(part.installedIdentifier).")
+                guard profile.applicationIdentifier == expectedAppID else {
+                    throw EngineError(.signing, .profile, "Provisioning profile App ID \(profile.applicationIdentifier) does not match \(expectedAppID).")
                 }
             }
             return PlannedPart(
@@ -181,19 +181,23 @@ public struct SentinelUpdateCoordinator: Sendable {
             signedPackage: signedDigest
         )
 
-        try await renewalEngine.begin(job: jobID, plan: signedPlan, current: currentInstallation, now: now)
+        if let currentInstallation {
+            try await renewalEngine.begin(job: jobID, plan: signedPlan, current: currentInstallation, now: now)
+        }
         let receipt = try await connector.install(signedPlan, signedPackage: signedURL)
 
         let resolvedEvidence: DataEvidence?
         if let dataEvidence {
             resolvedEvidence = dataEvidence
-        } else if receipt.outcome == .confirmed, let dataEngine {
+        } else if receipt.outcome == .confirmed, let currentInstallation, let dataEngine {
             resolvedEvidence = try await dataEngine.verifyContinuity(for: currentInstallation, after: receipt, at: receipt.completedAt)
         } else {
             resolvedEvidence = nil
         }
 
-        try await renewalEngine.reconcile(job: jobID, receipt: receipt, evidence: resolvedEvidence)
+        if currentInstallation != nil {
+            try await renewalEngine.reconcile(job: jobID, receipt: receipt, evidence: resolvedEvidence)
+        }
 
         var recorded = false
         if receipt.outcome == .confirmed,
@@ -210,7 +214,12 @@ public struct SentinelUpdateCoordinator: Sendable {
                 data: dataLocation,
                 dataEvidence: resolvedEvidence
             )
-            try await catalog.recordInstallation(installation, for: prepared.handoff.entry.id, at: receipt.completedAt)
+            try await catalog.recordInstallation(
+                installation,
+                for: prepared.handoff.entry.id,
+                at: receipt.completedAt,
+                expectedSource: signedPlan.source
+            )
             recorded = true
         }
         return ExecutedSelfUpdate(receipt: receipt, recordedInstallation: recorded)

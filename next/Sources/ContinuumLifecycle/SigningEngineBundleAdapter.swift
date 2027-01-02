@@ -42,7 +42,7 @@ public struct SigningEngineBundleAdapter: BundleSigningAdapter {
 
         var profiles: [String: Profile] = [:]
         for part in plan.parts {
-            let metadata = profilesByPath[part.path] ?? profilesByPath[""] ?? part.profile
+            let metadata = profilesByPath[part.path] ?? part.profile
             guard let metadata else {
                 #if os(macOS)
                 try? FileManager.default.removeItem(at: unpackDir)

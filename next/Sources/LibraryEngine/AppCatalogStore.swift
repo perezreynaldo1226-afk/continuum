@@ -207,10 +207,14 @@ public actor AppCatalogStore {
         return created
     }
 
-    public func recordInstallation(_ installation: Installation, for appID: UUID, at now: Date = Date()) throws {
+    public func recordInstallation(_ installation: Installation, for appID: UUID, at now: Date = Date(),
+                                   expectedSource: PackageDigest? = nil) throws {
         var file = try load()
         guard let index = file.entries.firstIndex(where: { $0.record.id == appID }) else {
             throw LibraryError.appNotFound(appID)
+        }
+        if let expectedSource, file.entries[index].record.source != expectedSource {
+            throw LibraryError.packageChangedDuringImport
         }
         var installs = file.entries[index].record.installations
         installs.removeAll { $0.device == installation.device }
