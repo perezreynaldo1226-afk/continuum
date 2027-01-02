@@ -435,16 +435,31 @@ final class UpdateSubsystemTests: XCTestCase {
         try artifactData.write(to: artifactURL)
 
         let keysURL = dir.appendingPathComponent("keys.json")
-        try writeSignedKeys(
-            rootKey: rootPriv, keyID: "r1", publisherKey: pubPriv, publisherID: "p1",
-            channel: "sentinel-fixture", epoch: 1, releaseFloor: 0, to: keysURL
+        let keyListData = try makeKeyList(
+            owner: rootPriv,
+            rootID: "r1",
+            keys: [("p1", pubPriv, ["sentinel-fixture"], -60, 3600)],
+            epoch: 1,
+            releaseFloor: 0
         )
+        try keyListData.write(to: keysURL)
+
         let manifestURL = dir.appendingPathComponent("manifest.json")
-        try writeSignedManifest(
-            publisherKey: pubPriv, publisherID: "p1", channel: "sentinel-fixture",
-            sequence: 2, version: "1.1", artifactData: artifactData,
-            notes: ["Authenticated Sentinel 1.1 note"], to: manifestURL
+        let manifestPayload = try makeManifest(
+            appIdentifier: Self.sentinelID,
+            channel: "sentinel-fixture",
+            sequence: 2,
+            version: "1.1",
+            artifactBytes: artifactData,
+            notes: ["Authenticated Sentinel 1.1 note"]
         )
+        let signedManifest = try makeSignedFile(
+            payload: manifestPayload,
+            key: pubPriv,
+            id: "p1",
+            context: UpdateTrust.context
+        )
+        try signedManifest.write(to: manifestURL)
         let pointerURL = dir.appendingPathComponent("channel.json")
         try JSONEncoder().encode(ChannelFeedPointer(
             appIdentifier: Self.sentinelID, channel: "sentinel-fixture",

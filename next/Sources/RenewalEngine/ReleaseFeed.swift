@@ -458,7 +458,7 @@ public enum GitHubReleasesIndex {
         artifactAssetName: String? = nil,
         allowedHosts: Set<String> = GitHubReleaseTransport.defaultAllowedHosts
     ) throws -> ResolvedRelease {
-        guard data.count <= UpdateTrust.maxMetadataBytes,
+        guard data.count <= UpdateTrust.maxBytes,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = (root["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !tag.isEmpty,

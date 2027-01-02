@@ -23,7 +23,7 @@ public final class UpdateViewModel: ObservableObject {
     }
 
     @Published public private(set) var state: State = .idle
-    @Published public private(set) var feed: ReleaseFeed?
+    @Published public private(set) var feed: ReleaseFeedConfig?
     @Published public private(set) var verifiedCandidate: VerifiedUpdateCandidate?
 
     private let coordinator: UpdateCoordinator
@@ -125,13 +125,13 @@ public final class UpdateViewModel: ObservableObject {
             switch releaseError {
             case .busy:
                 return "An update check or download is already in progress."
-            case .malformed:
+            case .malformed, .unsupportedSchema, .invalid:
                 return "The update metadata could not be parsed."
             case .tooLarge:
                 return "The update metadata or artifact exceeds the supported size limit."
-            case .untrustedKey, .badSignature:
+            case .unknownKey, .keyNotValid, .badSignature:
                 return "The update signature could not be verified."
-            case .expired:
+            case .expired, .keysExpired:
                 return "The update metadata or publisher key has expired."
             case .rollback:
                 return "Refused an older update than the currently trusted sequence."
@@ -141,10 +141,16 @@ public final class UpdateViewModel: ObservableObject {
                 return "The update belongs to a different app or channel."
             case .unsupportedOS:
                 return "This update requires a newer OS version."
-            case .artifactWrongSize, .artifactWrongHash:
+            case .artifactWrongSize, .artifactWrongHash, .artifactUnreadable, .artifactNotRegularFile, .packageMismatch:
                 return "Downloaded package failed integrity verification and was deleted."
-            case .ioFailure:
+            }
+        }
+        if let transportError = error as? ReleaseTransportError {
+            switch transportError {
+            case .ioFailure, .fileAlreadyExists:
                 return "Could not stage the verified update package."
+            case .invalidResource, .disallowedHost, .insecureScheme, .httpStatus, .responseTooLarge, .sizeMismatch:
+                return "Update download failed."
             }
         }
         return "Update check could not be completed."
