@@ -64,9 +64,10 @@ extension SigningEngine {
     /// must still be valid for.
     public func sign(_ prepared: PreparedBundle, report: PackageReport, identity: String, profiles: [String: Profile],
                      device: String, now: Date = Date(), minimumValidity: TimeInterval = 0,
-                     into package: URL, tool: Tool = SystemTool()) throws -> SignedPackage {
+                     into package: URL, tool: Tool = SystemTool(), entitlementPolicy: SigningEntitlementPolicy = .profileDefaults) throws -> SignedPackage {
         func refuse(_ why: String) -> EngineError { EngineError(.signing, .identity, why) }
         guard identity.count == 40, identity.allSatisfy(\.isHexDigit) else { throw refuse("The signing identity isn't a certificate hash.") }
+        try entitlementPolicy.validate(parts: prepared.parts)
         try verifyPrepared(app: prepared.app, plan: prepared.parts)
 
         func sha1(_ der: Data) -> String { Insecure.SHA1.hash(data: der).map { String(format: "%02X", $0) }.joined() }
@@ -82,7 +83,7 @@ extension SigningEngine {
             guard problems.isEmpty else {
                 throw refuse("The profile for \(part.installedIdentifier) doesn't fit: \(problems.map(\.rawValue).joined(separator: ", ")).")
             }
-            _ = try profile.entitlements(for: part.installedIdentifier)
+            _ = try entitlementPolicy.entitlements(profile: profile, part: part)
             planned.append(PlannedPart(path: part.path, originalIdentifier: part.originalIdentifier,
                                        installedIdentifier: part.installedIdentifier, profile: profile.metadata))
         }
@@ -104,14 +105,14 @@ extension SigningEngine {
             if let part, let profile = profiles[part.installedIdentifier] {
                 try profile.data.write(to: folder.appendingPathComponent("embedded.mobileprovision"))
                 let file = work.appendingPathComponent("entitlements-\(index).plist")
-                let entitlements = try profile.entitlements(for: part.installedIdentifier).mapValues(\.object)
+                let entitlements = try entitlementPolicy.entitlements(profile: profile, part: part).mapValues(\.object)
                 try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0).write(to: file)
                 arguments += ["--entitlements", file.path]
             }
             let result = try tool.run("/usr/bin/codesign", arguments + [folder.path])
             guard result.status == 0 else { throw refuse("Signing \(path.isEmpty ? "the app" : path) failed (codesign \(result.status)).") }
         }
-        try verifySigned(app: prepared.app, parts: planned, profiles: profiles, tool: tool)
+        try verifySigned(app: prepared.app, parts: planned, profiles: profiles, tool: tool, entitlementPolicy: entitlementPolicy)
 
         return try pack(prepared, parts: planned, into: package, tool: tool)
     }
@@ -137,7 +138,8 @@ extension SigningEngine {
 
     /// Reads the signed app back: codesign's own strict check, then each part's identifier, profile and entitlements
     /// against the plan.
-    public func verifySigned(app: URL, parts: [PlannedPart], profiles: [String: Profile], tool: Tool = SystemTool()) throws {
+    public func verifySigned(app: URL, parts: [PlannedPart], profiles: [String: Profile], tool: Tool = SystemTool(), entitlementPolicy: SigningEntitlementPolicy = .profileDefaults) throws {
+        try entitlementPolicy.validate(parts: parts)
         func fail(_ why: String) -> EngineError { EngineError(.signing, .identity, "The signed app doesn't check out: \(why).") }
         let strict = try tool.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
         guard strict.status == 0 else { throw fail("codesign --verify reported \(strict.status)") }
@@ -155,7 +157,7 @@ extension SigningEngine {
             guard let signed = try ContainerEngine.signedEntitlements(of: folder.appendingPathComponent(executable)) else {
                 throw fail("\(name) has no entitlements in its signature")
             }
-            let expected = try profile.entitlements(for: part.installedIdentifier)
+            let expected = try entitlementPolicy.entitlements(profile: profile, part: part)
             guard (try? signed.mapValues { try PlistValue($0) }) == expected else { throw fail("\(name)'s entitlements aren't the profile's") }
         }
     }

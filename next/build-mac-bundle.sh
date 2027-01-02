@@ -44,8 +44,8 @@ git -C "$mac" archive "$mac_revision" next | tar -x -C "$work/mac"
 package="$work/mac/next"
 # Validate manifest and streamed byte digest before generating the embedded pin.
 # Values rendered into Swift are strictly ASCII and bounded.
-python3 - "$work/phone" "$pin" "$package/Sources/ContinuumNextMac/BundledPhoneBuildPin.swift" <<'PY'
-import hashlib, json, pathlib, re, sys
+python3 - "$work/phone" "$pin" "$package/Sources/ContinuumNextMac/BundledPhoneBuildPin.swift" "$work/ios/next/Apps/iOS/ContinuumNext/Continuum.entitlements" <<'PY'
+import hashlib, json, pathlib, plistlib, re, sys
 root, revision, swift = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
 manifest = root / "build.json"
 ipa = root / "Continuum-unsigned.ipa"
@@ -66,12 +66,23 @@ if not (re.fullmatch(r"[0-9a-f]{40}", revision) and m.get("commit") == revision 
         and m.get("identifier") == "org.continuum.next" and version(m.get("version")) and version(m.get("build"))
         and isinstance(m.get("xcode"), str) and m["xcode"]):
     raise SystemExit("phone manifest does not match pinned unsigned payload")
+# Record the exact source entitlement template in the embedded pin.
+# This is not a signature or runtime isolation verdict.
+entitlements_file = pathlib.Path(sys.argv[4])
+prefix = "$(AppIdentifierPrefix)org.continuum.next"
+expected_groups = [prefix] + [f"{prefix}.hosted.{i}" for i in range(1, 17)]
+hosted_contract = False
+if entitlements_file.is_file() and not entitlements_file.is_symlink() and entitlements_file.stat().st_size <= 16384:
+    try:
+        hosted_contract = plistlib.loads(entitlements_file.read_bytes()) == {"keychain-access-groups": expected_groups}
+    except (ValueError, plistlib.InvalidFileException):
+        pass
 swift.write_text(
     'import MacSigningAdapter\n\n'
     'enum BundledPhoneBuildPin {\n'
     '    static let expected: BundledPhonePin? = BundledPhonePin(\n'
     f'        revision: "{revision}", sha256: "{digest}", size: {size},\n'
-    f'        identifier: "org.continuum.next", version: "{m["version"]}", build: "{m["build"]}")\n'
+    f'        identifier: "org.continuum.next", version: "{m["version"]}", build: "{m["build"]}", hostedGroupContract: {str(hosted_contract).lower()})\n'
     '}\n', encoding="utf-8")
 PY
 

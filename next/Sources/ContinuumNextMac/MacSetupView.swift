@@ -1,4 +1,6 @@
+import AppKit
 import ContinuumCore
+import UniformTypeIdentifiers
 import MacSigningAdapter
 import SwiftUI
 
@@ -10,6 +12,10 @@ struct MacSetupView: View {
     @State private var team = ""
     @State private var busy = false
     @State private var message = ""
+    @State private var signingReview: MacBootstrapSigningReview?
+    @State private var signedArtifact: MacBootstrapSignedArtifact?
+    @State private var installReview: MacBootstrapInstallReview?
+    @State private var confirmSign = false
 
     private var identity: LocalSigningIdentity? { identities.first { $0.id == identityID } }
 
@@ -69,8 +75,26 @@ struct MacSetupView: View {
                             Label("Unsigned package prepared and checked", systemImage: "checkmark.circle").foregroundStyle(.teal)
                             ForEach(result.parts, id: \.path) { Text($0.installedIdentifier).font(.system(.caption, design: .monospaced)) }
                             Button("Check App IDs in Account") { workspace.selectedTab = .account }
-                            Text("Signing and installation remain locked: exact Continuum entitlements and device/profile checks need qualification.")
+                            #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+                            Button("Choose existing Continuum profile for review…") { chooseSigningProfile(result) }.disabled(busy || !result.pin.hostedGroupContract)
+                            if !result.pin.hostedGroupContract {
+                                Text("This pinned source does not declare the reviewed 17-group template. Signing unavailable.")
+                            }
+                            if let review = signingReview, matches(review.plan) {
+                                Text("Profile and development identity matched · \(review.entitlementCount) concrete keychain groups")
+                                Button("Sign reviewed Continuum…") { confirmSign = true }.disabled(busy)
+                            }
+                            if let signed = signedArtifact, matches(signed.review.plan) {
+                                Text("Signed archive passed local readback.")
+                                Button("Check first-install target") { checkInstall(signed) }.disabled(busy)
+                            }
+                            if let observed = installReview {
+                                Text("Fresh target observed for \(observed.identifier). Installation still locked pending slot and physical qualification.")
+                            }
+                            #else
+                            Text("Signing remains locked until the explicit Continuum signing trial is qualified.")
                                 .foregroundStyle(.secondary)
+                            #endif
                         }
                         if busy { ProgressView() }
                         if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
@@ -83,10 +107,81 @@ struct MacSetupView: View {
             team = value ?? ""
             workspace.bootstrapReview = nil
         }
-        .onChange(of: team) { _ in workspace.bootstrapReview = nil }
-        .onChange(of: identityID) { _ in workspace.bootstrapReview = nil }
-        .onChange(of: workspace.selectedDevice) { _ in workspace.bootstrapReview = nil }
-        .onChange(of: workspace.transport) { _ in workspace.bootstrapReview = nil }
+        .onChange(of: team) { _ in invalidateSigning(); workspace.bootstrapReview = nil }
+        .onChange(of: identityID) { _ in invalidateSigning(); workspace.bootstrapReview = nil }
+        .onChange(of: workspace.selectedDevice) { _ in invalidateSigning(); workspace.bootstrapReview = nil }
+        .onChange(of: workspace.transport) { _ in invalidateSigning(); workspace.bootstrapReview = nil }
+        .confirmationDialog("Sign Continuum with the reviewed existing identity?", isPresented: $confirmSign) {
+            Button("Sign") { signReviewed() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Creates a signed archive only. No installation, certificate or App ID changes.") }
+    }
+
+    private func invalidateSigning() {
+        signingReview = nil; signedArtifact = nil; installReview = nil; confirmSign = false
+    }
+
+    private func chooseSigningProfile(_ plan: MacBootstrapReview) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard !busy, matches(plan) else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "mobileprovision") ?? .data]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        invalidateSigning(); busy = true; message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let review = try await Task.detached(priority: .utility) {
+                    try MacBootstrapSigning.review(plan: plan, profileFile: url)
+                }.value
+                guard matches(review.plan) else { message = "Selection changed; review again."; return }
+                signingReview = review
+            } catch { message = "Profile, certificate, entitlements or first-install target could not be verified." }
+        }
+        #endif
+    }
+
+    private func signReviewed() {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard let review = signingReview, matches(review.plan), !busy,
+              let resources = Bundle.main.resourceURL else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        busy = true; signedArtifact = nil; installReview = nil; message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let signed = try await Task.detached(priority: .userInitiated) {
+                    try MacBootstrapSigning.sign(resources: resources, review: review, outputDirectory: directory, ownerConfirmed: true)
+                }.value
+                guard matches(signed.review.plan) else {
+                    message = "Archive created for the previous review; current selection changed. Do not install it."
+                    return
+                }
+                signedArtifact = signed
+            } catch { message = "Signing refused or failed local readback. Nothing was installed." }
+        }
+        #endif
+    }
+
+    private func checkInstall(_ signed: MacBootstrapSignedArtifact) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard !busy, matches(signed.review.plan) else { return }
+        busy = true; installReview = nil; message = ""
+        Task {
+            defer { busy = false }
+            do {
+                let checked = try await Task.detached(priority: .utility) {
+                    try MacBootstrapSigning.reviewInstall(signed)
+                }.value
+                guard matches(signed.review.plan) else { message = "Selection changed."; return }
+                installReview = checked
+            } catch { message = "Fresh install target or signed archive could not be verified." }
+        }
+        #endif
     }
 
     private func matches(_ review: MacBootstrapReview) -> Bool {
@@ -95,7 +190,7 @@ struct MacSetupView: View {
     }
 
     private func discoverIdentities() {
-        busy = true; identities = []; identityID = nil; workspace.bootstrapReview = nil
+        busy = true; invalidateSigning(); identities = []; identityID = nil; workspace.bootstrapReview = nil
         Task {
             defer { busy = false }
             do {
@@ -111,7 +206,7 @@ struct MacSetupView: View {
         guard let resources = Bundle.main.resourceURL, let pin = BundledPhoneBuildPin.expected,
               let device = workspace.chosen, let identity, !busy else { return }
         let team = self.team
-        busy = true; message = ""; workspace.bootstrapReview = nil
+        busy = true; invalidateSigning(); message = ""; workspace.bootstrapReview = nil
         Task {
             defer { busy = false }
             do {

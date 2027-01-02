@@ -13,14 +13,16 @@ public struct BundledPhonePin: Equatable, Sendable {
     public let identifier: String
     public let version: String
     public let build: String
+    public let hostedGroupContract: Bool
 
-    public init(revision: String, sha256: String, size: Int, identifier: String, version: String, build: String) {
+    public init(revision: String, sha256: String, size: Int, identifier: String, version: String, build: String, hostedGroupContract: Bool = false) {
         self.revision = revision
         self.sha256 = sha256
         self.size = size
         self.identifier = identifier
         self.version = version
         self.build = build
+        self.hostedGroupContract = hostedGroupContract
     }
 }
 
