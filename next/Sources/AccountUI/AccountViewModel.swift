@@ -174,7 +174,40 @@ public final class AccountViewModel: ObservableObject {
         }
     }
 
+    public func restoreSession(account: AccountRef) async {
+        isBusy = true
+        defer { isBusy = false }
+        diagnostic = nil
+        noticeMessage = nil
+
+        do {
+            if let restored = try await engine.restoreSession(account: account) {
+                session = restored
+                pendingTwoFactorChallengeID = nil
+                await refreshAccountState()
+            }
+        } catch {
+            applyError(error)
+        }
+    }
+
     public func signOut() {
+        let existing = session
+        clearLocalState()
+        if let existing {
+            Task { await engine.signOut(existing) }
+        }
+    }
+
+    public func signOutAndWait() async {
+        let existing = session
+        clearLocalState()
+        if let existing {
+            await engine.signOut(existing)
+        }
+    }
+
+    private func clearLocalState() {
         session = nil
         pendingTwoFactorChallengeID = nil
         teams = []

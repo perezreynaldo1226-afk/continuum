@@ -26,44 +26,45 @@ final class FakeApple: PortalHTTPTransport, @unchecked Sendable {
     init(factor: Factor) { self.factor = factor }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        lock.lock(); defer { lock.unlock() }
-        requests.append(request)
-        let url = request.url!
-        func reply(_ body: Data, _ status: Int = 200) -> (Data, HTTPURLResponse) {
-            (body, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
-        }
-        func plist(_ d: [String: Any]) -> Data { try! PropertyListSerialization.data(fromPropertyList: ["Response": d], format: .xml, options: 0) }
-        if throttle { return reply(Data(), 429) }
-        switch (request.httpMethod!, url.path) {
-        case ("GET", "/grandslam/GsService2/lookup"):
-            let base = "https://\(bagHost)"
-            let bag = ["urls": ["gsService": base + "/grandslam/GsService2", "trustedDeviceSecondaryAuth": base + "/auth/verify/trusteddevice",
-                                "validateCode": base + "/grandslam/GsService2/validate"]]
-            return reply(try! PropertyListSerialization.data(fromPropertyList: bag, format: .xml, options: 0))
-        case ("POST", "/grandslam/GsService2"):
-            let envelope = try! PropertyListSerialization.propertyList(from: request.httpBody!, format: nil) as! [String: Any]
-            let r = envelope["Request"] as! [String: Any]
-            switch r["o"] as! String {
-            case "init": return reply(plist(start(r)))
-            case "complete": return reply(plist(finish(r)))
-            case "apptokens": return reply(plist(token(r)))
-            default: return reply(Data(), 400)
+        lock.withLock {
+            requests.append(request)
+            let url = request.url!
+            func reply(_ body: Data, _ status: Int = 200) -> (Data, HTTPURLResponse) {
+                (body, HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
             }
-        case ("GET", "/auth"):
-            return reply(try! JSONSerialization.data(withJSONObject: ["trustedPhoneNumbers": [["id": 3, "numberWithDialCode": "+1 (•••) •••-••12", "pushMode": "sms"]]]))
-        case ("GET", "/auth/verify/trusteddevice"), ("PUT", "/auth/verify/phone"):
-            return reply(Data())
-        case ("GET", "/grandslam/GsService2/validate"):
-            let right = request.value(forHTTPHeaderField: "security-code") == code
-            codeAccepted = codeAccepted || right
-            return reply(try! PropertyListSerialization.data(fromPropertyList: ["Status": ["ec": right ? 0 : -21669]], format: .xml, options: 0))
-        case ("POST", "/auth/verify/phone/securitycode"):
-            let body = try! JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
-            let right = (body["securityCode"] as! [String: Any])["code"] as? String == code
-            codeAccepted = codeAccepted || right
-            return reply(right ? Data() : try! JSONSerialization.data(withJSONObject: ["serviceErrors": [["code": "-21669"]]]), right ? 200 : 400)
-        default:
-            return reply(Data(), 404)
+            func plist(_ d: [String: Any]) -> Data { try! PropertyListSerialization.data(fromPropertyList: ["Response": d], format: .xml, options: 0) }
+            if throttle { return reply(Data(), 429) }
+            switch (request.httpMethod!, url.path) {
+            case ("GET", "/grandslam/GsService2/lookup"):
+                let base = "https://\(bagHost)"
+                let bag = ["urls": ["gsService": base + "/grandslam/GsService2", "trustedDeviceSecondaryAuth": base + "/auth/verify/trusteddevice",
+                                    "validateCode": base + "/grandslam/GsService2/validate"]]
+                return reply(try! PropertyListSerialization.data(fromPropertyList: bag, format: .xml, options: 0))
+            case ("POST", "/grandslam/GsService2"):
+                let envelope = try! PropertyListSerialization.propertyList(from: request.httpBody!, format: nil) as! [String: Any]
+                let r = envelope["Request"] as! [String: Any]
+                switch r["o"] as! String {
+                case "init": return reply(plist(start(r)))
+                case "complete": return reply(plist(finish(r)))
+                case "apptokens": return reply(plist(token(r)))
+                default: return reply(Data(), 400)
+                }
+            case ("GET", "/auth"):
+                return reply(try! JSONSerialization.data(withJSONObject: ["trustedPhoneNumbers": [["id": 3, "numberWithDialCode": "+1 (•••) •••-••12", "pushMode": "sms"]]]))
+            case ("GET", "/auth/verify/trusteddevice"), ("PUT", "/auth/verify/phone"):
+                return reply(Data())
+            case ("GET", "/grandslam/GsService2/validate"):
+                let right = request.value(forHTTPHeaderField: "security-code") == code
+                codeAccepted = codeAccepted || right
+                return reply(try! PropertyListSerialization.data(fromPropertyList: ["Status": ["ec": right ? 0 : -21669]], format: .xml, options: 0))
+            case ("POST", "/auth/verify/phone/securitycode"):
+                let body = try! JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+                let right = (body["securityCode"] as! [String: Any])["code"] as? String == code
+                codeAccepted = codeAccepted || right
+                return reply(right ? Data() : try! JSONSerialization.data(withJSONObject: ["serviceErrors": [["code": "-21669"]]]), right ? 200 : 400)
+            default:
+                return reply(Data(), 404)
+            }
         }
     }
 

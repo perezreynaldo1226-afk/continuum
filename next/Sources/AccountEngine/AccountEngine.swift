@@ -119,6 +119,14 @@ public actor AccountEngine: AccountEngineAPI {
         }
     }
 
+    public func restoreSession(account: AccountRef, at now: Date = Date()) async throws -> AccountSessionRef? {
+        try await portalClient.restoreSession(account: account, at: now)
+    }
+
+    public func signOut(_ session: AccountSessionRef) async {
+        await portalClient.signOut(session)
+    }
+
     // MARK: - Read-Only Portal Queries
 
     public func teams(session: AccountSessionRef) async throws -> [TeamRecord] {

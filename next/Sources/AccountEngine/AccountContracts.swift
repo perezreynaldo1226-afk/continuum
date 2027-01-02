@@ -140,6 +140,8 @@ public enum AccountError: Error, Equatable, Sendable {
 public protocol AccountPortalClient: Sendable {
     func signIn(account: AccountRef, consent: AccountMutationConsent, at now: Date) async throws -> AccountSignInResult
     func submitTwoFactor(challengeID: String, code: String, at now: Date) async throws -> AccountSessionRef
+    func restoreSession(account: AccountRef, at now: Date) async throws -> AccountSessionRef?
+    func signOut(_ session: AccountSessionRef) async
     func fetchTeams(session: AccountSessionRef) async throws -> [TeamRecord]
     func fetchPortalSnapshot(session: AccountSessionRef, team: String, at now: Date) async throws -> PortalSnapshot
     func listCertificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef]
@@ -169,6 +171,14 @@ public protocol AccountPortalClient: Sendable {
         devices: [DeviceRecord.ID],
         consent: AccountMutationConsent
     ) async throws -> ProfileMetadata
+}
+
+public extension AccountPortalClient {
+    func restoreSession(account: AccountRef, at now: Date) async throws -> AccountSessionRef? {
+        nil
+    }
+
+    func signOut(_ session: AccountSessionRef) async {}
 }
 
 /// Candidate shared contract for `ContinuumCore` (proposed on PR #99).
