@@ -89,6 +89,12 @@ public struct RenewalAttempt: Codable, Equatable, Sendable {
 /// File-backed planning and reconciliation journal. No account, signing, transport or
 /// device mutation; only a qualified adapter may eventually supply authoritative receipts.
 public actor RenewalEngine: RenewalEngineAPI {
+    public static let capabilities: [EngineCapability] = [
+        EngineCapability(.renewal, "schedule renewals", .simulated, "Plans and reconciles durable renewal jobs from authoritative receipts."),
+        EngineCapability(.renewal, "signed update verification", .macOnly, "Verifies Ed25519 keys, manifests, and SHA-256 artifacts in tests; builds for iOS."),
+        EngineCapability(.renewal, "live background renewal", .unavailable, "Needs persisted Apple session and physical install dispatch."),
+    ]
+
     private struct Ledger: Codable {
         var schema = 1
         var jobs: [RenewalJob] = []

@@ -12,6 +12,12 @@ import ContinuumCore
 import Foundation
 
 public actor AccountEngine: AccountEngineAPI {
+    public static let capabilities: [EngineCapability] = [
+        EngineCapability(.account, "GSA SRP sign-in & 2FA", .macOnly, "Authenticates via private Anisette server in tests; builds for iOS."),
+        EngineCapability(.account, "App ID & profile provisioning", .macOnly, "Tracks 7-day App ID budget and fetches profiles with owner consent."),
+        EngineCapability(.account, "live Apple portal session", .unavailable, "Awaiting owner-authorized live server run."),
+    ]
+
     private let portalClient: any AccountPortalClient
     public let ledger: AccountLedgerStore
     public let attemptGuard: SignInAttemptGuard?

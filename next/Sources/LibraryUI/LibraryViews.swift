@@ -277,6 +277,8 @@ public struct RepositoryBrowserView: View {
     @ObservedObject private var viewModel: LibraryViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var isPickingFeed = false
+    @State private var isAddingFeedURL = false
+    @State private var feedURLInput = ""
 
     public init(viewModel: LibraryViewModel) {
         self.viewModel = viewModel
@@ -346,13 +348,56 @@ public struct RepositoryBrowserView: View {
                         .libraryMinTouchTarget()
                 }
                 ToolbarItem(placement: .automatic) {
-                    Button {
-                        isPickingFeed = true
-                    } label: {
-                        Label("Add Feed JSON", systemImage: "doc.badge.plus")
+                    HStack(spacing: 12) {
+                        if viewModel.downloadManager != nil, !viewModel.repositories.isEmpty {
+                            Button {
+                                Task { await viewModel.refreshRepositories() }
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(viewModel.isBusy)
+                            .libraryMinTouchTarget()
+                        }
+
+                        Menu {
+                            if viewModel.downloadManager != nil {
+                                Button {
+                                    feedURLInput = ""
+                                    isAddingFeedURL = true
+                                } label: {
+                                    Label("Add Feed URL…", systemImage: "link.badge.plus")
+                                }
+                            }
+                            Button {
+                                isPickingFeed = true
+                            } label: {
+                                Label("Import Feed JSON…", systemImage: "doc.badge.plus")
+                            }
+                        } label: {
+                            Label("Add Feed", systemImage: "plus")
+                        }
+                        .libraryMinTouchTarget()
                     }
-                    .libraryMinTouchTarget()
                 }
+            }
+            .alert("Add Repository URL", isPresented: $isAddingFeedURL) {
+                TextField("https://example.com/apps.json", text: $feedURLInput)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("Add") {
+                    let trimmed = feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let url = URL(string: trimmed) {
+                        Task { _ = await viewModel.addRepository(fromURL: url) }
+                    } else {
+                        viewModel.problemMessage = "Enter a valid HTTPS repository URL."
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enter an HTTPS AltStore/SideStore repository feed URL.")
             }
             .fileImporter(
                 isPresented: $isPickingFeed,

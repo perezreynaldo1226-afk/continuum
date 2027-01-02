@@ -1,0 +1,19 @@
+[package]
+name = "continuum-local-device-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+# Deliberately off during read-only qualification.
+sentinel-upgrade = ["idevice/afc"]
+
+[dependencies]
+# Evaluation pin only. No upstream sources or compiled artifacts are vendored.
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "cacca937bfd7ebf0f419cef76386a2a7cf3c138b", default-features = false, features = ["ring", "tcp", "installation_proxy"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+plist = "1.8"

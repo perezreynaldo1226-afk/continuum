@@ -56,6 +56,10 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
+    public func stagedURL(for entry: CatalogEntry) -> URL? {
+        importer.stagedURL(for: entry)
+    }
+
     public func reload() async {
         do {
             entries = try await store.entries()
@@ -110,21 +114,99 @@ public final class LibraryViewModel: ObservableObject {
                 sourceURL: sourceURL,
                 allowLocalFixtureURLs: allowLocalFixtureURLs
             )
-            if let repositoryStore {
-                repositories = try await repositoryStore.upsert(catalog)
-            } else if let idx = repositories.firstIndex(where: {
-                ($0.sourceURL != nil && $0.sourceURL == sourceURL)
-                    || ($0.identifier != nil && $0.identifier == catalog.identifier)
-                    || $0.name.caseInsensitiveCompare(catalog.name) == .orderedSame
-            }) {
-                repositories[idx] = catalog
-            } else {
-                repositories.append(catalog)
-            }
+            try await storeRepository(catalog)
             return catalog
         } catch {
             problemMessage = describe(error)
             return nil
+        }
+    }
+
+    @discardableResult
+    public func addRepository(
+        fromURL url: URL,
+        allowLocalFixtureURLs: Bool = false
+    ) async -> RepositoryCatalog? {
+        guard !isBusy else { return nil }
+        guard let downloadManager else {
+            problemMessage = "Downloads are not configured in this host."
+            return nil
+        }
+        isBusy = true
+        problemMessage = nil
+        defer { isBusy = false }
+
+        do {
+            let catalog = try await downloadManager.fetchRepository(
+                from: url,
+                allowLocalFixtureURLs: allowLocalFixtureURLs
+            )
+            try await storeRepository(catalog)
+            return catalog
+        } catch {
+            problemMessage = describe(error)
+            return nil
+        }
+    }
+
+    /// Re-fetches all subscribed repositories that have a refreshable URL.
+    /// Preserves existing repositories and catalog entries if any refresh fails.
+    public func refreshRepositories(allowLocalFixtureURLs: Bool = false) async {
+        guard !isBusy else { return }
+        guard let downloadManager else {
+            problemMessage = "Downloads are not configured in this host."
+            return
+        }
+        let refreshable = repositories.filter { repo in
+            guard let sourceURL = repo.sourceURL else { return false }
+            return allowLocalFixtureURLs || !sourceURL.isFileURL
+        }
+        guard !refreshable.isEmpty else { return }
+
+        isBusy = true
+        problemMessage = nil
+        defer { isBusy = false }
+
+        var firstError: Error?
+        for repo in refreshable {
+            guard let sourceURL = repo.sourceURL else { continue }
+            do {
+                let updated = try await downloadManager.fetchRepository(
+                    from: sourceURL,
+                    allowLocalFixtureURLs: allowLocalFixtureURLs
+                )
+                try await storeRepository(updated)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError {
+            problemMessage = describe(firstError)
+        }
+    }
+
+    private func storeRepository(_ catalog: RepositoryCatalog) async throws {
+        if let repositoryStore {
+            repositories = try await repositoryStore.upsert(catalog)
+        } else if let idx = repositories.firstIndex(where: {
+            ($0.sourceURL != nil && $0.sourceURL == catalog.sourceURL)
+                || ($0.identifier != nil && $0.identifier == catalog.identifier)
+                || $0.name.caseInsensitiveCompare(catalog.name) == .orderedSame
+        }) {
+            repositories[idx] = catalog
+        } else {
+            repositories.append(catalog)
+        }
+    }
+
+    /// Records a completed installation after authoritative device readback and refreshes `entries`.
+    public func recordInstallation(_ installation: Installation, for appID: UUID, expectedSource: PackageDigest, at now: Date = Date()) async {
+        problemMessage = nil
+        do {
+            try await store.recordInstallation(installation, for: appID, at: now, expectedSource: expectedSource)
+            entries = try await store.entries()
+        } catch {
+            problemMessage = describe(error)
         }
     }
 

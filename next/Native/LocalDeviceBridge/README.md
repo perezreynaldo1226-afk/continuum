@@ -1,0 +1,25 @@
+# Native local-device bridge experiment (not linked by default)
+
+## Exact candidate and review
+
+Source API inspected at [idevice cacca937](https://github.com/jkcoxson/idevice/tree/cacca937bfd7ebf0f419cef76386a2a7cf3c138b), Cargo package version 0.1.69 (not the earlier 0.1.63 example). Upstream Cargo and README identify MIT; the exact license notice and transitive dependency closure still require review. No upstream files, Rust lockfile or compiled library are included. Before a test build, resolve a reviewed Cargo.lock in a disposable macOS worktree, record toolchain, exact dependency sources/checksums, and verify licenses. Do not replace the exact git revision with a release binary or moving branch. No legacy baseline or existing Package.swift changes.
+
+Three source-audit findings:
+
+1. The pinned lockdown TLS code (`services/lockdown.rs`, `sni.rs`) requires session SSL and checks exact device certificate DER from the pair record, delegating handshake signature verification to rustls. The generic service helper allows non-SSL service connections. This bridge requires SSL on both lookup and AFC/installation sockets; if the OS does not offer it, refuse.
+2. The modern remote-pairing convenience `RemotePairingClient.connect` may fall back to pair setup and modify the pairing record. `validate_pairing` at this pin signs the host transcript, but does not check a device signature against a stored peer key. The RPPairing record contains the host Ed25519 key and optional discovery key. Do not treat its successful return or an advertised UDID as mutual cryptographic peer proof. Current SideStore documentation discusses LocalDevVPN, and contemporary issue reports indicate RPPairing rather than older lockdown files may be needed on modern iOS. Neither is proof this iOS version accepts the trial lockdown route. We are not choosing a fallback that would bypass the target check or create a new pairing. Modern remote-pairing trust requires its own reviewed solution.
+3. The directory upgrade helper derives a fixed remote name from the local basename. This bridge instead reserves a unique request-specific PublicStaging subtree before uploading and issues one Upgrade. It never deletes another app or any remote tree. Successful and uncertain staging may remain on the device; this intentionally avoids unqualified cleanup. File mode propagation and actual AFC/installation availability must be tested before using it on a real device.
+
+## Qualification order
+
+- `cargo test` in this directory after reviewed, exact Cargo.lock resolution, then `cargo test --features sentinel-upgrade`. The included Rust tests are inert input-policy tests, not device tests; no real pair record is needed. Run with `--locked` after the lock has been reviewed. Check the version constants against ContinuumCore's LocalFixtureTrial.
+- Build a read-only static library for the target iOS arm64 with the normal Xcode SDK and reviewed Rust target. Confirm link/pinning and run the normal Swift test suite. The Swift wrapper is compiled only if iOS + ContinuumLocalBridge module import + CONTINUUM_ENABLE_LOCAL_BRIDGE_TRIAL are present. No changes to normal app dependency graph; the fixture host needs explicit module include and static library link after qualification.
+- For the first physical **read-only** trial, separately get Rey's consent to use a specifically selected already-trusted lockdown pair record and LocalDevVPN route. Use only the private app store closure; no cloud, logs, clipboard or fallback. Trial endpoint fixed at 10.7.0.1, no probing other IPs or ports. Prove authenticated actual UDID and exact installed Sentinel version/build. If lockdown isn't supported on this iOS/route, stop; do not switch to insecure pairing or auto-create credentials.
+- The optional Rust `sentinel-upgrade` feature is disabled by default and must not be linked into an owner build before the read-only result, source peer review, confirmed signed fixture, profile/account readiness and separate live approval. It only accepts 1.2/build 3 to 1.3/build 4, one unique staging name, one Upgrade; the existing Swift coordinator must verify original signature/profile, reserve durable intent and reconcile after restart.
+- Swift factory implements LocalPairedSessionFactory, keeps its opaque Rust session on a dedicated serial background queue, does not reveal raw errors, and closes without unpairing. No physical calls have been made. The bridge is initial source, not a proven production installer. An unverified pairing record cannot prove the user's device, and the current Rust/Swift toolchains are unavailable in the development environment.
+
+References:
+- https://github.com/jkcoxson/idevice/blob/cacca937bfd7ebf0f419cef76386a2a7cf3c138b/idevice/src/sni.rs
+- https://github.com/jkcoxson/idevice/blob/cacca937bfd7ebf0f419cef76386a2a7cf3c138b/idevice/src/remote_pairing/mod.rs
+- https://github.com/jkcoxson/idevice/blob/cacca937bfd7ebf0f419cef76386a2a7cf3c138b/idevice/src/utils/installation/helpers.rs
+- https://docs.sidestore.io/docs/installation/prerequisites

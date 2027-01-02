@@ -209,6 +209,47 @@ public actor UpdateCoordinator {
         )
     }
 
+    /// Resolves a GitHub Releases `/releases/latest` endpoint into a `ReleaseFeedConfig`
+    /// using `GitHubReleasesIndex` (credential-free, HTTPS-only, allowlisted hosts).
+    public func discoverGitHubRelease(
+        owner: String,
+        repository: String,
+        appIdentifier: String,
+        channel: String,
+        pointerAssetName: String = "channel-feed.json",
+        keyListAssetName: String = "keys.json",
+        manifestAssetName: String = "manifest.json",
+        artifactAssetName: String? = nil,
+        allowedHosts: Set<String> = GitHubReleaseTransport.defaultAllowedHosts
+    ) async throws -> ReleaseFeedConfig {
+        let releaseURL = try GitHubReleasesIndex.latestReleaseAPIURL(owner: owner, repository: repository)
+        let data = try await transport.fetchMetadata(.remoteHTTPS(releaseURL), maxBytes: UpdateTrust.maxBytes)
+        let resolved = try GitHubReleasesIndex.parseRelease(
+            data: data,
+            appIdentifier: appIdentifier,
+            channel: channel,
+            pointerAssetName: pointerAssetName,
+            keyListAssetName: keyListAssetName,
+            manifestAssetName: manifestAssetName,
+            artifactAssetName: artifactAssetName,
+            allowedHosts: allowedHosts
+        )
+        if let feedPointer = resolved.feedPointer {
+            return try feedPointer.toFeedConfig(
+                expectedAppIdentifier: appIdentifier,
+                expectedChannel: channel
+            )
+        }
+        if let pointerRef = resolved.pointerRef {
+            return try await discoverFeed(
+                pointerRef: pointerRef,
+                expectedAppIdentifier: appIdentifier,
+                expectedChannel: channel
+            )
+        }
+        throw ReleaseTransportError.invalidResource
+    }
+
     /// Discovers and verifies the release in `feed` against durable `UpdateStateStore` state.
     /// Persists newly authenticated `acceptedKeys` epochs monotonically even on `.upToDate`,
     /// without advancing `installedSequence`.

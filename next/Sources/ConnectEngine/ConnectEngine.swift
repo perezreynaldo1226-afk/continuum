@@ -7,6 +7,11 @@ public protocol DeviceInventory: Sendable {
 }
 
 public struct ConnectEngine: ConnectEngineAPI {
+    public static let capabilities: [EngineCapability] = [
+        EngineCapability(.connect, "device inventory & route", .macOnly, "Reads CoreDevice/USBMux inventory and validates explicit transport routes."),
+        EngineCapability(.connect, "physical install", .unavailable, "Requires qualified LocalDevVPN/lockdown transport and SigningEngine adapter."),
+    ]
+
     private let inventory: any DeviceInventory
 
     public init(inventory: any DeviceInventory) {

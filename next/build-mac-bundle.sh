@@ -1,6 +1,8 @@
 #!/bin/bash
 # Unsigned Continuum development Mac .app with a pinned, unsigned iPhone payload.
-# bash next/build-mac-bundle.sh /absolute/ios-checkout <full-ios-revision> /absolute/new-output
+# bash next/build-mac-bundle.sh /absolute/ios-checkout <full-ios-revision> /absolute/new-output [--account-signing-trial|--first-install-trial|--sentinel-handoff-trial]
+# Trial modes are explicit, separate development builds; require reviewed source
+# and separate owner approval before use. Standard mode remains locked.
 # Requires a clean committed Mac checkout and separate clean, pinned iOS checkout.
 # No device queries, account authentication, certificate creation, or installation.
 set -euo pipefail
@@ -8,8 +10,22 @@ set -euo pipefail
 ios="${1:-}"
 pin="${2:-}"
 out="${3:-}"
+mode="${4:-standard}"
+flags=()
+case "$mode" in
+    standard) ;;
+    --account-signing-trial)
+        flags=(-Xswiftc -DCONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL -Xswiftc -DCONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL) ;;
+    --first-install-trial)
+        flags=(-Xswiftc -DCONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL -Xswiftc -DCONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+            -Xswiftc -DCONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL -Xswiftc -DCONTINUUM_ENABLE_BOOTSTRAP_OWNER_SLOT_TRIAL) ;;
+    --sentinel-handoff-trial)
+        flags=(-Xswiftc -DCONTINUUM_ENABLE_SENTINEL_HANDOFF_TRIAL) ;;
+    *) echo "unknown build mode" >&2; exit 2 ;;
+esac
+[[ "$#" -le 4 ]] || { echo "too many arguments" >&2; exit 2; }
 [[ "$ios" == /* && "$out" == /* && "$pin" =~ ^[0-9a-f]{40}$ ]] || {
-    echo "usage: $0 /absolute/ios-checkout <full-ios-revision> /absolute/new-output" >&2; exit 2;
+    echo "usage: $0 /absolute/ios-checkout <full-ios-revision> /absolute/new-output [trial mode]" >&2; exit 2;
 }
 [[ ! -e "$out" && ! -L "$out" ]] || { echo "refusing existing output" >&2; exit 2; }
 [[ -d "$(dirname "$out")" ]] || { echo "output parent must exist" >&2; exit 2; }
@@ -87,8 +103,8 @@ swift.write_text(
 PY
 
 # The Mac host is built from its committed source plus only the generated pin.
-xcrun swift build --package-path "$package" --scratch-path "$work/swift-build" --configuration release --product ContinuumNextMac
-bin="$(xcrun swift build --package-path "$package" --scratch-path "$work/swift-build" --configuration release --show-bin-path)"
+xcrun swift build --package-path "$package" --scratch-path "$work/swift-build" --configuration release --product ContinuumNextMac ${flags[@]+"${flags[@]}"}
+bin="$(xcrun swift build --package-path "$package" --scratch-path "$work/swift-build" --configuration release --show-bin-path ${flags[@]+"${flags[@]}"})"
 [[ -x "$bin/ContinuumNextMac" ]] || { echo "Mac executable missing" >&2; exit 1; }
 
 app="$work/Continuum.app"
@@ -115,5 +131,5 @@ PLIST
 # Refuse another writer's output. No signing or release publication.
 mkdir "$out"
 mv "$app" "$out/Continuum.app"
-printf 'Mac source: %s\niPhone source: %s\n' "$mac_revision" "$pin" > "$out/source-revisions.txt"
+printf 'Mac source: %s\niPhone source: %s\nBuild mode: %s\n' "$mac_revision" "$pin" "$mode" > "$out/source-revisions.txt"
 echo "$out/Continuum.app"
