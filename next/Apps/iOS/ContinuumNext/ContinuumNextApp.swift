@@ -197,11 +197,43 @@ enum LibraryHost {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = AppCatalogStore(fileURL: root.appendingPathComponent("catalog.json"))
         let importer = LibraryImporter(container: ContainerEngine(), catalog: store, packagesDirectory: root.appendingPathComponent("packages"))
-        return LibraryViewModel(store: store, importer: importer,
-                                downloadManager: LibraryDownloadManager(transport: HTTPSLibraryDownloadTransport(),
-                                                                        stagingDirectory: root.appendingPathComponent("downloads"),
-                                                                        importer: importer),
-                                repositoryStore: RepositoryStore(fileURL: root.appendingPathComponent("repositories.json")))
+        let viewModel = LibraryViewModel(
+            store: store,
+            importer: importer,
+            downloadManager: LibraryDownloadManager(
+                transport: HTTPSLibraryDownloadTransport(),
+                stagingDirectory: root.appendingPathComponent("downloads"),
+                importer: importer
+            ),
+            repositoryStore: RepositoryStore(fileURL: root.appendingPathComponent("repositories.json"))
+        )
+        let planner = SignedUpdatePlanner(importer: importer, signer: SigningEngine())
+        viewModel.onRequestInstall = { [weak viewModel] entry in
+            guard let viewModel, let stagedURL = viewModel.stagedURL(for: entry) else {
+                viewModel?.problemMessage = "Staged package for \(entry.record.name) could not be located."
+                return
+            }
+            Task { @MainActor in
+                do {
+                    let package = SignedUpdatePackage(
+                        channel: "local",
+                        sequence: 1,
+                        expectedBundleIdentifier: entry.record.bundleIdentifier,
+                        expectedDigest: entry.record.source,
+                        stagedArtifactURL: stagedURL
+                    )
+                    let handoff = try await planner.prepareInstallPlan(
+                        for: package,
+                        device: DeviceRecord.ID("local-device"),
+                        team: entry.record.installations.first?.team ?? "PENDING_TEAM"
+                    )
+                    viewModel.problemMessage = "Install plan ready for \(entry.record.name) (\(handoff.plan.parts.count) part(s), status: \(handoff.receipt.outcome?.rawValue ?? "notDispatched")). Connect a paired device and signing identity to dispatch."
+                } catch {
+                    viewModel.problemMessage = "Could not prepare install plan: \(error.localizedDescription)"
+                }
+            }
+        }
+        return viewModel
     }
 }
 
