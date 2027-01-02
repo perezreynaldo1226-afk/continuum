@@ -206,7 +206,7 @@ public actor PrivateSignInServer: AnisetteHeaderProvider {
 /// The real channel: URLSession's websocket.
 public final class WebSocketChannel: ProvisioningChannel, @unchecked Sendable {
     private let task: URLSessionWebSocketTask
-    init(_ task: URLSessionWebSocketTask) { self.task = task; task.resume() }
+    public init(_ task: URLSessionWebSocketTask) { self.task = task; task.resume() }
 
     public static func open(_ url: URL) async throws -> any ProvisioningChannel {
         WebSocketChannel(URLSession(configuration: .ephemeral).webSocketTask(with: url))

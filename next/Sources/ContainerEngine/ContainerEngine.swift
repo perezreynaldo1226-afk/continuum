@@ -9,7 +9,7 @@ import Foundation
 public struct ContainerEngine: ContainerEngineAPI {
     public static let capabilities = [
         EngineCapability(.container, "inspect", .macOnly, "Reads packages on the Mac in tests; the same code builds for iOS."),
-        EngineCapability(.container, "run hosted", .unavailable, "Not built yet."),
+        EngineCapability(.container, "run hosted", .simulated, "In the simulator: apps built to be loaded, with their own data. Ordinary apps are converted and re-signed; running them needs your certificate (iPhone)."),
     ]
 
     public init() {}

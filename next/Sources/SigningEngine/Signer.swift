@@ -42,9 +42,13 @@ public struct SignedPackage: Sendable {
 /// A signing identity in the keychain, used without its key ever leaving it.
 public enum KeychainSigningKey {
     /// The identity whose certificate has this SHA-1 (as `security find-identity` lists it), as a signer's key.
-    public static func find(sha1: String, team: String) throws -> BundleSigner.Key {
+    /// `dataProtection`: look only in the app's own (data-protection) keychain, where IdentityStore keeps identities.
+    public static func find(sha1: String, team: String, dataProtection: Bool = false) throws -> BundleSigner.Key {
         func refuse(_ why: String) -> EngineError { EngineError(.signing, .identity, why) }
-        let query: [CFString: Any] = [kSecClass: kSecClassIdentity, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true]
+        var query: [CFString: Any] = [kSecClass: kSecClassIdentity, kSecMatchLimit: kSecMatchLimitAll, kSecReturnRef: true]
+        #if os(macOS)
+        if dataProtection { query[kSecUseDataProtectionKeychain] = true }
+        #endif
         var found: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &found)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw refuse("The keychain can't be read (\(status)).") }
