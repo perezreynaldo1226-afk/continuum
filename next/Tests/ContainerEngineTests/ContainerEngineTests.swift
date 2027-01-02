@@ -120,6 +120,23 @@ final class ContainerEngineTests: XCTestCase {
         XCTAssertThrowsError(try ContainerEngine().inspect(notAFile))
     }
 
+    func testAppleServicesItUsesAreListedAsHostedLimits() throws {
+        func part(_ kind: PackageReport.Part.Kind, _ keys: [String]) -> PackageReport.Part {
+            .init(kind: kind, path: kind == .app ? "" : "Frameworks/F.framework", identifier: "a.b", executable: "App", version: nil,
+                  minimumOS: nil, architectures: ["arm64"], encrypted: false, signed: true, entitlementKeys: keys)
+        }
+        let digest = PackageDigest(size: 1, sha256: String(repeating: "0", count: 64))
+        let app = PackageReport(digest: digest, appFolder: "A.app", name: "A", parts: [
+            part(.app, ["application-identifier", "aps-environment", "com.apple.developer.icloud-services",
+                        "com.apple.developer.ubiquity-kvstore-identifier", "com.apple.developer.applesignin", "keychain-access-groups"]),
+            // A framework's own claims aren't the app's.
+            part(.framework, ["com.apple.developer.healthkit"]),
+        ], notes: [])
+        XCTAssertEqual(ContainerEngine.hostedLimits(app), ["Push notifications won't arrive.", "iCloud sync won't work.",
+                                                           "Sign in with Apple won't work; use another way to sign in."])
+        XCTAssertNoThrow(try ContainerEngine().assess(app)[.hosted]!.get(), "limits don't stop it running")
+    }
+
     func testEncryptedAndExtensionsAreAssessed() throws {
         let encrypted = try zip(["Payload/A.app/Info.plist": info("a.b"), "Payload/A.app/App": machO([encryptionCommand(cryptid: 1)])])
         let report = try ContainerEngine().inspect(encrypted)
@@ -136,7 +153,11 @@ final class ContainerEngineTests: XCTestCase {
         XCTAssertEqual(withExtension.parts.map(\.path), ["", "PlugIns/Share.appex"])
         let second = ContainerEngine().assess(withExtension)
         XCTAssertNoThrow(try second[.native]!.get())
-        XCTAssertThrowsError(try second[.hosted]!.get())
+        // It can run inside Continuum; its extension is one of its limits there.
+        XCTAssertNoThrow(try second[.hosted]!.get())
+        XCTAssertEqual(ContainerEngine.hostedLimits(withExtension),
+                       ["Its widgets, share options, keyboards and other extensions (Share) won't appear."])
+        XCTAssertEqual(ContainerEngine.hostedLimits(report), [])
 
         let misnamed = try zip(["Payload/A.app/Info.plist": info("a.b"), "Payload/A.app/App": machO(),
                                 "Payload/A.app/PlugIns/X.appex/Info.plist": info("other.x", executable: "X"),

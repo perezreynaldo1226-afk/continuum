@@ -68,6 +68,7 @@ public struct HostedStore: Sendable {
                 try manager.createDirectory(at: data.appendingPathComponent(path), withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
             }
+            try JSONEncoder().encode(ContainerEngine.hostedLimits(report)).write(to: folder.appendingPathComponent("limits.json"), options: .atomic)
             try assignKeychain(to: folder)
             let app = HostedApp(id: id, name: report.name, bundleIdentifier: report.app.identifier, appFolder: unpacked.lastPathComponent,
                                 executable: executable, source: report.digest, preparedAt: now,
@@ -145,6 +146,11 @@ public struct HostedStore: Sendable {
         case 2: throw refuse("Its program is an ordinary app program. Running it inside Continuum needs it converted and signed with your certificate first.")
         default: throw refuse("Its program is neither an app nor a library.")
         }
+    }
+
+    /// What won't work for the app inside Continuum, as found when it was prepared (ContainerEngine.hostedLimits).
+    public func limits(_ app: HostedApp) -> [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(contentsOf: folder(app.id).appendingPathComponent("limits.json")))) ?? []
     }
 
     /// The app's keychain slot, or nil for an app prepared before hosted apps had their own keychains.

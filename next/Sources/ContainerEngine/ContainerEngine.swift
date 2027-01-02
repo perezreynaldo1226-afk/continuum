@@ -70,13 +70,40 @@ public struct ContainerEngine: ContainerEngineAPI {
         } else if !app.architectures.contains(where: { $0.hasPrefix("arm64") }) {
             native = no("It has no arm64 program.")
             hosted = native
-        } else {
-            let hostedLimits = report.parts.filter { $0.kind == .appExtension }.map(\.path)
-            if !hostedLimits.isEmpty {
-                hosted = no("Its extensions (\(hostedLimits.joined(separator: ", "))) only work when it is installed as its own app.")
-            }
         }
+        // Extensions don't stop it running inside Continuum; they're among its limits there (hostedLimits).
         return [.native: native, .hosted: hosted]
+    }
+
+    /// What won't work when the app runs inside Continuum, in plain words, from its extensions and the Apple services
+    /// its signature claims. Those services are tied to the app's own App ID and Apple's servers, which a hosted app
+    /// doesn't have. Claims only: an unsigned app's services can't be known, so it gets no entries for them.
+    public static func hostedLimits(_ report: PackageReport) -> [String] {
+        var limits: [String] = []
+        let extensions = report.parts.filter { $0.kind == .appExtension }
+        if !extensions.isEmpty {
+            let names = extensions.map { $0.path.split(separator: "/").last.map { String($0.dropLast(6)) } ?? $0.path }
+            limits.append("Its widgets, share options, keyboards and other extensions (\(names.joined(separator: ", "))) won't appear.")
+        }
+        let keys = Set(report.parts.filter { $0.kind != .framework }.flatMap(\.entitlementKeys))
+        let services: [(keys: [String], words: String)] = [
+            (["aps-environment"], "Push notifications won't arrive."),
+            (["com.apple.developer.icloud-services", "com.apple.developer.icloud-container-identifiers",
+              "com.apple.developer.ubiquity-kvstore-identifier", "com.apple.developer.ubiquity-container-identifiers"], "iCloud sync won't work."),
+            (["com.apple.developer.applesignin"], "Sign in with Apple won't work; use another way to sign in."),
+            (["com.apple.developer.associated-domains"], "Links to its website won't open it, and saved passwords for its site may not fill in."),
+            (["com.apple.developer.in-app-payments"], "Apple Pay won't work."),
+            (["com.apple.developer.healthkit"], "Health data won't be available."),
+            (["com.apple.developer.homekit"], "Home accessories won't be available."),
+            (["com.apple.developer.game-center"], "Game Center won't work."),
+            (["com.apple.developer.networking.networkextension"], "Its VPN or network filter won't work."),
+            (["com.apple.developer.siri"], "Siri won't know about it."),
+            (["com.apple.developer.nfc.readersession.formats"], "NFC reading won't work."),
+            (["com.apple.developer.carplay-audio", "com.apple.developer.carplay-maps", "com.apple.developer.carplay-messaging"], "It won't appear in CarPlay."),
+            (["com.apple.developer.weatherkit"], "Its weather data may not load."),
+        ]
+        for service in services where service.keys.contains(where: keys.contains) { limits.append(service.words) }
+        return limits
     }
 
     // MARK: Reading
