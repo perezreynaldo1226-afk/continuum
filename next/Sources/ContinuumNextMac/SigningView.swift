@@ -70,6 +70,32 @@ struct SigningView: View {
                             Spacer()
                             Button("Choose profile…") { chooseProfile() }.disabled(busy)
                         }
+                        #if CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
+                        if let review, let device = workspace.chosen, workspace.package?.digest == review.source {
+                            Button("Get renewed profile from Account…") {
+                                workspace.accountRenewedProfile = nil
+                                workspace.accountRenewalRequest = MacAccountRenewalRequest(review: review, device: device.id, transport: workspace.transport)
+                                workspace.selectedTab = .account
+                            }.disabled(busy)
+                        }
+                        if let received = workspace.accountRenewedProfile, let request = workspace.accountRenewalRequest {
+                            Button("Use fetched profile") {
+                                guard let report = workspace.package, report.digest == request.review.source,
+                                      workspace.chosen?.id == request.device, workspace.transport == request.transport,
+                                      let selected, selected == request.review.identity else {
+                                    error = "Selection changed. Match the original signing inputs first."
+                                    return
+                                }
+                                do {
+                                    _ = try MacSigningWorkflow.review(report: report, identity: selected, profile: received)
+                                    clearReview()
+                                    profile = received
+                                    workspace.accountRenewedProfile = nil
+                                    workspace.accountRenewalRequest = nil
+                                } catch { self.error = "Fetched profile does not match the selected signing inputs." }
+                            }.disabled(busy)
+                        }
+                        #endif
                         if let profile {
                             Text("Team: \(profile.metadata.team) · Expires \(profile.metadata.expiresAt.formatted(date: .abbreviated, time: .shortened))")
                             Text("Registered devices: \(profile.metadata.deviceCount)").foregroundStyle(.secondary)

@@ -1,0 +1,160 @@
+import AccountEngine
+import AccountUI
+import AppleSignIn
+import AppKit
+import ContinuumCore
+import MacSigningAdapter
+import SwiftUI
+
+/// The real account backend stays absent from normal builds. A development build
+/// can use the owner's running local v3 server, without importing the phone's key.
+@MainActor
+struct MacAccountView: View {
+    @ObservedObject var workspace: MacWorkspace
+    @State private var coordinator: MacAccountCoordinator?
+    @State private var port = "6971"
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("Apple Account").font(.title.bold())
+                #if CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
+                if let coordinator {
+                    MacAccountTrialView(workspace: workspace, coordinator: coordinator, model: coordinator.model)
+                } else {
+                    Text("Connect only to your own running v3 sign-in server on this Mac. No public fallback.")
+                    TextField("Local server port", text: $port)
+                    Button("Prepare account trial") {
+                        if let value = Int(port), (1...65535).contains(value) {
+                            coordinator = try? MacAccountCoordinator(port: value)
+                        }
+                    }.disabled(Int(port).map { !(1...65535).contains($0) } ?? true)
+                }
+                #else
+                Text("Account integration is installed. Live sign-in is locked until the Mac account trial is qualified.")
+                #endif
+                Text("The existing Signing tab remains available. No certificates are created or revoked.")
+                    .foregroundStyle(.secondary)
+            }.padding(24).frame(maxWidth: 940, alignment: .leading)
+        }
+    }
+}
+
+@MainActor
+final class MacAccountCoordinator {
+    let model: AccountViewModel
+    let portal: AppleAccountPortal
+    let attemptDirectory: URL
+    init(port: Int) throws {
+        guard let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw AccountError.unreadable
+        }
+        let folder = root.appendingPathComponent("ContinuumNext/mac-account-trial", isDirectory: true)
+        let transport = try MacAccountTransport(port: port)
+        let server = PrivateSignInServer(origin: transport.origin, transport: transport,
+                                         storage: MacTrialMachineIdentity()) { url in try await transport.channel(url) }
+        let portal = AppleAccountPortal(transport: transport, server: server) { _ in
+            await MainActor.run {
+                let alert = NSAlert()
+                alert.messageText = "Sign in to Apple"
+                alert.informativeText = "Enter your Apple Account password. It is not saved."
+                let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+                alert.accessoryView = field
+                alert.addButton(withTitle: "Sign In")
+                alert.addButton(withTitle: "Cancel")
+                alert.window.initialFirstResponder = field
+                let reply = alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
+                field.stringValue = ""
+                return reply
+            }
+        }
+        self.portal = portal
+        attemptDirectory = folder.appendingPathComponent("profile-attempts", isDirectory: true)
+        model = AccountViewModel(engine: AccountEngine(portalClient: portal,
+            ledger: AccountLedgerStore(fileURL: folder.appendingPathComponent("ledger.json")),
+            attemptGuard: SignInAttemptGuard(fileURL: folder.appendingPathComponent("attempt.json"))))
+    }
+}
+
+@MainActor
+private struct MacAccountTrialView: View {
+    @ObservedObject var workspace: MacWorkspace
+    let coordinator: MacAccountCoordinator
+    @ObservedObject var model: AccountViewModel
+    @State private var email = ""
+    @State private var code = ""
+    @State private var confirm = false
+    @State private var fetching = false
+    @State private var message = ""
+
+    var body: some View {
+        GroupBox("Supervised account trial") {
+            VStack(alignment: .leading, spacing: 12) {
+                if let session = model.session {
+                    Text("Signed in · expires \(session.expiresAt.formatted())")
+                    Picker("Team", selection: $model.selectedTeamID) {
+                        Text("Select team").tag(String?.none)
+                        ForEach(model.teams) { team in Text(team.name).tag(Optional(team.id)) }
+                    }
+                    Button("Sign Out") { Task { await model.signOutAndWait() } }.disabled(model.isBusy || fetching)
+                    if let request = workspace.accountRenewalRequest {
+                        Text("Reviewed fixture: \(request.review.part.installedIdentifier)")
+                        Button("Review profile request…") { confirm = true }
+                            .disabled(fetching || model.isBusy || model.selectedTeamID != request.review.profile.metadata.team)
+                    } else {
+                        Text("In Signing, match the existing Sentinel profile and certificate, then choose Get renewed profile.")
+                    }
+                } else if model.pendingTwoFactorChallengeID != nil {
+                    TextField("Apple verification code", text: $code)
+                    Button("Verify") {
+                        let value = code; code = ""
+                        Task { await model.submitTwoFactor(code: value) }
+                    }.disabled(model.isBusy || code.count != 6)
+                } else {
+                    TextField("Apple Account email", text: $email)
+                    Button("Sign In…") {
+                        let account = email.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { await model.signIn(account: AccountRef(id: account.lowercased(), displayLabel: account),
+                          consent: AccountMutationConsent(action: .signIn, summary: "Explicit Mac sign-in trial", ownerConfirmed: true, confirmedAt: Date())) }
+                    }.disabled(model.isBusy || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if model.isBusy || fetching { ProgressView() }
+                if let notice = model.noticeMessage { Text(notice).foregroundStyle(.secondary) }
+                if let diagnostic = model.diagnostic { Text(diagnostic.title).foregroundStyle(.secondary) }
+                if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+                Text("This trial keeps the session and machine identity in memory only. Fetching a profile never signs or installs an app.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(8).disabled(fetching)
+        }
+        .confirmationDialog("Fetch a later profile for the existing Sentinel App ID?", isPresented: $confirm) {
+            Button("Fetch profile") { fetch() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Uses the selected team, existing certificate and existing device. No new App ID or certificate.") }
+    }
+
+    private func fetch() {
+        guard !fetching, let request = workspace.accountRenewalRequest,
+              let session = model.session, let team = model.selectedTeamID,
+              workspace.package?.digest == request.review.source,
+              workspace.chosen?.id == request.device, workspace.transport == request.transport else { return }
+        fetching = true; message = ""; workspace.accountRenewedProfile = nil
+        Task {
+            defer { fetching = false }
+            do {
+                let profile = try await MacAccountRenewal.fetch(request: request, session: session, team: team,
+                    engine: model.engine, portal: coordinator.portal,
+                    consent: AccountMutationConsent(action: .provisionProfile, summary: "Renew previously reviewed Sentinel profile", ownerConfirmed: true, confirmedAt: Date()), attemptDirectory: coordinator.attemptDirectory)
+                guard let report = workspace.package, report.digest == request.review.source,
+                      workspace.chosen?.id == request.device, workspace.transport == request.transport,
+                      workspace.accountRenewalRequest?.review.profileDigest == request.review.profileDigest else {
+                    message = "Selection changed. No profile was passed to Signing."; return
+                }
+                _ = try MacSigningWorkflow.review(report: report, identity: request.review.identity, profile: profile)
+                workspace.accountRenewedProfile = profile
+                workspace.selectedTab = .signing
+                message = "Later profile verified against the selected certificate. Review before signing."
+            } catch {
+                message = "The profile request was not confirmed. Nothing was signed or installed. A reserved request cannot be repeated until separately reconciled."
+            }
+        }
+    }
+}
