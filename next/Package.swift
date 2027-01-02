@@ -19,6 +19,9 @@ let package = Package(
         .library(name: "LibraryUI", targets: ["LibraryUI"]),
         .library(name: "ConnectEngine", targets: ["ConnectEngine"]),
         .library(name: "RenewalEngine", targets: ["RenewalEngine"]),
+        .library(name: "AccountEngine", targets: ["AccountEngine"]),
+        .library(name: "AccountUI", targets: ["AccountUI"]),
+        .library(name: "AppleSignIn", targets: ["AppleSignIn"]),
         .executable(name: "ContinuumNextMac", targets: ["ContinuumNextMac"]),
     ],
     targets: [
@@ -41,6 +44,9 @@ let package = Package(
         .target(name: "RenewalEngine", dependencies: ["ContinuumCore"]),
         .target(name: "MacSigningAdapter", dependencies: ["ContinuumCore", "ContainerEngine", "SigningEngine", "ConnectEngine"]),
         .executableTarget(name: "ContinuumNextMac", dependencies: ["ContinuumCore", "ContainerEngine", "SigningEngine", "ConnectEngine", "RenewalEngine", "MacSigningAdapter"]),
+        .target(name: "AccountEngine", dependencies: ["ContinuumCore"]),
+        .target(name: "AccountUI", dependencies: ["AccountEngine", "ContinuumCore"]),
+        .target(name: "AppleSignIn", dependencies: ["AccountEngine", "ContinuumCore"]),
         // Its original contract tests, as a program: the crash tests run it again as a child and kill it.
         .executableTarget(name: "DataContractTests", dependencies: ["DataEngine"]),
         .testTarget(name: "DataEngineTests", dependencies: ["DataContractTests"]),
@@ -53,5 +59,8 @@ let package = Package(
         .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContainerEngine", "ContinuumPackage", "ContinuumCore"]),
         .testTarget(name: "LibraryEngineTests", dependencies: ["LibraryEngine", "ContinuumCore"]),
         .testTarget(name: "LibraryUITests", dependencies: ["LibraryUI", "LibraryEngine", "ContinuumCore"]),
+        .testTarget(name: "AccountEngineTests", dependencies: ["AccountEngine", "ContinuumCore"]),
+        .testTarget(name: "AccountUITests", dependencies: ["AccountUI", "AccountEngine", "ContinuumCore"]),
+        .testTarget(name: "AppleSignInTests", dependencies: ["AppleSignIn", "AccountEngine", "ContinuumCore"]),
     ]
 )
