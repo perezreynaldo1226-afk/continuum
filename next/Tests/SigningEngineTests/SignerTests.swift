@@ -211,3 +211,60 @@ extension SignerTests {
         XCTAssertThrowsError(try SigningEngine().verifySigned(app: bundle.app, parts: planned, profiles: profiles, tool: RecordingTool()))
     }
 }
+
+extension SignerTests {
+    func testContinuumBootstrapRequiresCMSEnvelope() throws {
+        #if os(macOS)
+        let raw = try PropertyListSerialization.data(fromPropertyList: ["UUID": "not-an-envelope"], format: .xml, options: 0)
+        XCTAssertThrowsError(try Profile.decodeContinuumBootstrap(raw))
+        XCTAssertThrowsError(try Profile.decodeContinuumBootstrap(Data()))
+        #endif
+    }
+
+    func testContinuumPolicyNarrowsWildcardToExactlySeventeenGroups() throws {
+        let identifier = "org.continuum.next." + team
+        let part = PlannedPart(path: "", originalIdentifier: "org.continuum.next", installedIdentifier: identifier, profile: nil)
+        let groups = try SigningEntitlementPolicy.continuumGroups(team: team)
+        XCTAssertEqual(groups.count, 17)
+        XCTAssertEqual(groups.first, team + ".org.continuum.next")
+        XCTAssertEqual(groups.last, team + ".org.continuum.next.hosted.16")
+        let p = try profile(identifier, extra: ["aps-environment": "development"])
+        let actual = try SigningEntitlementPolicy.continuumHostedRoot.entitlements(profile: p, part: part)
+        XCTAssertEqual(actual["keychain-access-groups"], .array(groups.map { .string($0) }))
+        XCTAssertNil(actual["aps-environment"])
+        XCTAssertEqual(actual.count, 4)
+        XCTAssertNoThrow(try SigningEntitlementPolicy.continuumHostedRoot.entitlements(profile: profile(identifier, extra: ["keychain-access-groups": groups]), part: part))
+        for grant in [Array(groups.dropLast()), ["*"], ["OTHER12345.*"], [team + ".org.continuum.next.*"], [team + ".*", team + ".*"]] {
+            XCTAssertThrowsError(try SigningEntitlementPolicy.continuumHostedRoot.entitlements(
+                profile: profile(identifier, extra: ["keychain-access-groups": grant]), part: part))
+        }
+        XCTAssertThrowsError(try SigningEntitlementPolicy.continuumHostedRoot.validate(parts: [part, part]))
+        XCTAssertThrowsError(try SigningEntitlementPolicy.continuumHostedRoot.entitlements(profile: profile(identifier, extra: ["get-task-allow": false]), part: part))
+        XCTAssertEqual(try SigningEntitlementPolicy.profileDefaults.entitlements(profile: p, part: part)["keychain-access-groups"], .array([.string(team + ".*")]))
+    }
+
+    func testContinuumSignedReadbackRefusesMissingExtraOrWildcardGroups() throws {
+        let app = folder.appendingPathComponent("Continuum.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
+        let identifier = "org.continuum.next." + team
+        let p = try profile(identifier)
+        let part = PlannedPart(path: "", originalIdentifier: "org.continuum.next", installedIdentifier: identifier, profile: p.metadata)
+        let expected = try SigningEntitlementPolicy.continuumHostedRoot.entitlements(profile: p, part: part)
+        let info = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": identifier, "CFBundleExecutable": "Continuum"], format: .xml, options: 0)
+        try info.write(to: app.appendingPathComponent("Info.plist"))
+        try p.data.write(to: app.appendingPathComponent("embedded.mobileprovision"))
+        let groups = try SigningEntitlementPolicy.continuumGroups(team: team)
+        func check(_ groups: [String]) throws {
+            var values = expected.mapValues(\.object)
+            values["keychain-access-groups"] = groups
+            try program(entitlements: values).write(to: app.appendingPathComponent("Continuum"))
+            try SigningEngine().verifySigned(app: app, parts: [part], profiles: [identifier: p],
+                tool: RecordingTool(), entitlementPolicy: .continuumHostedRoot)
+        }
+        XCTAssertNoThrow(try check(groups))
+        XCTAssertThrowsError(try check(Array(groups.dropLast())))
+        XCTAssertThrowsError(try check(groups + [team + ".other"]))
+        XCTAssertThrowsError(try check([team + ".*"]))
+        XCTAssertThrowsError(try check(Array(groups.reversed())))
+    }
+}
