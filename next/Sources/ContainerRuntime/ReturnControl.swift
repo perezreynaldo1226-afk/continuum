@@ -1,5 +1,6 @@
-// The way around from a hosted app: a swipe in from the edge (see ReturnController), drawn in a window of its own so
-// the app's own screens are untouched and every touch still reaches it. It opens the switcher: cards for
+// The way around from a hosted app: a small Continuum button at the screen edge that shrinks to a faint sliver
+// (see ReturnController), in a window of its own so the app's own screens are untouched and every other touch
+// passes through to it. It opens the switcher: cards for
 // Continuum, the running app and the other hosted apps. Tap a card to switch; swipe the running app's card up to
 // close it. One app runs at a time, so switching closes this one (its data is kept) and asks for the next; iOS
 // doesn't let an app reopen itself, so a tap on Continuum's icon starts it.
@@ -16,8 +17,8 @@ enum ReturnControl {
     #endif
     @MainActor static var continuumScreen: (@MainActor (_ resume: @escaping @MainActor () -> Void) -> UIViewController)?
 
-    /// Starts watching for the swipe as soon as the hosted app's first scene is active. `demo`: simulator-only demonstration,
-    /// opens the switcher after that many seconds as if swiped.
+    /// Shows the button as soon as the hosted app's first scene is active. `demo`: simulator-only demonstration,
+    /// opens the switcher after that many seconds as if the button were tapped.
     static func install(app: HostedApp, store: HostedStore, demo: TimeInterval? = nil) {
         NotificationCenter.default.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
@@ -32,30 +33,17 @@ enum ReturnControl {
                 #if targetEnvironment(simulator)
                 // Simulator only: CONTINUUM_BACK_DEMO=seconds opens the switcher, picks Continuum, then after the same
                 // time again taps Resume, as a person would.
-                // Simulator only: CONTINUUM_EDGE_DEMO=seconds moves a pretend finger in from the edge, pauses short of
-                // the opening distance (3 s), comes back out (nothing opens), then swipes all the way (the switcher opens).
-                if let edge = ProcessInfo.processInfo.environment["CONTINUUM_EDGE_DEMO"].flatMap(TimeInterval.init) {
-                    func drag(_ points: [CGFloat], every: TimeInterval, then: @escaping () -> Void) {
-                        guard let first = points.first else { return then() }
-                        controller.follow(first)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + every) { drag(Array(points.dropFirst()), every: every, then: then) }
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + edge) {
-                        controller.began(at: controller.view.bounds.midY)
-                        drag(stride(from: 0, through: 70, by: 7).map { CGFloat($0) }, every: 0.03) {
-                            NSLog("CONTINUUM-EDGE-DEMO short")
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                                drag(stride(from: 70, through: 20, by: -10).map { CGFloat($0) }, every: 0.03) {
-                                    controller.ended(20, speed: -300)
-                                    NSLog("CONTINUUM-EDGE-DEMO let go early")
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                                        controller.began(at: controller.view.bounds.midY)
-                                        drag(stride(from: 0, through: 140, by: 10).map { CGFloat($0) }, every: 0.03) {
-                                            NSLog("CONTINUUM-EDGE-DEMO far")
-                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { controller.ended(140, speed: 0); NSLog("CONTINUUM-EDGE-DEMO released") }
-                                        }
-                                    }
-                                }
+                // Simulator only: CONTINUUM_HANDLE_DEMO=seconds: the button shrinks by itself; then, at that time, the
+                // sliver is tapped (the button comes back), dragged to the left edge lower down, and tapped to open.
+                if let wait = ProcessInfo.processInfo.environment["CONTINUUM_HANDLE_DEMO"].flatMap(TimeInterval.init) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                        NSLog("CONTINUUM-HANDLE-DEMO tap sliver"); controller.tapped()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            NSLog("CONTINUUM-HANDLE-DEMO drag")
+                            controller.demoDrag(to: CGPoint(x: 60, y: controller.view.bounds.height * 0.7))
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                                NSLog("CONTINUUM-HANDLE-DEMO tap sliver again"); controller.tapped()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { NSLog("CONTINUUM-HANDLE-DEMO tap button"); controller.tapped() }
                             }
                         }
                     }
@@ -75,7 +63,7 @@ enum ReturnControl {
     }
 }
 
-/// Touches that don't land on what Continuum shows (the switcher, or the VoiceOver button) go to the app underneath.
+/// Touches that don't land on the button (or what it opens) go to the app underneath.
 final class PassThroughWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let view = super.hitTest(point, with: event)
@@ -83,12 +71,11 @@ final class PassThroughWindow: UIWindow {
     }
 }
 
-/// The way to Continuum from a hosted app: a swipe in from the right edge (the left in right-to-left languages,
-/// where the right edge is Back). It follows the finger like the Home swipe: a Continuum tab slides in, and letting go
-/// before it has come far enough, or moving back, does nothing. Only a sideways swipe inward from the very edge
-/// counts, so taps and up-and-down drags there (an A-Z index, a scroll bar) still reach the app. The top and bottom
-/// edges are iOS's, and the left edge is Back in almost every app. With VoiceOver on, a button is shown instead.
-final class ReturnController: UIViewController, UIGestureRecognizerDelegate {
+/// The way to Continuum from a hosted app: a small button at the screen edge that shrinks, after a few seconds, to a
+/// faint sliver against the edge, out of the app's way. A tap on the sliver brings the button back (so a brush
+/// against it only does that); a tap on the button opens the switcher. It can be dragged anywhere along either
+/// side edge, and keeps its place for each app. With VoiceOver on it stays full size.
+final class ReturnController: UIViewController {
     let app: HostedApp
     let store: HostedStore
     init(app: HostedApp, store: HostedStore) { self.app = app; self.store = store; super.init(nibName: nil, bundle: nil) }
@@ -96,157 +83,107 @@ final class ReturnController: UIViewController, UIGestureRecognizerDelegate {
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .all }
 
-    /// How far in the finger must come, or how fast, to open the switcher.
-    static let openDistance: CGFloat = 90, openSpeed: CGFloat = 700
-
-    private let edgeTab = EdgeTab()
-    private let button = UIButton(type: .system)
-    private var tabCentre: NSLayoutConstraint!
-    private var tabInset: NSLayoutConstraint!
-    private var watched = NSHashTable<UIWindow>.weakObjects()
-    private var passedThreshold = false
-    private let haptic = UIImpactFeedbackGenerator(style: .light)
-
-    var fromLeft: Bool { view.effectiveUserInterfaceLayoutDirection == .rightToLeft }
+    let handle = ReturnHandle()
+    private var collapseTimer: Timer?
+    /// Where the handle sits: which side, and how far down the usable height (0 top … 1 bottom).
+    struct Place: Codable { var right: Bool; var down: CGFloat }
+    private var place = Place(right: true, down: 0.33)
+    private var placeFile: URL { store.root.appendingPathComponent("handle-\(app.id.uuidString).json") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
-        edgeTab.translatesAutoresizingMaskIntoConstraints = false
-        edgeTab.isUserInteractionEnabled = false
-        edgeTab.alpha = 0
-        view.addSubview(edgeTab)
-        tabCentre = edgeTab.centerYAnchor.constraint(equalTo: view.topAnchor, constant: 200)
-        // The tab's inner edge is this far in from the screen edge; negative is off screen.
-        tabInset = fromLeft ? edgeTab.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: -EdgeTab.width)
-                            : view.trailingAnchor.constraint(equalTo: edgeTab.trailingAnchor, constant: -EdgeTab.width)
-        NSLayoutConstraint.activate([tabCentre, tabInset])
-
-        // VoiceOver can't make this swipe easily: a button instead, while it's on.
-        var configuration = UIButton.Configuration.gray()
-        configuration.title = "Continuum"
-        configuration.image = UIImage(systemName: "chevron.backward")
-        configuration.imagePadding = 4
-        configuration.cornerStyle = .capsule
-        button.configuration = configuration
-        button.addAction(UIAction { [weak self] _ in self?.openSwitcher() }, for: .primaryActionTriggered)
-        button.accessibilityLabel = "Switch apps"
-        button.accessibilityHint = "Shows Continuum and your hosted apps"
-        button.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(button)
-        NSLayoutConstraint.activate([
-            button.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            button.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-        ])
-        voiceOverChanged()
+        if let saved = try? JSONDecoder().decode(Place.self, from: Data(contentsOf: placeFile)) { place = saved }
+        view.addSubview(handle)
+        handle.onTap = { [weak self] in self?.tapped() }
+        handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(drag(_:))))
         NotificationCenter.default.addObserver(self, selector: #selector(voiceOverChanged), name: UIAccessibility.voiceOverStatusDidChangeNotification, object: nil)
-        // The swipe is watched on the app's own windows, alongside its touches, not in front of them.
-        NotificationCenter.default.addObserver(self, selector: #selector(windowsChanged), name: UIWindow.didBecomeVisibleNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(windowsChanged), name: UIWindow.didBecomeKeyNotification, object: nil)
+        expand()
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        windowsChanged()
-        showHintIfNeeded()
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if handle.dragging { return }
+        position(animated: false)
     }
 
-    @objc func voiceOverChanged() { button.isHidden = !UIAccessibility.isVoiceOverRunning }
-
-    @objc func windowsChanged() {
-        guard let scene = view.window?.windowScene else { return }
-        for window in scene.windows where window !== view.window && !watched.contains(window) {
-            let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwipe(_:)))
-            edge.edges = fromLeft ? .left : .right
-            edge.delegate = self
-            window.addGestureRecognizer(edge)
-            watched.add(window)
-        }
-    }
-
-    // MARK: the swipe
-
-    @objc func edgeSwipe(_ pan: UIScreenEdgePanGestureRecognizer) {
-        let moved = pan.translation(in: view).x, speed = pan.velocity(in: view).x
-        let inward = fromLeft ? moved : -moved, inwardSpeed = fromLeft ? speed : -speed
-        switch pan.state {
-        case .began: began(at: pan.location(in: view).y)
-        case .changed: follow(inward)
-        case .ended: ended(inward, speed: inwardSpeed)
-        default: settle(open: false)
-        }
-    }
-
-    func began(at y: CGFloat) {
-        guard presentedViewController == nil else { return }
+    /// Puts the handle at its place: against the chosen edge, inside the safe area (rotation keeps the fraction).
+    func position(animated: Bool) {
         let safe = view.safeAreaLayoutGuide.layoutFrame
-        tabCentre.constant = min(max(y, safe.minY + EdgeTab.height), safe.maxY - EdgeTab.height)
-        edgeTab.show(hint: nil)
-        passedThreshold = false
-        haptic.prepare()
-        view.layoutIfNeeded()
-        follow(0)
+        let size = handle.intrinsicContentSize
+        let y = safe.minY + size.height / 2 + (safe.height - size.height) * min(max(place.down, 0), 1)
+        let x = place.right ? view.bounds.maxX - size.width / 2 - (handle.collapsed ? 0 : 8)
+                            : view.bounds.minX + size.width / 2 + (handle.collapsed ? 0 : 8)
+        let move = { self.handle.bounds.size = size; self.handle.center = CGPoint(x: x, y: y) }
+        animated ? UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.85, initialSpringVelocity: 0, options: [.beginFromCurrentState], animations: move) : move()
     }
 
-    /// The tab comes in with the finger, slower past its full width, as iOS's own edges feel.
-    func follow(_ inward: CGFloat) {
-        let distance = max(0, inward)
-        let full = EdgeTab.width + 12
-        let shown = distance < full ? distance : full + (distance - full) * 0.25
-        tabInset.constant = shown - EdgeTab.width
-        edgeTab.alpha = min(1, 0.3 + distance / 60)
-        let past = distance >= Self.openDistance
-        if past != passedThreshold {
-            passedThreshold = past
-            edgeTab.highlight(past)
-            if past { haptic.impactOccurred() }
+    func tapped() {
+        if handle.collapsed { expand() } else { openSwitcher() }
+    }
+
+    func expand() {
+        handle.setCollapsed(false, right: place.right)
+        position(animated: true)
+        scheduleCollapse()
+    }
+
+    func scheduleCollapse() {
+        collapseTimer?.invalidate()
+        guard !UIAccessibility.isVoiceOverRunning else { return }
+        collapseTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.collapse() }
         }
     }
 
-    func ended(_ inward: CGFloat, speed: CGFloat) {
-        // Opens when it came far enough and wasn't moving back, or with a quick flick inward.
-        settle(open: (inward >= Self.openDistance && speed > -200) || speed >= Self.openSpeed)
+    func collapse() {
+        guard !handle.dragging, presentedViewController == nil else { return scheduleCollapse() }
+        handle.setCollapsed(true, right: place.right)
+        position(animated: true)
     }
 
-    func settle(open: Bool) {
-        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
-            self.tabInset.constant = -EdgeTab.width
-            self.edgeTab.alpha = 0
-            self.view.layoutIfNeeded()
-        }
-        if open { openSwitcher() }
-    }
+    @objc func voiceOverChanged() { UIAccessibility.isVoiceOverRunning ? expand() : scheduleCollapse() }
 
-    /// The first two times an app is opened, the tab peeks in once to show where Continuum is.
-    func showHintIfNeeded() {
-        let file = store.root.appendingPathComponent("edge-hint.json")
-        let shown = (try? JSONDecoder().decode(Int.self, from: Data(contentsOf: file))) ?? 0
-        guard shown < 2, !UIAccessibility.isVoiceOverRunning else { return }
-        try? JSONEncoder().encode(shown + 1).write(to: file, options: .atomic)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
-            guard presentedViewController == nil else { return }
-            tabCentre.constant = view.bounds.midY
-            edgeTab.show(hint: "Swipe in from the edge for Continuum")
-            view.layoutIfNeeded()
-            UIView.animate(withDuration: 0.35, delay: 0, options: .curveEaseOut) {
-                self.tabInset.constant = 12
-                self.edgeTab.alpha = 1
-                self.view.layoutIfNeeded()
-            } completion: { _ in
-                UIView.animate(withDuration: 0.3, delay: 2.5, options: .curveEaseIn) {
-                    self.tabInset.constant = -self.edgeTab.bounds.width
-                    self.edgeTab.alpha = 0
-                    self.view.layoutIfNeeded()
-                } completion: { _ in self.edgeTab.show(hint: nil) }
-            }
+    @objc func drag(_ pan: UIPanGestureRecognizer) {
+        switch pan.state {
+        case .began:
+            collapseTimer?.invalidate()
+            handle.dragging = true
+            if handle.collapsed { handle.setCollapsed(false, right: place.right); position(animated: true) }
+        case .changed:
+            let moved = pan.translation(in: view)
+            handle.center = CGPoint(x: handle.center.x + moved.x, y: handle.center.y + moved.y)
+            pan.setTranslation(.zero, in: view)
+        default:
+            handle.dragging = false
+            // Snaps to the nearer side edge, at the height it was let go.
+            let safe = view.safeAreaLayoutGuide.layoutFrame
+            let size = handle.intrinsicContentSize
+            place = Place(right: handle.center.x > view.bounds.midX,
+                          down: (handle.center.y - safe.minY - size.height / 2) / max(1, safe.height - size.height))
+            place.down = min(max(place.down, 0), 1)
+            try? JSONEncoder().encode(place).write(to: placeFile, options: .atomic)
+            expand()
         }
     }
 
-    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { presentedViewController == nil }
+    /// For the simulator demonstration: moves the handle as a drag would, then lets go there.
+    func demoDrag(to point: CGPoint) {
+        handle.dragging = true
+        UIView.animate(withDuration: 0.6) { self.handle.center = point } completion: { _ in
+            self.handle.dragging = false
+            let safe = self.view.safeAreaLayoutGuide.layoutFrame
+            let size = self.handle.intrinsicContentSize
+            self.place = Place(right: point.x > self.view.bounds.midX,
+                               down: min(max((point.y - safe.minY - size.height / 2) / max(1, safe.height - size.height), 0), 1))
+            try? JSONEncoder().encode(self.place).write(to: self.placeFile, options: .atomic)
+            self.expand()
+        }
+    }
 
     func openSwitcher() {
         guard presentedViewController == nil else { return }
+        collapseTimer?.invalidate()
         // A picture of the app as it is now, for its card.
         let appWindow = view.window?.windowScene?.windows.first { $0 !== view.window && !$0.isHidden }
         let picture = appWindow.map { window in UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: false) } }
@@ -255,62 +192,86 @@ final class ReturnController: UIViewController, UIGestureRecognizerDelegate {
         switcher.modalTransitionStyle = .crossDissolve
         present(switcher, animated: true)
     }
-}
 
-/// The tab that follows the finger in from the edge: Continuum's name, or a hint the first times.
-final class EdgeTab: UIView {
-    static let width: CGFloat = 132, height: CGFloat = 44
-    private let label = UILabel()
-    private let icon = UIImageView(image: UIImage(systemName: "square.stack.3d.up.fill"))
-    private var widthConstraint: NSLayoutConstraint!
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.96)
-        layer.cornerRadius = Self.height / 2
-        layer.cornerCurve = .continuous
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.18
-        layer.shadowRadius = 10
-        layer.shadowOffset = CGSize(width: 0, height: 3)
-        icon.tintColor = .label
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        label.font = .preferredFont(forTextStyle: .subheadline).withTraits(.traitBold)
-        label.adjustsFontForContentSizeCategory = true
-        label.textColor = .label
-        let row = UIStackView(arrangedSubviews: [icon, label])
-        row.spacing = 6
-        row.alignment = .center
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
-        widthConstraint = widthAnchor.constraint(equalToConstant: Self.width)
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: Self.height), widthConstraint,
-            row.centerYAnchor.constraint(equalTo: centerYAnchor), row.centerXAnchor.constraint(equalTo: centerXAnchor),
-        ])
-        show(hint: nil)
-    }
-    required init?(coder: NSCoder) { nil }
-
-    func show(hint: String?) {
-        label.text = hint ?? "Continuum"
-        widthConstraint.constant = hint == nil ? Self.width : min(360, label.intrinsicContentSize.width + 64)
-        highlight(false)
-    }
-
-    func highlight(_ on: Bool) {
-        UIView.animate(withDuration: 0.12) {
-            self.backgroundColor = on ? .tintColor : UIColor.secondarySystemBackground.withAlphaComponent(0.96)
-            self.label.textColor = on ? .white : .label
-            self.icon.tintColor = on ? .white : .label
-            self.transform = on ? CGAffineTransform(scaleX: 1.06, y: 1.06) : .identity
+    override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
+        super.dismiss(animated: flag) { [weak self] in
+            completion?()
+            // Back in the app: the button shows briefly, then gets out of the way again.
+            if self?.presentedViewController == nil { self?.expand() }
         }
     }
 }
 
-private extension UIFont {
-    func withTraits(_ traits: UIFontDescriptor.SymbolicTraits) -> UIFont {
-        fontDescriptor.withSymbolicTraits(traits).map { UIFont(descriptor: $0, size: 0) } ?? self
+/// The button, and the sliver it shrinks to.
+final class ReturnHandle: UIView {
+    static let sliver = CGSize(width: 6, height: 48)
+    /// The sliver's touch area is wider than what's drawn, so it's easy to hit.
+    static let sliverTouch: CGFloat = 22
+    var onTap: (() -> Void)?
+    var dragging = false
+    private(set) var collapsed = false
+    static let button: CGFloat = 44
+    private let pill = UIView()
+    /// Continuum's mark: the image "ContinuumMark" from Continuum's own bundle when it has one (Bundle.main is the
+    /// hosted app's here), else the infinity symbol.
+    private let icon = UIImageView(image: UIImage(named: "ContinuumMark", in: Bundle(for: ReturnHandle.self), with: nil)
+        ?? UIImage(systemName: "infinity"))
+    private var right = true
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        pill.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.95)
+        pill.layer.cornerCurve = .continuous
+        pill.layer.shadowColor = UIColor.black.cgColor
+        pill.layer.shadowOpacity = 0.18
+        pill.layer.shadowRadius = 8
+        pill.layer.shadowOffset = CGSize(width: 0, height: 2)
+        pill.isUserInteractionEnabled = false
+        addSubview(pill)
+        icon.tintColor = .label
+        icon.contentMode = .scaleAspectFit
+        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 17, weight: .bold)
+        pill.addSubview(icon)
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        accessibilityLabel = "Continuum"
+        accessibilityHint = "Shows Continuum and your hosted apps"
+    }
+    required init?(coder: NSCoder) { nil }
+
+    @objc func tap() { onTap?() }
+    override func accessibilityActivate() -> Bool { onTap?(); return true }
+
+    override var intrinsicContentSize: CGSize {
+        collapsed ? CGSize(width: Self.sliverTouch, height: Self.sliver.height + 16) : CGSize(width: Self.button, height: Self.button)
+    }
+
+    func setCollapsed(_ value: Bool, right: Bool) {
+        collapsed = value
+        self.right = right
+        invalidateIntrinsicContentSize()
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState]) {
+            self.icon.alpha = value ? 0 : 1
+            self.pill.alpha = value ? 0.35 : 1
+            self.pill.backgroundColor = value ? UIColor.label : UIColor.secondarySystemBackground.withAlphaComponent(0.95)
+            self.pill.layer.shadowOpacity = value ? 0 : 0.18
+            self.setNeedsLayout()
+            self.layoutIfNeeded()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if collapsed {
+            // Drawn right against the screen edge.
+            let x = right ? bounds.maxX - Self.sliver.width - 2 : bounds.minX + 2
+            pill.frame = CGRect(x: x, y: (bounds.height - Self.sliver.height) / 2, width: Self.sliver.width, height: Self.sliver.height)
+        } else {
+            pill.frame = bounds
+        }
+        pill.layer.cornerRadius = min(pill.bounds.width, pill.bounds.height) / 2
+        icon.frame = pill.bounds.insetBy(dx: 11, dy: 11)
     }
 }
 
