@@ -83,7 +83,7 @@ struct ContinuumNextApp: App {
                     _ = await library.importPackage(from: URL(fileURLWithPath: String(path)))
                 }
                 if environment["CONTINUUM_HOST"] == "1" {
-                    for entry in library.entries { try? HostedView.prepare(entry, library: library) }
+                    for entry in library.entries { try? await HostedView.prepare(entry, library: library) }
                     if let first = HostEntry.hosted.apps().first { try? HostEntry.hosted.requestLaunch(first) }
                 }
                 if let wanted = environment["CONTINUUM_TAB"] { tab = wanted }
@@ -100,14 +100,20 @@ struct HostedView: View {
     @State private var apps = HostEntry.hosted.apps()
     @State private var problem = UserDefaults.standard.string(forKey: "hostedFailure")
     @State private var starting: HostedApp?
+    @State private var preparing: UUID?
 
     /// Prepares a Library app to run inside Continuum, with an empty data folder of its own.
-    static func prepare(_ entry: CatalogEntry, library: LibraryViewModel) throws {
+    /// Unpacks (and, when needed, converts) the Library's copy away from the main thread, so a large app doesn't
+    /// freeze the screen.
+    static func prepare(_ entry: CatalogEntry, library: LibraryViewModel) async throws {
         guard !HostEntry.hosted.apps().contains(where: { $0.id == entry.id }) else { return }
         guard let package = library.importer.stagedURL(for: entry) else { throw EngineError(.container, .invalidPackage, "The Library has no copy of it.") }
-        let report = try ContainerEngine().inspect(package)
-        guard report.digest == entry.record.source else { throw EngineError(.container, .invalidPackage, "The Library's copy changed.") }
-        _ = try HostEntry.hosted.prepare(package, report: report, id: entry.id)
+        let id = entry.id, source = entry.record.source
+        try await Task.detached(priority: .userInitiated) {
+            let report = try ContainerEngine().inspect(package)
+            guard report.digest == source else { throw EngineError(.container, .invalidPackage, "The Library's copy changed.") }
+            _ = try HostEntry.hosted.prepare(package, report: report, id: id)
+        }.value
     }
 
     var body: some View {
@@ -135,10 +141,15 @@ struct HostedView: View {
                 if !candidates.isEmpty {
                     Section("From the Library") {
                         ForEach(candidates) { entry in
-                            Button("Prepare \(entry.record.name)") {
-                                do { try Self.prepare(entry, library: library) } catch { problem = (error as? EngineError)?.message ?? "It couldn't be prepared." }
-                                apps = HostEntry.hosted.apps()
+                            Button(preparing == entry.id ? "Preparing \(entry.record.name)…" : "Prepare \(entry.record.name)") {
+                                preparing = entry.id
+                                Task {
+                                    do { try await Self.prepare(entry, library: library) } catch { problem = (error as? EngineError)?.message ?? "It couldn't be prepared." }
+                                    preparing = nil
+                                    apps = HostEntry.hosted.apps()
+                                }
                             }
+                            .disabled(preparing != nil)
                         }
                     }
                 }

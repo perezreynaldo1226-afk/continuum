@@ -7,6 +7,7 @@
 
 import ContinuumCore
 import ContinuumPackage
+import CryptoKit
 import Foundation
 
 public struct HostedApp: Codable, Equatable, Sendable, Identifiable {
@@ -18,6 +19,9 @@ public struct HostedApp: Codable, Equatable, Sendable, Identifiable {
     public let executable: String
     public let source: PackageDigest
     public let preparedAt: Date
+    /// SHA-256 of the program as prepared (after any conversion and signing), checked again before it is loaded.
+    /// Apps prepared before this was recorded have none and must be prepared again.
+    public let programSHA256: String?
 
     /// Where its data is, for the shared Installation record.
     public var dataLocation: Installation.DataLocation { .hosted(folder: "Hosted/\(id.uuidString)/Data") }
@@ -50,9 +54,10 @@ public struct HostedStore: Sendable {
             let unpacked = try ContainerEngine().unpack(package, report: report, into: folder.appendingPathComponent("App"))
             let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: unpacked.appendingPathComponent("Info.plist")),
                                                                   format: nil) as? [String: Any]
-            guard let executable = info?["CFBundleExecutable"] as? String, !executable.contains("/") else {
+            guard let executable = info?["CFBundleExecutable"] as? String, Self.isProgramName(executable) else {
                 throw Self.refuse("The app doesn't name its program.")
             }
+            try Self.requireRegularFile(unpacked.appendingPathComponent(executable))
             if key != nil, (try? Self.checkLoadableProgram(unpacked.appendingPathComponent(executable))) == nil {
                 try Self.convertForHosting(app: unpacked, executable: executable, key: key!, now: now)
             }
@@ -63,7 +68,8 @@ public struct HostedStore: Sendable {
                                             attributes: [.posixPermissions: 0o700])
             }
             let app = HostedApp(id: id, name: report.name, bundleIdentifier: report.app.identifier, appFolder: unpacked.lastPathComponent,
-                                executable: executable, source: report.digest, preparedAt: now)
+                                executable: executable, source: report.digest, preparedAt: now,
+                                programSHA256: try Self.programDigest(unpacked.appendingPathComponent(executable)))
             try JSONEncoder().encode(app).write(to: folder.appendingPathComponent("app.json"), options: .atomic)
             return app
         } catch {
@@ -91,6 +97,40 @@ public struct HostedStore: Sendable {
     }
 
     /// A program Continuum can load: a thin arm64 library. An ordinary app program is refused with the reason.
+    /// A program name is one plain file name: not empty, not "." or "..", no "/" and no NUL, at most 255 bytes.
+    public static func isProgramName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\u{0}") && name.utf8.count <= 255
+    }
+
+    /// The program must be a regular file itself, not a folder or a link.
+    public static func requireRegularFile(_ program: URL) throws {
+        let type = (try? FileManager.default.attributesOfItem(atPath: program.path))?[.type] as? FileAttributeType
+        guard type == .typeRegular else { throw refuse("Its program isn't a plain file.") }
+    }
+
+    /// SHA-256 of the program, read in pieces (a program can be large).
+    public static func programDigest(_ program: URL) throws -> String {
+        try requireRegularFile(program)
+        let handle = try FileHandle(forReadingFrom: program)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hash.update(data: chunk) }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The program's Mach-O header and load commands only (what finding its starting point needs), at most 1 MiB.
+    public static func programHeader(_ program: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: program)
+        defer { try? handle.close() }
+        let header = try handle.read(upToCount: 32) ?? Data()
+        guard header.count == 32 else { throw refuse("Its program is too short.") }
+        let commands = Int(header.u32(20))
+        guard commands <= (1 << 20) - 32 else { throw refuse("Its program's load commands are too large.") }
+        let rest = try handle.read(upToCount: commands) ?? Data()
+        guard rest.count == commands else { throw refuse("Its program ends inside its load commands.") }
+        return header + rest
+    }
+
     public static func checkLoadableProgram(_ program: URL) throws {
         let handle = try FileHandle(forReadingFrom: program)
         defer { try? handle.close() }
@@ -100,7 +140,7 @@ public struct HostedStore: Sendable {
         }
         switch header.u32(12) {
         case 6: return
-        case 2: throw refuse("Its program is an ordinary app program. Running it inside Continuum needs it converted and signed with your certificate, which isn't built yet.")
+        case 2: throw refuse("Its program is an ordinary app program. Running it inside Continuum needs it converted and signed with your certificate first.")
         default: throw refuse("Its program is neither an app nor a library.")
         }
     }

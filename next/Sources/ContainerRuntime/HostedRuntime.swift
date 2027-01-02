@@ -22,15 +22,23 @@ public enum HostedRuntime {
         guard let bundle = Bundle(url: bundleURL), bundle.bundleIdentifier == app.bundleIdentifier else {
             throw Failure(reason: "\(app.name)'s app folder isn't readable.")
         }
+        guard HostedStore.isProgramName(app.executable) else { throw Failure(reason: "\(app.name)'s program name isn't usable.") }
         let program = bundleURL.appendingPathComponent(app.executable)
-        do { try HostedStore.checkLoadableProgram(program) } catch let error as EngineError { throw Failure(reason: error.message) }
+        let header: Data
+        do {
+            try HostedStore.checkLoadableProgram(program)
+            // The program must still be exactly the one prepared; anything else is refused before it is loaded.
+            guard let expected = app.programSHA256 else { throw Failure(reason: "\(app.name) was prepared by an older Continuum. Remove it and prepare it again.") }
+            guard try HostedStore.programDigest(program) == expected else { throw Failure(reason: "\(app.name)'s program changed after it was prepared.") }
+            header = try HostedStore.programHeader(program)
+        } catch let error as EngineError { throw Failure(reason: error.message) }
         guard let handle = dlopen(program.path, RTLD_NOW | RTLD_LOCAL) else {
             throw Failure(reason: "\(app.name) couldn't be loaded: \(String(cString: dlerror()))")
         }
         // A converted app program starts where its LC_MAIN says; a library built for hosting exports main.
         var start: UnsafeRawPointer?
-        if let offset = (try? Data(contentsOf: program)).flatMap(ProgramConverter.entryOffset), let header = loadedHeader(of: program) {
-            start = header.advanced(by: Int(offset))
+        if let offset = ProgramConverter.entryOffset(header), let loaded = loadedHeader(of: program) {
+            start = loaded.advanced(by: Int(offset))
         } else if let symbol = dlsym(handle, "main") {
             start = UnsafeRawPointer(symbol)
         }

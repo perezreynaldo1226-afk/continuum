@@ -1,5 +1,6 @@
 #if os(macOS)
 import ContinuumCore
+import CryptoKit
 import XCTest
 @testable import ContainerEngine
 
@@ -16,7 +17,8 @@ final class HostedTests: XCTestCase {
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: folder) }
 
     /// A package with one app whose program is a library (`library`) or an ordinary program.
-    func package(_ name: String, identifier: String, library: Bool) throws -> URL {
+    /// `executable`: a different CFBundleExecutable, made a folder inside the app (to check it's refused).
+    func package(_ name: String, identifier: String, library: Bool, executable: String? = nil) throws -> URL {
         let work = folder.appendingPathComponent("build-\(name)")
         let app = work.appendingPathComponent("Payload/\(name).app")
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
@@ -29,7 +31,8 @@ final class HostedTests: XCTestCase {
         try clang.run(); clang.waitUntilExit()
         XCTAssertEqual(clang.terminationStatus, 0)
         try FileManager.default.removeItem(at: source)
-        let info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleExecutable": name, "CFBundleName": name,
+        if let executable { try FileManager.default.createDirectory(at: app.appendingPathComponent(executable), withIntermediateDirectories: false) }
+        let info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleExecutable": executable ?? name, "CFBundleName": name,
                                    "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1", "CFBundlePackageType": "APPL",
                                    "MinimumOSVersion": "16.0", "CFBundleSupportedPlatforms": ["iPhoneOS"]]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: app.appendingPathComponent("Info.plist"))
@@ -81,6 +84,55 @@ final class HostedTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.data(second).path))
         XCTAssertNil(store.takeLaunch(), "removing an app withdraws its launch request")
         XCTAssertThrowsError(try store.requestLaunch(second))
+    }
+
+    func testProgramNamesAreOnePlainFile() {
+        for bad in ["", ".", "..", "a/b", "/abs", "a\u{0}b", String(repeating: "x", count: 256)] {
+            XCTAssertFalse(HostedStore.isProgramName(bad), bad.debugDescription)
+        }
+        for good in ["Sentinel", "My App", "a.b", String(repeating: "x", count: 255)] { XCTAssertTrue(HostedStore.isProgramName(good), good) }
+    }
+
+    func testAProgramThatIsAFolderIsRefusedAndLeavesNothing() throws {
+        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let odd = try package("Odd", identifier: "org.example.odd", library: true, executable: "Inner")
+        let id = UUID()
+        // The package reader already refuses it; if it ever didn't, prepare's own check would.
+        XCTAssertThrowsError(try store.prepare(odd, report: ContainerEngine().inspect(odd), id: id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.folder(id).path))
+        let inner = folder.appendingPathComponent("a-folder")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try HostedStore.requireRegularFile(inner)) { error in
+            XCTAssertEqual((error as? EngineError)?.message, "Its program isn't a plain file.")
+        }
+        let link = folder.appendingPathComponent("a-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder.appendingPathComponent("build-Odd/Payload/Odd.app/Info.plist"))
+        XCTAssertThrowsError(try HostedStore.requireRegularFile(link), "a link isn't the program itself")
+        XCTAssertThrowsError(try HostedStore.programDigest(link))
+    }
+
+    func testAPreparedAppRecordsItsProgramAndOnlyItsHeaderIsRead() throws {
+        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let library = try package("Lib", identifier: "org.example.lib", library: true)
+        let app = try store.prepare(library, report: ContainerEngine().inspect(library), id: UUID())
+        let program = store.bundle(app).appendingPathComponent(app.executable)
+        let bytes = try Data(contentsOf: program)
+        XCTAssertEqual(app.programSHA256, SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        XCTAssertEqual(store.apps().first?.programSHA256, app.programSHA256, "kept in app.json")
+        let header = try HostedStore.programHeader(program)
+        let commands = bytes.subdata(in: 20..<24).withUnsafeBytes { Int($0.loadUnaligned(as: UInt32.self)) }
+        XCTAssertEqual(header, bytes.prefix(32 + commands))
+        XCTAssertLessThan(header.count, bytes.count)
+        // A changed program no longer matches what was recorded (the runtime refuses it before loading).
+        var changed = bytes
+        changed[changed.count - 1] ^= 0xFF
+        try changed.write(to: program)
+        XCTAssertNotEqual(try HostedStore.programDigest(program), app.programSHA256)
+        // A header that claims more load commands than the file has is refused.
+        var short = bytes.prefix(64)
+        short.replaceSubrange(20..<24, with: [0xFF, 0xFF, 0x00, 0x00])
+        try Data(short).write(to: program)
+        XCTAssertThrowsError(try HostedStore.programHeader(program))
     }
 
     func testAnOrdinaryAppProgramIsRefusedAndLeavesNothing() throws {
