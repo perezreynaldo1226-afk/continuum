@@ -9,6 +9,7 @@ import ContainerRuntime
 import ContinuumCore
 import ContinuumLifecycle
 import ContinuumPackage
+import DataEngine
 import LibraryEngine
 import LibraryUI
 import LocalAuthentication
@@ -246,6 +247,7 @@ struct EnginesView: View {
         + AccountEngine.capabilities
         + RenewalEngine.capabilities
         + ConnectEngine.capabilities
+        + DataContinuityAdapter.capabilities
     @State private var reports: [CrashLog.Report] = []
 
     var body: some View {

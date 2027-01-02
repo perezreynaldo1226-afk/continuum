@@ -38,7 +38,7 @@ let package = Package(
         .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContainerHooks", "ContinuumCore", "ContinuumPackage"]),
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
         // App data: backup, restore and encrypted export, from our phase 4 work.
-        .target(name: "DataEngine"),
+        .target(name: "DataEngine", dependencies: ["ContinuumCore"]),
         .target(name: "LibraryEngine", dependencies: ["ContinuumCore"]),
         .target(name: "LibraryUI", dependencies: ["LibraryEngine", "ContinuumCore"]),
         .target(name: "ConnectEngine", dependencies: ["ContinuumCore"]),
@@ -48,7 +48,7 @@ let package = Package(
         .target(name: "AccountEngine", dependencies: ["ContinuumCore"]),
         .target(name: "AccountUI", dependencies: ["AccountEngine", "ContinuumCore"]),
         .target(name: "AppleSignIn", dependencies: ["AccountEngine", "ContinuumCore"]),
-        .target(name: "ContinuumLifecycle", dependencies: ["ContinuumCore", "RenewalEngine", "LibraryEngine", "AccountEngine", "ConnectEngine"]),
+        .target(name: "ContinuumLifecycle", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine", "SigningEngine", "DataEngine", "RenewalEngine", "LibraryEngine", "AccountEngine", "ConnectEngine"]),
         // Its original contract tests, as a program: the crash tests run it again as a child and kill it.
         .executableTarget(name: "DataContractTests", dependencies: ["DataEngine"]),
         .testTarget(name: "DataEngineTests", dependencies: ["DataContractTests"]),
@@ -64,6 +64,6 @@ let package = Package(
         .testTarget(name: "AccountEngineTests", dependencies: ["AccountEngine", "ContinuumCore"]),
         .testTarget(name: "AccountUITests", dependencies: ["AccountUI", "AccountEngine", "ContinuumCore"]),
         .testTarget(name: "AppleSignInTests", dependencies: ["AppleSignIn", "AccountEngine", "ContinuumCore"]),
-        .testTarget(name: "ContinuumLifecycleTests", dependencies: ["ContinuumLifecycle", "RenewalEngine", "LibraryEngine", "AccountEngine", "ConnectEngine", "ContinuumCore"]),
+        .testTarget(name: "ContinuumLifecycleTests", dependencies: ["ContinuumLifecycle", "ContinuumCore", "ContinuumPackage", "ContainerEngine", "SigningEngine", "DataEngine", "RenewalEngine", "LibraryEngine", "AccountEngine", "ConnectEngine"]),
     ]
 )

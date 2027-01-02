@@ -2,6 +2,7 @@
 // app restarts for automatic renewal without ever writing tokens to UserDefaults or plaintext files.
 
 import AccountEngine
+import ContinuumCore
 import Foundation
 #if canImport(Security)
 import Security
