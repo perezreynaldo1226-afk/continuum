@@ -20,6 +20,7 @@ final class MacWorkspace: ObservableObject {
     @Published private(set) var library: LibraryViewModel?
     @Published private(set) var libraryError: String?
     private var renewalEngine: RenewalEngine?
+    let identityHandoff = MacHandoffController()
 
     enum Action: String, CaseIterable { case install = "Install", refresh = "Refresh" }
 

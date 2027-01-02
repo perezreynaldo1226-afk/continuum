@@ -44,7 +44,11 @@ Coordinate the later self-update version with the local install coordinator
 
 ## Limits
 
-- Mac backend only, no UI wiring or receiver changes in this branch.
+- Mac backend and Signing-tab interface are wired. The receiver is owned by #99;
+  no receiver changes in this branch. Standard builds cannot initiate the trial.
+  A separately qualified build uses `-Xswiftc -DCONTINUUM_ENABLE_SENTINEL_HANDOFF_TRIAL`.
+  Do not enable that flag until recipient and disposable-fixture compatibility
+  checks pass and the owner approves the specific physical trial.
 - Receipt verification is session-only; a durable reservation prevents replay
   of that request after restart. An interrupted attempt requires inspection
   before the owner initiates a new request.
@@ -58,5 +62,31 @@ Coordinate the later self-update version with the local install coordinator
 - No automatic retries, production rollout, or real transfer is approved.
   No new app is installed by this code.
 - Run `cd next && swift test --filter MacCertificateHandoffTests` and full suite
-  on macOS. Tests use inert data and mock channels; do not exercise actual
+  and `swift test --filter MacHandoffControllerTests` on macOS. Tests use inert data and mock channels; do not exercise actual
   keychain export or devices. Peer review and separate live approval required.
+
+## Mac interface qualification (without live operations)
+
+Build and launch the standard Mac product. In Signing, the one-time certificate
+transfer section must be visible but locked, with no way to export or copy.
+The workspace owns the pending session across tab changes; changing inputs
+invalidates an unconfirmed review and hides the code. After an attempted
+transfer the session permits only receipt readback, not another send. The code
+is hidden initially, when leaving the screen, when the app loses focus, and
+after expiry or a verified receipt. Swift String memory is not guaranteed to be
+zeroized; the screen cannot prevent photography or all accessibility capture.
+
+The controller tests exercise incorrect typed confirmation, changing selection,
+review expiry, uncertain transfer, hidden code, failed cleanup, and repeat
+receipt readback through a mock session. No keychain, device or signing access
+is needed. Test both normal and explicitly flagged compilation on macOS;
+do not exercise physical operations while qualifying the UI.
+
+## Hosted-code boundary
+
+This trial targets standalone Sentinel only, not the Continuum hosted execution
+process. A keychain access group shared by hosted code is not an isolation
+boundary; user-presence prompts and a clean-launch gate reduce accidental use
+but do not establish isolation against malicious same-process code. Do not
+promote this to a general Continuum key storage path until the owner and peers
+review a real signing/hosting trust boundary and qualified receiver behavior.
