@@ -155,4 +155,74 @@ final class PrivateAnisetteAndGuardTests: XCTestCase {
         let resetState = try await attemptGuard.currentState()
         XCTAssertEqual(resetState, .ready)
     }
+
+    func testGuardRestoresReadyOnUserCancelledAndKeepsPendingAcrossTwoFactorRetry() async throws {
+        let dir = try makeTempDir()
+        let guardURL = dir.appendingPathComponent("guard.json")
+        let attemptGuard = SignInAttemptGuard(fileURL: guardURL)
+        let ledger = AccountLedgerStore(fileURL: dir.appendingPathComponent("ledger.json"))
+        let account = AccountRef(id: "owner@example.com", displayLabel: "Owner")
+
+        actor MockPortal: AccountPortalClient {
+            let account: AccountRef
+            var cancelNext = true
+            var failTwoFactorOnce = true
+            init(account: AccountRef) { self.account = account }
+            func signIn(account: AccountRef, consent: AccountMutationConsent, at now: Date) async throws -> AccountSignInResult {
+                if cancelNext {
+                    cancelNext = false
+                    throw AccountError.portalRejected(AccountDiagnostics.classify(
+                        AccountErrorInput(source: "portal", code: "usercancelled", transactionState: .notDispatched)
+                    ))
+                }
+                return .twoFactorRequired(challengeID: "c1")
+            }
+            func submitTwoFactor(challengeID: String, code: String, at now: Date) async throws -> AccountSessionRef {
+                if failTwoFactorOnce {
+                    failTwoFactorOnce = false
+                    throw AccountError.twoFactorRequired
+                }
+                return AccountSessionRef(account: account, sessionID: "s1", issuedAt: now, expiresAt: now.addingTimeInterval(3600))
+            }
+            func signOut(_ session: AccountSessionRef) async {}
+            func fetchTeams(session: AccountSessionRef) async throws -> [TeamRecord] { [] }
+            func fetchPortalSnapshot(session: AccountSessionRef, team: String, at now: Date) async throws -> PortalSnapshot {
+                PortalSnapshot(team: team, takenAt: now, isComplete: true, identifiers: [], remaining: 10)
+            }
+            func listCertificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef] { [] }
+            func requestCertificate(session: AccountSessionRef, team: String, keyReference: String, consent: AccountMutationConsent) async throws -> SigningIdentityRef { throw AccountError.wrongStep }
+            func revokeCertificate(session: AccountSessionRef, team: String, serial: String, consent: AccountMutationConsent) async throws {}
+            func registerAppID(session: AccountSessionRef, team: String, identifier: String, name: String, consent: AccountMutationConsent) async throws {}
+            func fetchProfile(session: AccountSessionRef, team: String, installedIdentifier: String, devices: [DeviceRecord.ID], consent: AccountMutationConsent) async throws -> ProfileMetadata { throw AccountError.wrongStep }
+        }
+
+        let engine = AccountEngine(portalClient: MockPortal(account: account), ledger: ledger, attemptGuard: attemptGuard)
+        let consentCancel = AccountMutationConsent(action: .signIn, summary: "Cancel", ownerConfirmed: true, confirmedAt: Self.now)
+        do {
+            _ = try await engine.signIn(account: account, consent: consentCancel, at: Self.now)
+            XCTFail("Expected userCancelled")
+        } catch let err as AccountError {
+            guard case .portalRejected(let diag) = err else { return XCTFail() }
+            XCTAssertEqual(diag.category, .userCancelled)
+        }
+        let stateAfterCancel = try await attemptGuard.currentState()
+        XCTAssertEqual(stateAfterCancel, .ready, "User cancel before send must not burn an attempt")
+
+        let consent2FA = AccountMutationConsent(action: .signIn, summary: "2FA", ownerConfirmed: true, confirmedAt: Self.now.addingTimeInterval(1))
+        let step = try await engine.signIn(account: account, consent: consent2FA, at: Self.now.addingTimeInterval(1))
+        XCTAssertEqual(step, .twoFactorRequired(challengeID: "c1"))
+        do {
+            _ = try await engine.submitTwoFactor(challengeID: "c1", code: "000000", at: Self.now.addingTimeInterval(2))
+            XCTFail("Expected twoFactorRequired")
+        } catch let err as AccountError {
+            XCTAssertEqual(err, .twoFactorRequired)
+        }
+        let stateDuring2FARetry = try await attemptGuard.currentState()
+        XCTAssertEqual(stateDuring2FARetry, .pending, "Wrong 2FA code should keep guard pending for retry")
+
+        let session = try await engine.submitTwoFactor(challengeID: "c1", code: "123456", at: Self.now.addingTimeInterval(3))
+        XCTAssertEqual(session.sessionID, "s1")
+        let finalState = try await attemptGuard.currentState()
+        XCTAssertEqual(finalState, .ready)
+    }
 }

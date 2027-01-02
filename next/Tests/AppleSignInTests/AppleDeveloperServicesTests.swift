@@ -17,34 +17,35 @@ final class FakePortal: PortalHTTPTransport, @unchecked Sendable {
 
     init(appIDs: [String]) { self.appIDs = appIDs }
 
-    func endpoints() -> [String] { lock.lock(); defer { lock.unlock() }; return calls.map(\.endpoint) }
+    func endpoints() -> [String] { lock.withLock { calls.map(\.endpoint) } }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
         if url.host == "gsa.apple.com" { return try await signIn.send(request) }
-        lock.lock(); defer { lock.unlock() }
-        XCTAssertEqual(url.host, "developerservices2.apple.com")
-        let endpoint = url.lastPathComponent.replacingOccurrences(of: ".action", with: "")
-        let body = try PropertyListSerialization.propertyList(from: request.httpBody!, format: nil) as! [String: Any]
-        calls.append((endpoint, body, request.allHTTPHeaderFields ?? [:]))
-        func reply(_ d: [String: Any]) -> (Data, HTTPURLResponse) {
-            (try! PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        }
-        if expired { return reply(["resultCode": 1100, "userString": "Your session has expired."]) }
-        switch endpoint {
-        case "listTeams": return reply(["resultCode": 0, "teams": [["teamId": team, "name": "Owner", "type": "Individual", "memberships": [["name": "Xcode Free Provisioning Program"]]]]])
-        case "listDevices": return reply(["resultCode": 0, "devices": deviceRegistered ? [["deviceId": "D1", "deviceNumber": udid, "name": "iPhone"]] : []])
-        case "listAppIds": return reply(["resultCode": 0, "appIds": appIDs.enumerated().map { ["appIdId": "A\($0.offset)", "identifier": $0.element, "name": "App"] }])
-        case "addAppId":
-            if addFails { throw URLError(.networkConnectionLost) }
-            let identifier = body["identifier"] as! String
-            appIDs.append(identifier)
-            return reply(["resultCode": 0, "appId": ["appIdId": "A\(appIDs.count - 1)", "identifier": identifier, "name": body["name"]!]])
-        case "downloadTeamProvisioningProfile":
-            let index = Int((body["appIdId"] as! String).dropFirst())!
-            return reply(["resultCode": 0, "provisioningProfile": ["encodedProfile": Self.profile(team: team, identifier: profileIdentifier ?? appIDs[index], udid: udid)]])
-        case "listAllDevelopmentCerts": return reply(["resultCode": 0, "certificates": [["serialNumber": "5A", "name": "Apple Development: Owner", "machineName": "Mac"]]])
-        default: return reply(["resultCode": 9999])
+        return try lock.withLock {
+            XCTAssertEqual(url.host, "developerservices2.apple.com")
+            let endpoint = url.lastPathComponent.replacingOccurrences(of: ".action", with: "")
+            let body = try PropertyListSerialization.propertyList(from: request.httpBody!, format: nil) as! [String: Any]
+            calls.append((endpoint, body, request.allHTTPHeaderFields ?? [:]))
+            func reply(_ d: [String: Any]) -> (Data, HTTPURLResponse) {
+                (try! PropertyListSerialization.data(fromPropertyList: d, format: .xml, options: 0), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            if expired { return reply(["resultCode": 1100, "userString": "Your session has expired."]) }
+            switch endpoint {
+            case "listTeams": return reply(["resultCode": 0, "teams": [["teamId": team, "name": "Owner", "type": "Individual", "memberships": [["name": "Xcode Free Provisioning Program"]]]]])
+            case "listDevices": return reply(["resultCode": 0, "devices": deviceRegistered ? [["deviceId": "D1", "deviceNumber": udid, "name": "iPhone"]] : []])
+            case "listAppIds": return reply(["resultCode": 0, "appIds": appIDs.enumerated().map { ["appIdId": "A\($0.offset)", "identifier": $0.element, "name": "App"] }])
+            case "addAppId":
+                if addFails { throw URLError(.networkConnectionLost) }
+                let identifier = body["identifier"] as! String
+                appIDs.append(identifier)
+                return reply(["resultCode": 0, "appId": ["appIdId": "A\(appIDs.count - 1)", "identifier": identifier, "name": body["name"]!]])
+            case "downloadTeamProvisioningProfile":
+                let index = Int((body["appIdId"] as! String).dropFirst())!
+                return reply(["resultCode": 0, "provisioningProfile": ["encodedProfile": Self.profile(team: team, identifier: profileIdentifier ?? appIDs[index], udid: udid)]])
+            case "listAllDevelopmentCerts": return reply(["resultCode": 0, "certificates": [["serialNumber": "5A", "name": "Apple Development: Owner", "machineName": "Mac"]]])
+            default: return reply(["resultCode": 9999])
+            }
         }
     }
 
@@ -181,5 +182,29 @@ final class AppleAccountPortalTests: XCTestCase {
         XCTAssertEqual(portal.endpoints().count, before, "nothing about certificates is ever sent")
         await client.signOut(session)
         do { _ = try await client.fetchTeams(session: session); XCTFail() } catch { XCTAssertEqual(error as? AccountError, .sessionExpired) }
+    }
+
+    func testSessionStorePersistsRestoresAndDeletesOnSignOut() async throws {
+        let portal = FakePortal(appIDs: ["org.continuum.next.sentinel.TEAM000001"])
+        let password = portal.signIn.password
+        let store = InMemoryAppleSessionStore()
+        let account = AccountRef(id: portal.signIn.account, displayLabel: "Owner")
+        let yes = AccountMutationConsent(action: .signIn, summary: "ok", ownerConfirmed: true, confirmedAt: Date())
+
+        let client1 = AppleAccountPortal(transport: portal, server: FakeServer(), sessionStore: store) { _ in password }
+        guard case .twoFactorRequired(let challenge) = try await client1.signIn(account: account, consent: yes, at: Date()) else { return XCTFail() }
+        _ = try await client1.submitTwoFactor(challengeID: challenge, code: portal.signIn.code, at: Date())
+
+        // Fresh portal instance (simulating app relaunch) restores the persisted session.
+        let client2 = AppleAccountPortal(transport: portal, server: FakeServer(), sessionStore: store) { _ in password }
+        let restored = try await client2.restoreSession(account: account, at: Date())
+        let session = try XCTUnwrap(restored)
+        let teams = try await client2.fetchTeams(session: session)
+        XCTAssertEqual(teams.map(\.id), [portal.team])
+
+        // Signing out deletes the stored session.
+        await client2.signOut(session)
+        let afterSignOut = try await client2.restoreSession(account: account, at: Date())
+        XCTAssertNil(afterSignOut)
     }
 }

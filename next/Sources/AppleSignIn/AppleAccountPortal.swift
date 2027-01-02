@@ -9,33 +9,75 @@ import Foundation
 public actor AppleAccountPortal: AccountPortalClient {
     private let transport: any PortalHTTPTransport
     private let server: any AnisetteHeaderProvider
+    private let sessionStore: (any AppleSessionStore)?
     private let password: @Sendable (AccountRef) async -> String?
     private var signIns = [String: (AccountRef, AppleAccountSignIn)]()
     private var sessions = [String: AppleDeveloperSession]()
+    private var sessionAccounts = [String: AccountRef]()
     private var files = [String: Data]()
 
     /// `password` asks the owner for the password at the moment of signing in (nil: they cancelled). It isn't kept.
-    public init(transport: any PortalHTTPTransport, server: any AnisetteHeaderProvider, password: @escaping @Sendable (AccountRef) async -> String?) {
-        self.transport = transport; self.server = server; self.password = password
+    public init(
+        transport: any PortalHTTPTransport,
+        server: any AnisetteHeaderProvider,
+        sessionStore: (any AppleSessionStore)? = nil,
+        password: @escaping @Sendable (AccountRef) async -> String?
+    ) {
+        self.transport = transport
+        self.server = server
+        self.sessionStore = sessionStore
+        self.password = password
     }
 
     private func handle(_ session: AppleDeveloperSession, account: AccountRef, at now: Date) -> AccountSessionRef {
         let id = UUID().uuidString
         sessions[id] = session
+        sessionAccounts[id] = account
         let expires = session.expires.map { min($0, now.addingTimeInterval(24 * 3600)) } ?? now.addingTimeInterval(3600)
         return AccountSessionRef(account: account, sessionID: id, issuedAt: now, expiresAt: expires)
     }
 
+    private func persistAndHandle(_ session: AppleDeveloperSession, account: AccountRef, at now: Date) async -> AccountSessionRef {
+        if let sessionStore {
+            try? await sessionStore.save(StoredAppleSession(account: account, session: session))
+        }
+        return handle(session, account: account, at: now)
+    }
+
+    /// Restores a previously persisted session from `sessionStore` if it is still valid at `now`.
+    public func restoreSession(account: AccountRef, at now: Date = Date()) async throws -> AccountSessionRef? {
+        guard let sessionStore,
+              let stored = try await sessionStore.load(accountEmail: account.id) else {
+            return nil
+        }
+        if let expires = stored.expires, expires <= now {
+            try? await sessionStore.delete(accountEmail: account.id)
+            return nil
+        }
+        return handle(stored.developerSession, account: account, at: now)
+    }
+
     public func signIn(account: AccountRef, consent: AccountMutationConsent, at now: Date) async throws -> AccountSignInResult {
         guard consent.ownerConfirmed, consent.action == .signIn else { throw AccountError.consentRequired(.signIn) }
-        guard let typed = await password(account) else { throw SignInProblem.cancelled }
+        guard let typed = await password(account) else {
+            throw AccountError.portalRejected(AccountDiagnostics.classify(
+                AccountErrorInput(source: "portal", code: "usercancelled", transactionState: .notDispatched)
+            ))
+        }
         let signIn = AppleAccountSignIn(transport: transport, server: server)
-        switch try await signIn.begin(account: account.id, password: typed) {
-        case .signedIn(let session): return .authenticated(handle(session, account: account, at: now))
-        case .needsCode:
-            let challenge = UUID().uuidString
-            signIns[challenge] = (account, signIn)
-            return .twoFactorRequired(challengeID: challenge)
+        do {
+            switch try await signIn.begin(account: account.id, password: typed) {
+            case .signedIn(let session):
+                return .authenticated(await persistAndHandle(session, account: account, at: now))
+            case .needsCode:
+                let challenge = UUID().uuidString
+                signIns[challenge] = (account, signIn)
+                return .twoFactorRequired(challengeID: challenge)
+            }
+        } catch SignInProblem.wrongPassword {
+            throw AccountError.portalRejected(AccountDiagnostics.classify(
+                AccountErrorInput(source: "portal", code: "incorrectcredentials", transactionState: .notDispatched)
+            ))
         }
     }
 
@@ -45,7 +87,7 @@ public actor AppleAccountPortal: AccountPortalClient {
             switch try await signIn.submit(code: code) {
             case .signedIn(let session):
                 signIns[challengeID] = nil
-                return handle(session, account: account, at: now)
+                return await persistAndHandle(session, account: account, at: now)
             case .needsCode:
                 throw AccountError.twoFactorRequired          // a wrong or malformed code: ask again with the same challenge
             }
@@ -55,7 +97,12 @@ public actor AppleAccountPortal: AccountPortalClient {
         }
     }
 
-    public func signOut(_ session: AccountSessionRef) { sessions[session.sessionID] = nil }
+    public func signOut(_ session: AccountSessionRef) async {
+        sessions[session.sessionID] = nil
+        if let account = sessionAccounts.removeValue(forKey: session.sessionID), let sessionStore {
+            try? await sessionStore.delete(accountEmail: account.id)
+        }
+    }
 
     private func services(_ ref: AccountSessionRef) throws -> AppleDeveloperServices {
         guard let session = sessions[ref.sessionID], ref.isValid(at: Date()) else { throw AccountError.sessionExpired }

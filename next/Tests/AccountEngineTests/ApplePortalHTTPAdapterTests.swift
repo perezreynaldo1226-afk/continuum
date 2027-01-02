@@ -4,7 +4,7 @@ import Foundation
 import XCTest
 
 private actor MockPortalHTTPTransport: PortalHTTPTransport {
-    enum Behavior: Sendable {
+    enum Behavior: @unchecked Sendable {
         case plist([String: Any], status: Int = 200)
         case error(Error)
     }

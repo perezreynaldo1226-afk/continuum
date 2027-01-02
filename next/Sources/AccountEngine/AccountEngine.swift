@@ -65,14 +65,7 @@ public actor AccountEngine: AccountEngineAPI {
             return result
         } catch let accountError as AccountError {
             if let prev {
-                let outcome: SignInAttemptGuard.Outcome
-                if case .portalRejected(let diag) = accountError,
-                   diag.category == .credentials,
-                   diag.typedCode == "incorrectcredentials" {
-                    outcome = .confirmedWrongPasswordFirstProof
-                } else {
-                    outcome = .uncertainOrOtherFailure
-                }
+                let outcome = Self.guardOutcome(for: accountError)
                 _ = try? await attemptGuard?.finish(previousState: prev, outcome: outcome)
                 activePreviousGuardState = nil
             }
@@ -83,6 +76,22 @@ public actor AccountEngine: AccountEngineAPI {
                 activePreviousGuardState = nil
             }
             throw error
+        }
+    }
+
+    private static func guardOutcome(for error: AccountError) -> SignInAttemptGuard.Outcome {
+        guard case .portalRejected(let diag) = error else {
+            return .uncertainOrOtherFailure
+        }
+        switch diag.category {
+        case .userCancelled:
+            return .cancelledBeforeSend
+        case .anisette, .network:
+            return diag.retrySafety == .neverAutoRetry ? .uncertainOrOtherFailure : .preAccountUnavailable
+        case .credentials where diag.typedCode == "incorrectcredentials":
+            return .confirmedWrongPasswordFirstProof
+        default:
+            return .uncertainOrOtherFailure
         }
     }
 
@@ -98,6 +107,9 @@ public actor AccountEngine: AccountEngineAPI {
                 activePreviousGuardState = nil
             }
             return session
+        } catch AccountError.twoFactorRequired {
+            // Wrong/malformed code: keep guard `.pending` while challenge remains active.
+            throw AccountError.twoFactorRequired
         } catch {
             if let prev = activePreviousGuardState {
                 _ = try? await attemptGuard?.finish(previousState: prev, outcome: .uncertainOrOtherFailure)
