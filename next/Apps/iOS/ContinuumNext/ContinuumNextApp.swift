@@ -5,8 +5,10 @@
 import ContainerEngine
 import ContainerRuntime
 import ContinuumCore
+import ContinuumPackage
 import LibraryEngine
 import LibraryUI
+import Security
 import SigningEngine
 import SwiftUI
 
@@ -28,6 +30,12 @@ enum HostEntry {
             let empty: [Int] = []
             print("Crash test: reading an empty list")
             _ = empty[0]
+        }
+        // Simulator only, to check on-device signing: CONTINUUM_IDENTITY_TEST=<folder> imports the throwaway
+        // identity there, signs the unsigned app there with it, removes the identity and writes what happened.
+        if let folder = ProcessInfo.processInfo.environment["CONTINUUM_IDENTITY_TEST"] {
+            IdentitySelfTest.run(URL(fileURLWithPath: folder))
+            exit(0)
         }
         #endif
         if let app {
@@ -235,3 +243,66 @@ struct EnginesView: View {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+/// The on-device signing check: the same IdentityStore and signer path an update uses, with a throwaway identity.
+/// Inputs in the folder: identity.p12, code.txt (its one-time code), App/ (an unsigned app bundle).
+/// Output: the signed copy and result.json in this app's Documents/identity-test.
+enum IdentitySelfTest {
+    static func run(_ folder: URL) {
+        let out = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("identity-test")
+        var steps: [String: String] = [:]
+        func step(_ name: String, _ body: () throws -> String) {
+            do { steps[name] = "ok: " + (try body()) } catch { steps[name] = "failed: \((error as? EngineError)?.message ?? "\(error)")" }
+        }
+        try? FileManager.default.removeItem(at: out)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var stored: StoredIdentity?
+        step("1 before") { "\(try IdentityStore.identities().count) stored" }
+        step("2 wrong code") {
+            do { try IdentityStore.importPKCS12(Data(contentsOf: folder.appendingPathComponent("identity.p12")), password: "wrong") }
+            catch { return "refused: \((error as? EngineError)?.message ?? "")" }
+            throw EngineError(.signing, .identity, "a wrong code was accepted")
+        }
+        step("3 import") {
+            let code = try String(contentsOf: folder.appendingPathComponent("code.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            stored = try IdentityStore.importPKCS12(Data(contentsOf: folder.appendingPathComponent("identity.p12")), password: code)
+            return "\(stored!.commonName) team \(stored!.team) sha1 \(stored!.sha1.prefix(8))"
+        }
+        step("4 import again") { try IdentityStore.importPKCS12(Data(contentsOf: folder.appendingPathComponent("identity.p12")),
+            password: String(contentsOf: folder.appendingPathComponent("code.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)).sha1 == stored?.sha1
+            ? "same identity, \(try IdentityStore.identities().count) stored" : "different" }
+        step("5 accessibility") {
+            var query: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrLabel: "Continuum signing identity", kSecReturnAttributes: true,
+                                          kSecMatchLimit: kSecMatchLimitAll]
+            var found: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &found)
+            query = [:]
+            let values = ((found as? [[CFString: Any]]) ?? []).map { ($0[kSecAttrAccessible] as? String) ?? "?" }
+            guard status == errSecSuccess, !values.isEmpty, values.allSatisfy({ $0 == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String }) else {
+                throw EngineError(.signing, .identity, "key accessibility \(values) (\(status))")
+            }
+            return "key is when-unlocked, this device only"
+        }
+        step("6 sign") {
+            guard let stored else { throw EngineError(.signing, .identity, "nothing stored") }
+            let app = out.appendingPathComponent("Signed.app")
+            try FileManager.default.copyItem(at: folder.appendingPathComponent("App"), to: app)
+            let key = try IdentityStore.signingKey(sha1: stored.sha1)
+            let hashes = try BundleSigner.sign(bundle: app, entitlements: [:], key: key)
+            return "\(hashes.count) bundle(s) signed"
+        }
+        step("7 remove") {
+            guard let stored else { throw EngineError(.signing, .identity, "nothing stored") }
+            try IdentityStore.remove(sha1: stored.sha1)
+            let left = try IdentityStore.identities().count
+            var keyQuery: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrLabel: "Continuum signing identity"]
+            keyQuery[kSecMatchLimit] = kSecMatchLimitAll
+            let keys = SecItemCopyMatching(keyQuery as CFDictionary, nil)
+            return "\(left) stored, key lookup \(keys == errSecItemNotFound ? "finds none" : "status \(keys)")"
+        }
+        let data = try? JSONSerialization.data(withJSONObject: steps, options: [.prettyPrinted, .sortedKeys])
+        try? data?.write(to: out.appendingPathComponent("result.json"))
+    }
+}
+#endif
