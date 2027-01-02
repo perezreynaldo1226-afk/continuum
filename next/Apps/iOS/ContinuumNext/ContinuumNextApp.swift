@@ -139,6 +139,13 @@ struct HostedView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(app.name).font(.headline)
                                 Text(app.bundleIdentifier).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                                let limits = HostEntry.hosted.limits(app)
+                                if !limits.isEmpty {
+                                    Label {
+                                        Text("Inside Continuum: " + limits.joined(separator: " "))
+                                    } icon: { Image(systemName: "exclamationmark.triangle") }
+                                        .font(.caption).foregroundStyle(.orange)
+                                }
                             }
                             Spacer()
                             Button("Run") { starting = app }.buttonStyle(.borderedProminent)
