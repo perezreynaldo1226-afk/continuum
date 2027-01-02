@@ -99,4 +99,10 @@ final class HostedAppBackupTests: XCTestCase {
         try HostedAppBackup.restore(target, identifier: "org.example.a", password: password, into: data, work: work, available: available)
         XCTAssertEqual(try contents(data), ["Documents/keep.txt": "k"])
     }
+
+    func testProblemsReadAsTheirWords() {
+        for problem: HostedAppBackup.Problem in [.weakPassword, .wrongPassword, .notEnoughSpace, .notABackup, .damaged, .otherApp, .exists, .inUse, .unreadable] {
+            XCTAssertEqual((problem as Error).localizedDescription, problem.words)
+        }
+    }
 }

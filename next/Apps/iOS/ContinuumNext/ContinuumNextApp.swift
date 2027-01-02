@@ -17,6 +17,7 @@ import RenewalEngine
 import Security
 import SigningEngine
 import SwiftUI
+import WebKit
 import UserNotifications
 import UniformTypeIdentifiers
 
@@ -31,14 +32,30 @@ enum HostEntry {
     /// The hosted app running in this launch, if any: Continuum's screens can be shown over it.
     @MainActor static var running: HostedApp?
 
+    /// Web logins and site data, one set per hosted app and one for Continuum (see HostedWebData).
+    static let web = HostedWebData(library: FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0],
+                                   stash: root.appendingPathComponent("WebData", isDirectory: true))
+
     static func main() {
-        let app = hosted.takeLaunch()
+        var app = hosted.takeLaunch()
         _ = settings
+        // First, before anything can open them: the web data of whoever runs now.
+        do { try web.use(app?.id.uuidString ?? HostedWebData.continuum) } catch {
+            if let refused = app {
+                settings.set("\(refused.name)'s web data couldn't be put in place, so it wasn't started.", forKey: "hostedFailure")
+                app = nil
+            }
+            try? web.use(HostedWebData.continuum)
+        }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let running = app.map { "\($0.name) (\($0.bundleIdentifier)), hosted in Continuum \(version)" } ?? "Continuum \(version)"
         CrashLog.start(in: problems, running: running)
         // Removing an app also cancels its reminders.
-        HostedStore.onRemove = { HostedNotifications.removeAll(of: $0) }
+        HostedStore.onRemove = { id in
+            HostedNotifications.removeAll(of: id)
+            try? web.forget(id.uuidString)
+            Task { @MainActor in try? await WKWebsiteDataStore.remove(forIdentifier: id) }
+        }
         #if targetEnvironment(simulator)
         // Simulator only, to check problem reports: CONTINUUM_CRASH_TEST=1 ends this run with a failed check.
         if ProcessInfo.processInfo.environment["CONTINUUM_CRASH_TEST"] == "1" {
@@ -65,7 +82,9 @@ enum HostEntry {
         if let file = ProcessInfo.processInfo.environment["CONTINUUM_RESTORE_TEST"] {
             let result = MainActor.assumeIsolated { () -> String in
                 guard let target = hosted.apps().first else { return "no app" }
-                do { try Backups.shared.restore(target, from: URL(fileURLWithPath: file), password: nil); return "restored" }
+                // CONTINUUM_RESTORE_PASSWORD: typed, as after a new install; otherwise the saved one.
+                let typed = ProcessInfo.processInfo.environment["CONTINUUM_RESTORE_PASSWORD"]
+                do { try Backups.shared.restore(target, from: URL(fileURLWithPath: file), password: typed); return "restored" }
                 catch { return "refused: \(error.localizedDescription)" }
             }
             try? result.write(to: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("restore.txt"), atomically: true, encoding: .utf8)
@@ -592,6 +611,24 @@ enum IdentitySelfTest {
             let key = try IdentityStore.signingKey(sha1: stored.sha1)
             let hashes = try BundleSigner.sign(bundle: app, entitlements: [:], key: key)
             return "\(hashes.count) bundle(s) signed"
+        }
+        step("6b check the signature") {
+            // The check the signer runs after signing, here on iOS: the app's CMS signature over its CodeDirectory.
+            guard let stored else { throw EngineError(.signing, .identity, "nothing stored") }
+            let app = out.appendingPathComponent("Signed.app")
+            let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appendingPathComponent("Info.plist")), format: nil) as? [String: Any]
+            let program = try Data(contentsOf: app.appendingPathComponent(info?["CFBundleExecutable"] as? String ?? ""))
+            let signature = try CodeSignature(slice: program)
+            let certificate = try IdentityStore.signingKey(sha1: stored.sha1).certificates[0]
+            guard let cms = signature.blobs[0x10000] else { throw EngineError(.signing, .identity, "no CMS signature") }
+            let directory = signature.directories[0].blob
+            guard SigningEngine.signatureVerifies(cms, content: directory, certificate: certificate) else {
+                throw EngineError(.signing, .identity, "the signature doesn't verify")
+            }
+            guard !SigningEngine.signatureVerifies(cms, content: directory + Data([0]), certificate: certificate) else {
+                throw EngineError(.signing, .identity, "a changed CodeDirectory verified")
+            }
+            return "verifies; a changed CodeDirectory doesn't"
         }
         step("7 remove") {
             guard let stored else { throw EngineError(.signing, .identity, "nothing stored") }

@@ -19,6 +19,9 @@ import UIKit
 #if canImport(BackgroundTasks) && os(iOS)
 import BackgroundTasks
 #endif
+#if canImport(WebKit) && os(iOS)
+import WebKit
+#endif
 
 public enum HostedRuntime {
     public struct Failure: Error, Equatable { public let reason: String }
@@ -45,6 +48,13 @@ public enum HostedRuntime {
             guard try HostedStore.programDigest(program) == expected else { throw Failure(reason: "\(app.name)'s program changed after it was prepared.") }
             header = try HostedStore.programHeader(program)
         } catch let error as EngineError { throw Failure(reason: error.message) }
+        // Its keychain and Core Foundation settings calls are redirected before it's loaded: loading runs its
+        // start-up code (library initializers), which must not reach Continuum's keychain either. This only changes
+        // images inside its own folder, so if loading fails, Continuum runs as usual.
+        _ = continuum_confine_settings(HostedStore.settingsDomain(app.id) as CFString, app.bundleIdentifier as CFString)
+        guard continuum_confine_keychain(keychain as CFString, bundleURL.path) else {
+            throw Failure(reason: "\(app.name)'s keychain couldn't be kept apart, so it wasn't started.")
+        }
         guard let handle = dlopen(program.path, RTLD_NOW | RTLD_LOCAL) else {
             throw Failure(reason: "\(app.name) couldn't be loaded: \(String(cString: dlerror()))")
         }
@@ -84,12 +94,7 @@ public enum HostedRuntime {
     /// Runs `app`; never returns. Call `load` first.
     public static func run(_ app: HostedApp, store: HostedStore,
                            loaded: (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle, keychain: String)) -> Never {
-        // Its Core Foundation settings calls go to its own settings too (UserDefaults is handled below).
-        _ = continuum_confine_settings(HostedStore.settingsDomain(app.id) as CFString, app.bundleIdentifier as CFString)
-        // Its keychain calls go to its own group from here on (its program and frameworks, now and later).
-        guard continuum_confine_keychain(loaded.keychain as CFString, store.bundle(app).path) else {
-            fatalError("\(app.name)'s keychain couldn't be confined")
-        }
+        // Its keychain and Core Foundation settings were confined in load, before its code was loaded.
         let data = store.data(app).path
         setenv("HOME", data, 1)
         setenv("CFFIXED_USER_HOME", data, 1)
@@ -138,6 +143,15 @@ public enum HostedRuntime {
                 return false
             }
             method_setImplementation(method, imp_implementationWithBlock(guarded))
+        }
+        #endif
+        #if canImport(WebKit) && os(iOS)
+        // Web views: the default store (cookies, site data) is kept by iOS under Continuum's name, the same for every
+        // hosted app; each app gets its own persistent store instead, named by its id.
+        if #available(iOS 17.0, *), let method = class_getClassMethod(WKWebsiteDataStore.self, NSSelectorFromString("defaultDataStore")) {
+            let own = MainActor.assumeIsolated { WKWebsiteDataStore(forIdentifier: app.id) }
+            let block: @convention(block) (AnyObject) -> WKWebsiteDataStore = { _ in own }
+            method_setImplementation(method, imp_implementationWithBlock(block))
         }
         #endif
         // App groups: each group the app asks for is a folder in its own data (it has no real group entitlement).

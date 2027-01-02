@@ -108,6 +108,22 @@ final class BundleSignerTests: XCTestCase {
                                                               "keychain-access-groups": ["\(team).\(identifier)"]], format: .xml, options: 0)
     }
 
+    func testTheCheckUsedOnTheIPhoneAgreesWithApplesDecoder() throws {
+        let directory = Data("a CodeDirectory stand-in".utf8)
+        let cms = try CMSSignature.build(directories: [directory], certificates: key.certificates, signingTime: Date(), sign: key.sign)
+        let certificate = key.certificates[0]
+        XCTAssertTrue(cmsVerifies(cms, content: directory))
+        XCTAssertTrue(SigningEngine.signatureVerifies(cms, content: directory, certificate: certificate))
+        XCTAssertFalse(SigningEngine.signatureVerifies(cms, content: directory + Data([0]), certificate: certificate), "another content")
+        XCTAssertFalse(SigningEngine.signatureVerifies(cms, content: directory, certificate: certificate + Data([0])), "another certificate")
+        // A changed byte in the signature itself (it's the last thing in the envelope).
+        var damaged = cms
+        damaged[damaged.index(before: damaged.endIndex)] ^= 0x01
+        XCTAssertFalse(cmsVerifies(damaged, content: directory))
+        XCTAssertFalse(SigningEngine.signatureVerifies(damaged, content: directory, certificate: certificate), "a damaged signature")
+        XCTAssertFalse(SigningEngine.signatureVerifies(Data(), content: directory, certificate: certificate))
+    }
+
     func testTheCMSSignatureVerifiesWithApplesDecoder() throws {
         let directory = Data("a CodeDirectory stand-in".utf8)
         let cms = try CMSSignature.build(directories: [directory], certificates: key.certificates, signingTime: Date(), sign: key.sign)

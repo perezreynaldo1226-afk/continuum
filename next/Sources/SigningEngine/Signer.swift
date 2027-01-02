@@ -136,11 +136,22 @@ extension SigningEngine {
                 throw fail("\(name)'s files aren't the ones it sealed")
             }
             guard let cms = signature.blobs[0x10000], cms.range(of: certificate) != nil else { throw fail("\(name) isn't signed with the signing certificate") }
+            // The CMS signature itself, over the CodeDirectory, by exactly the signing certificate (trust isn't
+            // evaluated here; installation does that).
             #if os(macOS)
-            // The CMS signature itself, over the CodeDirectory (trust isn't evaluated here; installation does that).
             guard Self.cmsVerifies(cms, content: signature.directories[0].blob) else { throw fail("\(name)'s CMS signature doesn't verify") }
             #endif
+            guard Self.signatureVerifies(cms, content: signature.directories[0].blob, certificate: certificate) else {
+                throw fail("\(name)'s CMS signature doesn't verify")
+            }
         }
+    }
+
+    /// The code signature's CMS blob (after its 8-byte blob header): one signer, `certificate`, whose signature over
+    /// the signed attributes verifies and whose signed digest is the content's. Works on iOS and the Mac alike.
+    public static func signatureVerifies(_ cms: Data, content: Data, certificate: Data) -> Bool {
+        guard cms.count > 8, let opened = try? ProfileEnvelope.verifiedContent(Data(cms.dropFirst(8)), detached: content) else { return false }
+        return opened.signer == certificate
     }
 
     #if os(macOS)
