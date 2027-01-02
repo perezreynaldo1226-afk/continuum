@@ -39,6 +39,7 @@ struct ContinuumNextMacApp: App {
             }
             .frame(minWidth: 680, minHeight: 640)
             .tint(.teal)
+            .task { await workspace.checkBundledPhone() }
         }
     }
 }
@@ -61,6 +62,19 @@ private struct OverviewView: View {
                 USBMuxPresenceBox()
                 GroupBox("Package") {
                     PackageSummary(workspace: workspace).padding(8)
+                }
+                GroupBox("Included iPhone app") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(workspace.bundledPhoneStatus)
+                        if let artifact = workspace.bundledPhone {
+                            Text("Continuum \(artifact.pin.version) · build \(artifact.pin.build)")
+                                .font(.callout).foregroundStyle(.secondary)
+                            Button("Inspect included Continuum") { workspace.inspectBundledPhone() }
+                                .disabled(workspace.reading)
+                            Text("Unsigned development payload. Automatic account setup and installation are not yet enabled.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
                 GroupBox("Signing account") {
                     VStack(alignment: .leading, spacing: 8) {
