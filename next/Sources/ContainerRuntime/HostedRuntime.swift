@@ -6,6 +6,7 @@
 // Continuum's own design. It doesn't use or copy any other project's code.
 
 import ContainerEngine
+import ContainerHooks
 import ContinuumCore
 import ContinuumPackage
 import Darwin
@@ -17,12 +18,18 @@ public enum HostedRuntime {
     public struct Failure: Error, Equatable { public let reason: String }
 
     /// Everything that can fail is checked here, before the point of no return.
-    public static func load(_ app: HostedApp, store: HostedStore) throws -> (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle) {
+    public static func load(_ app: HostedApp, store: HostedStore) throws -> (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle, keychain: String) {
         let bundleURL = store.bundle(app)
         guard let bundle = Bundle(url: bundleURL), bundle.bundleIdentifier == app.bundleIdentifier else {
             throw Failure(reason: "\(app.name)'s app folder isn't readable.")
         }
         guard HostedStore.isProgramName(app.executable) else { throw Failure(reason: "\(app.name)'s program name isn't usable.") }
+        // Its own keychain, or it doesn't run: never with Continuum's.
+        guard let slot = store.keychainSlot(app) else { throw Failure(reason: "\(app.name) was prepared by an older Continuum. Remove it and prepare it again.") }
+        guard let prefix = HostedKeychain.prefix(), HostedKeychain.usable(HostedKeychain.group(slot: slot, prefix: prefix)) else {
+            throw Failure(reason: "\(app.name)'s keychain isn't available, so it wasn't started.")
+        }
+        let keychain = HostedKeychain.group(slot: slot, prefix: prefix)
         let program = bundleURL.appendingPathComponent(app.executable)
         let header: Data
         do {
@@ -43,7 +50,7 @@ public enum HostedRuntime {
             start = UnsafeRawPointer(symbol)
         }
         guard let start else { throw Failure(reason: "\(app.name) has no starting point.") }
-        return (unsafeBitCast(start, to: (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self), bundle)
+        return (unsafeBitCast(start, to: (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self), bundle, keychain)
     }
 
     /// The header of the loaded image from `program`.
@@ -58,7 +65,11 @@ public enum HostedRuntime {
 
     /// Runs `app`; never returns. Call `load` first.
     public static func run(_ app: HostedApp, store: HostedStore,
-                           loaded: (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle)) -> Never {
+                           loaded: (main: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32, bundle: Bundle, keychain: String)) -> Never {
+        // Its keychain calls go to its own group from here on (its program and frameworks, now and later).
+        guard continuum_confine_keychain(loaded.keychain as CFString, store.bundle(app).path) else {
+            fatalError("\(app.name)'s keychain couldn't be confined")
+        }
         let data = store.data(app).path
         setenv("HOME", data, 1)
         setenv("CFFIXED_USER_HOME", data, 1)

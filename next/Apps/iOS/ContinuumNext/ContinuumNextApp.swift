@@ -38,6 +38,12 @@ enum HostEntry {
             IdentitySelfTest.run(URL(fileURLWithPath: folder))
             exit(0)
         }
+        // Simulator only, to check hosted keychains: CONTINUUM_KEYCHAIN_MARK=1 puts a marker secret in Continuum's
+        // own keychain group before anything is hosted; a hosted app must not be able to read it.
+        if ProcessInfo.processInfo.environment["CONTINUUM_KEYCHAIN_MARK"] == "1" {
+            SecItemAdd([kSecClass: kSecClassGenericPassword, kSecAttrService: "org.continuum.next.marker", kSecAttrAccount: "continuum",
+                        kSecValueData: Data("continuum-secret".utf8)] as CFDictionary, nil)
+        }
         #endif
         if let app {
             // From here this launch may run code that isn't Continuum's: the signing identity stays out of reach.

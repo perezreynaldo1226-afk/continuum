@@ -234,7 +234,7 @@ final class BundleSignerTests: XCTestCase {
         try FileManager.default.removeItem(at: folder.appendingPathComponent("Payload"))
         let package = folder.appendingPathComponent("ordinary.ipa")
         let report = try ContainerEngine().inspect(package)
-        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let store = HostedStore(root: folder.appendingPathComponent("root"), keychain: MemoryKeychain())
 
         // Without a key it's refused; with one it's converted and signed.
         XCTAssertThrowsError(try store.prepare(package, report: report, id: UUID()))
@@ -254,7 +254,7 @@ final class BundleSignerTests: XCTestCase {
         XCTAssertEqual(prepared.app.identifier, "org.continuum.next.sentinel.converted")
         XCTAssertNotEqual(prepared.digest, report.digest)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("work").path), "its work folder is removed")
-        let again = HostedStore(root: folder.appendingPathComponent("root2"))
+        let again = HostedStore(root: folder.appendingPathComponent("root2"), keychain: MemoryKeychain())
         XCTAssertNoThrow(try again.prepare(output, report: prepared, id: UUID()), "the prepared package is hosted without a key")
         XCTAssertThrowsError(try HostedPackaging.prepare(package, into: output, key: key, work: folder.appendingPathComponent("work2")), "an existing output")
 
@@ -269,3 +269,13 @@ final class BundleSignerTests: XCTestCase {
     }
 }
 #endif
+
+/// A keychain stand-in for the store: remembers which slots were wiped, never touches the real keychain.
+final class MemoryKeychain: HostedKeychainAccess, @unchecked Sendable {
+    private let lock = NSLock()
+    private var log = [Int]()
+    let usable: Bool
+    init(usable: Bool = true) { self.usable = usable }
+    func wipe(slot: Int) -> Bool { lock.lock(); log.append(slot); lock.unlock(); return usable }
+    var wiped: [Int] { lock.lock(); defer { lock.unlock() }; return log }
+}

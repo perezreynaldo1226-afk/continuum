@@ -27,7 +27,8 @@ let package = Package(
         // Mac command: prepares an app for hosting, signed with a keychain identity.
         .executableTarget(name: "HostedPrep", dependencies: ["ContainerEngine", "SigningEngine", "ContinuumCore"]),
         .executableTarget(name: "ContinuumSign", dependencies: ["ContainerEngine", "SigningEngine", "ContinuumCore"]),
-        .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContinuumCore", "ContinuumPackage"]),
+        .target(name: "ContainerHooks", linkerSettings: [.linkedFramework("Security")]),
+        .target(name: "ContainerRuntime", dependencies: ["ContainerEngine", "ContainerHooks", "ContinuumCore", "ContinuumPackage"]),
         .target(name: "SigningEngine", dependencies: ["ContinuumCore", "ContinuumPackage", "ContainerEngine"]),
         // App data: backup, restore and encrypted export, from our phase 4 work.
         .target(name: "DataEngine"),

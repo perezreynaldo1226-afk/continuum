@@ -29,7 +29,8 @@ public struct HostedApp: Codable, Equatable, Sendable, Identifiable {
 
 public struct HostedStore: Sendable {
     public let root: URL
-    public init(root: URL) { self.root = root }
+    let keychain: any HostedKeychainAccess
+    public init(root: URL, keychain: any HostedKeychainAccess = SystemHostedKeychain()) { self.root = root; self.keychain = keychain }
 
     static func refuse(_ why: String) -> EngineError { EngineError(.container, .invalidPackage, why) }
 
@@ -67,6 +68,7 @@ public struct HostedStore: Sendable {
                 try manager.createDirectory(at: data.appendingPathComponent(path), withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
             }
+            try assignKeychain(to: folder)
             let app = HostedApp(id: id, name: report.name, bundleIdentifier: report.app.identifier, appFolder: unpacked.lastPathComponent,
                                 executable: executable, source: report.digest, preparedAt: now,
                                 programSHA256: try Self.programDigest(unpacked.appendingPathComponent(executable)))
@@ -145,6 +147,27 @@ public struct HostedStore: Sendable {
         }
     }
 
+    /// The app's keychain slot, or nil for an app prepared before hosted apps had their own keychains.
+    public func keychainSlot(_ app: HostedApp) -> Int? { keychainSlot(in: folder(app.id)) }
+
+    func keychainSlot(in folder: URL) -> Int? {
+        (try? JSONDecoder().decode(Int.self, from: Data(contentsOf: folder.appendingPathComponent("keychain.json"))))
+            .flatMap { (1...HostedKeychain.slots).contains($0) ? $0 : nil }
+    }
+
+    /// Gives the folder the lowest keychain slot no other folder has (kept data keeps its slot), wiped first.
+    func assignKeychain(to folder: URL) throws {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: hosted, includingPropertiesForKeys: nil)) ?? []
+        let taken = Set(folders.filter { $0.standardizedFileURL != folder.standardizedFileURL }.compactMap(keychainSlot(in:)))
+        guard let slot = (1...HostedKeychain.slots).first(where: { !taken.contains($0) }) else {
+            throw Self.refuse("Continuum can host \(HostedKeychain.slots) apps at most. Remove one first.")
+        }
+        guard keychain.wipe(slot: slot) else {
+            throw Self.refuse("This Continuum isn't signed with room for hosted apps' keychains.")
+        }
+        try JSONEncoder().encode(slot).write(to: folder.appendingPathComponent("keychain.json"), options: .atomic)
+    }
+
     public func apps() -> [HostedApp] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: hosted, includingPropertiesForKeys: nil)) ?? []
         return folders.compactMap { try? JSONDecoder().decode(HostedApp.self, from: Data(contentsOf: $0.appendingPathComponent("app.json"))) }
@@ -158,6 +181,8 @@ public struct HostedStore: Sendable {
             try manager.removeItem(at: folder(app.id).appendingPathComponent("App"))
             try manager.removeItem(at: folder(app.id).appendingPathComponent("app.json"))
         } else {
+            // Its keychain goes with its data.
+            if let slot = keychainSlot(app) { _ = keychain.wipe(slot: slot) }
             try manager.removeItem(at: folder(app.id))
         }
         if let pending = try? JSONDecoder().decode(UUID.self, from: Data(contentsOf: request)), pending == app.id {

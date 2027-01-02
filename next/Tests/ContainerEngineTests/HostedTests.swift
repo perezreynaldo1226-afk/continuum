@@ -46,7 +46,7 @@ final class HostedTests: XCTestCase {
     }
 
     func testEachHostedAppHasItsOwnDataAndLaunchesOnce() throws {
-        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let store = HostedStore(root: folder.appendingPathComponent("root"), keychain: MemoryKeychain())
         let firstPackage = try package("First", identifier: "org.example.first", library: true)
         let secondPackage = try package("Second", identifier: "org.example.second", library: true)
         let first = try store.prepare(firstPackage, report: ContainerEngine().inspect(firstPackage), id: UUID())
@@ -94,7 +94,7 @@ final class HostedTests: XCTestCase {
     }
 
     func testAProgramThatIsAFolderIsRefusedAndLeavesNothing() throws {
-        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let store = HostedStore(root: folder.appendingPathComponent("root"), keychain: MemoryKeychain())
         let odd = try package("Odd", identifier: "org.example.odd", library: true, executable: "Inner")
         let id = UUID()
         // The package reader already refuses it; if it ever didn't, prepare's own check would.
@@ -112,7 +112,7 @@ final class HostedTests: XCTestCase {
     }
 
     func testAPreparedAppRecordsItsProgramAndOnlyItsHeaderIsRead() throws {
-        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let store = HostedStore(root: folder.appendingPathComponent("root"), keychain: MemoryKeychain())
         let library = try package("Lib", identifier: "org.example.lib", library: true)
         let app = try store.prepare(library, report: ContainerEngine().inspect(library), id: UUID())
         let program = store.bundle(app).appendingPathComponent(app.executable)
@@ -136,7 +136,7 @@ final class HostedTests: XCTestCase {
     }
 
     func testAnOrdinaryAppProgramIsRefusedAndLeavesNothing() throws {
-        let store = HostedStore(root: folder.appendingPathComponent("root"))
+        let store = HostedStore(root: folder.appendingPathComponent("root"), keychain: MemoryKeychain())
         let ordinary = try package("Plain", identifier: "org.example.plain", library: false)
         let id = UUID()
         XCTAssertThrowsError(try store.prepare(ordinary, report: ContainerEngine().inspect(ordinary), id: id)) { error in
@@ -147,3 +147,67 @@ final class HostedTests: XCTestCase {
     }
 }
 #endif
+
+/// A keychain stand-in for the store: remembers which slots were wiped, never touches the real keychain.
+final class MemoryKeychain: HostedKeychainAccess, @unchecked Sendable {
+    private let lock = NSLock()
+    private var log = [Int]()
+    let usable: Bool
+    init(usable: Bool = true) { self.usable = usable }
+    func wipe(slot: Int) -> Bool { lock.lock(); log.append(slot); lock.unlock(); return usable }
+    var wiped: [Int] { lock.lock(); defer { lock.unlock() }; return log }
+}
+
+final class HostedKeychainSlotTests: XCTestCase {
+    var folder: URL!
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("slots-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: folder) }
+
+    func testEachAppGetsItsOwnWipedSlotAndRemovalGivesItBack() throws {
+        let keychain = MemoryKeychain()
+        let store = HostedStore(root: folder.appendingPathComponent("root"), keychain: keychain)
+        let helper = HostedTests(); helper.folder = folder
+        let one = try helper.package("One", identifier: "org.example.one", library: true)
+        let two = try helper.package("Two", identifier: "org.example.two", library: true)
+        let a = try store.prepare(one, report: ContainerEngine().inspect(one), id: UUID())
+        let b = try store.prepare(two, report: ContainerEngine().inspect(two), id: UUID())
+        XCTAssertEqual(store.keychainSlot(a), 1)
+        XCTAssertEqual(store.keychainSlot(b), 2)
+        XCTAssertEqual(keychain.wiped, [1, 2], "a slot is emptied before it's given out")
+        try store.remove(a, keepingData: true)
+        let c = try store.prepare(one, report: ContainerEngine().inspect(one), id: UUID())
+        XCTAssertEqual(store.keychainSlot(c), 3, "kept data keeps its keychain, so its slot stays taken")
+        try store.remove(b)
+        XCTAssertEqual(keychain.wiped.last, 2, "removing an app with its data empties its keychain")
+        let d = try store.prepare(two, report: ContainerEngine().inspect(two), id: UUID())
+        XCTAssertEqual(store.keychainSlot(d), 2)
+    }
+
+    func testNoUsableKeychainOrNoFreeSlotRefusesAndLeavesNothing() throws {
+        let helper = HostedTests(); helper.folder = folder
+        let one = try helper.package("One", identifier: "org.example.one", library: true)
+        let unsigned = HostedStore(root: folder.appendingPathComponent("unsigned"), keychain: MemoryKeychain(usable: false))
+        let id = UUID()
+        XCTAssertThrowsError(try unsigned.prepare(one, report: ContainerEngine().inspect(one), id: id)) {
+            XCTAssertEqual(($0 as? EngineError)?.message, "This Continuum isn't signed with room for hosted apps' keychains.")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unsigned.folder(id).path))
+        let full = HostedStore(root: folder.appendingPathComponent("full"), keychain: MemoryKeychain())
+        for slot in 1...HostedKeychain.slots {
+            let taken = full.folder(UUID())
+            try FileManager.default.createDirectory(at: taken, withIntermediateDirectories: true)
+            try JSONEncoder().encode(slot).write(to: taken.appendingPathComponent("keychain.json"))
+        }
+        XCTAssertThrowsError(try full.prepare(one, report: ContainerEngine().inspect(one), id: UUID())) {
+            XCTAssertEqual(($0 as? EngineError)?.message, "Continuum can host 16 apps at most. Remove one first.")
+        }
+    }
+
+    func testGroupNames() {
+        XCTAssertEqual(HostedKeychain.group(slot: 3, prefix: "TEAM123456"), "TEAM123456.org.continuum.next.hosted.3")
+        XCTAssertEqual(HostedKeychain.groups(prefix: "T").count, 16)
+    }
+}
