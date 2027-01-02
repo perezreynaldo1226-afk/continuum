@@ -16,6 +16,9 @@ import ObjectiveC
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(BackgroundTasks) && os(iOS)
+import BackgroundTasks
+#endif
 
 public enum HostedRuntime {
     public struct Failure: Error, Equatable { public let reason: String }
@@ -107,6 +110,34 @@ public enum HostedRuntime {
         } else {
             fatalError("\(app.name)'s settings couldn't be kept apart")
         }
+        #if canImport(BackgroundTasks) && os(iOS)
+        // Background tasks: iOS only runs those named in Continuum's own Info.plist, and may stop an app that
+        // registers any other. So a task Continuum doesn't list is answered "not available" (false), which apps
+        // are written to handle; asking to schedule it then fails with an error, as it would anywhere it's off.
+        let permitted = Set(Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? [])
+        let register = NSSelectorFromString("registerForTaskWithIdentifier:usingQueue:launchHandler:")
+        if let method = class_getInstanceMethod(BGTaskScheduler.self, register) {
+            typealias Register = @convention(c) (AnyObject, Selector, NSString, AnyObject?, AnyObject) -> Bool
+            let original = unsafeBitCast(method_getImplementation(method), to: Register.self)
+            let guarded: @convention(block) (AnyObject, NSString, AnyObject?, AnyObject) -> Bool = { scheduler, identifier, queue, handler in
+                permitted.contains(identifier as String) ? original(scheduler, register, identifier, queue, handler) : false
+            }
+            method_setImplementation(method, imp_implementationWithBlock(guarded))
+        }
+        // Scheduling a task that was never registered stops the app (iOS asserts), so for one Continuum doesn't list,
+        // the answer is the ordinary error instead: "not permitted".
+        let submit = NSSelectorFromString("submitTaskRequest:error:")
+        if let method = class_getInstanceMethod(BGTaskScheduler.self, submit) {
+            typealias Submit = @convention(c) (AnyObject, Selector, BGTaskRequest, UnsafeMutablePointer<NSError?>?) -> Bool
+            let original = unsafeBitCast(method_getImplementation(method), to: Submit.self)
+            let guarded: @convention(block) (AnyObject, BGTaskRequest, UnsafeMutablePointer<NSError?>?) -> Bool = { scheduler, request, error in
+                if permitted.contains(request.identifier) { return original(scheduler, submit, request, error) }
+                error?.pointee = NSError(domain: BGTaskScheduler.errorDomain, code: BGTaskScheduler.Error.notPermitted.rawValue)
+                return false
+            }
+            method_setImplementation(method, imp_implementationWithBlock(guarded))
+        }
+        #endif
         // App groups: each group the app asks for is a folder in its own data (it has no real group entitlement).
         let groups = URL(fileURLWithPath: data).appendingPathComponent("AppGroups", isDirectory: true)
         let groupFolder: @convention(block) (FileManager, String) -> URL? = { manager, identifier in

@@ -18,7 +18,7 @@ app="$out/Payload/Probe.app"
 mkdir -p -- "$app"
 xcrun --sdk "$sdk" swiftc -parse-as-library -emit-library -module-name Probe -O -target "$target" \
     -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" "$here/ProbeApp.swift" -o "$app/Probe"
-sed "s/@IDENTIFIER@/$identifier/" "$here/Info.plist" > "$app/Info.plist"
+sed -e "s/@IDENTIFIER@/$identifier/" -e "s/@ORIENTATION@/${PROBE_ORIENTATION:-UIInterfaceOrientationPortrait}/" -e "s/@STYLE@/${PROBE_STYLE:-Automatic}/" "$here/Info.plist" > "$app/Info.plist"
 /usr/bin/plutil -lint "$app/Info.plist" >/dev/null
 (cd "$out" && /usr/bin/zip -qry -X Probe-hosted.ipa Payload)
 /usr/bin/shasum -a 256 "$out/Probe-hosted.ipa"

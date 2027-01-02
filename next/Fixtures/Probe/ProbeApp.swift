@@ -3,12 +3,26 @@
 // video it makes itself. CONTINUUM_PROBE_ASK=camera|photos (passed through by the test) asks for that permission.
 import AVFoundation
 import AVKit
+import BackgroundTasks
 import Photos
 import SwiftUI
 
 @main
 struct ProbeApp: App {
     @StateObject private var probe = Probe()
+    init() {
+        // Background refresh, registered at launch as apps do; the result goes in Documents/background.txt.
+        if ProcessInfo.processInfo.environment["CONTINUUM_PROBE_BACKGROUND"] == "1" {
+            let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: "org.example.probe.refresh", using: nil) { task in
+                task.setTaskCompleted(success: true)
+            }
+            var submitted = "not tried"
+            do { try BGTaskScheduler.shared.submit(BGAppRefreshTaskRequest(identifier: "org.example.probe.refresh")); submitted = "yes" }
+            catch { submitted = "refused (\((error as NSError).code))" }
+            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            try? "registered: \(registered), submitted: \(submitted)".write(to: documents.appendingPathComponent("background.txt"), atomically: true, encoding: .utf8)
+        }
+    }
     var body: some Scene {
         WindowGroup {
             VStack(spacing: 12) {
@@ -78,6 +92,13 @@ final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDeleg
             report["audioSession"] = "playback active"
         } catch { report["audioSession"] = "failed: \(error.localizedDescription)" }
         report["pipSupported"] = AVPictureInPictureController.isPictureInPictureSupported()
+        // The shape and look it actually got (its Info.plist may ask for landscape only, or dark).
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene, let window = scene.windows.first {
+            report["window"] = window.bounds.width > window.bounds.height ? "landscape" : "portrait"
+            report["look"] = window.traitCollection.userInterfaceStyle == .dark ? "dark" : "light"
+        }
+        report["background"] = (try? String(contentsOf: documents.appendingPathComponent("background.txt"), encoding: .utf8)) ?? "not asked"
         save()
         switch ProcessInfo.processInfo.environment["CONTINUUM_PROBE_ASK"] {
         case "camera":

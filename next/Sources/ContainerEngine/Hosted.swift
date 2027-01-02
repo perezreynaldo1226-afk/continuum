@@ -200,14 +200,20 @@ public struct HostedStore: Sendable {
     /// The name of a hosted app's own settings; its app group settings are "<name>.<group>".
     public static func settingsDomain(_ id: UUID) -> String { "org.continuum.next.hosted.\(id.uuidString.lowercased())" }
 
-    /// Removes the app's settings (its own and its groups'), which the system keeps in Continuum's Preferences.
-    func removeSettings(_ id: UUID) {
+    static var preferences: URL { FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Preferences") }
+
+    /// The app's settings domains that exist: its own, and "<domain>.<group>" for each app group it used.
+    public func settingsDomains(_ id: UUID) -> [String] {
         let domain = Self.settingsDomain(id)
-        let preferences = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Preferences")
-        let names = ((try? FileManager.default.contentsOfDirectory(atPath: preferences.path)) ?? [])
+        return ((try? FileManager.default.contentsOfDirectory(atPath: Self.preferences.path)) ?? [])
             .filter { $0.hasSuffix(".plist") }.map { String($0.dropLast(6)) }
-            .filter { $0 == domain || $0.hasPrefix(domain + ".") }
-        for name in names {
+            .filter { $0 == domain || $0.hasPrefix(domain + ".") }.sorted()
+    }
+
+    /// Removes the app's settings (its own and its groups'), which the system keeps in Continuum's Preferences.
+    public func removeSettings(_ id: UUID) {
+        let preferences = Self.preferences
+        for name in settingsDomains(id) {
             UserDefaults.standard.removePersistentDomain(forName: name)
             // Let the settings service finish writing before the (now empty) file goes.
             CFPreferencesAppSynchronize(name as CFString)
