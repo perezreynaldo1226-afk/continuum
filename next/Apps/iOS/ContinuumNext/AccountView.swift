@@ -99,7 +99,8 @@ final class AccountModel: ObservableObject {
         case .needsCode(let delivery, let note): phase = .needsCode(delivery, note)
         case .signedIn(let session):
             if let email = activeEmail, !email.isEmpty {
-                try? sessionStore.save(StoredAppleSession(account: AccountRef(id: email), session: session))
+                let label = session.name.isEmpty ? email : session.name
+                try? sessionStore.save(StoredAppleSession(account: AccountRef(id: email, displayLabel: label), session: session))
                 UserDefaults.standard.set(email, forKey: Self.lastEmailKey)
             }
             try await activateSession(session)
