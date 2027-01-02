@@ -19,9 +19,14 @@ enum HostEntry {
     static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     static let hosted = HostedStore(root: root)
     static let problems = root.appendingPathComponent("Problems", isDirectory: true)
+    /// Continuum's own settings. Taken at launch: while an app is hosted, UserDefaults.standard is that app's.
+    static let settings = UserDefaults.standard
+    /// The hosted app running in this launch, if any: Continuum's screens can be shown over it.
+    @MainActor static var running: HostedApp?
 
     static func main() {
         let app = hosted.takeLaunch()
+        _ = settings
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let running = app.map { "\($0.name) (\($0.bundleIdentifier)), hosted in Continuum \(version)" } ?? "Continuum \(version)"
         CrashLog.start(in: problems, running: running)
@@ -55,12 +60,20 @@ enum HostEntry {
             IdentityStore.lockForHostedCode()
             do {
                 let loaded = try HostedRuntime.load(app, store: hosted)
+                MainActor.assumeIsolated {
+                    HostEntry.running = app
+                    // Made now, while Continuum's own folders and settings are still in place.
+                    let library = LibraryHost.make()
+                    HostedRuntime.continuumScreen = { resume in
+                        UIHostingController(rootView: ContinuumTabs(library: library, resume: resume))
+                    }
+                }
                 HostedRuntime.run(app, store: hosted, loaded: loaded)
             } catch {
                 // Continuum starts as usual and says why.
                 let reason = (error as? HostedRuntime.Failure)?.reason ?? "\(app.name) couldn't start."
                 CrashLog.note("Couldn't start \(app.name)", reason, running: running)
-                UserDefaults.standard.set(reason, forKey: "hostedFailure")
+                settings.set(reason, forKey: "hostedFailure")
             }
         }
         ContinuumNextApp.main()
@@ -109,10 +122,37 @@ struct ContinuumNextApp: App {
 
 // MARK: Hosted
 
+/// Continuum's screens over a running hosted app (from its switcher): the app keeps running underneath, and
+/// Resume goes straight back to it.
+struct ContinuumTabs: View {
+    @ObservedObject var library: LibraryViewModel
+    let resume: () -> Void
+    @State private var tab = "hosted"
+
+    var body: some View {
+        TabView(selection: $tab) {
+            LibraryRootView(viewModel: library).tabItem { Label("Library", systemImage: "square.stack") }.tag("library")
+            HostedView(library: library, resume: resume).tabItem { Label("Hosted", systemImage: "shippingbox") }.tag("hosted")
+            EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
+        }
+        .safeAreaInset(edge: .top) {
+            if let running = HostEntry.running {
+                Button(action: resume) {
+                    Label("Resume \(running.name)", systemImage: "play.fill").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large).padding(.horizontal).padding(.bottom, 4)
+                .accessibilityHint("Goes back to \(running.name), as you left it")
+            }
+        }
+    }
+}
+
 struct HostedView: View {
     @ObservedObject var library: LibraryViewModel
+    /// Set when shown over a running hosted app: that app's button resumes it.
+    var resume: (() -> Void)? = nil
     @State private var apps = HostEntry.hosted.apps()
-    @State private var problem = UserDefaults.standard.string(forKey: "hostedFailure")
+    @State private var problem = HostEntry.settings.string(forKey: "hostedFailure")
     @State private var starting: HostedApp?
     @State private var preparing: UUID?
 
@@ -148,7 +188,11 @@ struct HostedView: View {
                                 }
                             }
                             Spacer()
-                            Button("Run") { starting = app }.buttonStyle(.borderedProminent)
+                            if let resume, app.id == HostEntry.running?.id {
+                                Button("Resume", action: resume).buttonStyle(.borderedProminent)
+                            } else {
+                                Button("Run") { starting = app }.buttonStyle(.borderedProminent)
+                            }
                         }
                     }
                     .onDelete { offsets in
@@ -183,8 +227,11 @@ struct HostedView: View {
                     if let app = starting { try? HostEntry.hosted.requestLaunch(app); exit(0) }
                 }
                 Button("Cancel", role: .cancel) { starting = nil }
-            } message: { Text("Continuum closes. Tap its icon and \(starting?.name ?? "the app") starts inside it. To come back, tap the Continuum button at the top of the app, then Continuum's icon.") }
-            .alert("Couldn't run", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") } })) {
+            } message: {
+                let closing = HostEntry.running.map { "\($0.name) and Continuum close; \($0.name)'s data is kept." } ?? "Continuum closes."
+                Text("\(closing) Tap Continuum's icon and \(starting?.name ?? "the app") starts inside it. To see Continuum while it runs, tap the Continuum button at the top of the app, then Continuum.")
+            }
+            .alert("Couldn't run", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil; HostEntry.settings.removeObject(forKey: "hostedFailure") } })) {
                 Button("OK") { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") }
             } message: { Text(problem ?? "") }
         }
@@ -196,7 +243,7 @@ struct HostedView: View {
 @MainActor
 enum LibraryHost {
     static func make() -> LibraryViewModel {
-        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Catalog")
+        let root = HostEntry.root.appendingPathComponent("Catalog")
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = AppCatalogStore(fileURL: root.appendingPathComponent("catalog.json"))
         let importer = LibraryImporter(container: ContainerEngine(), catalog: store, packagesDirectory: root.appendingPathComponent("packages"))

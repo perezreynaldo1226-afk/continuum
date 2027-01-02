@@ -10,6 +10,11 @@ import UIKit
 
 enum ReturnControl {
     @MainActor static var window: UIWindow?
+    /// Continuum's own screens, shown over the running app (see HostedRuntime.continuumScreen).
+    #if targetEnvironment(simulator)
+    @MainActor static var demoResume: (() -> Void)?
+    #endif
+    @MainActor static var continuumScreen: (@MainActor (_ resume: @escaping @MainActor () -> Void) -> UIViewController)?
 
     /// Shows the button as soon as the hosted app's first scene is active. `demo`: simulator-only demonstration,
     /// opens the switcher after that many seconds as if the button were tapped.
@@ -24,6 +29,19 @@ enum ReturnControl {
                 overlay.isHidden = false
                 window = overlay
                 if let demo { DispatchQueue.main.asyncAfter(deadline: .now() + demo) { controller.openSwitcher() } }
+                #if targetEnvironment(simulator)
+                // Simulator only: CONTINUUM_BACK_DEMO=seconds opens the switcher, picks Continuum, then after the same
+                // time again taps Resume, as a person would.
+                if let back = ProcessInfo.processInfo.environment["CONTINUUM_BACK_DEMO"].flatMap(TimeInterval.init) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + back) {
+                        controller.openSwitcher()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                            (controller.presentedViewController as? SwitcherController)?.pick(.continuum)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + back) { ReturnControl.demoResume?() }
+                        }
+                    }
+                }
+                #endif
             }
         }
     }
@@ -189,7 +207,23 @@ final class SwitcherController: UIViewController {
     func pick(_ card: Card) {
         switch card {
         case .running: dismiss(animated: true)
-        case .continuum: ask("Back to Continuum?", "\(running.name) closes; its data is kept. Then tap Continuum's icon.", "Close \(running.name)") { exit(0) }
+        case .continuum:
+            // Continuum over the running app, which keeps running underneath; Resume goes straight back to it.
+            guard let make = ReturnControl.continuumScreen, let owner = presentingViewController else {
+                return ask("Back to Continuum?", "\(running.name) closes; its data is kept. Then tap Continuum's icon.", "Close \(running.name)") { exit(0) }
+            }
+            dismiss(animated: false) {
+                // Held weakly by its own Resume action, so each visit's screens go away once closed.
+                final class Shown { weak var screen: UIViewController? }
+                let shown = Shown()
+                let screen = make { shown.screen?.dismiss(animated: true) }
+                shown.screen = screen
+                #if targetEnvironment(simulator)
+                ReturnControl.demoResume = { shown.screen?.dismiss(animated: true) }
+                #endif
+                screen.modalPresentationStyle = .fullScreen
+                owner.present(screen, animated: true)
+            }
         case .other(let app):
             ask("Switch to \(app.name)?", "\(running.name) closes; its data is kept. Then tap Continuum's icon and \(app.name) starts.", "Close \(running.name) and switch") { [store] in
                 try? store.requestLaunch(app)

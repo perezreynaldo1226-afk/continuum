@@ -13,6 +13,9 @@ import Darwin
 import MachO
 import Foundation
 import ObjectiveC
+#if canImport(UIKit)
+import UIKit
+#endif
 
 public enum HostedRuntime {
     public struct Failure: Error, Equatable { public let reason: String }
@@ -52,6 +55,12 @@ public enum HostedRuntime {
         guard let start else { throw Failure(reason: "\(app.name) has no starting point.") }
         return (unsafeBitCast(start, to: (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self), bundle, keychain)
     }
+
+    #if canImport(UIKit)
+    /// Continuum's own screens, to show over a running hosted app from the switcher without closing it. `resume`
+    /// closes them, back to the app. Without it, going back to Continuum closes the app.
+    @MainActor public static var continuumScreen: (@MainActor (_ resume: @escaping @MainActor () -> Void) -> UIViewController)?
+    #endif
 
     /// An app group name that can be a folder name: letters, digits, ".", "-" and "_", not "." or "..", at most 255 bytes.
     public static func isGroupName(_ name: String) -> Bool {
@@ -121,6 +130,8 @@ public enum HostedRuntime {
         #if targetEnvironment(simulator)
         demo = ProcessInfo.processInfo.environment["CONTINUUM_RETURN_DEMO"].flatMap(TimeInterval.init)
         #endif
+        // run is called on the main thread, before the app's own main.
+        MainActor.assumeIsolated { ReturnControl.continuumScreen = continuumScreen }
         ReturnControl.install(app: app, store: store, demo: demo)
         #endif
         exit(loaded.main(CommandLine.argc, CommandLine.unsafeArgv))
