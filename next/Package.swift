@@ -17,6 +17,9 @@ let package = Package(
         .library(name: "DataEngine", targets: ["DataEngine"]),
         .library(name: "LibraryEngine", targets: ["LibraryEngine"]),
         .library(name: "LibraryUI", targets: ["LibraryUI"]),
+        .library(name: "AccountEngine", targets: ["AccountEngine"]),
+        .library(name: "AccountUI", targets: ["AccountUI"]),
+        .library(name: "AppleSignIn", targets: ["AppleSignIn"]),
     ],
     targets: [
         .target(name: "ContinuumCore"),
@@ -34,6 +37,9 @@ let package = Package(
         .target(name: "DataEngine"),
         .target(name: "LibraryEngine", dependencies: ["ContinuumCore"]),
         .target(name: "LibraryUI", dependencies: ["LibraryEngine", "ContinuumCore"]),
+        .target(name: "AccountEngine", dependencies: ["ContinuumCore"]),
+        .target(name: "AccountUI", dependencies: ["AccountEngine", "ContinuumCore"]),
+        .target(name: "AppleSignIn", dependencies: ["AccountEngine", "ContinuumCore"]),
         // Its original contract tests, as a program: the crash tests run it again as a child and kill it.
         .executableTarget(name: "DataContractTests", dependencies: ["DataEngine"]),
         .testTarget(name: "DataEngineTests", dependencies: ["DataContractTests"]),
@@ -43,5 +49,8 @@ let package = Package(
         .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContainerEngine", "ContinuumPackage", "ContinuumCore"]),
         .testTarget(name: "LibraryEngineTests", dependencies: ["LibraryEngine", "ContinuumCore"]),
         .testTarget(name: "LibraryUITests", dependencies: ["LibraryUI", "LibraryEngine", "ContinuumCore"]),
+        .testTarget(name: "AccountEngineTests", dependencies: ["AccountEngine", "ContinuumCore"]),
+        .testTarget(name: "AccountUITests", dependencies: ["AccountUI", "AccountEngine", "ContinuumCore"]),
+        .testTarget(name: "AppleSignInTests", dependencies: ["AppleSignIn", "AccountEngine", "ContinuumCore"]),
     ]
 )
