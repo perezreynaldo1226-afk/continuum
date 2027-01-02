@@ -41,9 +41,11 @@ public actor PairedLocalFixtureTransport: LocalFixtureTransport {
         try Self.check(device: device, identifier: identifier)
         busy = true
         defer { busy = false }
+        try Task.checkCancellation()
         let session = try await open(device)
         do {
             let target = try await Self.readTarget(session, device: device, identifier: identifier)
+            try Task.checkCancellation()
             await session.close()
             return target
         } catch {
@@ -52,7 +54,7 @@ public actor PairedLocalFixtureTransport: LocalFixtureTransport {
         }
     }
 
-    public func dispatch(app: URL, target: LocalFixtureTarget) async throws {
+    public func dispatch(app: URL, target: LocalFixtureTarget, expectedFingerprint: PackageDigest) async throws {
         guard !busy, !dispatched,
               target.version == LocalFixtureTrial.bootstrapVersion,
               target.build == LocalFixtureTrial.bootstrapBuild else { throw Self.refusal() }
@@ -62,12 +64,14 @@ public actor PairedLocalFixtureTransport: LocalFixtureTransport {
         // Even a connection error consumes this transport's dispatch attempt.
         dispatched = true
         defer { busy = false }
-        let fingerprint = try LocalBundleFingerprint.read(app: app, in: staging)
+        try Task.checkCancellation()
+        guard try LocalBundleFingerprint.read(app: app, in: staging) == expectedFingerprint else { throw Self.refusal() }
         let session = try await open(target.device)
         do {
             let observed = try await Self.readTarget(session, device: target.device, identifier: target.identifier)
             guard observed == target,
-                  try LocalBundleFingerprint.read(app: app, in: staging) == fingerprint else { throw Self.refusal() }
+                  try LocalBundleFingerprint.read(app: app, in: staging) == expectedFingerprint else { throw Self.refusal() }
+            try Task.checkCancellation()
             // No await between the last local fingerprint and the single provider call.
             // Provider must keep the same authenticated peer throughout upload/upgrade.
             try await session.replaceFixture(app: app, identifier: target.identifier)

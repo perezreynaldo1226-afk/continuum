@@ -7,6 +7,7 @@ private actor LocalSessionDouble: LocalPairedSessionFactory, LocalPairedSession 
     var peer: DeviceRecord.ID
     var target: LocalFixtureTarget
     var interrupt = false
+    var mutateOnLookup: URL?
     private(set) var opens = 0
     private(set) var lookups = 0
     private(set) var closes = 0
@@ -19,7 +20,11 @@ private actor LocalSessionDouble: LocalPairedSessionFactory, LocalPairedSession 
 
     func open(selectedDevice: DeviceRecord.ID) async throws -> any LocalPairedSession { opens += 1; return self }
     func authenticatedDevice() async throws -> DeviceRecord.ID { peer }
-    func lookupFixture(identifier: String) async throws -> LocalFixtureTarget { lookups += 1; return target }
+    func lookupFixture(identifier: String) async throws -> LocalFixtureTarget {
+        lookups += 1
+        if let file = mutateOnLookup { try Data("changed during lookup".utf8).write(to: file) }
+        return target
+    }
     func replaceFixture(app: URL, identifier: String) async throws {
         replacements += 1
         if interrupt { throw EngineError(.connect, .interrupted, "inert interruption") }
@@ -27,6 +32,7 @@ private actor LocalSessionDouble: LocalPairedSessionFactory, LocalPairedSession 
     func close() async { closes += 1 }
     func changePeer(_ peer: DeviceRecord.ID) { self.peer = peer }
     func setInterrupted() { interrupt = true }
+    func changeFileOnLookup(_ file: URL) { mutateOnLookup = file }
 }
 
 final class PairedLocalFixtureTransportTests: XCTestCase {
@@ -65,11 +71,12 @@ final class PairedLocalFixtureTransportTests: XCTestCase {
         let mock = LocalSessionDouble(target: target())
         let transport = PairedLocalFixtureTransport(factory: mock, staging: root)
         let observed = try await transport.probe(device: device, identifier: identifier)
+        let expected = try LocalBundleFingerprint.read(app: app, in: root)
         await mock.changePeer(.init("different"))
-        do { try await transport.dispatch(app: app, target: observed); XCTFail("Wrong peer accepted at dispatch") }
+        do { try await transport.dispatch(app: app, target: observed, expectedFingerprint: expected); XCTFail("Wrong peer accepted at dispatch") }
         catch { }
         await mock.changePeer(device)
-        do { try await transport.dispatch(app: app, target: observed); XCTFail("Retried") }
+        do { try await transport.dispatch(app: app, target: observed, expectedFingerprint: expected); XCTFail("Retried") }
         catch { }
         let replacements = await mock.replacements
         let opens = await mock.opens
@@ -85,16 +92,76 @@ final class PairedLocalFixtureTransportTests: XCTestCase {
         let mock = LocalSessionDouble(target: target())
         let transport = PairedLocalFixtureTransport(factory: mock, staging: root)
         let observed = try await transport.probe(device: device, identifier: identifier)
+        let expected = try LocalBundleFingerprint.read(app: app, in: root)
         await mock.setInterrupted()
-        do { try await transport.dispatch(app: app, target: observed); XCTFail("Uncertain replacement returned success") }
+        do { try await transport.dispatch(app: app, target: observed, expectedFingerprint: expected); XCTFail("Uncertain replacement returned success") }
         catch { }
-        do { try await transport.dispatch(app: app, target: observed); XCTFail("Retried") }
+        do { try await transport.dispatch(app: app, target: observed, expectedFingerprint: expected); XCTFail("Retried") }
         catch { }
         _ = try await transport.probe(device: device, identifier: identifier)
         let replacements = await mock.replacements
         let closes = await mock.closes
         XCTAssertEqual(replacements, 1)
         XCTAssertEqual(closes, 3)
+    }
+
+    func testChangedBytesBeforeOpeningSessionRefused() async throws {
+        let (root, app) = try stage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mock = LocalSessionDouble(target: target())
+        let transport = PairedLocalFixtureTransport(factory: mock, staging: root)
+        let expected = try LocalBundleFingerprint.read(app: app, in: root)
+        try Data("different approved bytes".utf8).write(to: app.appendingPathComponent("fixture"))
+        do {
+            try await transport.dispatch(app: app, target: target(), expectedFingerprint: expected)
+            XCTFail("Different bundle accepted")
+        } catch { }
+        let opened = await mock.opens
+        let replacements = await mock.replacements
+        XCTAssertEqual(opened, 0)
+        XCTAssertEqual(replacements, 0)
+    }
+
+    func testChangedBytesDuringLookupRefusedAndAttemptConsumed() async throws {
+        let (root, app) = try stage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mock = LocalSessionDouble(target: target())
+        let transport = PairedLocalFixtureTransport(factory: mock, staging: root)
+        let expected = try LocalBundleFingerprint.read(app: app, in: root)
+        await mock.changeFileOnLookup(app.appendingPathComponent("fixture"))
+        do {
+            try await transport.dispatch(app: app, target: target(), expectedFingerprint: expected)
+            XCTFail("Changed bundle accepted after authenticated lookup")
+        } catch { }
+        let changed = try LocalBundleFingerprint.read(app: app, in: root)
+        do {
+            try await transport.dispatch(app: app, target: target(), expectedFingerprint: changed)
+            XCTFail("Reserved dispatch retried")
+        } catch { }
+        let opened = await mock.opens
+        let closed = await mock.closes
+        let replacements = await mock.replacements
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(closed, 1)
+        XCTAssertEqual(replacements, 0)
+    }
+
+    func testCancelledDispatchNeverOpensSession() async throws {
+        let (root, app) = try stage()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mock = LocalSessionDouble(target: target())
+        let transport = PairedLocalFixtureTransport(factory: mock, staging: root)
+        let expected = try LocalBundleFingerprint.read(app: app, in: root)
+        let selected = target()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await transport.dispatch(app: app, target: selected, expectedFingerprint: expected)
+        }
+        do { try await task.value; XCTFail("Cancelled dispatch accepted") } catch { }
+        let opened = await mock.opens
+        let replacements = await mock.replacements
+        XCTAssertEqual(opened, 0)
+        XCTAssertEqual(replacements, 0)
     }
 
     func testEvidenceMatchesCurrentFixtureAndRefusesLinks() async throws {

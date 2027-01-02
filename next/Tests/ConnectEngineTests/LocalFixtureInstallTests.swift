@@ -55,6 +55,7 @@ final class LocalFixtureInstallTests: XCTestCase {
         var target: LocalFixtureTarget
         var evidence: LocalFixtureEvidence
         var calls = 0
+        var receivedFingerprint: PackageDigest?
         var reject = false
         var interrupt = false
 
@@ -67,7 +68,8 @@ final class LocalFixtureInstallTests: XCTestCase {
             if reject { throw EngineError(.signing, .identity, "mock verifier refusal") }
         }
         func probe(device: DeviceRecord.ID, identifier: String) async throws -> LocalFixtureTarget { target }
-        func dispatch(app: URL, target: LocalFixtureTarget) async throws {
+        func dispatch(app: URL, target: LocalFixtureTarget, expectedFingerprint: PackageDigest) async throws {
+            receivedFingerprint = expectedFingerprint
             calls += 1
             if interrupt { throw EngineError(.connect, .interrupted, "mock interruption") }
         }
@@ -140,6 +142,8 @@ final class LocalFixtureInstallTests: XCTestCase {
         XCTAssertNil(verified.profileExpiry)
         let calls = await driver.calls
         XCTAssertEqual(calls, 1)
+        let received = await driver.receivedFingerprint
+        XCTAssertEqual(received, f.candidate.plan.signedPackage)
     }
 
     func testReviewRefusesWrongTargetAndVerifierFailure() async throws {

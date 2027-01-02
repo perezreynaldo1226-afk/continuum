@@ -49,8 +49,8 @@ profile bytes (a later expiry is a separate renewal), owner-selected target, and
   and profile bytes, and fingerprint. Do not ship a mock verifier.
 - LocalFixtureTransport.authenticated probe is expressed as probe(device:identifier:). A real driver must
   authenticate the paired connection, check a stable target identity exactly, return the current installed
-  development app version/build, and reauthenticate that target immediately before dispatch. The transport
-  installs the signed directory in place; no delete/fallback/retry. PairedLocalFixtureTransport now implements this coordinator-facing adapter, opening a fresh session, verifying actual peer and fixture before dispatch, and consuming the attempt even on connection failure. A real protocol-library bridge (LocalPairedSessionFactory) is still required.
+  development app version/build, and reauthenticate that target immediately before dispatch. The transport receives the exact reviewed `expectedFingerprint` and compares it before opening and after authenticated lookup; the
+  signed directory is installed in place, no delete/fallback/retry. Cancellation before reservation refuses the request; after reservation no automatic retry. PairedLocalFixtureTransport now implements this coordinator-facing adapter, opening a fresh session, verifying actual peer and fixture before dispatch, and consuming the attempt even on connection failure. A real protocol-library bridge (LocalPairedSessionFactory) is still required.
 - LocalFixtureEvidenceReader reads the current Sentinel's own evidence (same JSON fields as the Mac fixture).
   The coordinator takes an explicit, short-lived review plus owner confirmation, rechecks before dispatch,
   reserves a one-shot durable intent (device+installed ID), and returns unknown even if dispatch returns

@@ -21,9 +21,10 @@ public struct LocalFixtureTarget: Equatable, Sendable {
 /// The driver owns the paired session; it must reauthenticate the same target
 /// at dispatch, never fall back to another device, delete, or automatically retry.
 /// A returned command status does not constitute installation evidence.
+/// The driver must preserve the reviewed directory digest across the actor boundary.
 public protocol LocalFixtureTransport: Sendable {
     func probe(device: DeviceRecord.ID, identifier: String) async throws -> LocalFixtureTarget
-    func dispatch(app: URL, target: LocalFixtureTarget) async throws
+    func dispatch(app: URL, target: LocalFixtureTarget, expectedFingerprint: PackageDigest) async throws
 }
 
 /// Controlled app self-report (same fields as the existing Sentinel fixture).
@@ -107,6 +108,7 @@ public actor LocalFixtureInstall {
               before.build == target.build, before.profileSHA256 == candidate.profileSHA256 else {
             throw Self.refuse("The selected device does not report the expected importer-capable Sentinel and profile.")
         }
+        try Task.checkCancellation()
         let nonce = UUID()
         activeReview = nonce
         return LocalFixtureReview(identifier: identifier, before: before, target: target,
@@ -142,11 +144,12 @@ public actor LocalFixtureInstall {
         guard try LocalBundleFingerprint.read(app: candidate.app, in: staging) == fingerprint else {
             throw Self.refuse("The staged fixture changed before dispatch.")
         }
+        try Task.checkCancellation()
         let intent = LocalFixtureIntent(plan: candidate.plan.id, device: target.device, identifier: identifier,
             fingerprint: fingerprint, executableSHA256: candidate.executableSHA256,
             profileSHA256: candidate.profileSHA256, before: before, recordedAt: now)
         try journal.reserve(intent)
-        do { try await transport.dispatch(app: candidate.app, target: target) }
+        do { try await transport.dispatch(app: candidate.app, target: target, expectedFingerprint: fingerprint) }
         catch { /* The device may have received the command. Reconcile; do not retry. */ }
         return InstallReceipt(plan: intent.plan, completedAt: Date(), sent: fingerprint, readBack: [], outcome: .unknown)
     }
