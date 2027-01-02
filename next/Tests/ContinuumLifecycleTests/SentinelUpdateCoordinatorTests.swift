@@ -1,4 +1,5 @@
 import AccountEngine
+import ConnectEngine
 import ContinuumCore
 import ContinuumLifecycle
 import CryptoKit
@@ -218,6 +219,7 @@ final class SentinelUpdateCoordinatorTests: XCTestCase {
             team: team,
             session: session,
             existingIdentity: validCert,
+            transport: .usb,
             profileConsent: AccountMutationConsent(action: .provisionProfile, summary: "Refresh profile", ownerConfirmed: true, confirmedAt: Self.now),
             at: Self.now
         )
@@ -231,5 +233,87 @@ final class SentinelUpdateCoordinatorTests: XCTestCase {
         XCTAssertEqual(identity.certificateSerial, "CERT-1")
         XCTAssertEqual(profiles.count, 1)
         XCTAssertTrue(registeredIDs.isEmpty)
+
+        // 5. Execute prepared update via BundleSigningAdapter + ConnectEngineAPI + RenewalEngine + AppCatalogStore
+        struct MockSigningAdapter: BundleSigningAdapter {
+            let signedURL: URL
+            func sign(
+                plan: InstallPlan,
+                sourcePackage: URL,
+                identity: SigningIdentityRef,
+                profilesByPath: [String: ProfileMetadata]
+            ) async throws -> URL {
+                signedURL
+            }
+        }
+        struct MockConnector: ConnectEngineAPI {
+            let outcome: InstallReceipt.Outcome
+            let completedAt: Date
+            let expiry: Date
+            func devices() async throws -> [DeviceRecord] { [] }
+            func install(_ plan: InstallPlan, signedPackage: URL) async throws -> InstallReceipt {
+                InstallReceipt(
+                    plan: plan.id,
+                    completedAt: completedAt,
+                    sent: plan.signedPackage ?? plan.source,
+                    readBack: plan.parts.map(\.installedIdentifier),
+                    outcome: outcome,
+                    profileExpiry: expiry
+                )
+            }
+        }
+
+        let signedURL = dir.appendingPathComponent("sentinel-1.1-signed.ipa")
+        try Data("signed".utf8).write(to: signedURL)
+        let renewalEngine = try RenewalEngine(
+            file: dir.appendingPathComponent("renewals.json"),
+            planner: RenewalPlanner()
+        )
+        let appRecord = AppRecord(
+            id: prepared.handoff.entry.id,
+            name: "Sentinel",
+            bundleIdentifier: Self.sentinelID,
+            version: "1.0",
+            source: entryV1.record.source,
+            mode: .native,
+            installations: [
+                Installation(
+                    device: device,
+                    installedIdentifier: preservedID,
+                    team: team,
+                    installedAt: Self.now.addingTimeInterval(-86_400),
+                    expiresAt: Self.now.addingTimeInterval(6 * 86_400),
+                    data: .nativeContainer
+                )
+            ]
+        )
+        let jobs = try await renewalEngine.update(apps: [appRecord], now: Self.now)
+        let jobID = try XCTUnwrap(jobs.first?.id)
+        let newExpiry = Self.now.addingTimeInterval(7 * 86_400)
+        let evidence = DataEvidence(
+            tokenBefore: "tok",
+            countBefore: 1,
+            tokenAfter: "tok",
+            countAfter: 2,
+            readAt: Self.now
+        )
+        let executed = try await bridge.executePreparedUpdate(
+            prepared,
+            sourcePackage: candidate.stagedArtifactURL,
+            jobID: jobID,
+            currentInstallation: appRecord.installations[0],
+            team: team,
+            signer: MockSigningAdapter(signedURL: signedURL),
+            connector: MockConnector(outcome: .confirmed, completedAt: Self.now, expiry: newExpiry),
+            renewalEngine: renewalEngine,
+            catalog: catalog,
+            dataEvidence: evidence,
+            at: Self.now
+        )
+        XCTAssertTrue(executed.recordedInstallation)
+        XCTAssertEqual(executed.receipt.outcome, InstallReceipt.Outcome.confirmed)
+        let updatedEntry = try await catalog.entry(id: prepared.handoff.entry.id)
+        XCTAssertEqual(updatedEntry?.record.installations.count, 1)
+        XCTAssertEqual(updatedEntry?.record.installations.first?.expiresAt, newExpiry)
     }
 }

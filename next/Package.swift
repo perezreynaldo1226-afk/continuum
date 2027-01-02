@@ -48,7 +48,7 @@ let package = Package(
         .target(name: "AccountEngine", dependencies: ["ContinuumCore"]),
         .target(name: "AccountUI", dependencies: ["AccountEngine", "ContinuumCore"]),
         .target(name: "AppleSignIn", dependencies: ["AccountEngine", "ContinuumCore"]),
-        .target(name: "ContinuumLifecycle", dependencies: ["ContinuumCore", "RenewalEngine", "LibraryEngine", "AccountEngine"]),
+        .target(name: "ContinuumLifecycle", dependencies: ["ContinuumCore", "RenewalEngine", "LibraryEngine", "AccountEngine", "ConnectEngine"]),
         // Its original contract tests, as a program: the crash tests run it again as a child and kill it.
         .executableTarget(name: "DataContractTests", dependencies: ["DataEngine"]),
         .testTarget(name: "DataEngineTests", dependencies: ["DataContractTests"]),
@@ -64,6 +64,6 @@ let package = Package(
         .testTarget(name: "AccountEngineTests", dependencies: ["AccountEngine", "ContinuumCore"]),
         .testTarget(name: "AccountUITests", dependencies: ["AccountUI", "AccountEngine", "ContinuumCore"]),
         .testTarget(name: "AppleSignInTests", dependencies: ["AppleSignIn", "AccountEngine", "ContinuumCore"]),
-        .testTarget(name: "ContinuumLifecycleTests", dependencies: ["ContinuumLifecycle", "RenewalEngine", "LibraryEngine", "AccountEngine", "ContinuumCore"]),
+        .testTarget(name: "ContinuumLifecycleTests", dependencies: ["ContinuumLifecycle", "RenewalEngine", "LibraryEngine", "AccountEngine", "ConnectEngine", "ContinuumCore"]),
     ]
 )

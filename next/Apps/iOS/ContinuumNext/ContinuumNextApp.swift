@@ -2,13 +2,17 @@
 // LibraryUI over the shared engines; Hosted runs apps inside Continuum, each with its own data; Engines lists what
 // each engine can do. Nothing here signs, installs or uses an account yet.
 
+import AccountEngine
+import ConnectEngine
 import ContainerEngine
 import ContainerRuntime
 import ContinuumCore
+import ContinuumLifecycle
 import ContinuumPackage
 import LibraryEngine
 import LibraryUI
 import LocalAuthentication
+import RenewalEngine
 import Security
 import SigningEngine
 import SwiftUI
@@ -204,7 +208,12 @@ enum LibraryHost {
 // MARK: Engines
 
 struct EnginesView: View {
-    let capabilities = ContainerEngine.capabilities + SigningEngine.capabilities
+    let capabilities = ContainerEngine.capabilities
+        + SigningEngine.capabilities
+        + LibraryImporter.capabilities
+        + AccountEngine.capabilities
+        + RenewalEngine.capabilities
+        + ConnectEngine.capabilities
     @State private var reports: [CrashLog.Report] = []
 
     var body: some View {

@@ -6,10 +6,31 @@
 // Never triggers live signing or physical device install dispatch.
 
 import AccountEngine
+import ConnectEngine
 import ContinuumCore
+import CryptoKit
 import Foundation
 import LibraryEngine
 import RenewalEngine
+
+public protocol BundleSigningAdapter: Sendable {
+    func sign(
+        plan: InstallPlan,
+        sourcePackage: URL,
+        identity: SigningIdentityRef,
+        profilesByPath: [String: ProfileMetadata]
+    ) async throws -> URL
+}
+
+public struct ExecutedSelfUpdate: Equatable, Sendable {
+    public let receipt: InstallReceipt
+    public let recordedInstallation: Bool
+
+    public init(receipt: InstallReceipt, recordedInstallation: Bool) {
+        self.receipt = receipt
+        self.recordedInstallation = recordedInstallation
+    }
+}
 
 public struct PreparedSelfUpdate: Equatable, Sendable {
     public let handoff: PreparedInstallHandoff
@@ -88,5 +109,81 @@ public struct SentinelUpdateCoordinator: Sendable {
             )
         }
         return PreparedSelfUpdate(handoff: handoff, provisioning: provisioning)
+    }
+
+    /// Executes a prepared & provisioned self-update through `BundleSigningAdapter` -> `ConnectEngineAPI.install`,
+    /// reconciles `RenewalEngine`, and records the installation in `AppCatalogStore` ONLY on authoritative `.confirmed`.
+    public func executePreparedUpdate(
+        _ prepared: PreparedSelfUpdate,
+        sourcePackage: URL,
+        jobID: UUID,
+        currentInstallation: Installation,
+        team: String,
+        signer: any BundleSigningAdapter,
+        connector: any ConnectEngineAPI,
+        renewalEngine: RenewalEngine,
+        catalog: AppCatalogStore,
+        dataEvidence: DataEvidence? = nil,
+        at now: Date = Date()
+    ) async throws -> ExecutedSelfUpdate {
+        guard case .ready(let identity, let profilesByPath, _) = prepared.provisioning else {
+            throw AccountError.wrongStep
+        }
+
+        let basePlan = prepared.handoff.plan
+        let signedParts = basePlan.parts.map { part in
+            PlannedPart(
+                path: part.path,
+                originalIdentifier: part.originalIdentifier,
+                installedIdentifier: part.installedIdentifier,
+                profile: profilesByPath[part.path] ?? profilesByPath[""] ?? part.profile
+            )
+        }
+        let signedURL = try await signer.sign(
+            plan: basePlan,
+            sourcePackage: sourcePackage,
+            identity: identity,
+            profilesByPath: profilesByPath
+        )
+        let signedData = try Data(contentsOf: signedURL)
+        let signedHex = SHA256.hash(data: signedData).map { String(format: "%02x", $0) }.joined()
+        let signedDigest = PackageDigest(size: signedData.count, sha256: signedHex)
+
+        let signedPlan = InstallPlan(
+            id: basePlan.id,
+            app: basePlan.app,
+            source: basePlan.source,
+            device: basePlan.device,
+            mode: basePlan.mode,
+            identity: identity,
+            parts: signedParts,
+            replacesExisting: basePlan.replacesExisting,
+            transport: basePlan.transport,
+            signedPackage: signedDigest
+        )
+
+        try await renewalEngine.begin(job: jobID, plan: signedPlan, current: currentInstallation, now: now)
+        let receipt = try await connector.install(signedPlan, signedPackage: signedURL)
+        try await renewalEngine.reconcile(job: jobID, receipt: receipt, evidence: dataEvidence)
+
+        var recorded = false
+        if receipt.outcome == .confirmed,
+           let hostPart = signedPlan.parts.first(where: { $0.path.isEmpty }) ?? signedPlan.parts.first {
+            let dataLocation: Installation.DataLocation = (signedPlan.mode == .native)
+                ? .nativeContainer
+                : .hosted(folder: prepared.handoff.entry.record.bundleIdentifier)
+            let installation = Installation(
+                device: signedPlan.device,
+                installedIdentifier: hostPart.installedIdentifier,
+                team: team,
+                installedAt: receipt.completedAt,
+                expiresAt: receipt.profileExpiry,
+                data: dataLocation,
+                dataEvidence: dataEvidence
+            )
+            try await catalog.recordInstallation(installation, for: prepared.handoff.entry.id, at: receipt.completedAt)
+            recorded = true
+        }
+        return ExecutedSelfUpdate(receipt: receipt, recordedInstallation: recorded)
     }
 }
