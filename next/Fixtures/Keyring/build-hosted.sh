@@ -16,8 +16,11 @@ here="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 mkdir -- "$out"
 app="$out/Payload/Keyring.app"
 mkdir -p -- "$app"
+work="$out/work"; mkdir -- "$work"
+xcrun --sdk "$sdk" clang -target "$target" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" -O -c "$here/Early.c" -o "$work/Early.o"
 xcrun --sdk "$sdk" swiftc -parse-as-library -emit-library -module-name Keyring -O -target "$target" \
-    -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" "$here/KeyringApp.swift" -o "$app/Keyring"
+    -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" "$here/KeyringApp.swift" "$work/Early.o" -framework Security -o "$app/Keyring"
+rm -r -- "$work"
 sed "s/@IDENTIFIER@/$identifier/" "$here/Info.plist" > "$app/Info.plist"
 /usr/bin/plutil -lint "$app/Info.plist" >/dev/null
 (cd "$out" && /usr/bin/zip -qry -X Keyring-hosted.ipa Payload)

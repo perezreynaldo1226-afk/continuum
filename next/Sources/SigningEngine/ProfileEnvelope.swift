@@ -43,7 +43,9 @@ enum ProfileEnvelope {
 
     /// The content, the signer's certificate and all certificates, after the envelope's own signature checks
     /// (digest and signature), before any decision about who the signer is.
-    static func verifiedContent(_ file: Data) throws -> (content: Data, signer: Data, certificates: [Data]) {
+    /// `detached`: the content, for an envelope that signs content kept elsewhere (a code signature signs its
+    /// CodeDirectory); the envelope must then carry none. Without it, the envelope must carry its content.
+    static func verifiedContent(_ file: Data, detached: Data? = nil) throws -> (content: Data, signer: Data, certificates: [Data]) {
         func structure(_ why: String) -> EngineError { refuse(why) }
         let info: [DER]
         do { info = try DER.parse(file).children(of: DER.sequence, minimum: 2) } catch { throw structure("it isn't a CMS envelope") }
@@ -55,13 +57,21 @@ enum ProfileEnvelope {
             guard wrapper.count == 1 else { throw structure("the signed data is wrapped oddly") }
             let signed = try wrapper[0].children(of: DER.sequence, minimum: 4)
             // version, digestAlgorithms, encapContentInfo, [0] certificates, ([1] crls), signerInfos
-            let encapsulated = try signed[2].children(of: DER.sequence, minimum: 2)
-            guard encapsulated.count == 2, try encapsulated[0].objectIdentifier() == dataOID, encapsulated[1].tag == DER.context(0) else {
-                throw structure("the content isn't plain data")
+            let encapsulated = try signed[2].children(of: DER.sequence, minimum: 1)
+            let content: Data
+            if let detached {
+                guard encapsulated.count == 1, try encapsulated[0].objectIdentifier() == dataOID else {
+                    throw structure("the content isn't detached plain data")
+                }
+                content = detached
+            } else {
+                guard encapsulated.count == 2, try encapsulated[0].objectIdentifier() == dataOID, encapsulated[1].tag == DER.context(0) else {
+                    throw structure("the content isn't plain data")
+                }
+                let octets = try encapsulated[1].children()
+                guard octets.count == 1, octets[0].tag == DER.octetString else { throw structure("the content isn't one octet string") }
+                content = octets[0].content
             }
-            let octets = try encapsulated[1].children()
-            guard octets.count == 1, octets[0].tag == DER.octetString else { throw structure("the content isn't one octet string") }
-            let content = octets[0].content
 
             guard let certificateSet = signed.first(where: { $0.tag == DER.context(0) }) else { throw structure("no certificates") }
             let certificates = try certificateSet.children().map { element -> Data in

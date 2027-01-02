@@ -7,7 +7,8 @@ public enum HostedAppBackup {
     public static let minimumPasswordLength = UpdateExport.minPasswordLength
     public static let fileExtension = "continuumbackup"
 
-    public enum Problem: Error, Equatable {
+    public enum Problem: Error, Equatable, LocalizedError {
+        public var errorDescription: String? { words }
         case weakPassword, wrongPassword, notEnoughSpace, notABackup, damaged, otherApp, exists, inUse, unreadable
 
         public var words: String {

@@ -1,6 +1,6 @@
 // Keyring: a test app for hosted keychains. At launch it saves one secret, then writes what it can see into
 // Documents/keyring.json: every generic password it can list, and whether it can read Continuum's own marker,
-// even when asking for Continuum's group by name. Hosted in Continuum, it should see only its own secret.
+// even when asking for Continuum's group by name, and at load time, before its own code runs. Hosted in Continuum, it should see only its own secret.
 import Security
 import SwiftUI
 
@@ -29,7 +29,9 @@ enum Keyring {
         let direct = SecItemCopyMatching([kSecClass: kSecClassGenericPassword, kSecAttrService: "org.continuum.next.marker",
                                           kSecAttrAccessGroup: "\(prefix).org.continuum.next", kSecReturnData: true] as CFDictionary, &marker)
         let report: [String: Any] = ["me": me, "added": Int(added), "listed": Int(listed), "items": items, "groups": groups,
-                                     "continuumMarker": Int(direct)]
+                                     "continuumMarker": Int(direct),
+                                     // What its start-up code (Early.c) got when it asked for Continuum's marker.
+                                     "earlyMarker": ProcessInfo.processInfo.environment["KEYRING_EARLY_MARKER"] ?? "not run"]
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: documents.appendingPathComponent("keyring.json"))
         return "\(me): \(items.count) item(s) visible"

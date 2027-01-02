@@ -6,6 +6,7 @@ import AVKit
 import BackgroundTasks
 import Photos
 import SwiftUI
+import WebKit
 import UserNotifications
 
 @main
@@ -31,7 +32,11 @@ struct ProbeApp: App {
                 Text(probe.status).font(.footnote).multilineTextAlignment(.center)
                 PlayerLayerView(player: probe.player, onLayer: probe.attach)
                     .frame(width: 240, height: 135)
+                // For a phone, where there are no launch settings: checks started by hand.
+                Button("Remind Me in 20 Seconds") { Task { await probe.remindSoon() } }
+                Text(probe.reminderNote).font(.footnote)
             }
+            .onOpenURL { probe.opened($0) }
             .padding()
             .task { await probe.run() }
         }
@@ -60,6 +65,28 @@ final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDeleg
     private let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
     func attach(_ layer: AVPlayerLayer) { layerReady = layer }
+
+    @Published var reminderNote = ""
+
+    /// Asks for permission if needed, then schedules a reminder; tapping it should open Probe.
+    func remindSoon() async {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = ReminderTaps.shared
+        let allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        let content = UNMutableNotificationContent(); content.title = "Probe"; content.body = "Tap to open Probe."
+        do {
+            try await center.add(UNNotificationRequest(identifier: "probe.soon", content: content,
+                                                       trigger: UNTimeIntervalNotificationTrigger(timeInterval: 20, repeats: false)))
+            reminderNote = allowed ? "Scheduled. Leave Probe (swipe home) and wait." : "Notifications aren't allowed."
+        } catch { reminderNote = "Couldn't schedule: \(error.localizedDescription)" }
+    }
+
+    /// A file given to Probe while it runs (shared to Continuum).
+    func opened(_ url: URL) {
+        report["openedFile"] = url.lastPathComponent
+        status = "Opened \(url.lastPathComponent)\n" + status
+        save()
+    }
 
     private func save() {
         try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: documents.appendingPathComponent("probe.json"))
@@ -122,6 +149,17 @@ final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDeleg
                 report["remindersAfterClearing"] = await center.pendingNotificationRequests().map(\.identifier).sorted().joined(separator: ",")
             }
         }
+        // Web data: the cookies it finds (set by another hosted app, they'd show here), then one of its own;
+        // and where its caches go.
+        let site = URL(string: "https://probe.example")!
+        report["cookiesSeen"] = (HTTPCookieStorage.shared.cookies(for: site) ?? []).map { "\($0.name)=\($0.value)" }.sorted().joined(separator: ",")
+        HTTPCookieStorage.shared.setCookie(HTTPCookie(properties: [.name: "owner", .value: Bundle.main.bundleIdentifier ?? "?", .domain: "probe.example",
+                                                                   .path: "/", .expires: Date().addingTimeInterval(86400)])!)
+        report["cachesFolder"] = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].path
+        let web = await WKWebsiteDataStore.default().httpCookieStore.allCookies().filter { $0.domain.contains("probe.example") }
+        report["webCookiesSeen"] = web.map { "\($0.name)=\($0.value)" }.sorted().joined(separator: ",")
+        await WKWebsiteDataStore.default().httpCookieStore.setCookie(HTTPCookie(properties: [.name: "webowner", .value: Bundle.main.bundleIdentifier ?? "?",
+                                                                                              .domain: "probe.example", .path: "/", .expires: Date().addingTimeInterval(86400)])!)
         report["background"] = (try? String(contentsOf: documents.appendingPathComponent("background.txt"), encoding: .utf8)) ?? "not asked"
         save()
         switch ProcessInfo.processInfo.environment["CONTINUUM_PROBE_ASK"] {
@@ -186,4 +224,20 @@ final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDeleg
         await writer.finishWriting()
         return writer.status == .completed ? url : nil
     }
+}
+
+/// Records a tap on Probe's own reminder, where a person can see it.
+final class ReminderTaps: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = ReminderTaps()
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completion: @escaping () -> Void) {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? "tapped \(response.notification.request.identifier) at \(Date())".write(to: documents.appendingPathComponent("reminder-tap.txt"), atomically: true, encoding: .utf8)
+        DispatchQueue.main.async { UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.rootViewController?
+            .present({ let a = UIAlertController(title: "Probe got the tap", message: response.notification.request.identifier, preferredStyle: .alert)
+                       a.addAction(UIAlertAction(title: "OK", style: .default)); return a }(), animated: true) }
+        completion()
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) { completion([.banner, .sound]) }
 }
