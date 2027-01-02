@@ -337,3 +337,77 @@ public actor ApplePortalHTTPClient: AccountPortalClient {
         }
     }
 }
+
+/// Ephemeral, cookie-free, HTTPS-only `URLSession` transport for Apple Developer Portal requests.
+/// Does not perform any network calls unless explicitly invoked by a host-authorized session.
+public final class URLSessionPortalHTTPTransport: NSObject, PortalHTTPTransport, URLSessionTaskDelegate, @unchecked Sendable {
+    private let session: URLSession
+    private let allowedHosts: Set<String>
+
+    public init(
+        allowedHosts: Set<String> = PortalEndpointConfiguration().allowedHosts,
+        timeout: TimeInterval = 30
+    ) {
+        self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = max(timeout * 2, 60)
+        self.session = URLSession(configuration: config)
+        super.init()
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    public static func sanitizeRedirect(
+        _ request: URLRequest,
+        allowedHosts: Set<String> = PortalEndpointConfiguration().allowedHosts
+    ) -> URLRequest? {
+        guard let url = request.url,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host?.lowercased(),
+              allowedHosts.contains(host) else {
+            return nil
+        }
+        var sanitized = request
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        return sanitized
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(Self.sanitizeRedirect(request, allowedHosts: allowedHosts))
+    }
+
+    public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard Self.sanitizeRedirect(request, allowedHosts: allowedHosts) != nil else {
+            throw AccountError.portalUnusable
+        }
+        let (data, response) = try await session.data(for: request, delegate: self)
+        guard let http = response as? HTTPURLResponse else {
+            throw AccountError.portalUnusable
+        }
+        if let finalURL = http.url {
+            var check = URLRequest(url: finalURL)
+            check.httpMethod = request.httpMethod
+            guard Self.sanitizeRedirect(check, allowedHosts: allowedHosts) != nil else {
+                throw AccountError.portalUnusable
+            }
+        }
+        return (data, http)
+    }
+}

@@ -144,4 +144,24 @@ final class ApplePortalHTTPAdapterTests: XCTestCase {
         let requests = await transport.recordedRequests
         XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "X-Apple-I-MD"), "fixture-md")
     }
+
+    func testURLSessionPortalTransportSanitizesRedirectsAndRejectsUntrustedHosts() {
+        var allowedReq = URLRequest(url: URL(string: "https://developerservices2.apple.com/services/QH65B2/listTeams.action")!)
+        allowedReq.setValue("Bearer token-value", forHTTPHeaderField: "Authorization")
+        allowedReq.setValue("session=xyz", forHTTPHeaderField: "Cookie")
+
+        let sanitized = URLSessionPortalHTTPTransport.sanitizeRedirect(allowedReq)
+        XCTAssertNotNil(sanitized)
+        XCTAssertNil(sanitized?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(sanitized?.value(forHTTPHeaderField: "Cookie"))
+
+        let httpReq = URLRequest(url: URL(string: "http://developerservices2.apple.com/services")!)
+        XCTAssertNil(URLSessionPortalHTTPTransport.sanitizeRedirect(httpReq))
+
+        let evilReq = URLRequest(url: URL(string: "https://evil.example.com/services")!)
+        XCTAssertNil(URLSessionPortalHTTPTransport.sanitizeRedirect(evilReq))
+
+        let credsReq = URLRequest(url: URL(string: "https://user:pass@developerservices2.apple.com/services")!)
+        XCTAssertNil(URLSessionPortalHTTPTransport.sanitizeRedirect(credsReq))
+    }
 }

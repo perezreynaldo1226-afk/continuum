@@ -9,7 +9,9 @@ Reuses and adapts our audited Phase 4 foundations rather than rewriting from scr
 - **`AppIDBudgetEstimator.swift`** ← `qualification/phase4_gemini/AppIDBudgetEstimator.swift`, adapted to generic `ContinuumCore.PackageReport` + `[PlannedPart]`, preserving overflow-proof slot math and pending-request-aware optional extension savings.
 - **`AccountDiagnostics.swift`** ← `qualification/phase4_gemini/SigningDiagnostics.swift`, preserving strict `(source, code)` allowlisting (never echoes raw error strings) and `.dispatchedOrUncertain` override -> `.neverAutoRetry`.
 - **`AccountEngine.swift`** ← consent-gated `AccountEngine` actor + offline `MockAccountPortalClient` (2FA, teams, portal snapshots, certificate create/revoke, App ID registration, profile fetch).
-- **`AccountUI/` (`AccountViewModel.swift`, `AccountViews.swift`)** ← reusable iOS 16+ & macOS 13+ SwiftUI views + `@MainActor` `AccountViewModel` with explicit consent confirmation dialogs, 2FA prompt, team/capacity/certificate views, and `AccountDiagnostics` guidance.
+- **`AccountProvisioningFlow.swift`** ← silent-by-default `prepareProvisioning` & `prepareRenewal` preflight (reuses valid certs/App IDs; surfaces `AccountDecisionNeeded` only when owner input is required).
+- **`ApplePortalHTTPClient.swift`** ← HTTPS-only, allowlisted `AccountPortalClient` + `URLSessionPortalHTTPTransport` (ephemeral, cookie-free, redirect-sanitized) & `FixtureAnisetteProvider`.
+- **`AccountUI/` (`AccountViewModel.swift`, `AccountViews.swift`)** ← reusable iOS 16+ & macOS 13+ SwiftUI views + `@MainActor` `AccountViewModel` with explicit consent confirmation dialogs, 2FA prompt, team/capacity/certificate views, `pendingDecision` banner, and `AccountDiagnostics` guidance.
 
 ## Safety & Limitations
 - **Offline/mock only:** zero real Apple sign-ins, certificate creation/revocation, account mutations, or device actions.
