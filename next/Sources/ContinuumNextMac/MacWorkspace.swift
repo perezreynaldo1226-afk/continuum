@@ -14,8 +14,10 @@ import UniformTypeIdentifiers
 /// Shared local review state. No signing or installation is dispatched.
 @MainActor
 final class MacWorkspace: ObservableObject {
-    enum Tab: Hashable { case overview, library, install, signing, updates, activity }
+    enum Tab: Hashable { case overview, library, install, signing, account, updates, activity }
     @Published var selectedTab: Tab = .overview
+    @Published var accountRenewalRequest: MacAccountRenewalRequest?
+    @Published var accountRenewedProfile: Profile?
     @Published var fixtureUpdateInputs: MacFixtureUpdateInputs?
     @Published private(set) var library: LibraryViewModel?
     @Published private(set) var libraryError: String?
