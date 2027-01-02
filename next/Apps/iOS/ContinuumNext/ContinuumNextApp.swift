@@ -200,7 +200,7 @@ struct HostedView: View {
                         apps = HostEntry.hosted.apps()
                     }
                 } footer: {
-                    Text("Each app runs inside Continuum with its own data, apart from Continuum's and every other app's. Removing one deletes its data.")
+                    Text("Each app runs inside Continuum with its own data, apart from Continuum's and every other app's. Removing one deletes its data.\n\nWhile an app runs, swipe in from the right edge of the screen for Continuum. If an app ever keeps that swipe for itself, close Continuum in the iOS app switcher: it opens as Continuum next time, and the app's data is kept.")
                 }
                 let candidates = library.entries.filter { entry in !apps.contains { $0.id == entry.id } }
                 if !candidates.isEmpty {
@@ -229,7 +229,7 @@ struct HostedView: View {
                 Button("Cancel", role: .cancel) { starting = nil }
             } message: {
                 let closing = HostEntry.running.map { "\($0.name) and Continuum close; \($0.name)'s data is kept." } ?? "Continuum closes."
-                Text("\(closing) Tap Continuum's icon and \(starting?.name ?? "the app") starts inside it. To see Continuum while it runs, tap the Continuum button at the top of the app, then Continuum.")
+                Text("\(closing) Tap Continuum's icon and \(starting?.name ?? "the app") starts inside it. To see Continuum while it runs, swipe in from the right edge of the screen, then tap Continuum.")
             }
             .alert("Couldn't run", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil; HostEntry.settings.removeObject(forKey: "hostedFailure") } })) {
                 Button("OK") { problem = nil; UserDefaults.standard.removeObject(forKey: "hostedFailure") }
