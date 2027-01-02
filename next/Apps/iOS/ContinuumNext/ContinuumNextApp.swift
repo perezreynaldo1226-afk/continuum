@@ -146,6 +146,8 @@ enum HostEntry {
             }
         }
         DispatchQueue.global(qos: .utility).async { HostedNotifications.removeLeftovers(keeping: Set(hosted.apps().map(\.id))) }
+        // An identity stored by an older Continuum gets the protection that lets renewal sign while locked.
+        if app == nil { DispatchQueue.global(qos: .utility).async { _ = try? IdentityStore.upgradeProtection() } }
         // Taps on reminders while Continuum shows its own screens (a hosted app's go through its relay instead).
         UNUserNotificationCenter.current().delegate = ReminderRoute.shared
         ContinuumNextApp.main()
@@ -556,10 +558,25 @@ enum IdentitySelfTest {
             let status = SecItemCopyMatching(query as CFDictionary, &found)
             query = [:]
             let values = ((found as? [[CFString: Any]]) ?? []).map { ($0[kSecAttrAccessible] as? String) ?? "?" }
-            guard status == errSecSuccess, !values.isEmpty, values.allSatisfy({ $0 == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String }) else {
+            guard status == errSecSuccess, !values.isEmpty, values.allSatisfy({ $0 == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String }) else {
                 throw EngineError(.signing, .identity, "key accessibility \(values) (\(status))")
             }
-            return "key is when-unlocked, this device only"
+            return "key is after-first-unlock, this device only"
+        }
+        step("5b upgrade an older identity") {
+            // As an older Continuum stored it: usable only while unlocked. Then the upgrade Continuum runs at launch.
+            let match: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrLabel: "Continuum signing identity"]
+            let downgraded = SecItemUpdate(match as CFDictionary, [kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly] as CFDictionary)
+            let changed = try IdentityStore.upgradeProtection()
+            var found: CFTypeRef?
+            _ = SecItemCopyMatching([kSecClass: kSecClassKey, kSecAttrLabel: "Continuum signing identity", kSecReturnAttributes: true,
+                                     kSecMatchLimit: kSecMatchLimitAll] as CFDictionary, &found)
+            let values = ((found as? [[CFString: Any]]) ?? []).map { ($0[kSecAttrAccessible] as? String) ?? "?" }
+            guard downgraded == errSecSuccess, changed >= 1, values.allSatisfy({ $0 == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String }),
+                  try IdentityStore.upgradeProtection() == 0 else {
+                throw EngineError(.signing, .identity, "upgrade: downgrade \(downgraded), changed \(changed), now \(values)")
+            }
+            return "\(changed) item(s) upgraded; a second run changes none"
         }
         step("6 sign") {
             guard let stored else { throw EngineError(.signing, .identity, "nothing stored") }

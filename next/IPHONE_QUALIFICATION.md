@@ -53,12 +53,12 @@ Still shared by all hosted apps:
 code written to attack Continuum could reach Continuum's files and keychain by other routes, such as `dlsym`. Host
 only trusted apps. A stronger boundary needs a separate process.
 
-## Open decision for the owner
+## Owner decision: renewal while locked
 
-- **Renewal while the phone is locked.** The signing key is stored "when unlocked, this device only". While the phone
-  is locked, signing (and so automatic renewal) can't run; it waits until the phone is next unlocked. The saved Apple
-  session uses "after first unlock". Changing the key's protection to match lets renewal run in the background while
-  locked, but the key becomes usable to Continuum whenever the phone has been unlocked once since restart.
+- The owner chose renewal that works whether the phone is locked or unlocked. The signing identity is stored "after
+  first unlock, this device only", like the saved Apple session: it's usable once the phone has been unlocked since
+  it started, and never leaves the device. An identity stored the old way ("when unlocked") is upgraded at the next
+  normal launch (`IdentityStore.upgradeProtection`; simulator self-test step 5b).
 
 ## Physical tests (not run; need the owner's approval, on the owner's iPhone)
 
@@ -85,5 +85,5 @@ problem report from Engines › Problem reports.
 | 10 | Remove Probe ("Back Up, Then Remove"), add it again, restore | Probe carries on from its backed-up counts |
 | 11 | Probe's PiP and background-audio lines; play, then go home | Report what the phone shows (unsupported in the simulator) |
 | 12 | A landscape-only game the owner uses | Opens landscape, no crash |
-| 13 | Lock the phone during a renewal (after the decision above) | As decided: waits for unlock, or renews |
+| 13 | Lock the phone, then let a renewal run (after the phone has been unlocked once since it started) | It renews while locked |
 | 14 | Apps the owner chooses | Record runs / fails and what fails, per app |
