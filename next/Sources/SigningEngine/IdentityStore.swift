@@ -1,5 +1,6 @@
 // The app's own signing identity: a certificate and its private key, kept in the app's keychain so the app can sign
-// on the device. It is stored "when unlocked, this device only": never synced, never in a backup, never exported
+// on the device. It is stored "after first unlock, this device only" (the owner's choice, so renewal can sign
+// while the phone is locked, once it has been unlocked since it started): never synced, never in a backup, never exported
 // again. Nothing here prints, logs or returns key material; the key is used only through KeychainSigningKey.
 //
 // On the Mac it uses the data-protection keychain only, never the login keychain.
@@ -92,11 +93,40 @@ public enum IdentityStore {
         var add = base
         add[kSecValueRef] = identity
         add[kSecAttrLabel] = label
-        add[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        add[kSecAttrAccessible] = protection
         let added = SecItemAdd(add as CFDictionary, nil)
         guard added == errSecSuccess || added == errSecDuplicateItem else { throw refuse("The identity can't be stored (\(added)).") }
         guard try identities().contains(stored) else { throw refuse("The identity wasn't stored.") }
         return stored
+    }
+
+    /// How the identity is protected: usable after the phone's first unlock since it started, on this device only.
+    static let protection = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+    /// Identities stored by an older Continuum were usable only while unlocked: moves their key and certificate to
+    /// `protection`. Returns how many items changed. Only at a launch that runs no hosted app.
+    @discardableResult
+    public static func upgradeProtection() throws -> Int {
+        try requireCleanLaunch()
+        var changed = 0
+        for itemClass in [kSecClassKey, kSecClassCertificate] {
+            var query = base
+            query[kSecClass] = itemClass
+            query[kSecAttrLabel] = label
+            query[kSecMatchLimit] = kSecMatchLimitAll
+            query[kSecReturnAttributes] = true
+            var found: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess else { continue }
+            let old = ((found as? [[CFString: Any]]) ?? []).filter { ($0[kSecAttrAccessible] as? String) != protection as String }
+            guard !old.isEmpty else { continue }
+            var match = base
+            match[kSecClass] = itemClass
+            match[kSecAttrLabel] = label
+            let status = SecItemUpdate(match as CFDictionary, [kSecAttrAccessible: protection] as CFDictionary)
+            guard status == errSecSuccess else { throw refuse("The identity's protection can't be updated (\(status)).") }
+            changed += old.count
+        }
+        return changed
     }
 
     /// The identities this store holds, whose certificates read as development certificates.
