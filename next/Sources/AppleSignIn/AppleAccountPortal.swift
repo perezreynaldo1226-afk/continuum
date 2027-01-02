@@ -121,6 +121,13 @@ public actor AppleAccountPortal: AccountPortalClient {
         return PortalSnapshot(team: team, takenAt: now, isComplete: true, identifiers: ids, remaining: free ? max(0, 10 - ids.count) : nil)
     }
 
+    /// Read-only bootstrap eligibility, scoped to the current opaque session.
+    public func bootstrapSnapshot(session: AccountSessionRef, team: String, certificateDER: Data,
+                                  deviceUDID: String) async throws -> PortalSnapshot {
+        guard sessionAccounts[session.sessionID] == session.account else { throw AccountError.sessionExpired }
+        return try await services(session).bootstrapSnapshot(team: team, certificateDER: certificateDER, deviceUDID: deviceUDID)
+    }
+
     public func listCertificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef] {
         try await services(session).certificates(team: team).map { c in
             let expires = SecCertificateCreateWithData(nil, c.content as CFData).flatMap(Self.notAfter) ?? .distantPast

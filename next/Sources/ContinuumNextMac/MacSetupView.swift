@@ -12,7 +12,6 @@ struct MacSetupView: View {
     @State private var team = ""
     @State private var busy = false
     @State private var message = ""
-    @State private var signingReview: MacBootstrapSigningReview?
     @State private var signedArtifact: MacBootstrapSignedArtifact?
     @State private var installReview: MacBootstrapInstallReview?
     @State private var confirmSign = false
@@ -76,12 +75,17 @@ struct MacSetupView: View {
                             ForEach(result.parts, id: \.path) { Text($0.installedIdentifier).font(.system(.caption, design: .monospaced)) }
                             Button("Check App IDs in Account") { workspace.selectedTab = .account }
                             #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+                            #if CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
+                            Button("Get Continuum profile from Account") { workspace.selectedTab = .account }
+                                .disabled(busy || !result.pin.hostedGroupContract)
+                            #endif
                             Button("Choose existing Continuum profile for review…") { chooseSigningProfile(result) }.disabled(busy || !result.pin.hostedGroupContract)
                             if !result.pin.hostedGroupContract {
                                 Text("This pinned source does not declare the reviewed 17-group template. Signing unavailable.")
                             }
-                            if let review = signingReview, matches(review.plan) {
+                            if let review = workspace.bootstrapSigningReview, matches(review.plan) {
                                 Text("Profile and development identity matched · \(review.entitlementCount) concrete keychain groups")
+                                Button("Refresh local profile review") { refreshProfile(review) }.disabled(busy)
                                 Button("Sign reviewed Continuum…") { confirmSign = true }.disabled(busy)
                             }
                             if let signed = signedArtifact, matches(signed.review.plan) {
@@ -102,7 +106,9 @@ struct MacSetupView: View {
                 }
             }.padding(24).frame(maxWidth: 940, alignment: .leading)
         }
-        .onAppear { if let accountTeam = workspace.setupAccountTeam { team = accountTeam } }
+        .onAppear {
+            if let accountTeam = workspace.setupAccountTeam { team = accountTeam }
+        }
         .onChange(of: workspace.setupAccountTeam) { value in
             team = value ?? ""
             workspace.bootstrapReview = nil
@@ -118,7 +124,7 @@ struct MacSetupView: View {
     }
 
     private func invalidateSigning() {
-        signingReview = nil; signedArtifact = nil; installReview = nil; confirmSign = false
+        workspace.bootstrapSigningReview = nil; signedArtifact = nil; installReview = nil; confirmSign = false
     }
 
     private func chooseSigningProfile(_ plan: MacBootstrapReview) {
@@ -136,15 +142,33 @@ struct MacSetupView: View {
                     try MacBootstrapSigning.review(plan: plan, profileFile: url)
                 }.value
                 guard matches(review.plan) else { message = "Selection changed; review again."; return }
-                signingReview = review
+                workspace.bootstrapSigningReview = review
             } catch { message = "Profile, certificate, entitlements or first-install target could not be verified." }
+        }
+        #endif
+    }
+
+    private func refreshProfile(_ previous: MacBootstrapSigningReview) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+        guard !busy, matches(previous.plan) else { return }
+        busy = true; message = ""; workspace.bootstrapSigningReview = nil
+        Task {
+            defer { busy = false }
+            do {
+                let renewed = try await Task.detached(priority: .utility) {
+                    try MacBootstrapSigning.review(plan: previous.plan, profileBytes: previous.profile.data)
+                }.value
+                guard matches(renewed.plan) else { return }
+                workspace.bootstrapSigningReview = renewed
+                message = "Local review refreshed. No Apple request was made."
+            } catch { message = "The existing profile could not be reverified." }
         }
         #endif
     }
 
     private func signReviewed() {
         #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
-        guard let review = signingReview, matches(review.plan), !busy,
+        guard let review = workspace.bootstrapSigningReview, matches(review.plan), !busy,
               let resources = Bundle.main.resourceURL else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false

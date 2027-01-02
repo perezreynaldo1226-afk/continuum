@@ -139,6 +139,21 @@ final class CoreDeviceInventoryTests: XCTestCase {
                                                                               transport: .usb, profileDevices: [udid]))
     }
 
+    func testFirstProfileDeviceRequiresUniquePhysicalUSBHardware() throws {
+        let id = UUID().uuidString, udid = "00008030-001234567890001E"
+        let device = DeviceRecord.ID(id)
+        var target = entry(id, transport: "wired")
+        target["hardwareProperties"] = ["platform": "iOS", "reality": "physical", "udid": udid]
+        XCTAssertEqual(try CoreDeviceInventoryReport.provisioningDevice(report([target]), device: device), udid)
+        var duplicate = target; duplicate["identifier"] = UUID().uuidString
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.provisioningDevice(report([target, duplicate]), device: device))
+        target["connectionProperties"] = ["transportType": "localNetwork", "pairingState": "paired", "tunnelState": "connected"]
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.provisioningDevice(report([target]), device: device))
+        target = entry(id, transport: "wired")
+        target["hardwareProperties"] = ["platform": "iOS", "reality": "physical", "udid": "---"]
+        XCTAssertThrowsError(try CoreDeviceInventoryReport.provisioningDevice(report([target]), device: device))
+    }
+
     func testFilteredAppInventoryMatchesExactDeviceAndApp() throws {
         let id = UUID().uuidString, bundle = "org.continuum.next.sentinel.TEAM"
         let device = DeviceRecord.ID(id)

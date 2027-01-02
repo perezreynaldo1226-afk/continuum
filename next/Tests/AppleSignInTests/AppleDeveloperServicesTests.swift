@@ -8,6 +8,8 @@ final class FakePortal: PortalHTTPTransport, @unchecked Sendable {
     let team = "TEAM000001", udid = "00008110-000A1B2C3D4E5F60"
     var appIDs: [String]
     var deviceRegistered = true
+    var certificateBytes = Data([1, 2, 3])
+    var malformedIDs = false
     var profileIdentifier: String?     // what the profile claims; the asked-for App ID by default
     var expired = false
     var addFails = false
@@ -34,7 +36,9 @@ final class FakePortal: PortalHTTPTransport, @unchecked Sendable {
             switch endpoint {
             case "listTeams": return reply(["resultCode": 0, "teams": [["teamId": team, "name": "Owner", "type": "Individual", "memberships": [["name": "Xcode Free Provisioning Program"]]]]])
             case "listDevices": return reply(["resultCode": 0, "devices": deviceRegistered ? [["deviceId": "D1", "deviceNumber": udid, "name": "iPhone"]] : []])
-            case "listAppIds": return reply(["resultCode": 0, "appIds": appIDs.enumerated().map { ["appIdId": "A\($0.offset)", "identifier": $0.element, "name": "App"] }])
+            case "listAppIds":
+                if malformedIDs { return reply(["resultCode": 0]) }
+                return reply(["resultCode": 0, "appIds": appIDs.enumerated().map { ["appIdId": "A\($0.offset)", "identifier": $0.element, "name": "App"] }])
             case "addAppId":
                 if addFails { throw URLError(.networkConnectionLost) }
                 let identifier = body["identifier"] as! String
@@ -43,7 +47,7 @@ final class FakePortal: PortalHTTPTransport, @unchecked Sendable {
             case "downloadTeamProvisioningProfile":
                 let index = Int((body["appIdId"] as! String).dropFirst())!
                 return reply(["resultCode": 0, "provisioningProfile": ["encodedProfile": Self.profile(team: team, identifier: profileIdentifier ?? appIDs[index], udid: udid)]])
-            case "listAllDevelopmentCerts": return reply(["resultCode": 0, "certificates": [["serialNumber": "5A", "name": "Apple Development: Owner", "machineName": "Mac"]]])
+            case "listAllDevelopmentCerts": return reply(["resultCode": 0, "certificates": [["serialNumber": "5A", "name": "Apple Development: Owner", "machineName": "Mac", "certContent": certificateBytes]]])
             default: return reply(["resultCode": 9999])
             }
         }
@@ -65,6 +69,31 @@ final class AppleDeveloperServicesTests: XCTestCase {
     func services(_ portal: FakePortal) -> AppleDeveloperServices { AppleDeveloperServices(session: session, transport: portal, server: FakeServer()) }
     func consent(_ identifier: String) -> AccountMutationConsent {
         AccountMutationConsent(action: .registerAppID, summary: "Make the App ID \(identifier)", ownerConfirmed: true, confirmedAt: Date())
+    }
+
+    func testBootstrapSnapshotRequiresExactCertificateDeviceAndCompleteIDs() async throws {
+        let portal = FakePortal(appIDs: [identifier])
+        let s = services(portal)
+        let snapshot = try await s.bootstrapSnapshot(team: portal.team, certificateDER: portal.certificateBytes, deviceUDID: portal.udid)
+        XCTAssertEqual(snapshot.identifiers, [identifier])
+        XCTAssertEqual(snapshot.remaining, 9)
+        await assertProblem(AccountError.portalUnusable) {
+            _ = try await s.bootstrapSnapshot(team: portal.team, certificateDER: Data([9]), deviceUDID: portal.udid)
+        }
+        portal.deviceRegistered = false
+        await assertProblem(AccountError.portalUnusable) {
+            _ = try await s.bootstrapSnapshot(team: portal.team, certificateDER: portal.certificateBytes, deviceUDID: portal.udid)
+        }
+        portal.deviceRegistered = true; portal.malformedIDs = true
+        await assertProblem(AccountError.portalUnusable) {
+            _ = try await s.bootstrapSnapshot(team: portal.team, certificateDER: portal.certificateBytes, deviceUDID: portal.udid)
+        }
+        portal.malformedIDs = false; portal.appIDs = [identifier, identifier]
+        await assertProblem(AccountError.portalUnusable) {
+            _ = try await s.bootstrapSnapshot(team: portal.team, certificateDER: portal.certificateBytes, deviceUDID: portal.udid)
+        }
+        XCTAssertFalse(portal.endpoints().contains("addAppId"))
+        XCTAssertFalse(portal.endpoints().contains("downloadTeamProvisioningProfile"))
     }
 
     func testAnExistingAppIDsProfileIsFetchedAndChecked() async throws {

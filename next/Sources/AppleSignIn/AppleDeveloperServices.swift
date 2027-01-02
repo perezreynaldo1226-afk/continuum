@@ -120,6 +120,28 @@ public actor AppleDeveloperServices {
         }.filter { !$0.id.isEmpty }
     }
 
+    /// Bootstrap requires a complete, explicitly present list, not the permissive
+    /// display parser's empty-array fallback. No account changes.
+    public func bootstrapSnapshot(team: String, certificateDER: Data, deviceUDID: String) async throws -> PortalSnapshot {
+        let at = clock()
+        let matches = try await teams().filter { $0.id == team }
+        guard matches.count == 1, let selected = matches.first, !certificateDER.isEmpty,
+              try await certificates(team: team).filter({ $0.content == certificateDER }).count == 1,
+              try await devices(team: team).filter({ $0.udid.caseInsensitiveCompare(deviceUDID) == .orderedSame && !$0.id.isEmpty }).count == 1 else {
+            throw AccountError.portalUnusable
+        }
+        let reply = try await call("listAppIds", team: team)
+        guard reply["resultCode"] as? Int == 0,
+              let rows = reply["appIds"] as? [[String: Any]],
+              rows.allSatisfy({ !Self.text($0, "appIdId").isEmpty && !Self.text($0, "identifier").isEmpty }),
+              Set(rows.map { Self.text($0, "appIdId") }).count == rows.count else { throw AccountError.portalUnusable }
+        let ids = rows.map { Self.text($0, "identifier") }
+        let snapshot = PortalSnapshot(team: team, takenAt: at, isComplete: true,
+            identifiers: ids, remaining: selected.isFree ? max(0, 10 - ids.count) : nil)
+        guard snapshot.isCurrent(team, at: clock()) else { throw AccountError.portalUnusable }
+        return snapshot
+    }
+
     public func certificates(team: String) async throws -> [AppleCertificate] {
         Self.list(try await call("listAllDevelopmentCerts", team: team), "certificates").map {
             AppleCertificate(serial: Self.text($0, "serialNumber").isEmpty ? Self.text($0, "serialNum") : Self.text($0, "serialNumber"),

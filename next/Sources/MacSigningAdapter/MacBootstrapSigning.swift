@@ -42,9 +42,6 @@ public enum MacBootstrapSigning {
     private static func refusal(_ message: String) -> EngineError { EngineError(.signing, .profile, message) }
 
     public static func review(plan: MacBootstrapReview, profileFile: URL) throws -> MacBootstrapSigningReview {
-        guard plan.pin.hostedGroupContract, plan.parts.count == 1, let part = plan.parts.first else {
-            throw refusal("The pinned source has not declared the exact Continuum root entitlement contract.")
-        }
         let handle = try FileHandle(forReadingFrom: profileFile)
         defer { try? handle.close() }
         var bytes = Data()
@@ -52,7 +49,15 @@ public enum MacBootstrapSigning {
             guard chunk.count <= 4 * 1024 * 1024 - bytes.count else { throw refusal("Profile too large.") }
             bytes.append(chunk)
         }
-        guard !bytes.isEmpty else { throw refusal("Profile is empty.") }
+        return try review(plan: plan, profileBytes: bytes)
+    }
+
+    /// Same authenticated readback for the account-returned bytes, without a manual file.
+    public static func review(plan: MacBootstrapReview, profileBytes bytes: Data) throws -> MacBootstrapSigningReview {
+        guard plan.pin.hostedGroupContract, plan.parts.count == 1, let part = plan.parts.first,
+              !bytes.isEmpty, bytes.count <= 4 * 1024 * 1024 else {
+            throw refusal("The pinned source or profile bytes are not eligible.")
+        }
         let profile = try Profile.decodeContinuumBootstrap(bytes)
         guard profile.metadata.team == plan.team else { throw refusal("The profile and planned team differ.") }
         let entitlements = try SigningEntitlementPolicy.continuumHostedRoot.entitlements(profile: profile, part: part)

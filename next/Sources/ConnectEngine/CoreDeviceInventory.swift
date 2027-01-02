@@ -170,6 +170,31 @@ public enum CoreDeviceInventoryReport {
     private static func matchedProfileTarget(_ bytes: Data, device: DeviceRecord.ID,
                                              transport: DeviceRecord.Transport, profileDevices: [String]) throws
         -> (record: DeviceRecord, profileEntry: String) {
+        let (record, udid) = try hardwareTarget(bytes, device: device, transport: transport)
+        let entries = profileDevices.filter { $0.caseInsensitiveCompare(udid) == .orderedSame }
+        guard entries.count == 1, let profileEntry = entries.first else {
+            throw EngineError(.connect, .profile, "The selected physical device is not uniquely listed in the reviewed profile.")
+        }
+        return (record, profileEntry)
+    }
+
+    /// For an explicitly requested first profile only, before a profile exists.
+    /// Metadata observation, not authentication; never log the returned UDID.
+    public static func provisioningDevice(_ bytes: Data, device: DeviceRecord.ID) throws -> String {
+        let (_, udid) = try hardwareTarget(bytes, device: device, transport: .usb)
+        let raw = udid.utf8
+        let valid = (raw.count == 40 && !udid.contains("-")) ||
+            (raw.count == 25 && udid.split(separator: "-", omittingEmptySubsequences: false).map(\.count) == [8, 16])
+        let normalized = udid.replacingOccurrences(of: "-", with: "").lowercased()
+        let response = try entries(bytes)
+        guard valid, response.devices.filter({
+            $0.hardwareProperties?.udid?.replacingOccurrences(of: "-", with: "").lowercased() == normalized
+        }).count == 1 else { throw EngineError(.connect, .device, "Hardware identifier format or uniqueness is unrecognized.") }
+        return udid
+    }
+
+    private static func hardwareTarget(_ bytes: Data, device: DeviceRecord.ID,
+                                       transport: DeviceRecord.Transport) throws -> (DeviceRecord, String) {
         let records = try parse(bytes)
         guard transport == .usb || transport == .network,
               let record = records.first(where: { $0.id == device }),
@@ -187,11 +212,7 @@ public enum CoreDeviceInventoryReport {
               response.devices.filter({ $0.hardwareProperties?.udid?.caseInsensitiveCompare(udid) == .orderedSame }).count == 1 else {
             throw EngineError(.connect, .profile, "The selected physical device could not be matched uniquely to the reviewed provisioning profile.")
         }
-        let entries = profileDevices.filter { $0.caseInsensitiveCompare(udid) == .orderedSame }
-        guard entries.count == 1, let profileEntry = entries.first else {
-            throw EngineError(.connect, .profile, "The selected physical device is not uniquely listed in the reviewed profile.")
-        }
-        return (record, profileEntry)
+        return (record, udid)
     }
 }
 
@@ -225,6 +246,11 @@ public struct MacCoreDeviceInventory: DeviceInventory {
         if transport == .network { try WirelessTrialGate.requireCableFree() }
         return try CoreDeviceInventoryReport.signingProfileEntry(Self.readReport(arguments: ["list", "devices"]),
                                                                  device: device, transport: transport, profileDevices: profileDevices)
+    }
+
+    /// A fresh USB-only observation; no pairing or device registration.
+    public func provisioningDevice(device: DeviceRecord.ID) throws -> String {
+        try CoreDeviceInventoryReport.provisioningDevice(Self.readReport(arguments: ["list", "devices"]), device: device)
     }
 
     // Diagnose the fixed xcrun failure without returning potentially private stderr.
