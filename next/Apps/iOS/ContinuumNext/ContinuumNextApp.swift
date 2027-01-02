@@ -97,7 +97,7 @@ struct ContinuumNextApp: App {
             TabView(selection: $tab) {
                 LibraryRootView(viewModel: library).tabItem { Label("Library", systemImage: "square.stack") }.tag("library")
                 HostedView(library: library).tabItem { Label("Hosted", systemImage: "shippingbox") }.tag("hosted")
-                AccountRootView(viewModel: account).tabItem { Label("Account", systemImage: "person.crop.circle") }.tag("account")
+                AccountView().tabItem { Label("Account", systemImage: "person.crop.circle") }.tag("account")
                 EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
             }
             .alert(crash.map { "Closed unexpectedly: \($0.code)" } ?? "", isPresented: Binding(get: { crash != nil }, set: { if !$0 { crash = nil } })) {
