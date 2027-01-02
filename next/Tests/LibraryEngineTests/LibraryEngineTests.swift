@@ -391,4 +391,28 @@ final class LibraryEngineTests: XCTestCase {
             XCTAssertEqual(err, .malformedFeed)
         }
     }
+
+    func testCleanupOrphanedPackagesRemovesUnreferencedFilesOnly() async throws {
+        let dir = try makeTempDir()
+        let packagesDir = dir.appendingPathComponent("packages", isDirectory: true)
+        let store = AppCatalogStore(fileURL: dir.appendingPathComponent("catalog.json"))
+        let importer = LibraryImporter(
+            container: MockContainerEngine(version: "1.0", bundleID: "com.continuum.sentinel", name: "Sentinel", supportedNative: true),
+            catalog: store,
+            packagesDirectory: packagesDir
+        )
+
+        let ipaURL = dir.appendingPathComponent("sentinel.ipa")
+        try Data("active-ipa".utf8).write(to: ipaURL)
+        let (entry, _) = try await importer.importPackage(at: ipaURL)
+        let activeURL = try XCTUnwrap(importer.stagedURL(for: entry))
+
+        let orphanURL = packagesDir.appendingPathComponent("orphan-leftover.ipa")
+        try Data("orphan".utf8).write(to: orphanURL)
+
+        let removed = try await importer.cleanupOrphanedPackages()
+        XCTAssertEqual(removed, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
+    }
 }
