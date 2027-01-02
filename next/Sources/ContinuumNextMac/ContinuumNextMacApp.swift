@@ -15,6 +15,9 @@ struct ContinuumNextMacApp: App {
                 OverviewView(workspace: workspace)
                     .tabItem { Label("Overview", systemImage: "square.grid.2x2") }
                     .tag(MacWorkspace.Tab.overview)
+                MacSetupView(workspace: workspace)
+                    .tabItem { Label("Setup", systemImage: "iphone") }
+                    .tag(MacWorkspace.Tab.setup)
                 Group {
                     if let library = workspace.library {
                         LibraryRootView(viewModel: library)
@@ -42,6 +45,7 @@ struct ContinuumNextMacApp: App {
             }
             .frame(minWidth: 680, minHeight: 640)
             .tint(.teal)
+            .task { await workspace.checkBundledPhone() }
         }
     }
 }
@@ -64,6 +68,15 @@ private struct OverviewView: View {
                 USBMuxPresenceBox()
                 GroupBox("Package") {
                     PackageSummary(workspace: workspace).padding(8)
+                }
+                GroupBox("Set up Continuum") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(workspace.bundledPhoneStatus)
+                        if let artifact = workspace.bundledPhone {
+                            Text("Continuum \(artifact.pin.version) · build \(artifact.pin.build)").foregroundStyle(.secondary)
+                        }
+                        Button("Open Setup") { workspace.selectedTab = .setup }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
                 GroupBox("Signing account") {
                     VStack(alignment: .leading, spacing: 8) {

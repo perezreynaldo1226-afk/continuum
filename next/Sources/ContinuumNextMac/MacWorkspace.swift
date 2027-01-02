@@ -14,8 +14,13 @@ import UniformTypeIdentifiers
 /// Shared local review state. No signing or installation is dispatched.
 @MainActor
 final class MacWorkspace: ObservableObject {
-    enum Tab: Hashable { case overview, library, install, signing, account, updates, activity }
+    enum Tab: Hashable { case overview, setup, library, install, signing, account, updates, activity }
     @Published var selectedTab: Tab = .overview
+    @Published private(set) var bundledPhone: BundledPhoneArtifact?
+    @Published private(set) var bundledPhoneStatus = "Checking included iPhone app…"
+    private var checkedBundledPhone = false
+    @Published var setupAccountTeam: String?
+    @Published var bootstrapReview: MacBootstrapReview?
     @Published var accountRenewalRequest: MacAccountRenewalRequest?
     @Published var accountRenewedProfile: Profile?
     @Published var fixtureUpdateInputs: MacFixtureUpdateInputs?
@@ -74,6 +79,29 @@ final class MacWorkspace: ObservableObject {
         }
     }
 
+    func checkBundledPhone() async {
+        guard !checkedBundledPhone else { return }
+        checkedBundledPhone = true
+        guard let pin = BundledPhoneBuildPin.expected, let resources = Bundle.main.resourceURL else {
+            bundledPhoneStatus = "This development build has no included iPhone app."
+            return
+        }
+        do {
+            let verified = try await Task.detached(priority: .utility) {
+                try BundledPhoneArtifact.verify(resources: resources, expected: pin)
+            }.value
+            bundledPhone = verified
+            bundledPhoneStatus = "Included Continuum iPhone app verified."
+        } catch {
+            bundledPhoneStatus = "Included iPhone app failed verification. Setup is unavailable."
+        }
+    }
+
+    func inspectBundledPhone() {
+        guard let bundledPhone, !reading else { return }
+        loadPackage(bundledPhone.url, expectedDigest: bundledPhone.digest)
+    }
+
     private func selectLibraryPackage(_ entry: CatalogEntry, importer: LibraryImporter) {
         guard !reading else {
             library?.problemMessage = "Wait for the current package inspection to finish."
@@ -105,7 +133,7 @@ final class MacWorkspace: ObservableObject {
         loadPackage(url)
     }
 
-    private func loadPackage(_ url: URL, catalogEntry: CatalogEntry? = nil) {
+    private func loadPackage(_ url: URL, catalogEntry: CatalogEntry? = nil, expectedDigest: PackageDigest? = nil) {
         guard !reading else { return }
         package = nil
         packageURL = nil
@@ -119,6 +147,11 @@ final class MacWorkspace: ObservableObject {
                 let checked = try await Task.detached(priority: .userInitiated) {
                     try ContainerEngine().inspect(url)
                 }.value
+                if let expectedDigest, checked.digest != expectedDigest {
+                    bundledPhone = nil
+                    bundledPhoneStatus = "Included iPhone app changed. Setup is unavailable."
+                    throw EngineError(.container, .invalidPackage, "The included iPhone app no longer matches its build.")
+                }
                 if let entry = catalogEntry {
                     guard checked.digest == entry.record.source, checked.app.identifier == entry.record.bundleIdentifier,
                           case .success? = ContainerEngine().assess(checked)[.native] else {

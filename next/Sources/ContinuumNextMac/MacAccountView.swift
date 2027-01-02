@@ -85,6 +85,7 @@ private struct MacAccountTrialView: View {
     @State private var confirm = false
     @State private var fetching = false
     @State private var message = ""
+    @State private var bootstrapCheck: MacBootstrapAccountCheck?
 
     var body: some View {
         GroupBox("Supervised account trial") {
@@ -95,7 +96,23 @@ private struct MacAccountTrialView: View {
                         Text("Select team").tag(String?.none)
                         ForEach(model.teams) { team in Text(team.name).tag(Optional(team.id)) }
                     }
-                    Button("Sign Out") { Task { await model.signOutAndWait() } }.disabled(model.isBusy || fetching)
+                    Button("Sign Out") { bootstrapCheck = nil; Task { await model.signOutAndWait() } }.disabled(model.isBusy || fetching)
+                    if let plan = workspace.bootstrapReview,
+                       plan.pin == workspace.bundledPhone?.pin,
+                       workspace.chosen?.id == plan.device, workspace.transport == .usb {
+                        Text("Continuum setup · \(plan.parts.count) planned App ID(s)")
+                        Button("Check App ID availability") { checkBootstrap(plan) }
+                            .disabled(fetching || model.isBusy || model.selectedTeamID != plan.team)
+                        if let check = bootstrapCheck {
+                            Text("Missing App IDs: \(check.missing.count) · Remaining: \(check.remaining.map { String($0) } ?? "unknown")")
+                            ForEach(check.missing, id: \.self) { Text($0).font(.caption) }
+                            Text(check.canFitAppIDs ? "App ID capacity check passed (not install readiness)." : "App ID capacity or pending requests require review.")
+                                .foregroundStyle(.secondary)
+                            if !check.unsettled.isEmpty { Text("Unsettled App ID requests: \(check.unsettled.count)") }
+                        }
+                        Text("Read-only account check. No App IDs or profiles are created. Actual active app slots, certificate and profile eligibility are not verified.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if let request = workspace.accountRenewalRequest {
                         Text("Reviewed fixture: \(request.review.part.installedIdentifier)")
                         Button("Review profile request…") { confirm = true }
@@ -125,10 +142,42 @@ private struct MacAccountTrialView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.padding(8).disabled(fetching)
         }
+        .onAppear { workspace.setupAccountTeam = model.session == nil ? nil : model.selectedTeamID }
+        .onChange(of: model.selectedTeamID) { selected in
+            workspace.setupAccountTeam = model.session == nil ? nil : selected
+            bootstrapCheck = nil
+        }
+        .onChange(of: model.session) { session in
+            workspace.setupAccountTeam = session == nil ? nil : model.selectedTeamID
+            bootstrapCheck = nil
+        }
+        .onChange(of: workspace.selectedDevice) { _ in bootstrapCheck = nil }
+        .onChange(of: workspace.bootstrapReview?.report.digest) { _ in bootstrapCheck = nil }
         .confirmationDialog("Fetch a later profile for the existing Sentinel App ID?", isPresented: $confirm) {
             Button("Fetch profile") { fetch() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("Uses the selected team, existing certificate and existing device. No new App ID or certificate.") }
+    }
+
+    private func checkBootstrap(_ plan: MacBootstrapReview) {
+        guard !fetching, let session = model.session, model.selectedTeamID == plan.team,
+              workspace.chosen?.id == plan.device, workspace.transport == .usb else { return }
+        fetching = true; bootstrapCheck = nil; message = ""
+        Task {
+            defer { fetching = false }
+            do {
+                let snapshot = try await model.engine.portalSnapshot(session: session, team: plan.team, at: Date())
+                let pending = try await model.engine.ledger.openRequests()
+                let check = try MacBootstrapWorkflow.accountCheck(parts: plan.parts, team: plan.team, snapshot: snapshot, pending: pending, now: Date())
+                guard workspace.bootstrapReview?.report.digest == plan.report.digest,
+                      workspace.bootstrapReview?.team == plan.team,
+                      workspace.chosen?.id == plan.device, workspace.transport == .usb,
+                      model.selectedTeamID == plan.team, model.session == session else {
+                    message = "Selection changed. Check again."; return
+                }
+                bootstrapCheck = check
+            } catch { message = "The account capacity could not be confirmed." }
+        }
     }
 
     private func fetch() {
