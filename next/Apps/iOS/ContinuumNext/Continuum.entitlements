@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The keychain groups Continuum is signed with: its own, and one for each hosted app (HostedKeychain.slots).
+     $(AppIdentifierPrefix) is the team prefix; a development profile allows the team's groups. -->
+<plist version="1.0">
+<dict>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)org.continuum.next</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.1</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.2</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.3</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.4</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.5</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.6</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.7</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.8</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.9</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.10</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.11</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.12</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.13</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.14</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.15</string>
+		<string>$(AppIdentifierPrefix)org.continuum.next.hosted.16</string>
+	</array>
+</dict>
+</plist>
