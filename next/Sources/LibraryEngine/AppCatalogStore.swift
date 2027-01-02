@@ -236,6 +236,11 @@ public actor AppCatalogStore {
 /// copies verified bytes into an exclusively created private file, verifies exact digest match,
 /// and records the resulting entry in `AppCatalogStore`.
 public struct LibraryImporter: Sendable {
+    public static let capabilities: [EngineCapability] = [
+        EngineCapability(.library, "app catalog & repositories", .macOnly, "Imports IPAs, verifies SHA-256 repository downloads, and plans updates."),
+        EngineCapability(.library, "live install dispatch", .unavailable, "Stops at .notDispatched until SigningEngine and ConnectEngine install are wired."),
+    ]
+
     public static let maxPackageBytes = 1024 * 1024 * 1024
 
     private let container: any ContainerEngineAPI

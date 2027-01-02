@@ -260,7 +260,7 @@ public struct EngineError: Error, Codable, Equatable, Sendable {
     }
 }
 
-public enum EngineKind: String, Codable, Sendable { case container, signing, connect, renewal }
+public enum EngineKind: String, Codable, Sendable { case container, signing, connect, renewal, account, data, library }
 
 /// How far one capability has been shown to work. Nothing is reported as more than it is.
 public struct EngineCapability: Codable, Equatable, Sendable {
