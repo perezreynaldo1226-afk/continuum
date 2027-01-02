@@ -280,20 +280,23 @@ private struct ActivityView: View {
                     Spacer()
                     if workspace.loadingActivity { ProgressView().controlSize(.small) }
                     Button("Reload journal") { workspace.readActivity() }.disabled(workspace.loadingActivity)
+                    Button("Rebuild schedule") { workspace.readActivity(rebuild: true) }.disabled(workspace.loadingActivity)
                 }
                 Text(workspace.activityMessage).foregroundStyle(.secondary)
                 ForEach(workspace.jobs) { job in
                     GroupBox {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(job.state.rawValue.capitalized).font(.headline)
+                            Text(workspace.renewalNames[job.app] ?? "App not in library").font(.headline)
+                            Text(job.state.rawValue.capitalized).foregroundStyle(.secondary)
                             Text("Due \(job.due.formatted(date: .abbreviated, time: .shortened))")
                             if let error = job.lastError { Text(error.message).foregroundStyle(.secondary) }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                     }
                 }
-                Text("The journal is read-only here. No automatic refresh or installation is running.")
+                Text("Rebuild uses the saved catalog only. No account or device access, signing, or automatic installation.")
                     .font(.callout).foregroundStyle(.secondary)
             }.padding(24).frame(maxWidth: 940, alignment: .leading)
         }
+        .task { workspace.readActivity() }
     }
 }
