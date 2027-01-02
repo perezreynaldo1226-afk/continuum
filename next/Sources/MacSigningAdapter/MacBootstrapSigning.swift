@@ -272,7 +272,7 @@ public enum MacBootstrapSigning {
         reviewed: MacBootstrapInstallReview, slotAttestation: String, typedConsent: String) async throws -> MacBootstrapInstallResult {
         #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_OWNER_SLOT_TRIAL
         guard slotAttestation == "SLOT VERIFIED" else { throw refusal("An independent slot check is required.") }
-        return try await install(signed, reviewed: reviewed, typedConsent: typedConsent, availableSlotConfirmed: true)
+        return try await dispatchAfterSlotAttestation(signed, reviewed: reviewed, typedConsent: typedConsent)
         #else
         throw refusal("Owner-attested first-install trial is disabled.")
         #endif
@@ -291,15 +291,15 @@ public enum MacBootstrapSigning {
     }
 
     /// Separately compiled underlying installer.
-    /// Caller must obtain an independent slot check and typed consent first.
+    /// Only the exact owner-slot attestation entry point may call this method.
     /// Apple owns the actual transport: USB observation is not an atomic route lock.
     /// No existing installation is knowingly replaced, no uninstall, no retry.
-    public static func install(_ signed: MacBootstrapSignedArtifact, reviewed: MacBootstrapInstallReview,
-                               typedConsent: String, availableSlotConfirmed: Bool) async throws -> MacBootstrapInstallResult {
-        #if CONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL
+    private static func dispatchAfterSlotAttestation(_ signed: MacBootstrapSignedArtifact, reviewed: MacBootstrapInstallReview,
+                                                      typedConsent: String) async throws -> MacBootstrapInstallResult {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_INSTALL_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_BOOTSTRAP_OWNER_SLOT_TRIAL
         let plan = signed.review.plan
         let age = Date().timeIntervalSince(reviewed.reviewedAt)
-        guard typedConsent == "INSTALL CONTINUUM", availableSlotConfirmed, age >= 0, age <= 120,
+        guard typedConsent == "INSTALL CONTINUUM", age >= 0, age <= 120,
               reviewed.digest == signed.digest, reviewed.device == plan.device,
               reviewed.identifier == plan.parts.first?.installedIdentifier,
               reviewed.version == plan.pin.version, reviewed.build == plan.pin.build,
