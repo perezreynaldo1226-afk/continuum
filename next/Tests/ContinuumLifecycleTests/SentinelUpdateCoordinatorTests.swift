@@ -290,13 +290,23 @@ final class SentinelUpdateCoordinatorTests: XCTestCase {
         let jobs = try await renewalEngine.update(apps: [appRecord], now: Self.now)
         let jobID = try XCTUnwrap(jobs.first?.id)
         let newExpiry = Self.now.addingTimeInterval(7 * 86_400)
-        let evidence = DataEvidence(
-            tokenBefore: "tok",
-            countBefore: 1,
-            tokenAfter: "tok",
-            countAfter: 2,
-            readAt: Self.now
-        )
+        actor MockDataEngine: DataEngineAPI {
+            var preparedBackup = false
+            func prepareBackup(for installation: Installation, at now: Date) async throws {
+                preparedBackup = true
+            }
+            func verifyContinuity(for installation: Installation, after receipt: InstallReceipt, at now: Date) async throws -> DataEvidence {
+                XCTAssertTrue(preparedBackup)
+                return DataEvidence(
+                    tokenBefore: "tok",
+                    countBefore: 1,
+                    tokenAfter: "tok",
+                    countAfter: 2,
+                    readAt: now
+                )
+            }
+        }
+        let dataEngine = MockDataEngine()
         let executed = try await bridge.executePreparedUpdate(
             prepared,
             sourcePackage: candidate.stagedArtifactURL,
@@ -307,7 +317,7 @@ final class SentinelUpdateCoordinatorTests: XCTestCase {
             connector: MockConnector(outcome: .confirmed, completedAt: Self.now, expiry: newExpiry),
             renewalEngine: renewalEngine,
             catalog: catalog,
-            dataEvidence: evidence,
+            dataEngine: dataEngine,
             at: Self.now
         )
         XCTAssertTrue(executed.recordedInstallation)

@@ -62,3 +62,23 @@ public protocol ConnectEngineAPI: Sendable {
 public protocol RenewalEngineAPI: Sendable {
     func jobs() async throws -> [RenewalJob]
 }
+
+public protocol AccountEngineAPI: Sendable {
+    func teams(session: AccountSessionRef) async throws -> [TeamRecord]
+    func portalSnapshot(session: AccountSessionRef, team: String, at now: Date) async throws -> PortalSnapshot
+    func certificates(session: AccountSessionRef, team: String) async throws -> [SigningIdentityRef]
+    func profile(
+        session: AccountSessionRef,
+        team: String,
+        installedIdentifier: String,
+        devices: [DeviceRecord.ID],
+        consent: AccountMutationConsent
+    ) async throws -> ProfileMetadata
+}
+
+public protocol DataEngineAPI: Sendable {
+    /// Captures or verifies a pre-update backup before an app replacement runs.
+    func prepareBackup(for installation: Installation, at now: Date) async throws
+    /// Verifies post-install data continuity and returns authoritative `DataEvidence`.
+    func verifyContinuity(for installation: Installation, after receipt: InstallReceipt, at now: Date) async throws -> DataEvidence
+}

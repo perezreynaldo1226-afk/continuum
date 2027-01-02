@@ -123,11 +123,16 @@ public struct SentinelUpdateCoordinator: Sendable {
         connector: any ConnectEngineAPI,
         renewalEngine: RenewalEngine,
         catalog: AppCatalogStore,
+        dataEngine: (any DataEngineAPI)? = nil,
         dataEvidence: DataEvidence? = nil,
         at now: Date = Date()
     ) async throws -> ExecutedSelfUpdate {
         guard case .ready(let identity, let profilesByPath, _) = prepared.provisioning else {
             throw AccountError.wrongStep
+        }
+
+        if let dataEngine {
+            try await dataEngine.prepareBackup(for: currentInstallation, at: now)
         }
 
         let basePlan = prepared.handoff.plan
@@ -164,7 +169,17 @@ public struct SentinelUpdateCoordinator: Sendable {
 
         try await renewalEngine.begin(job: jobID, plan: signedPlan, current: currentInstallation, now: now)
         let receipt = try await connector.install(signedPlan, signedPackage: signedURL)
-        try await renewalEngine.reconcile(job: jobID, receipt: receipt, evidence: dataEvidence)
+
+        let resolvedEvidence: DataEvidence?
+        if let dataEvidence {
+            resolvedEvidence = dataEvidence
+        } else if receipt.outcome == .confirmed, let dataEngine {
+            resolvedEvidence = try await dataEngine.verifyContinuity(for: currentInstallation, after: receipt, at: receipt.completedAt)
+        } else {
+            resolvedEvidence = nil
+        }
+
+        try await renewalEngine.reconcile(job: jobID, receipt: receipt, evidence: resolvedEvidence)
 
         var recorded = false
         if receipt.outcome == .confirmed,
@@ -179,7 +194,7 @@ public struct SentinelUpdateCoordinator: Sendable {
                 installedAt: receipt.completedAt,
                 expiresAt: receipt.profileExpiry,
                 data: dataLocation,
-                dataEvidence: dataEvidence
+                dataEvidence: resolvedEvidence
             )
             try await catalog.recordInstallation(installation, for: prepared.handoff.entry.id, at: receipt.completedAt)
             recorded = true
