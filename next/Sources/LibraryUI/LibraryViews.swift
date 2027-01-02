@@ -302,28 +302,47 @@ public struct RepositoryBrowserView: View {
                     ForEach(viewModel.repositories, id: \.name) { repo in
                         Section {
                             ForEach(repo.apps) { app in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(app.name).font(.headline)
-                                        Spacer()
-                                        if let latest = app.latestVersion {
-                                            Text(latest.version)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Text(app.bundleIdentifier)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    if let latest = app.latestVersion, viewModel.downloadManager != nil {
-                                        Button("Download \(latest.version)") {
-                                            Task {
-                                                await viewModel.downloadAndImport(version: latest, from: repo)
+                                HStack(alignment: .top, spacing: 10) {
+                                    if let iconURL = app.iconURL {
+                                        AsyncImage(url: iconURL) { phase in
+                                            switch phase {
+                                            case .success(let image):
+                                                image
+                                                    .resizable()
+                                                    .scaledToFill()
+                                            default:
+                                                Image(systemName: "app.dashed")
+                                                    .foregroundStyle(.secondary)
                                             }
                                         }
-                                        .tint(.continuumAction)
-                                        .disabled(viewModel.isBusy)
-                                        .libraryMinTouchTarget()
+                                        .frame(width: 36, height: 36)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .accessibilityHidden(true)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(app.name).font(.headline)
+                                            Spacer()
+                                            if let latest = app.latestVersion {
+                                                Text(latest.minOSVersion.map { "\($0)+ · \(latest.version)" } ?? latest.version)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Text(app.developerName.map { "\($0) · \(app.bundleIdentifier)" } ?? app.bundleIdentifier)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if let latest = app.latestVersion, viewModel.downloadManager != nil {
+                                            Button("Download \(latest.version)") {
+                                                Task {
+                                                    await viewModel.downloadAndImport(version: latest, from: repo)
+                                                }
+                                            }
+                                            .tint(.continuumAction)
+                                            .disabled(viewModel.isBusy)
+                                            .libraryMinTouchTarget()
+                                        }
                                     }
                                 }
                                 .padding(.vertical, 2)

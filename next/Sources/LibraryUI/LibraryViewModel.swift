@@ -56,6 +56,10 @@ public final class LibraryViewModel: ObservableObject {
         }
     }
 
+    public func stagedURL(for entry: CatalogEntry) -> URL? {
+        importer.stagedURL(for: entry)
+    }
+
     public func reload() async {
         do {
             entries = try await store.entries()
