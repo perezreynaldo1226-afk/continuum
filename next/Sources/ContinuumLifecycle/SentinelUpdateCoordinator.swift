@@ -131,17 +131,31 @@ public struct SentinelUpdateCoordinator: Sendable {
             throw AccountError.wrongStep
         }
 
+        let sourceData = try Data(contentsOf: sourcePackage)
+        let sourceHex = SHA256.hash(data: sourceData).map { String(format: "%02x", $0) }.joined()
+        let sourceDigest = PackageDigest(size: sourceData.count, sha256: sourceHex)
+        guard sourceDigest == prepared.handoff.plan.source else {
+            throw EngineError(.container, .invalidPackage, "Source package fingerprint does not match the prepared install plan.")
+        }
+
         if let dataEngine {
             try await dataEngine.prepareBackup(for: currentInstallation, at: now)
         }
 
         let basePlan = prepared.handoff.plan
-        let signedParts = basePlan.parts.map { part in
-            PlannedPart(
+        let signedParts = try basePlan.parts.map { part in
+            let profile = profilesByPath[part.path] ?? profilesByPath[""] ?? part.profile
+            if let profile {
+                let expectedAppID = "\(team).\(part.installedIdentifier)"
+                guard profile.applicationIdentifier == expectedAppID || profile.applicationIdentifier == part.installedIdentifier else {
+                    throw EngineError(.signing, .profile, "Provisioning profile App ID \(profile.applicationIdentifier) does not match \(part.installedIdentifier).")
+                }
+            }
+            return PlannedPart(
                 path: part.path,
                 originalIdentifier: part.originalIdentifier,
                 installedIdentifier: part.installedIdentifier,
-                profile: profilesByPath[part.path] ?? profilesByPath[""] ?? part.profile
+                profile: profile
             )
         }
         let signedURL = try await signer.sign(

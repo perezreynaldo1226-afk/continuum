@@ -3,7 +3,6 @@
 // each engine can do. Nothing here signs, installs or uses an account yet.
 
 import AccountEngine
-import AccountUI
 import ConnectEngine
 import ContainerEngine
 import ContainerRuntime
@@ -88,7 +87,6 @@ enum HostEntry {
 
 struct ContinuumNextApp: App {
     @StateObject private var library = LibraryHost.make()
-    @StateObject private var account = AccountHost.make()
     @State private var tab = "library"
     @State private var crash: CrashLog.Report?
 
@@ -247,22 +245,6 @@ struct HostedView: View {
 }
 
 // MARK: Library (Gemini's LibraryEngine and LibraryUI, with the shared ContainerEngine as its package reader)
-
-@MainActor
-enum AccountHost {
-    static func make() -> AccountViewModel {
-        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Account")
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let ledger = AccountLedgerStore(fileURL: root.appendingPathComponent("ledger.json"))
-        let guardStore = SignInAttemptGuard(fileURL: root.appendingPathComponent("signin-guard.json"))
-        let engine = AccountEngine(
-            portalClient: MockAccountPortalClient(),
-            ledger: ledger,
-            attemptGuard: guardStore
-        )
-        return AccountViewModel(engine: engine)
-    }
-}
 
 @MainActor
 enum LibraryHost {

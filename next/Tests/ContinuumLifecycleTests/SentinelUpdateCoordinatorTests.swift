@@ -317,4 +317,109 @@ final class SentinelUpdateCoordinatorTests: XCTestCase {
         XCTAssertEqual(updatedEntry?.record.installations.count, 1)
         XCTAssertEqual(updatedEntry?.record.installations.first?.expiresAt, newExpiry)
     }
+
+    func testExecutePreparedUpdateRejectsSourceFingerprintMismatch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lifecycle-mismatch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let catalog = AppCatalogStore(fileURL: dir.appendingPathComponent("catalog.json"))
+        let packagesDir = dir.appendingPathComponent("packages", isDirectory: true)
+        let v1URL = dir.appendingPathComponent("sentinel-1.0.ipa")
+        try Data("sentinel-1.0".utf8).write(to: v1URL)
+        let importer = LibraryImporter(
+            container: MockContainer(version: "1.0", bundleID: Self.sentinelID, name: "Sentinel"),
+            catalog: catalog,
+            packagesDirectory: packagesDir
+        )
+        let (entry, _) = try await importer.importPackage(at: v1URL, at: Self.now)
+        let stagedV1 = try XCTUnwrap(importer.stagedURL(for: entry))
+        let device = DeviceRecord.ID("device-1")
+        let team = "TEAM000001"
+        let installedID = "\(team).\(Self.sentinelID)"
+        let currentInstallation = Installation(
+            device: device,
+            installedIdentifier: installedID,
+            team: team,
+            installedAt: Self.now.addingTimeInterval(-86_400),
+            expiresAt: Self.now.addingTimeInterval(6 * 86_400),
+            data: .nativeContainer
+        )
+        try await catalog.recordInstallation(currentInstallation, for: entry.id, at: Self.now)
+
+        let planner = SignedUpdatePlanner(importer: importer, signer: MockSigner())
+        let handoff = try await planner.prepareInstallPlan(
+            for: SignedUpdatePackage(
+                channel: "stable",
+                sequence: 1,
+                expectedBundleIdentifier: Self.sentinelID,
+                expectedDigest: entry.record.source,
+                stagedArtifactURL: stagedV1
+            ),
+            device: device,
+            team: team,
+            at: Self.now
+        )
+        let identity = SigningIdentityRef(
+            team: team,
+            certificateSerial: "SERIAL01",
+            expiresAt: Self.now.addingTimeInterval(7 * 86_400),
+            keyReference: "key-1"
+        )
+        let profile = ProfileMetadata(
+            uuid: UUID().uuidString,
+            team: team,
+            applicationIdentifier: "\(team).\(installedID)",
+            expiresAt: Self.now.addingTimeInterval(7 * 86_400),
+            certificateSerials: ["SERIAL01"],
+            deviceCount: 1,
+            entitlementKeys: []
+        )
+        let prepared = PreparedSelfUpdate(
+            handoff: handoff,
+            provisioning: .ready(identity: identity, profilesByPath: ["": profile], registeredIDs: [])
+        )
+        let tamperedURL = dir.appendingPathComponent("tampered.ipa")
+        try Data("tampered-bytes".utf8).write(to: tamperedURL)
+
+        let portal = MockAccountPortalClient(teams: [TeamRecord(id: team, name: "Personal", isFreeAccount: true)])
+        let accountEngine = AccountEngine(portalClient: portal, ledger: AccountLedgerStore(fileURL: dir.appendingPathComponent("ledger.json")))
+        let coordinator = SentinelUpdateCoordinator(
+            planner: planner,
+            provisioningFlow: AccountProvisioningFlow(engine: accountEngine)
+        )
+        let renewalEngine = try RenewalEngine(
+            file: dir.appendingPathComponent("renewals.json"),
+            planner: RenewalPlanner()
+        )
+        struct LocalMockSigner: BundleSigningAdapter {
+            let signedURL: URL
+            func sign(plan: InstallPlan, sourcePackage: URL, identity: SigningIdentityRef, profilesByPath: [String: ProfileMetadata]) async throws -> URL { signedURL }
+        }
+        struct LocalMockConnector: ConnectEngineAPI {
+            func devices() async throws -> [DeviceRecord] { [] }
+            func install(_ plan: InstallPlan, signedPackage: URL) async throws -> InstallReceipt {
+                InstallReceipt(plan: plan.id, completedAt: SentinelUpdateCoordinatorTests.now, sent: plan.source, readBack: [], outcome: .confirmed, profileExpiry: SentinelUpdateCoordinatorTests.now)
+            }
+        }
+
+        do {
+            _ = try await coordinator.executePreparedUpdate(
+                prepared,
+                sourcePackage: tamperedURL,
+                jobID: UUID(),
+                currentInstallation: currentInstallation,
+                team: team,
+                signer: LocalMockSigner(signedURL: tamperedURL),
+                connector: LocalMockConnector(),
+                renewalEngine: renewalEngine,
+                catalog: catalog,
+                at: Self.now
+            )
+            XCTFail("Expected source fingerprint mismatch error")
+        } catch let error as EngineError {
+            XCTAssertEqual(error.engine, .container)
+            XCTAssertEqual(error.kind, .invalidPackage)
+        }
+    }
 }

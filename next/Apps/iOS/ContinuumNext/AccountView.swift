@@ -17,6 +17,8 @@ final class AccountModel: ObservableObject {
     @Published var problem: String?
     @Published var team: AppleTeam?
     @Published var name = ""
+    @Published var certificates: [AppleCertificate] = []
+    @Published var selectedCertificateSerial: String?
     @Published var profiles: [String: ProfileMetadata] = [:]
     @Published var missingAppID: String?
     @Published var device = AccountModel.ownDevice() ?? ""
@@ -25,6 +27,9 @@ final class AccountModel: ObservableObject {
     private var services: AppleDeveloperServices?
     private var connection: SignInServerConnection?
     private var anisette: PrivateSignInServer?
+    private var activeEmail: String?
+    private let sessionStore = KeychainAppleSessionStore()
+    private static let lastEmailKey = "org.continuum.next.lastAccountEmail"
 
     static let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Profiles", isDirectory: true)
 
@@ -72,6 +77,7 @@ final class AccountModel: ObservableObject {
 
     func begin(account: String, password: String) async {
         problem = nil; phase = .working("Signing in…")
+        activeEmail = account
         do {
             let (c, a) = try connect()
             let s = AppleAccountSignIn(transport: c, server: a)
@@ -92,17 +98,55 @@ final class AccountModel: ObservableObject {
         switch step {
         case .needsCode(let delivery, let note): phase = .needsCode(delivery, note)
         case .signedIn(let session):
-            let (c, a) = try connect()
-            let s = AppleDeveloperServices(session: session, transport: c, server: a)
-            phase = .working("Reading your Apple Account…")
-            let teams = try await s.teams()
-            guard let first = teams.first else { throw DeveloperServicesProblem.appleChanged("no team") }
-            services = s; team = first; name = session.name; signIn = nil
-            phase = .signedIn
+            if let email = activeEmail, !email.isEmpty {
+                try? sessionStore.save(StoredAppleSession(account: AccountRef(id: email), session: session))
+                UserDefaults.standard.set(email, forKey: Self.lastEmailKey)
+            }
+            try await activateSession(session)
         }
     }
 
-    func signOut() { services = nil; team = nil; profiles = [:]; phase = .signedOut }
+    private func activateSession(_ session: AppleDeveloperSession) async throws {
+        let (c, a) = try connect()
+        let s = AppleDeveloperServices(session: session, transport: c, server: a)
+        phase = .working("Reading your Apple Account…")
+        let teams = try await s.teams()
+        guard let first = teams.first else { throw DeveloperServicesProblem.appleChanged("no team") }
+        let certs = (try? await s.certificates(team: first.id)) ?? []
+        services = s; team = first; name = session.name; signIn = nil
+        certificates = certs
+        if selectedCertificateSerial == nil || !certs.contains(where: { $0.serial == selectedCertificateSerial }) {
+            selectedCertificateSerial = certs.first?.serial
+        }
+        phase = .signedIn
+    }
+
+    func restoreSessionIfAvailable() async {
+        guard server != nil, phase == .signedOut,
+              let email = UserDefaults.standard.string(forKey: Self.lastEmailKey),
+              let stored = try? sessionStore.load(accountEmail: email) else { return }
+        let session = stored.developerSession
+        if let expires = session.expires, expires <= Date() {
+            try? sessionStore.delete(accountEmail: email)
+            UserDefaults.standard.removeObject(forKey: Self.lastEmailKey)
+            return
+        }
+        activeEmail = email
+        do {
+            try await activateSession(session)
+        } catch {
+            phase = .signedOut
+        }
+    }
+
+    func signOut() {
+        if let email = activeEmail ?? UserDefaults.standard.string(forKey: Self.lastEmailKey) {
+            try? sessionStore.delete(accountEmail: email)
+        }
+        UserDefaults.standard.removeObject(forKey: Self.lastEmailKey)
+        activeEmail = nil
+        services = nil; team = nil; certificates = []; selectedCertificateSerial = nil; profiles = [:]; phase = .signedOut
+    }
 
     func installed(_ app: String) -> String? { team.map { "\(app).\($0.id)" } }
 
@@ -145,6 +189,7 @@ struct AccountView: View {
                 if model.phase == .signedIn { profileSection }
             }
             .navigationTitle("Account")
+            .task { await model.restoreSessionIfAvailable() }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .data]) { result in
                 if case .success(let url) = result { model.importServer(url) }
             }
@@ -190,6 +235,15 @@ struct AccountView: View {
             case .signedIn:
                 LabeledContent("Signed in", value: model.name)
                 if let team = model.team { LabeledContent("Account type", value: team.isFree ? "Free" : "Developer Program") }
+                if !model.certificates.isEmpty {
+                    Picker("Signing certificate", selection: $model.selectedCertificateSerial) {
+                        ForEach(model.certificates, id: \.serial) { cert in
+                            Text("\(cert.name) (\(cert.serial))").tag(Optional(cert.serial))
+                        }
+                    }
+                } else {
+                    LabeledContent("Signing certificate", value: "None on team (preserve / transfer from Mac)")
+                }
                 Button("Sign Out", role: .destructive) { model.signOut() }
             }
         } header: { Text("Apple Account") } footer: {
