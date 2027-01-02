@@ -277,6 +277,8 @@ public struct RepositoryBrowserView: View {
     @ObservedObject private var viewModel: LibraryViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var isPickingFeed = false
+    @State private var isAddingFeedURL = false
+    @State private var feedURLInput = ""
 
     public init(viewModel: LibraryViewModel) {
         self.viewModel = viewModel
@@ -300,28 +302,47 @@ public struct RepositoryBrowserView: View {
                     ForEach(viewModel.repositories, id: \.name) { repo in
                         Section {
                             ForEach(repo.apps) { app in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(app.name).font(.headline)
-                                        Spacer()
-                                        if let latest = app.latestVersion {
-                                            Text(latest.version)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Text(app.bundleIdentifier)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    if let latest = app.latestVersion, viewModel.downloadManager != nil {
-                                        Button("Download \(latest.version)") {
-                                            Task {
-                                                await viewModel.downloadAndImport(version: latest, from: repo)
+                                HStack(alignment: .top, spacing: 10) {
+                                    if let iconURL = app.iconURL {
+                                        AsyncImage(url: iconURL) { phase in
+                                            switch phase {
+                                            case .success(let image):
+                                                image
+                                                    .resizable()
+                                                    .scaledToFill()
+                                            default:
+                                                Image(systemName: "app.dashed")
+                                                    .foregroundStyle(.secondary)
                                             }
                                         }
-                                        .tint(.continuumAction)
-                                        .disabled(viewModel.isBusy)
-                                        .libraryMinTouchTarget()
+                                        .frame(width: 36, height: 36)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .accessibilityHidden(true)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(app.name).font(.headline)
+                                            Spacer()
+                                            if let latest = app.latestVersion {
+                                                Text(latest.minOSVersion.map { "\($0)+ · \(latest.version)" } ?? latest.version)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Text(app.developerName.map { "\($0) · \(app.bundleIdentifier)" } ?? app.bundleIdentifier)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if let latest = app.latestVersion, viewModel.downloadManager != nil {
+                                            Button("Download \(latest.version)") {
+                                                Task {
+                                                    await viewModel.downloadAndImport(version: latest, from: repo)
+                                                }
+                                            }
+                                            .tint(.continuumAction)
+                                            .disabled(viewModel.isBusy)
+                                            .libraryMinTouchTarget()
+                                        }
                                     }
                                 }
                                 .padding(.vertical, 2)
@@ -346,13 +367,56 @@ public struct RepositoryBrowserView: View {
                         .libraryMinTouchTarget()
                 }
                 ToolbarItem(placement: .automatic) {
-                    Button {
-                        isPickingFeed = true
-                    } label: {
-                        Label("Add Feed JSON", systemImage: "doc.badge.plus")
+                    HStack(spacing: 12) {
+                        if viewModel.downloadManager != nil, !viewModel.repositories.isEmpty {
+                            Button {
+                                Task { await viewModel.refreshRepositories() }
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
+                            .disabled(viewModel.isBusy)
+                            .libraryMinTouchTarget()
+                        }
+
+                        Menu {
+                            if viewModel.downloadManager != nil {
+                                Button {
+                                    feedURLInput = ""
+                                    isAddingFeedURL = true
+                                } label: {
+                                    Label("Add Feed URL…", systemImage: "link.badge.plus")
+                                }
+                            }
+                            Button {
+                                isPickingFeed = true
+                            } label: {
+                                Label("Import Feed JSON…", systemImage: "doc.badge.plus")
+                            }
+                        } label: {
+                            Label("Add Feed", systemImage: "plus")
+                        }
+                        .libraryMinTouchTarget()
                     }
-                    .libraryMinTouchTarget()
                 }
+            }
+            .alert("Add Repository URL", isPresented: $isAddingFeedURL) {
+                TextField("https://example.com/apps.json", text: $feedURLInput)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("Add") {
+                    let trimmed = feedURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let url = URL(string: trimmed) {
+                        Task { _ = await viewModel.addRepository(fromURL: url) }
+                    } else {
+                        viewModel.problemMessage = "Enter a valid HTTPS repository URL."
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enter an HTTPS AltStore/SideStore repository feed URL.")
             }
             .fileImporter(
                 isPresented: $isPickingFeed,

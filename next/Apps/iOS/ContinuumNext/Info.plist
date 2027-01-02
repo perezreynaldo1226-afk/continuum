@@ -63,5 +63,12 @@
 		<string>audio</string>
 		<string>location</string>
 	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Continuum signs in to your Apple Account through your own sign-in server on your home network.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

@@ -207,10 +207,14 @@ public actor AppCatalogStore {
         return created
     }
 
-    public func recordInstallation(_ installation: Installation, for appID: UUID, at now: Date = Date()) throws {
+    public func recordInstallation(_ installation: Installation, for appID: UUID, at now: Date = Date(),
+                                   expectedSource: PackageDigest? = nil) throws {
         var file = try load()
         guard let index = file.entries.firstIndex(where: { $0.record.id == appID }) else {
             throw LibraryError.appNotFound(appID)
+        }
+        if let expectedSource, file.entries[index].record.source != expectedSource {
+            throw LibraryError.packageChangedDuringImport
         }
         var installs = file.entries[index].record.installations
         installs.removeAll { $0.device == installation.device }
@@ -236,6 +240,11 @@ public actor AppCatalogStore {
 /// copies verified bytes into an exclusively created private file, verifies exact digest match,
 /// and records the resulting entry in `AppCatalogStore`.
 public struct LibraryImporter: Sendable {
+    public static let capabilities: [EngineCapability] = [
+        EngineCapability(.library, "app catalog & repositories", .macOnly, "Imports IPAs, verifies SHA-256 repository downloads, and plans updates."),
+        EngineCapability(.library, "live install dispatch", .unavailable, "Stops at .notDispatched until SigningEngine and ConnectEngine install are wired."),
+    ]
+
     public static let maxPackageBytes = 1024 * 1024 * 1024
 
     private let container: any ContainerEngineAPI
@@ -257,6 +266,24 @@ public struct LibraryImporter: Sendable {
             return nil
         }
         return packagesDirectory.appendingPathComponent(filename)
+    }
+
+    /// Removes any `.ipa` files in `packagesDirectory` that are no longer referenced by `catalog`.
+    @discardableResult
+    public func cleanupOrphanedPackages() async throws -> Int {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: packagesDirectory.path) else { return 0 }
+        let entries = try await catalog.entries()
+        let referenced = Set(entries.compactMap(\.stagedPackageFilename))
+        let contents = try fm.contentsOfDirectory(at: packagesDirectory, includingPropertiesForKeys: nil)
+        var removed = 0
+        for item in contents where item.pathExtension.lowercased() == "ipa" {
+            if !referenced.contains(item.lastPathComponent) {
+                try? fm.removeItem(at: item)
+                removed += 1
+            }
+        }
+        return removed
     }
 
     public func importPackage(

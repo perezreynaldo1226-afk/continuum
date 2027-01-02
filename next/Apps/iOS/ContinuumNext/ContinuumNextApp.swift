@@ -2,14 +2,18 @@
 // LibraryUI over the shared engines; Hosted runs apps inside Continuum, each with its own data; Engines lists what
 // each engine can do. Nothing here signs, installs or uses an account yet.
 
+import AccountEngine
+import ConnectEngine
 import ContainerEngine
 import ContainerRuntime
 import ContinuumCore
+import ContinuumLifecycle
 import ContinuumPackage
 import DataEngine
 import LibraryEngine
 import LibraryUI
 import LocalAuthentication
+import RenewalEngine
 import Security
 import SigningEngine
 import SwiftUI
@@ -196,6 +200,7 @@ struct ContinuumNextApp: App {
             TabView(selection: $tab) {
                 LibraryRootView(viewModel: library).tabItem { Label("Library", systemImage: "square.stack") }.tag("library")
                 HostedView(library: library).tabItem { Label("Hosted", systemImage: "shippingbox") }.tag("hosted")
+                AccountView().tabItem { Label("Account", systemImage: "person.crop.circle") }.tag("account")
                 EnginesView().tabItem { Label("Engines", systemImage: "gearshape.2") }.tag("engines")
             }
             .alert(crash.map { "Closed unexpectedly: \($0.code)" } ?? "", isPresented: Binding(get: { crash != nil }, set: { if !$0 { crash = nil } })) {
@@ -447,18 +452,56 @@ enum LibraryHost {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = AppCatalogStore(fileURL: root.appendingPathComponent("catalog.json"))
         let importer = LibraryImporter(container: ContainerEngine(), catalog: store, packagesDirectory: root.appendingPathComponent("packages"))
-        return LibraryViewModel(store: store, importer: importer,
-                                downloadManager: LibraryDownloadManager(transport: HTTPSLibraryDownloadTransport(),
-                                                                        stagingDirectory: root.appendingPathComponent("downloads"),
-                                                                        importer: importer),
-                                repositoryStore: RepositoryStore(fileURL: root.appendingPathComponent("repositories.json")))
+        let viewModel = LibraryViewModel(
+            store: store,
+            importer: importer,
+            downloadManager: LibraryDownloadManager(
+                transport: HTTPSLibraryDownloadTransport(),
+                stagingDirectory: root.appendingPathComponent("downloads"),
+                importer: importer
+            ),
+            repositoryStore: RepositoryStore(fileURL: root.appendingPathComponent("repositories.json"))
+        )
+        let planner = SignedUpdatePlanner(importer: importer, signer: SigningEngine())
+        viewModel.onRequestInstall = { [weak viewModel] entry in
+            guard let viewModel, let stagedURL = viewModel.stagedURL(for: entry) else {
+                viewModel?.problemMessage = "Staged package for \(entry.record.name) could not be located."
+                return
+            }
+            Task { @MainActor in
+                do {
+                    let package = SignedUpdatePackage(
+                        channel: "local",
+                        sequence: 1,
+                        expectedBundleIdentifier: entry.record.bundleIdentifier,
+                        expectedDigest: entry.record.source,
+                        stagedArtifactURL: stagedURL
+                    )
+                    let handoff = try await planner.prepareInstallPlan(
+                        for: package,
+                        device: DeviceRecord.ID("local-device"),
+                        team: entry.record.installations.first?.team ?? "PENDING_TEAM"
+                    )
+                    viewModel.problemMessage = "Install plan ready for \(entry.record.name) (\(handoff.plan.parts.count) part(s), status: \(handoff.receipt.outcome?.rawValue ?? "notDispatched")). Connect a paired device and signing identity to dispatch."
+                } catch {
+                    viewModel.problemMessage = "Could not prepare install plan: \(error.localizedDescription)"
+                }
+            }
+        }
+        return viewModel
     }
 }
 
 // MARK: Engines
 
 struct EnginesView: View {
-    let capabilities = ContainerEngine.capabilities + SigningEngine.capabilities
+    let capabilities = ContainerEngine.capabilities
+        + SigningEngine.capabilities
+        + LibraryImporter.capabilities
+        + AccountEngine.capabilities
+        + RenewalEngine.capabilities
+        + ConnectEngine.capabilities
+        + DataContinuityAdapter.capabilities
     @State private var reports: [CrashLog.Report] = []
 
     var body: some View {
