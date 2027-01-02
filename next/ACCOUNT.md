@@ -10,6 +10,8 @@ Reuses and adapts our audited Phase 4 foundations rather than rewriting from scr
 - **`AccountDiagnostics.swift`** ← `qualification/phase4_gemini/SigningDiagnostics.swift`, preserving strict `(source, code)` allowlisting (never echoes raw error strings) and `.dispatchedOrUncertain` override -> `.neverAutoRetry`.
 - **`AccountEngine.swift`** ← consent-gated `AccountEngine` actor + offline `MockAccountPortalClient` (2FA, teams, portal snapshots, certificate create/revoke, App ID registration, profile fetch).
 - **`AccountProvisioningFlow.swift`** ← silent-by-default `prepareProvisioning` & `prepareRenewal` preflight (reuses valid certs/App IDs; surfaces `AccountDecisionNeeded` only when owner input is required).
+- **`PrivateAnisetteServer.swift`** ← single-origin private Anisette connector (`PrivateAnisetteConfig`: loopback or RFC 1918 `https://<ip>:<port>` + pinned CA SHA-256; zero public-server fallback; refuses Windows-backend headers).
+- **`SignInAttemptGuard.swift`** ← ported from `AuthLimit` (`signin.py`): durable `.pending`/`.blocked` file guard (`auth-attempt.json`), one attempt per consent, zero credentials on disk, fail-closed on corruption.
 - **`ApplePortalHTTPClient.swift`** ← HTTPS-only, allowlisted `AccountPortalClient` + `URLSessionPortalHTTPTransport` (ephemeral, cookie-free, redirect-sanitized) & `FixtureAnisetteProvider`.
 - **`AccountUI/` (`AccountViewModel.swift`, `AccountViews.swift`)** ← reusable iOS 16+ & macOS 13+ SwiftUI views + `@MainActor` `AccountViewModel` with explicit consent confirmation dialogs, 2FA prompt, team/capacity/certificate views, `pendingDecision` banner, and `AccountDiagnostics` guidance.
 

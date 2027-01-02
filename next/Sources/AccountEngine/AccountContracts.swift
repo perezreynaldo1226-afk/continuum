@@ -123,6 +123,7 @@ public enum AccountSignInResult: Equatable, Sendable {
 
 public enum AccountError: Error, Equatable, Sendable {
     case consentRequired(AccountMutationAction)
+    case signInBlockedUntilReviewed
     case sessionExpired
     case twoFactorRequired
     case ambiguousRequest(identifier: String)

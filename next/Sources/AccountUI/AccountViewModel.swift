@@ -190,6 +190,8 @@ public final class AccountViewModel: ObservableObject {
             switch accountError {
             case .consentRequired(let action):
                 noticeMessage = "Owner confirmation is required before \(action.rawValue)."
+            case .signInBlockedUntilReviewed:
+                noticeMessage = "Sign-in is blocked after an earlier failure or unfinished attempt. Review account status before trying again."
             case .sessionExpired:
                 session = nil
                 noticeMessage = "Your session expired. Sign in again to refresh."

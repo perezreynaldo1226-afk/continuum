@@ -14,10 +14,17 @@ import Foundation
 public actor AccountEngine: AccountEngineAPI {
     private let portalClient: any AccountPortalClient
     public let ledger: AccountLedgerStore
+    public let attemptGuard: SignInAttemptGuard?
+    private var activePreviousGuardState: SignInAttemptGuard.State?
 
-    public init(portalClient: any AccountPortalClient, ledger: AccountLedgerStore) {
+    public init(
+        portalClient: any AccountPortalClient,
+        ledger: AccountLedgerStore,
+        attemptGuard: SignInAttemptGuard? = nil
+    ) {
         self.portalClient = portalClient
         self.ledger = ledger
+        self.attemptGuard = attemptGuard
     }
 
     private func requireConsent(_ consent: AccountMutationConsent, expected: AccountMutationAction) throws {
@@ -40,7 +47,43 @@ public actor AccountEngine: AccountEngineAPI {
         at now: Date = Date()
     ) async throws -> AccountSignInResult {
         try requireConsent(consent, expected: .signIn)
-        return try await portalClient.signIn(account: account, consent: consent, at: now)
+        let prev = try await attemptGuard?.begin(consent: consent)
+        activePreviousGuardState = prev
+
+        do {
+            let result = try await portalClient.signIn(account: account, consent: consent, at: now)
+            switch result {
+            case .authenticated:
+                if let prev {
+                    _ = try await attemptGuard?.finish(previousState: prev, outcome: .succeeded)
+                }
+                activePreviousGuardState = nil
+            case .twoFactorRequired:
+                // Keep guard `.pending` until submitTwoFactor completes or fails.
+                break
+            }
+            return result
+        } catch let accountError as AccountError {
+            if let prev {
+                let outcome: SignInAttemptGuard.Outcome
+                if case .portalRejected(let diag) = accountError,
+                   diag.category == .credentials,
+                   diag.typedCode == "incorrectcredentials" {
+                    outcome = .confirmedWrongPasswordFirstProof
+                } else {
+                    outcome = .uncertainOrOtherFailure
+                }
+                _ = try? await attemptGuard?.finish(previousState: prev, outcome: outcome)
+                activePreviousGuardState = nil
+            }
+            throw accountError
+        } catch {
+            if let prev {
+                _ = try? await attemptGuard?.finish(previousState: prev, outcome: .uncertainOrOtherFailure)
+                activePreviousGuardState = nil
+            }
+            throw error
+        }
     }
 
     public func submitTwoFactor(
@@ -48,7 +91,20 @@ public actor AccountEngine: AccountEngineAPI {
         code: String,
         at now: Date = Date()
     ) async throws -> AccountSessionRef {
-        try await portalClient.submitTwoFactor(challengeID: challengeID, code: code, at: now)
+        do {
+            let session = try await portalClient.submitTwoFactor(challengeID: challengeID, code: code, at: now)
+            if let prev = activePreviousGuardState {
+                _ = try await attemptGuard?.finish(previousState: prev, outcome: .succeeded)
+                activePreviousGuardState = nil
+            }
+            return session
+        } catch {
+            if let prev = activePreviousGuardState {
+                _ = try? await attemptGuard?.finish(previousState: prev, outcome: .uncertainOrOtherFailure)
+                activePreviousGuardState = nil
+            }
+            throw error
+        }
     }
 
     // MARK: - Read-Only Portal Queries
