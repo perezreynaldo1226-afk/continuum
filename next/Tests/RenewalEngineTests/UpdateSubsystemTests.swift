@@ -600,5 +600,7 @@ final class UpdateSubsystemTests: XCTestCase {
         XCTAssertEqual(release.manifest.version, "1.2")
         XCTAssertEqual(release.manifest.sequence, 3)
         XCTAssertEqual(vm.feed?.artifactRef, .remoteHTTPS(URL(string: artifactURL)!))
+        XCTAssertFalse(RenewalEngine.capabilities.isEmpty)
+        XCTAssertTrue(RenewalEngine.capabilities.allSatisfy { $0.engine == .renewal })
     }
 }
