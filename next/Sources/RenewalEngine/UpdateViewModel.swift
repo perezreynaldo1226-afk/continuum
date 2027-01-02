@@ -45,14 +45,52 @@ public final class UpdateViewModel: ObservableObject {
         os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         now: Date = Date()
     ) async {
-        state = .checking
-        verifiedCandidate = nil
-        do {
-            let discovered = try await coordinator.discoverFeed(
+        await checkUsingDiscovery(installedSequence: installedSequence, os: os, now: now) {
+            try await self.coordinator.discoverFeed(
                 pointerRef: pointerRef,
                 expectedAppIdentifier: appIdentifier,
                 expectedChannel: channel
             )
+        }
+    }
+
+    public func checkGitHubRelease(
+        owner: String,
+        repository: String,
+        appIdentifier: String,
+        channel: String,
+        installedSequence: Int,
+        pointerAssetName: String = "channel-feed.json",
+        keyListAssetName: String = "keys.json",
+        manifestAssetName: String = "manifest.json",
+        artifactAssetName: String? = nil,
+        os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        now: Date = Date()
+    ) async {
+        await checkUsingDiscovery(installedSequence: installedSequence, os: os, now: now) {
+            try await self.coordinator.discoverGitHubRelease(
+                owner: owner,
+                repository: repository,
+                appIdentifier: appIdentifier,
+                channel: channel,
+                pointerAssetName: pointerAssetName,
+                keyListAssetName: keyListAssetName,
+                manifestAssetName: manifestAssetName,
+                artifactAssetName: artifactAssetName
+            )
+        }
+    }
+
+    private func checkUsingDiscovery(
+        installedSequence: Int,
+        os: OperatingSystemVersion,
+        now: Date,
+        discover: () async throws -> ReleaseFeedConfig
+    ) async {
+        state = .checking
+        verifiedCandidate = nil
+        do {
+            let discovered = try await discover()
             feed = discovered
             let outcome = try await coordinator.checkForUpdate(
                 feed: discovered,
@@ -114,7 +152,10 @@ public final class UpdateViewModel: ObservableObject {
         }
     }
 
-    public func reset() {
+    public func reset(removeStagedArtifact: Bool = false) {
+        if removeStagedArtifact, let url = verifiedCandidate?.stagedArtifactURL {
+            try? FileManager.default.removeItem(at: url)
+        }
         state = .idle
         feed = nil
         verifiedCandidate = nil
@@ -163,17 +204,20 @@ public struct UpdatePromptView: View {
     private let title: String
     private let onCheck: () -> Void
     private let onDownload: () -> Void
+    private let onInstall: ((VerifiedUpdateCandidate) -> Void)?
 
     public init(
         title: String = "Software Update",
         viewModel: UpdateViewModel,
         onCheck: @escaping () -> Void,
-        onDownload: @escaping () -> Void
+        onDownload: @escaping () -> Void,
+        onInstall: ((VerifiedUpdateCandidate) -> Void)? = nil
     ) {
         self.title = title
         self.viewModel = viewModel
         self.onCheck = onCheck
         self.onDownload = onDownload
+        self.onInstall = onInstall
     }
 
     public var body: some View {
@@ -229,6 +273,12 @@ public struct UpdatePromptView: View {
                 Text("SHA-256: \(String(candidate.artifact.sha256.prefix(16)))…")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                if let onInstall {
+                    Button("Install Update") {
+                        onInstall(candidate)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
 
             case .failed(let message):
                 Label(message, systemImage: "exclamationmark.triangle.fill")
