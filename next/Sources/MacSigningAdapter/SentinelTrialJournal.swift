@@ -119,9 +119,12 @@ enum SentinelTrialJournal {
     }
 
     static func reserve(_ directory: URL, record: SentinelTrialRecord) throws {
+        let bytes = try JSONEncoder().encode(record)
+        guard !bytes.isEmpty, bytes.count <= 65_536 else { throw failure() }
         guard mkdir(directory.path, mode_t(0o700)) == 0 else { throw failure() }
         let file = directory.appendingPathComponent("artifact.json")
-        try JSONEncoder().encode(record).write(to: file, options: .withoutOverwriting)
+        try bytes.write(to: file, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         for url in [file, directory, directory.deletingLastPathComponent()] {
             let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw failure() }
@@ -132,18 +135,28 @@ enum SentinelTrialJournal {
     }
 
     private static func read(_ directory: URL) throws -> SentinelTrialRecord {
+        var dir = stat()
+        guard lstat(directory.path, &dir) == 0, dir.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              dir.st_uid == geteuid() else { throw failure() }
         let file = directory.appendingPathComponent("artifact.json")
-        let handle = try FileHandle(forReadingFrom: file)
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw failure() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_size > 0, info.st_size <= 65_536 else { throw failure() }
         let bytes = try handle.read(upToCount: 65_537) ?? Data()
-        guard !bytes.isEmpty, bytes.count <= 65_536 else { throw failure() }
-        return try JSONDecoder().decode(SentinelTrialRecord.self, from: bytes)
+        guard bytes.count == Int(info.st_size), bytes.count <= 65_536,
+              let record = try? JSONDecoder().decode(SentinelTrialRecord.self, from: bytes),
+              record.recordedAt.timeIntervalSinceReferenceDate.isFinite else { throw failure() }
+        return record
     }
 
     // Walk only the immutable chain of dispatch intents. The next intent is stored
     // under its predecessor. A missing/corrupt child record is unresolved, not retryable.
     static func current(root: URL, evidence: SentinelEvidence) throws -> (URL, SentinelTrialRecord) {
-        let fm = FileManager.default
         var cursor = root
         var prior: SentinelTrialRecord?
         for _ in 0..<128 {
@@ -153,11 +166,15 @@ enum SentinelTrialJournal {
             } else if record.baseline != nil || record.updateInputs != nil { throw failure() }
             let next = cursor.appendingPathComponent("renewal", isDirectory: true)
             // If another attempt is recorded, only a matching later launch can settle it.
-            if fm.fileExists(atPath: next.path) {
+            var child = stat()
+            if lstat(next.path, &child) == 0 {
+                guard child.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                      child.st_uid == geteuid() else { throw failure() }
                 prior = record
                 cursor = next
                 continue
             }
+            guard errno == ENOENT else { throw failure() }
             guard record.artifact.matches(evidence),
                   record.baseline.map({ evidence.retainsData(from: $0) }) ?? true else { throw failure() }
             return (cursor, record)

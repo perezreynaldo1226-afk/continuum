@@ -1,5 +1,6 @@
 #if os(macOS)
 import ContinuumCore
+import Darwin
 import Foundation
 @testable import MacSigningAdapter
 import XCTest
@@ -99,6 +100,33 @@ final class WirelessRenewalPolicyTests: XCTestCase {
         XCTAssertTrue(later.follows(attempt))
         try SentinelTrialJournal.reserve(child.appendingPathComponent("renewal", isDirectory: true), record: later)
         XCTAssertEqual(try SentinelTrialJournal.current(root: root, evidence: evidence(renewed, opens: 4)).1, later)
+    }
+
+    func testUnresolvedChildNeverLooksLikeAbsentAttempt() throws {
+        let fm = FileManager.default
+        let parent = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: parent) }
+        let root = parent.appendingPathComponent("trial", isDirectory: true)
+        let old = artifact(profile: "old", expiry: now.addingTimeInterval(500))
+        let before = evidence(old, opens: 3)
+        try SentinelTrialJournal.reserve(root, record: SentinelTrialRecord(artifact: old, baseline: nil, recordedAt: now))
+        XCTAssertEqual(try SentinelTrialJournal.current(root: root, evidence: before).1.artifact, old)
+        let child = root.appendingPathComponent("renewal", isDirectory: true)
+        try fm.createSymbolicLink(at: child, withDestinationURL: parent.appendingPathComponent("missing"))
+        XCTAssertThrowsError(try SentinelTrialJournal.current(root: root, evidence: before))
+        try fm.removeItem(at: child)
+        try fm.createDirectory(at: child, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try SentinelTrialJournal.current(root: root, evidence: before))
+        let record = child.appendingPathComponent("artifact.json")
+        try fm.createSymbolicLink(at: record, withDestinationURL: root.appendingPathComponent("artifact.json"))
+        XCTAssertThrowsError(try SentinelTrialJournal.current(root: root, evidence: before))
+        try fm.removeItem(at: record)
+        XCTAssertEqual(mkfifo(record.path, mode_t(0o600)), 0)
+        XCTAssertThrowsError(try SentinelTrialJournal.current(root: root, evidence: before))
+        try fm.removeItem(at: record)
+        try Data(repeating: 0, count: 65_537).write(to: record)
+        XCTAssertThrowsError(try SentinelTrialJournal.current(root: root, evidence: before))
     }
 
     func testJournalBlocksRetryAndRequiresNewProfileAndContinuity() throws {
