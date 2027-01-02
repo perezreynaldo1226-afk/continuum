@@ -1,0 +1,4 @@
+module ContinuumLocalBridge {
+    header "continuum_local_bridge.h"
+    export *
+}
