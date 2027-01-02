@@ -259,6 +259,24 @@ public struct LibraryImporter: Sendable {
         return packagesDirectory.appendingPathComponent(filename)
     }
 
+    /// Removes any `.ipa` files in `packagesDirectory` that are no longer referenced by `catalog`.
+    @discardableResult
+    public func cleanupOrphanedPackages() async throws -> Int {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: packagesDirectory.path) else { return 0 }
+        let entries = try await catalog.entries()
+        let referenced = Set(entries.compactMap(\.stagedPackageFilename))
+        let contents = try fm.contentsOfDirectory(at: packagesDirectory, includingPropertiesForKeys: nil)
+        var removed = 0
+        for item in contents where item.pathExtension.lowercased() == "ipa" {
+            if !referenced.contains(item.lastPathComponent) {
+                try? fm.removeItem(at: item)
+                removed += 1
+            }
+        }
+        return removed
+    }
+
     public func importPackage(
         at sourceURL: URL,
         origin: AppOrigin = .localImport,
