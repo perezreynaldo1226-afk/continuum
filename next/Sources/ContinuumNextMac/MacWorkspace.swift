@@ -19,8 +19,17 @@ final class MacWorkspace: ObservableObject {
     @Published private(set) var bundledPhone: BundledPhoneArtifact?
     @Published private(set) var bundledPhoneStatus = "Checking included iPhone app…"
     private var checkedBundledPhone = false
-    @Published var setupAccountTeam: String?
-    @Published var bootstrapReview: MacBootstrapReview?
+    @Published var setupAccountTeam: String? {
+        didSet { if oldValue != setupAccountTeam { bootstrapReview = nil } }
+    }
+    @Published var bootstrapReview: MacBootstrapReview? {
+        didSet {
+            if let old = oldValue, let current = bootstrapReview, MacBootstrapProvisioning.samePlan(old, current) { return }
+            bootstrapSigningReview = nil
+        }
+    }
+    @Published var bootstrapSigningReview: MacBootstrapSigningReview?
+    @Published var accountCoordinator: MacAccountCoordinator?
     @Published var accountRenewalRequest: MacAccountRenewalRequest?
     @Published var accountRenewedProfile: Profile?
     @Published var fixtureUpdateInputs: MacFixtureUpdateInputs?
@@ -41,7 +50,9 @@ final class MacWorkspace: ObservableObject {
     @Published var transport: DeviceRecord.Transport = .usb {
         didSet { selectedDevice = nil }
     }
-    @Published var selectedDevice: DeviceRecord.ID?
+    @Published var selectedDevice: DeviceRecord.ID? {
+        didSet { if oldValue != selectedDevice { bootstrapReview = nil } }
+    }
     @Published var action: Action = .install {
         didSet { plannedParts = []; planError = nil }
     }

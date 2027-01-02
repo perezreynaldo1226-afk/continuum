@@ -11,21 +11,20 @@ import SwiftUI
 @MainActor
 struct MacAccountView: View {
     @ObservedObject var workspace: MacWorkspace
-    @State private var coordinator: MacAccountCoordinator?
     @State private var port = "6971"
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Apple Account").font(.title.bold())
                 #if CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
-                if let coordinator {
+                if let coordinator = workspace.accountCoordinator {
                     MacAccountTrialView(workspace: workspace, coordinator: coordinator, model: coordinator.model)
                 } else {
                     Text("Connect only to your own running v3 sign-in server on this Mac. No public fallback.")
                     TextField("Local server port", text: $port)
                     Button("Prepare account trial") {
                         if let value = Int(port), (1...65535).contains(value) {
-                            coordinator = try? MacAccountCoordinator(port: value)
+                            workspace.accountCoordinator = try? MacAccountCoordinator(port: value)
                         }
                     }.disabled(Int(port).map { !(1...65535).contains($0) } ?? true)
                 }
@@ -86,6 +85,8 @@ private struct MacAccountTrialView: View {
     @State private var fetching = false
     @State private var message = ""
     @State private var bootstrapCheck: MacBootstrapAccountCheck?
+    @State private var provisioningCheck: MacBootstrapProvisioningCheck?
+    @State private var confirmProvisioning = false
 
     var body: some View {
         GroupBox("Supervised account trial") {
@@ -96,7 +97,7 @@ private struct MacAccountTrialView: View {
                         Text("Select team").tag(String?.none)
                         ForEach(model.teams) { team in Text(team.name).tag(Optional(team.id)) }
                     }
-                    Button("Sign Out") { bootstrapCheck = nil; Task { await model.signOutAndWait() } }.disabled(model.isBusy || fetching)
+                    Button("Sign Out") { bootstrapCheck = nil; provisioningCheck = nil; Task { await model.signOutAndWait() } }.disabled(model.isBusy || fetching)
                     if let plan = workspace.bootstrapReview,
                        plan.pin == workspace.bundledPhone?.pin,
                        workspace.chosen?.id == plan.device, workspace.transport == .usb {
@@ -110,8 +111,18 @@ private struct MacAccountTrialView: View {
                                 .foregroundStyle(.secondary)
                             if !check.unsettled.isEmpty { Text("Unsettled App ID requests: \(check.unsettled.count)") }
                         }
-                        Text("Read-only account check. No App IDs or profiles are created. Actual active app slots, certificate and profile eligibility are not verified.")
+                        Text("App ID capacity is separate from active app slots.")
                             .font(.caption).foregroundStyle(.secondary)
+                        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
+                        Button("Check certificate, device and profile eligibility") { checkProvisioning(plan) }
+                            .disabled(fetching || model.isBusy || model.selectedTeamID != plan.team || !plan.pin.hostedGroupContract)
+                        if let checked = provisioningCheck, sameSelection(checked.plan, session: session) {
+                            Text(checked.capacity.missing.isEmpty ? "Existing App ID found." : "One new App ID required: " + checked.identifier)
+                            Text("Existing certificate and registered USB device matched. No app has been installed.").font(.caption)
+                            Button("Review profile request…") { confirmProvisioning = true }
+                                .disabled(fetching || model.isBusy || !checked.capacity.canFitAppIDs)
+                        }
+                        #endif
                     }
                     if let request = workspace.accountRenewalRequest {
                         Text("Reviewed fixture: \(request.review.part.installedIdentifier)")
@@ -145,18 +156,76 @@ private struct MacAccountTrialView: View {
         .onAppear { workspace.setupAccountTeam = model.session == nil ? nil : model.selectedTeamID }
         .onChange(of: model.selectedTeamID) { selected in
             workspace.setupAccountTeam = model.session == nil ? nil : selected
-            bootstrapCheck = nil
+            bootstrapCheck = nil; provisioningCheck = nil
         }
         .onChange(of: model.session) { session in
             workspace.setupAccountTeam = session == nil ? nil : model.selectedTeamID
-            bootstrapCheck = nil
+            bootstrapCheck = nil; provisioningCheck = nil
         }
-        .onChange(of: workspace.selectedDevice) { _ in bootstrapCheck = nil }
-        .onChange(of: workspace.bootstrapReview?.report.digest) { _ in bootstrapCheck = nil }
+        .onChange(of: workspace.selectedDevice) { _ in bootstrapCheck = nil; provisioningCheck = nil }
+        .onChange(of: workspace.bootstrapReview?.report.digest) { _ in bootstrapCheck = nil; provisioningCheck = nil }
+        .confirmationDialog("Request the first Continuum profile?", isPresented: $confirmProvisioning, presenting: provisioningCheck) { checked in
+            Button(checked.capacity.missing.isEmpty ? "Fetch profile" : "Register one App ID and fetch profile") { acquireProvisioning(checked) }
+            Button("Cancel", role: .cancel) {}
+        } message: { checked in
+            Text("For " + checked.identifier + ". " + (checked.capacity.missing.isEmpty ?
+                "Uses the existing App ID." : "May consume one of your available App IDs.") +
+                " Uses only the existing certificate and registered device. No signing, installation or certificate changes.")
+        }
         .confirmationDialog("Fetch a later profile for the existing Sentinel App ID?", isPresented: $confirm) {
             Button("Fetch profile") { fetch() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("Uses the selected team, existing certificate and existing device. No new App ID or certificate.") }
+    }
+
+    private func sameSelection(_ plan: MacBootstrapReview, session: AccountSessionRef) -> Bool {
+        guard let current = workspace.bootstrapReview else { return false }
+        return MacBootstrapProvisioning.samePlan(current, plan) &&
+            workspace.bundledPhone?.pin == plan.pin && workspace.chosen?.id == plan.device &&
+            workspace.transport == .usb && model.session == session && model.selectedTeamID == plan.team
+    }
+
+    private func checkProvisioning(_ plan: MacBootstrapReview) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
+        guard !fetching, !model.isBusy, let session = model.session, sameSelection(plan, session: session) else { return }
+        fetching = true; provisioningCheck = nil; message = ""
+        Task {
+            defer { fetching = false }
+            do {
+                let checked = try await MacBootstrapProvisioning.check(plan: plan, session: session, engine: model.engine, portal: coordinator.portal)
+                guard sameSelection(plan, session: session) else { return }
+                provisioningCheck = checked
+                message = checked.capacity.canFitAppIDs ? "Ready for a separate profile request confirmation." : "App ID capacity or unsettled requests require review."
+            } catch { message = "Existing certificate, registered USB device or complete account capacity could not be confirmed." }
+        }
+        #endif
+    }
+
+    private func acquireProvisioning(_ checked: MacBootstrapProvisioningCheck) {
+        #if CONTINUUM_ENABLE_BOOTSTRAP_SIGNING_TRIAL && CONTINUUM_ENABLE_MAC_ACCOUNT_TRIAL
+        guard !fetching, !model.isBusy, let session = model.session, sameSelection(checked.plan, session: session) else { return }
+        fetching = true; provisioningCheck = nil; message = ""; workspace.bootstrapSigningReview = nil
+        let now = Date()
+        let registration = checked.capacity.missing.isEmpty ? nil : AccountMutationConsent(action: .registerAppID,
+            summary: checked.identifier, ownerConfirmed: true, confirmedAt: now)
+        let profile = AccountMutationConsent(action: .provisionProfile, summary: checked.identifier, ownerConfirmed: true, confirmedAt: now)
+        Task {
+            defer { fetching = false }
+            do {
+                let review = try await MacBootstrapProvisioning.acquire(review: checked, engine: model.engine, portal: coordinator.portal,
+                    registration: registration, profileConsent: profile,
+                    directory: coordinator.attemptDirectory.appendingPathComponent("bootstrap", isDirectory: true)) {
+                        sameSelection(checked.plan, session: session)
+                    }
+                guard sameSelection(review.plan, session: session) else { return }
+                workspace.bootstrapSigningReview = review
+                workspace.selectedTab = .setup
+                message = "Profile verified. Review before signing."
+            } catch {
+                message = "Profile acquisition was not confirmed. No signing or install occurred. An App ID may have been registered; reserved requests require reconciliation before retry."
+            }
+        }
+        #endif
     }
 
     private func checkBootstrap(_ plan: MacBootstrapReview) {
