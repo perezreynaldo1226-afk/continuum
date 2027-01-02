@@ -6,9 +6,7 @@ import ContinuumCore
 import ContinuumPackage
 import CryptoKit
 import Foundation
-#if os(macOS)
 import Security
-#endif
 
 public struct Profile: Sendable {
     public let metadata: ProfileMetadata
@@ -76,20 +74,11 @@ public struct Profile: Sendable {
 
     /// The reference Connect and Renewal compare against profiles: same serial format as `metadata.certificateSerials`.
     public static func identity(certificate der: Data, team: String, keyReference: String) throws -> SigningIdentityRef {
-        #if os(macOS)
-        guard let certificate = SecCertificateCreateWithData(nil, der as CFData), let serial = serial(der) else {
+        guard let serial = serial(der), let fields = try? CertificateFields(der) else {
             throw EngineError(.signing, .identity, "The signing certificate can't be read.")
         }
-        var expires = Date.distantPast
-        if let values = SecCertificateCopyValues(certificate, [kSecOIDX509V1ValidityNotAfter] as CFArray, nil) as? [CFString: Any],
-           let entry = values[kSecOIDX509V1ValidityNotAfter] as? [CFString: Any], let seconds = entry[kSecPropertyKeyValue] as? Double {
-            expires = Date(timeIntervalSinceReferenceDate: seconds)
-        }
-        guard expires > Date() else { throw EngineError(.signing, .identity, "The signing certificate has expired or has no date.") }
-        return SigningIdentityRef(team: team, certificateSerial: serial, expiresAt: expires, keyReference: keyReference)
-        #else
-        throw EngineError(.signing, .identity, "Reading certificates is Mac-only for now.")
-        #endif
+        guard fields.notAfter > Date() else { throw EngineError(.signing, .identity, "The signing certificate has expired or has no date.") }
+        return SigningIdentityRef(team: team, certificateSerial: serial, expiresAt: fields.notAfter, keyReference: keyReference)
     }
 
     /// The entitlements to sign `identifier` with: the profile's, with the application identifier made exact.
@@ -104,13 +93,9 @@ public struct Profile: Sendable {
     }
 
     static func serial(_ der: Data) -> String? {
-        #if os(macOS)
         guard let certificate = SecCertificateCreateWithData(nil, der as CFData),
               let serial = SecCertificateCopySerialNumberData(certificate, nil) as Data? else { return nil }
         return serial.map { String(format: "%02x", $0) }.joined()
-        #else
-        return nil
-        #endif
     }
 
     #if os(macOS)
@@ -129,6 +114,11 @@ public struct Profile: Sendable {
             throw EngineError(.signing, .profile, "The profile's signature isn't valid.")
         }
         return content as Data
+    }
+    #else
+    /// Opens a profile file: checks its CMS envelope and Apple's signature and returns its plist.
+    public static func decode(_ file: Data) throws -> Data {
+        try ProfileEnvelope.open(file)
     }
     #endif
 }
