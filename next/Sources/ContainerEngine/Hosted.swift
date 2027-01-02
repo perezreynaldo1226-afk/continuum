@@ -183,10 +183,29 @@ public struct HostedStore: Sendable {
         } else {
             // Its keychain goes with its data.
             if let slot = keychainSlot(app) { _ = keychain.wipe(slot: slot) }
+            removeSettings(app.id)
             try manager.removeItem(at: folder(app.id))
         }
         if let pending = try? JSONDecoder().decode(UUID.self, from: Data(contentsOf: request)), pending == app.id {
             try? manager.removeItem(at: request)
+        }
+    }
+
+    /// The name of a hosted app's own settings; its app group settings are "<name>.<group>".
+    public static func settingsDomain(_ id: UUID) -> String { "org.continuum.next.hosted.\(id.uuidString.lowercased())" }
+
+    /// Removes the app's settings (its own and its groups'), which the system keeps in Continuum's Preferences.
+    func removeSettings(_ id: UUID) {
+        let domain = Self.settingsDomain(id)
+        let preferences = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Preferences")
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: preferences.path)) ?? [])
+            .filter { $0.hasSuffix(".plist") }.map { String($0.dropLast(6)) }
+            .filter { $0 == domain || $0.hasPrefix(domain + ".") }
+        for name in names {
+            UserDefaults.standard.removePersistentDomain(forName: name)
+            // Let the settings service finish writing before the (now empty) file goes.
+            CFPreferencesAppSynchronize(name as CFString)
+            try? FileManager.default.removeItem(at: preferences.appendingPathComponent(name + ".plist"))
         }
     }
 

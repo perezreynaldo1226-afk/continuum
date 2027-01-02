@@ -53,6 +53,12 @@ public enum HostedRuntime {
         return (unsafeBitCast(start, to: (@convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32).self), bundle, keychain)
     }
 
+    /// An app group name that can be a folder name: letters, digits, ".", "-" and "_", not "." or "..", at most 255 bytes.
+    public static func isGroupName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && name.utf8.count <= 255
+            && name.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || ".-_".unicodeScalars.contains($0)) }
+    }
+
     /// The header of the loaded image from `program`.
     static func loadedHeader(of program: URL) -> UnsafeRawPointer? {
         let wanted = program.resolvingSymlinksInPath().path
@@ -74,6 +80,35 @@ public enum HostedRuntime {
         setenv("HOME", data, 1)
         setenv("CFFIXED_USER_HOME", data, 1)
         setenv("TMPDIR", data + "/tmp/", 1)
+        // Settings: the app's own named settings, never Continuum's (moving HOME alone isn't reliable: the system's
+        // settings service picks the file itself). Its app group settings are named after it too.
+        let domain = HostedStore.settingsDomain(app.id)
+        if let own = UserDefaults(suiteName: domain),
+           let standard = class_getClassMethod(UserDefaults.self, #selector(getter: UserDefaults.standard)),
+           let suite = class_getInstanceMethod(UserDefaults.self, #selector(UserDefaults.init(suiteName:))) {
+            typealias SuiteInit = @convention(c) (AnyObject, Selector, NSString?) -> AnyObject?
+            let original = unsafeBitCast(method_getImplementation(suite), to: SuiteInit.self)
+            let standardBlock: @convention(block) (AnyObject) -> UserDefaults = { _ in own }
+            let suiteBlock: @convention(block) (AnyObject, NSString?) -> AnyObject? = { receiver, name in
+                let mapped = name.map { HostedRuntime.isGroupName($0 as String) ? "\(domain).\($0)" : "\(domain).suite" } ?? domain
+                return original(receiver, #selector(UserDefaults.init(suiteName:)), mapped as NSString)
+            }
+            method_setImplementation(standard, imp_implementationWithBlock(standardBlock))
+            method_setImplementation(suite, imp_implementationWithBlock(suiteBlock))
+        } else {
+            fatalError("\(app.name)'s settings couldn't be kept apart")
+        }
+        // App groups: each group the app asks for is a folder in its own data (it has no real group entitlement).
+        let groups = URL(fileURLWithPath: data).appendingPathComponent("AppGroups", isDirectory: true)
+        let groupFolder: @convention(block) (FileManager, String) -> URL? = { manager, identifier in
+            guard HostedRuntime.isGroupName(identifier) else { return nil }
+            let folder = groups.appendingPathComponent(identifier, isDirectory: true)
+            try? manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            return folder
+        }
+        if let method = class_getInstanceMethod(FileManager.self, #selector(FileManager.containerURL(forSecurityApplicationGroupIdentifier:))) {
+            method_setImplementation(method, imp_implementationWithBlock(groupFolder))
+        }
         // Bundle.main is the app's own bundle from here on.
         let bundle = loaded.bundle
         let replacement: @convention(block) (AnyObject) -> Bundle = { _ in bundle }

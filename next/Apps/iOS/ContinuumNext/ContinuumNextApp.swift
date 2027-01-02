@@ -38,6 +38,11 @@ enum HostEntry {
             IdentitySelfTest.run(URL(fileURLWithPath: folder))
             exit(0)
         }
+        // Simulator only, to check removal: CONTINUUM_REMOVE=<id> removes that hosted app with its data, then quits.
+        if let id = ProcessInfo.processInfo.environment["CONTINUUM_REMOVE"].flatMap(UUID.init(uuidString:)) {
+            if let target = hosted.apps().first(where: { $0.id == id }) { try? hosted.remove(target) }
+            exit(0)
+        }
         // Simulator only, to check hosted keychains: CONTINUUM_KEYCHAIN_MARK=1 puts a marker secret in Continuum's
         // own keychain group before anything is hosted; a hosted app must not be able to read it.
         if ProcessInfo.processInfo.environment["CONTINUUM_KEYCHAIN_MARK"] == "1" {

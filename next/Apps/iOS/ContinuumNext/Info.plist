@@ -18,5 +18,44 @@
 	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationPortraitUpsideDown</string></array>
 	<key>UISupportsDocumentBrowser</key><false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key><false/>
+	<key>NSCameraUsageDescription</key>
+	<string>An app you run in Continuum wants to use the camera.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>An app you run in Continuum wants to use the microphone.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>An app you run in Continuum wants to use your photos.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>An app you run in Continuum wants to use adding to your photos.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>An app you run in Continuum wants to use your location.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>An app you run in Continuum wants to use your location, also in the background.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>An app you run in Continuum wants to use your contacts.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>An app you run in Continuum wants to use your calendars.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>An app you run in Continuum wants to use adding to your calendars.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>An app you run in Continuum wants to use your reminders.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>An app you run in Continuum wants to use motion and fitness data.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>An app you run in Continuum wants to use Bluetooth.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>An app you run in Continuum wants to use speech recognition.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>An app you run in Continuum wants to use Face ID.</string>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>An app you run in Continuum wants to use your music library.</string>
+	<key>NSUserTrackingUsageDescription</key>
+	<string>An app you run in Continuum wants to use tracking across other companies' apps and websites.</string>
+	<key>NSNearbyInteractionUsageDescription</key>
+	<string>An app you run in Continuum wants to use nearby devices.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>location</string>
+	</array>
 </dict>
 </plist>

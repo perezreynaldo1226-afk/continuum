@@ -1,0 +1,144 @@
+// Probe: a test app for what hosted apps need from Continuum. At launch it records, in Documents/probe.json:
+// where its settings are saved, its app group folder, the audio session, and Picture in Picture with a short
+// video it makes itself. CONTINUUM_PROBE_ASK=camera|photos (passed through by the test) asks for that permission.
+import AVFoundation
+import AVKit
+import Photos
+import SwiftUI
+
+@main
+struct ProbeApp: App {
+    @StateObject private var probe = Probe()
+    var body: some Scene {
+        WindowGroup {
+            VStack(spacing: 12) {
+                Text("Probe").font(.title)
+                Text(probe.status).font(.footnote).multilineTextAlignment(.center)
+                PlayerLayerView(player: probe.player, onLayer: probe.attach)
+                    .frame(width: 240, height: 135)
+            }
+            .padding()
+            .task { await probe.run() }
+        }
+    }
+}
+
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    let onLayer: (AVPlayerLayer) -> Void
+    func makeUIView(context: Context) -> PlayerUIView { let v = PlayerUIView(); v.layer2.player = player; onLayer(v.layer2); return v }
+    func updateUIView(_ view: PlayerUIView, context: Context) {}
+}
+
+final class PlayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var layer2: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+@MainActor
+final class Probe: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+    @Published var status = "Checking…"
+    let player = AVPlayer()
+    private var pip: AVPictureInPictureController?
+    private var layerReady: AVPlayerLayer?
+    private var report: [String: Any] = [:]
+    private let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+
+    func attach(_ layer: AVPlayerLayer) { layerReady = layer }
+
+    private func save() {
+        try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: documents.appendingPathComponent("probe.json"))
+        status = report.keys.sorted().map { "\($0): \(report[$0]!)" }.joined(separator: "\n")
+    }
+
+    func run() async {
+        report["me"] = Bundle.main.bundleIdentifier ?? "?"
+        report["home"] = NSHomeDirectory()
+        // Settings: written here, then looked for on disk by the test.
+        let count = UserDefaults.standard.integer(forKey: "probe.opens") + 1
+        UserDefaults.standard.set(count, forKey: "probe.opens")
+        report["settingsOpens"] = count
+        let suite = UserDefaults(suiteName: "group.org.example.probe")
+        suite?.set("shared-\(count)", forKey: "probe.shared")
+        report["groupSettings"] = suite?.string(forKey: "probe.shared") ?? "none"
+        // App group folder.
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.example.probe") {
+            let file = group.appendingPathComponent("shared.txt")
+            let before = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            try? "opened \(count)".write(to: file, atomically: true, encoding: .utf8)
+            report["groupFolder"] = group.path
+            report["groupFileBefore"] = before
+        } else {
+            report["groupFolder"] = "none"
+        }
+        // Audio session, as a player app sets it.
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setActive(true)
+            report["audioSession"] = "playback active"
+        } catch { report["audioSession"] = "failed: \(error.localizedDescription)" }
+        report["pipSupported"] = AVPictureInPictureController.isPictureInPictureSupported()
+        save()
+        switch ProcessInfo.processInfo.environment["CONTINUUM_PROBE_ASK"] {
+        case "camera":
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            report["camera"] = granted ? "granted" : "denied"; save()
+        case "photos":
+            let s = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            report["photos"] = "\(s.rawValue)"; save()
+        default:
+            await pictureInPicture()
+        }
+    }
+
+    private func pictureInPicture() async {
+        guard let url = await Self.makeVideo(in: documents) else { report["pip"] = "no video"; save(); return }
+        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        player.play()
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        guard let layer = layerReady, let controller = AVPictureInPictureController(playerLayer: layer) else {
+            report["pip"] = "no controller"; save(); return
+        }
+        controller.delegate = self
+        pip = controller
+        for _ in 0..<20 where !controller.isPictureInPicturePossible { try? await Task.sleep(nanoseconds: 250_000_000) }
+        report["pipPossible"] = controller.isPictureInPicturePossible
+        controller.startPictureInPicture()
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        report["pipActive"] = controller.isPictureInPictureActive
+        save()
+    }
+
+    nonisolated func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor in self.report["pipError"] = "\(error.localizedDescription)"; self.save() }
+    }
+
+    /// Four seconds of changing colour, written with AVAssetWriter.
+    static func makeVideo(in folder: URL) async -> URL? {
+        let url = folder.appendingPathComponent("probe.mp4")
+        try? FileManager.default.removeItem(at: url)
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return nil }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180])
+        writer.add(input)
+        guard writer.startWriting() else { return nil }
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<120 {
+            while !input.isReadyForMoreMediaData { try? await Task.sleep(nanoseconds: 10_000_000) }
+            guard let pool = adaptor.pixelBufferPool else { return nil }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            guard let buffer else { return nil }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+            let shade = UInt8(frame * 2 % 255)
+            for i in stride(from: 0, to: CVPixelBufferGetBytesPerRow(buffer) * 180, by: 4) { base[i] = shade; base[i + 1] = 255 - shade; base[i + 2] = 128; base[i + 3] = 255 }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        return writer.status == .completed ? url : nil
+    }
+}

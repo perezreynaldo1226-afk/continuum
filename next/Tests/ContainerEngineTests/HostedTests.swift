@@ -1,6 +1,7 @@
 #if os(macOS)
 import ContinuumCore
 import CryptoKit
+import ContainerRuntime
 import XCTest
 @testable import ContainerEngine
 
@@ -204,6 +205,15 @@ final class HostedKeychainSlotTests: XCTestCase {
         XCTAssertThrowsError(try full.prepare(one, report: ContainerEngine().inspect(one), id: UUID())) {
             XCTAssertEqual(($0 as? EngineError)?.message, "Continuum can host 16 apps at most. Remove one first.")
         }
+    }
+
+    func testAppGroupAndSettingsNames() {
+        for good in ["group.org.example.app", "group.a-b_c", "x"] { XCTAssertTrue(HostedRuntime.isGroupName(good), good) }
+        for bad in ["", ".", "..", "../other", "group/evil", "grüppe", String(repeating: "a", count: 256)] {
+            XCTAssertFalse(HostedRuntime.isGroupName(bad), bad)
+        }
+        let id = UUID(uuidString: "0BC3BF54-DFB3-48F1-AE95-F0BCD7F063B2")!
+        XCTAssertEqual(HostedStore.settingsDomain(id), "org.continuum.next.hosted.0bc3bf54-dfb3-48f1-ae95-f0bcd7f063b2")
     }
 
     func testGroupNames() {
