@@ -22,7 +22,7 @@ struct SystemMacPKCS12Exporter: MacPKCS12Exporting {
         // Do not fetch trust data from the network. The selected certificate is
         // also required to be listed in the current verified fixture profile.
         var trust: SecTrust?
-        guard SecTrustCreateWithCertificates(expected, SecPolicyCreateCodeSigning(), &trust) == errSecSuccess,
+        guard SecTrustCreateWithCertificates(expected, SecPolicyCreateWithProperties(kSecPolicyAppleCodeSigning, nil), &trust) == errSecSuccess,
               let trust, SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
               SecTrustEvaluateWithError(trust, nil) else { throw Self.refuse() }
         let query: [CFString: Any] = [kSecClass: kSecClassIdentity,
