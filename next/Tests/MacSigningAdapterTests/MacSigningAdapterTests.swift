@@ -31,7 +31,8 @@ final class MacSigningAdapterTests: XCTestCase {
     // Synthetic decoded claims only; no certificate or CMS signature is used.
     private func profile(identifier: String, expiry: Date) throws -> Profile {
         let root: [String: Any] = [
-            "UUID": "fixture-profile", "TeamIdentifier": [team], "ExpirationDate": expiry,
+            "UUID": "fixture-profile", "TeamIdentifier": [team],
+            "CreationDate": now.addingTimeInterval(-60), "ExpirationDate": expiry,
             "Entitlements": ["application-identifier": identifier, "com.apple.developer.team-identifier": team],
             "DeveloperCertificates": [Data("abc".utf8)], "ProvisionedDevices": ["fixture-device"]
         ]
