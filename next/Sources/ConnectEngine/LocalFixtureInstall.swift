@@ -2,31 +2,6 @@ import ContinuumCore
 import CryptoKit
 import Foundation
 
-/// The initial local self-update test is deliberately restricted to Sentinel.
-/// Directory fingerprints use LocalBundleFingerprint.scheme, not raw IPA bytes.
-/// The signer supplies the plan, original IPA digest, exact staged bundle digest,
-/// the signed executable/profile hashes, and existing identity reference.
-public struct LocalFixtureCandidate: Sendable {
-    public let plan: InstallPlan
-    public let app: URL
-    public let executableSHA256: String
-    public let profileSHA256: String
-
-    public init(plan: InstallPlan, app: URL, executableSHA256: String, profileSHA256: String) {
-        self.plan = plan
-        self.app = app
-        self.executableSHA256 = executableSHA256
-        self.profileSHA256 = profileSHA256
-    }
-}
-
-/// A separate adapter must verify the actual signed bundle, signature, profile,
-/// device membership and identity before returning. It verifies Sentinel 1.2/build 3
-/// and exact candidate hashes; a mock is NOT real proof.
-public protocol LocalFixtureSignatureVerifier: Sendable {
-    func verify(_ candidate: LocalFixtureCandidate) async throws
-}
-
 /// Only the authenticated paired-device adapter may produce this observation.
 /// The adapter must not infer authentication from VPN/interface presence alone.
 public struct LocalFixtureTarget: Equatable, Sendable {
@@ -127,10 +102,10 @@ public actor LocalFixtureInstall {
         let target = try await transport.probe(device: candidate.plan.device, identifier: identifier)
         let before = try await reader.read()
         guard target.device == candidate.plan.device, target.identifier == identifier,
-              target.version == "1.1", target.build == "2",
+              target.version == LocalFixtureTrial.bootstrapVersion, target.build == LocalFixtureTrial.bootstrapBuild,
               before.valid, before.identifier == identifier, before.version == target.version,
               before.build == target.build, before.profileSHA256 == candidate.profileSHA256 else {
-            throw Self.refuse("The selected device does not report the expected Sentinel 1.1 and profile.")
+            throw Self.refuse("The selected device does not report the expected importer-capable Sentinel and profile.")
         }
         let nonce = UUID()
         activeReview = nonce
@@ -187,7 +162,7 @@ public actor LocalFixtureInstall {
         let target = try await transport.probe(device: device, identifier: identifier)
         let after = try await reader.read()
         guard target.device == device, target.identifier == identifier,
-              target.version == "1.2", target.build == "3",
+              target.version == LocalFixtureTrial.updateVersion, target.build == LocalFixtureTrial.updateBuild,
               after.valid, after.identifier == identifier, after.version == target.version, after.build == target.build,
               after.executableSHA256 == intent.executableSHA256, after.profileSHA256 == intent.profileSHA256,
               after.token == intent.before.token, after.opens > intent.before.opens else {
@@ -202,7 +177,7 @@ public actor LocalFixtureInstall {
         guard plan.schema == ContractVersion.current, plan.mode == .native, plan.transport == .local,
               plan.replacesExisting, !plan.device.value.isEmpty, plan.parts.count == 1,
               let part = plan.parts.first, part.path.isEmpty,
-              part.originalIdentifier == "org.continuum.next.sentinel",
+              part.originalIdentifier == LocalFixtureTrial.originalIdentifier,
               let identity = plan.identity, !identity.team.isEmpty, !identity.certificateSerial.isEmpty,
               identity.expiresAt > now, identity.expiresAt.timeIntervalSinceReferenceDate.isFinite,
               part.installedIdentifier == part.originalIdentifier + "." + identity.team,
@@ -221,8 +196,8 @@ public actor LocalFixtureInstall {
         let plistBytes = try Self.boundedRead(candidate.app.appendingPathComponent("Info.plist"), maximum: 64 * 1024)
         let info = try PropertyListSerialization.propertyList(from: plistBytes, format: nil) as? [String: Any]
         guard info?["CFBundleIdentifier"] as? String == part.installedIdentifier,
-              info?["CFBundleShortVersionString"] as? String == "1.2",
-              info?["CFBundleVersion"] as? String == "3",
+              info?["CFBundleShortVersionString"] as? String == LocalFixtureTrial.updateVersion,
+              info?["CFBundleVersion"] as? String == LocalFixtureTrial.updateBuild,
               let executable = info?["CFBundleExecutable"] as? String,
               !executable.isEmpty, executable != ".", executable != "..",
               !executable.contains("/"), !executable.contains("\\"), !executable.contains("\0") else {

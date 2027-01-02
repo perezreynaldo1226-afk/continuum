@@ -28,8 +28,8 @@ final class LocalFixtureInstallTests: XCTestCase {
         let staging = root.appendingPathComponent("staging", isDirectory: true)
         let app = staging.appendingPathComponent("Sentinel.app", isDirectory: true)
         try fm.createDirectory(at: app, withIntermediateDirectories: true)
-        let info: [String: String] = ["CFBundleIdentifier": identifier, "CFBundleShortVersionString": "1.2",
-                                     "CFBundleVersion": "3", "CFBundleExecutable": "Sentinel"]
+        let info: [String: String] = ["CFBundleIdentifier": identifier, "CFBundleShortVersionString": LocalFixtureTrial.updateVersion,
+                                     "CFBundleVersion": LocalFixtureTrial.updateBuild, "CFBundleExecutable": "Sentinel"]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: app.appendingPathComponent("Info.plist"))
         // Inert test data, never a signed or executable app.
@@ -47,7 +47,7 @@ final class LocalFixtureInstallTests: XCTestCase {
             replacesExisting: true, transport: .local, signedPackage: hash)
         let candidate = LocalFixtureCandidate(plan: plan, app: app, executableSHA256: digest(binary), profileSHA256: digest(profileBytes))
         return Fixture(root: root, staging: staging, journal: root.appendingPathComponent("journal"), candidate: candidate,
-            before: LocalFixtureEvidence(identifier: identifier, version: "1.1", build: "2",
+            before: LocalFixtureEvidence(identifier: identifier, version: LocalFixtureTrial.bootstrapVersion, build: LocalFixtureTrial.bootstrapBuild,
                 executableSHA256: String(repeating: "b", count: 64), profileSHA256: candidate.profileSHA256, token: token, opens: 2))
     }
 
@@ -90,7 +90,7 @@ final class LocalFixtureInstallTests: XCTestCase {
     }
 
     private func after(_ f: Fixture, token: String? = nil, opens: Int = 3) -> LocalFixtureEvidence {
-        LocalFixtureEvidence(identifier: identifier, version: "1.2", build: "3",
+        LocalFixtureEvidence(identifier: identifier, version: LocalFixtureTrial.updateVersion, build: LocalFixtureTrial.updateBuild,
             executableSHA256: f.candidate.executableSHA256, profileSHA256: f.candidate.profileSHA256,
             token: token ?? self.token, opens: opens)
     }

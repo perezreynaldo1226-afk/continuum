@@ -32,7 +32,7 @@ private entitlement is part of this plan.
 
 ## Interface for Claude
 
-The initial test is only Sentinel 1.1/build 2 to 1.2/build 3. Use original identifier
+The initial trial now requires importer-capable Sentinel 1.2/build 3 as the bootstrap and 1.3/build 4 as the phone-signed replacement. The prior 1.1/build 2 installation has no identity receiver; do not reuse a version/build for different bytes. Use original identifier
 org.continuum.next.sentinel, one root part, same team-derived installed ID, same exact currently valid
 profile bytes (a later expiry is a separate renewal), owner-selected target, and app-private staging.
 
@@ -50,11 +50,11 @@ profile bytes (a later expiry is a separate renewal), owner-selected target, and
 - LocalFixtureTransport.authenticated probe is expressed as probe(device:identifier:). A real driver must
   authenticate the paired connection, check a stable target identity exactly, return the current installed
   development app version/build, and reauthenticate that target immediately before dispatch. The transport
-  installs the signed directory in place; no delete/fallback/retry. No concrete driver is supplied in this slice.
+  installs the signed directory in place; no delete/fallback/retry. PairedLocalFixtureTransport now implements this coordinator-facing adapter, opening a fresh session, verifying actual peer and fixture before dispatch, and consuming the attempt even on connection failure. A real protocol-library bridge (LocalPairedSessionFactory) is still required.
 - LocalFixtureEvidenceReader reads the current Sentinel's own evidence (same JSON fields as the Mac fixture).
   The coordinator takes an explicit, short-lived review plus owner confirmation, rechecks before dispatch,
   reserves a one-shot durable intent (device+installed ID), and returns unknown even if dispatch returns
-  normally. Relaunch 1.2, then reconcile with the same identifier, new executable/profile hashes and unchanged
+  normally. Relaunch 1.3, then reconcile with the same identifier, new executable/profile hashes and unchanged
   UUID token/increased count. A matching fixture report yields a controlled InstallReceipt.confirmed; no
   independent device-wide signature or profile-expiry certification; profileExpiry remains nil.
 - No generic install API, background scheduling, automatic release promotion, or second local trial is
@@ -64,3 +64,11 @@ profile bytes (a later expiry is a separate renewal), owner-selected target, and
 The first Mac run should compile and run: cd next && swift test --filter LocalFixtureInstallTests.
 Tests use only inert byte arrays, temporary files and injected mock driver/verifier/evidence. They are not
 signed packages, Apple account or device qualification. Full swift test and iOS Simulator host integration follow.
+
+## Shared files and transport adapter follow-up
+
+- `ContinuumCore/LocalFixtureCandidate.swift` contains the existing candidate and verifier contracts and the explicit bootstrap/update version constants. `ContinuumCore/LocalBundleFingerprint.swift` is moved unchanged except the self-import. #99 can take these two exact files without a dependency on ConnectEngine. No changes to existing Contracts.swift.
+- The new paired-session factory interface is intentionally lower level than LocalFixtureTransport: open an owner-configured session, obtain actual authenticated peer identity, look up only the selected Sentinel, submit one in-place replacement, close. No actual protocol library is linked in this revision. Do not use a mock as a live provider. Use the same stable device identifier from authenticated session and profile membership; do not compare a Mac CoreDevice UUID to a profile UDID.
+- LocalSentinelEvidenceReader is a concrete local reader for the existing #107 Sentinel evidence format. It checks actual bundle version/identifier, bounded regular file and exact fields. #99's Sentinel source at the time of review writes only sentinel.json; reuse #107's writeEvidence implementation and preserve sentinel.json/token when adding the importer/updater. No arbitrary container read.
+- Candidate transport dependency: idevice Rust library (MIT, https://github.com/jkcoxson/idevice, https://docs.rs/crate/idevice/0.1.63/source/Cargo.toml) exposes installation proxy/AFC and connection APIs; the current public docs describe directory upload and upgrade helpers. Evaluate exact version/source/checksum and license closure, especially the corresponding iOS FFI and actual paired local route support; do not assume latest-doc APIs exist in 0.1.63. The legacy minimuxer repo (https://github.com/jkcoxson/minimuxer) lists AGPL-3.0; avoid linking it without reviewing license obligations. This is a dependency decision to qualify, not an imported/pinned dependency or proof of connection. No network probes or real pairing.
+- Offline tests: `swift test --filter LocalFixtureInstallTests`, `swift test --filter PairedLocalFixtureTransportTests`, then full suite; transport doubles test wrong peer, reauthentication, cleanup and uncertain dispatch; no real installs. Actual protocol bridge and physical device evidence remain prerequisites.

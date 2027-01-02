@@ -88,7 +88,7 @@ struct LocalFixtureInstallJournal: Sendable {
               let intent = try? JSONDecoder().decode(LocalFixtureIntent.self, from: bytes),
               intent.schema == 1, intent.device == device, intent.identifier == identifier,
               intent.before.valid, intent.before.identifier == identifier,
-              intent.before.version == "1.1", intent.before.build == "2",
+              intent.before.version == LocalFixtureTrial.bootstrapVersion, intent.before.build == LocalFixtureTrial.bootstrapBuild,
               intent.before.profileSHA256 == intent.profileSHA256,
               intent.recordedAt.timeIntervalSinceReferenceDate.isFinite,
               intent.fingerprint.size > 0, LocalFixtureInstall.isHash(intent.fingerprint.sha256),
