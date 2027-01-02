@@ -25,6 +25,29 @@ public enum IdentityStore {
 
     static func refuse(_ why: String) -> EngineError { EngineError(.signing, .identity, why) }
 
+    private static let gate = NSLock()
+    private static var hostedCodeLoaded = false
+
+    /// Call before any hosted code is loaded into this process. From then on, for the rest of this launch, the store
+    /// refuses to import, list or hand out the signing key: code that isn't Continuum's never gets it through here.
+    /// Signing waits for a launch that runs no hosted app.
+    public static func lockForHostedCode() {
+        gate.lock(); hostedCodeLoaded = true; gate.unlock()
+    }
+
+    /// Whether this launch has loaded (or is about to load) hosted code.
+    public static var isLockedForHostedCode: Bool {
+        gate.lock(); defer { gate.unlock() }
+        return hostedCodeLoaded
+    }
+
+    static func requireCleanLaunch() throws {
+        guard !isLockedForHostedCode else { throw refuse("Signing is off while an app runs inside Continuum; it happens at the next normal launch.") }
+    }
+
+    /// Tests only: a new launch.
+    static func resetForTests() { gate.lock(); hostedCodeLoaded = false; gate.unlock() }
+
     /// Reads a certificate's identity fields: it must be an unexpired Apple development certificate with a team.
     public static func describe(certificate der: Data, now: Date = Date()) throws -> StoredIdentity {
         let fields: CertificateFields
@@ -42,6 +65,7 @@ public enum IdentityStore {
     /// Refuses a file that isn't one valid development identity. Storing the same identity again is not an error.
     @discardableResult
     public static func importPKCS12(_ file: Data, password: String, now: Date = Date()) throws -> StoredIdentity {
+        try requireCleanLaunch()
         var items: CFArray?
         let status = SecPKCS12Import(file as CFData, [kSecImportExportPassphrase: password] as CFDictionary, &items)
         switch status {
@@ -77,6 +101,7 @@ public enum IdentityStore {
 
     /// The identities this store holds, whose certificates read as development certificates.
     public static func identities(now: Date = Date()) throws -> [StoredIdentity] {
+        try requireCleanLaunch()
         var query = base
         query[kSecClass] = kSecClassIdentity
         query[kSecAttrLabel] = label
@@ -121,6 +146,7 @@ public enum IdentityStore {
 
     /// The signer's key for a stored identity.
     public static func signingKey(sha1: String, now: Date = Date()) throws -> BundleSigner.Key {
+        try requireCleanLaunch()
         guard let stored = try identities(now: now).first(where: { $0.sha1 == sha1.uppercased() }) else {
             throw refuse("No stored signing identity has that certificate.")
         }

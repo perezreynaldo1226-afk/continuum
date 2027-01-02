@@ -8,6 +8,7 @@ import ContinuumCore
 import ContinuumPackage
 import LibraryEngine
 import LibraryUI
+import LocalAuthentication
 import Security
 import SigningEngine
 import SwiftUI
@@ -39,6 +40,8 @@ enum HostEntry {
         }
         #endif
         if let app {
+            // From here this launch may run code that isn't Continuum's: the signing identity stays out of reach.
+            IdentityStore.lockForHostedCode()
             do {
                 let loaded = try HostedRuntime.load(app, store: hosted)
                 HostedRuntime.run(app, store: hosted, loaded: loaded)
@@ -311,6 +314,55 @@ enum IdentitySelfTest {
             keyQuery[kSecMatchLimit] = kSecMatchLimitAll
             let keys = SecItemCopyMatching(keyQuery as CFDictionary, nil)
             return "\(left) stored, key lookup \(keys == errSecItemNotFound ? "finds none" : "status \(keys)")"
+        }
+        // Which key protections iOS accepts: the key stored on its own (not as an identity), with each variant.
+        if let file = try? Data(contentsOf: folder.appendingPathComponent("identity.p12")),
+           let code = try? String(contentsOf: folder.appendingPathComponent("code.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) {
+            var items: CFArray?
+            _ = SecPKCS12Import(file as CFData, [kSecImportExportPassphrase: code] as CFDictionary, &items)
+            if let entry = (items as? [[CFString: Any]])?.first, let value = entry[kSecImportItemIdentity] {
+                var key: SecKey?
+                _ = SecIdentityCopyPrivateKey(value as! SecIdentity, &key)
+                let variants: [(String, SecAccessControlCreateFlags?, Bool)] = [
+                    ("A this-device-only", nil, true), ("B + not extractable", nil, false),
+                    ("C + user presence", .userPresence, true), ("D + user presence, not extractable", .userPresence, false),
+                    ("E + device passcode", .devicePasscode, true)]
+                for (name, flags, extractable) in variants {
+                    let label = "Continuum probe \(name.prefix(1))"
+                    var add: [CFString: Any] = [kSecClass: kSecClassKey, kSecValueRef: key as Any, kSecAttrLabel: label]
+                    if let flags {
+                        var error: Unmanaged<CFError>?
+                        guard let control = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &error) else {
+                            steps["8 " + name] = "access control refused"; continue
+                        }
+                        add[kSecAttrAccessControl] = control
+                    } else {
+                        add[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                    }
+                    if !extractable { add[kSecAttrIsExtractable] = false }
+                    let added = SecItemAdd(add as CFDictionary, nil)
+                    var read: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrLabel: label, kSecReturnAttributes: true]
+                    let context = LAContext(); context.interactionNotAllowed = true
+                    read[kSecUseAuthenticationContext] = context
+                    var found: CFTypeRef?
+                    let listed = SecItemCopyMatching(read as CFDictionary, &found)
+                    let attributes = found as? [CFString: Any]
+                    var sign: [CFString: Any] = [kSecClass: kSecClassKey, kSecAttrLabel: label, kSecReturnRef: true,
+                                                 kSecUseAuthenticationContext: context]
+                    var ref: CFTypeRef?
+                    let fetched = SecItemCopyMatching(sign as CFDictionary, &ref)
+                    var signed = "no key"
+                    if fetched == errSecSuccess, let ref {
+                        var error: Unmanaged<CFError>?
+                        signed = SecKeyCreateSignature(ref as! SecKey, .rsaSignatureMessagePKCS1v15SHA256, Data("probe".utf8) as CFData, &error) != nil
+                            ? "signed" : "signing refused (\((error?.takeRetainedValue()).map { CFErrorGetCode($0) } ?? 0))"
+                    } else { signed = "key fetch \(fetched)" }
+                    let exportable = attributes?[kSecAttrIsExtractable].map { "\($0)" } ?? "?"
+                    steps["8 " + name] = "add \(added), list \(listed), extractable \(exportable), without prompt: \(signed)"
+                    sign = [:]
+                    SecItemDelete([kSecClass: kSecClassKey, kSecAttrLabel: label] as CFDictionary)
+                }
+            }
         }
         let data = try? JSONSerialization.data(withJSONObject: steps, options: [.prettyPrinted, .sortedKeys])
         try? data?.write(to: out.appendingPathComponent("result.json"))

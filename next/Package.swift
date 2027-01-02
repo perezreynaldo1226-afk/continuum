@@ -39,7 +39,7 @@ let package = Package(
         .testTarget(name: "ContinuumPackageTests", dependencies: ["ContinuumPackage"]),
         .testTarget(name: "ContinuumCoreTests", dependencies: ["ContinuumCore"]),
         .testTarget(name: "ContainerEngineTests", dependencies: ["ContainerEngine", "ContainerRuntime", "ContinuumPackage"]),
-        .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContainerEngine", "ContinuumPackage"]),
+        .testTarget(name: "SigningEngineTests", dependencies: ["SigningEngine", "ContainerEngine", "ContinuumPackage", "ContinuumCore"]),
         .testTarget(name: "LibraryEngineTests", dependencies: ["LibraryEngine", "ContinuumCore"]),
         .testTarget(name: "LibraryUITests", dependencies: ["LibraryUI", "LibraryEngine", "ContinuumCore"]),
     ]

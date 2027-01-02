@@ -1,3 +1,4 @@
+import ContinuumCore
 @testable import SigningEngine
 import Foundation
 import Security
@@ -98,5 +99,24 @@ final class ProfileEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try ProfileEnvelope.open(file, anchors: []), "no trusted root")
         XCTAssertThrowsError(try ProfileEnvelope.open(file, now: Date(timeIntervalSince1970: 0)), "before the chain was valid")
         XCTAssertThrowsError(try ProfileEnvelope.open(file, signer: "Apple Development: Someone Else"), "a trusted signer that isn't the profile signer")
+    }
+}
+
+final class IdentityStoreGateTests: XCTestCase {
+    override func tearDown() { IdentityStore.resetForTests() }
+
+    /// Once hosted code is about to load, the store refuses everything for the rest of the launch, before it
+    /// touches the keychain.
+    func testTheStoreIsClosedOnceHostedCodeLoads() {
+        IdentityStore.resetForTests()
+        XCTAssertFalse(IdentityStore.isLockedForHostedCode)
+        IdentityStore.lockForHostedCode()
+        XCTAssertTrue(IdentityStore.isLockedForHostedCode)
+        let expected = "Signing is off while an app runs inside Continuum; it happens at the next normal launch."
+        XCTAssertThrowsError(try IdentityStore.identities()) { XCTAssertEqual(($0 as? EngineError)?.message, expected) }
+        XCTAssertThrowsError(try IdentityStore.signingKey(sha1: "00")) { XCTAssertEqual(($0 as? EngineError)?.message, expected) }
+        XCTAssertThrowsError(try IdentityStore.importPKCS12(Data(), password: "")) { XCTAssertEqual(($0 as? EngineError)?.message, expected) }
+        IdentityStore.lockForHostedCode()
+        XCTAssertTrue(IdentityStore.isLockedForHostedCode, "it stays closed")
     }
 }
